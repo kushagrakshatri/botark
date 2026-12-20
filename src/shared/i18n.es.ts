@@ -2586,4 +2586,13 @@ export const ES: Record<string, string> = {
   "Username: {username}": "Usuario: {username}",
   "Website: {origin}": "Sitio web: {origin}",
   "{minutes} min": "{minutes} min",
+  "Room memory": "Memoria de la sala",
+  "{0} turns folded · {1} decisions · {2} artifacts": "{0} turnos resumidos · {1} decisiones · {2} referencias",
+  "Earlier decisions, constraints, and file references are kept here once turns move past the recent window.": "Las decisiones, restricciones y referencias de archivos anteriores se conservan aquí cuando salen de la ventana reciente.",
+  "Pinned memory notes": "Notas fijadas de memoria",
+  "Pinned constraints or notes (kept during compaction)": "Restricciones o notas fijadas (se conservan al compactar)",
+  "Save notes": "Guardar notas",
+  "{0} / {1} chars": "{0} / {1} caracteres",
+  "Rebuild from the current transcript and clear pinned notes": "Reconstruir desde la conversación actual y borrar las notas fijadas",
+  "Reset memory": "Restablecer memoria",
 }

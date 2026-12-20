@@ -2713,4 +2713,13 @@ export const JA: Record<string, string> = {
   "Username: {username}": "ユーザー名：{username}",
   "Website: {origin}": "対象サイト：{origin}",
   "{minutes} min": "{minutes} 分",
+  "Room memory": "ルームメモリ",
+  "{0} turns folded · {1} decisions · {2} artifacts": "{0} ターンを集約 · {1} 件の決定 · {2} 件の参照",
+  "Earlier decisions, constraints, and file references are kept here once turns move past the recent window.": "直近のメッセージ範囲を超えた過去の決定・制約・ファイル参照をここに保持します。",
+  "Pinned memory notes": "固定メモ",
+  "Pinned constraints or notes (kept during compaction)": "固定する制約やメモ（圧縮時も保持）",
+  "Save notes": "メモを保存",
+  "{0} / {1} chars": "{0} / {1} 文字",
+  "Rebuild from the current transcript and clear pinned notes": "現在の会話履歴から再構築し、固定メモをクリア",
+  "Reset memory": "メモリを再構築",
 }

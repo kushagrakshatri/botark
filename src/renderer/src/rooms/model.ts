@@ -1,7 +1,19 @@
 import type { PlatformId } from '@adapters/types'
 import { createId } from '@shared/id'
 import { isToolRequest } from './toolRequests'
+import {
+  DEFAULT_MEMORY_MAX_CHARS,
+  normalizeTurnPromptOptions,
+  resolveTurnMemory,
+  roomMemoryBlock,
+  truncateRoomMessage,
+  type RoomMemory,
+  type TurnPromptOptions
+} from './roomMemory'
 import type { ChatMediaPart } from '@/types'
+
+export { advanceRoomMemory } from './roomMemory'
+export type { RoomMemory, TurnPromptOptions } from './roomMemory'
 
 export interface RoomMember {
   botId: string
@@ -59,6 +71,8 @@ export interface CollabRoom {
   slackThread?: string
   finalId?: string
   createdAt?: number
+  /** Bounded local memory covering earlier turns beyond the raw recent window. */
+  memory?: RoomMemory
 }
 
 export function normalizeMentionName(name: string): string {
@@ -365,53 +379,165 @@ export function supportsCollabRooms(platform: PlatformId): boolean {
   return platform !== 'orca' && platform !== 'today'
 }
 
-export function turnPrompt(room: CollabRoom, member: RoomMember, trigger?: RoomMessage): string {
+export function turnPrompt(
+  room: CollabRoom,
+  member: RoomMember,
+  trigger?: RoomMessage,
+  options?: TurnPromptOptions
+): string {
+  const opts = normalizeTurnPromptOptions(options)
   const isCoordinator = member.botId === room.coordinatorId
   const plainAssistant = refusesRoomFrame(member.platform) && !isCoordinator
-  const formatPost = (message: RoomMessage) => {
+  const canDelegate = isCoordinator || (!room.coordinatorId && room.mode === 'auto')
+  const compactFrame = opts.compactFrame ?? member.cursor > 0
+
+  const rawPostText = (message: RoomMessage): string => {
     const text = plainAssistant && (message.authorBotId || message.final) && isFinal(message.text)
       ? stripFinalPrefix(message.text) : message.text
-    return `[${message.author}] ${messageWithReferences(message, text)}`
+    return messageWithReferences(message, text)
   }
-  const start = Math.max(member.cursor, room.messages.length - 20)
+  const formatPost = (message: RoomMessage, cap = opts.maxMessageChars): string => {
+    const raw = rawPostText(message)
+    if (raw.length + message.author.length + 3 <= cap) return `[${message.author}] ${raw}`
+    const body = truncateRoomMessage(raw, Math.max(80, cap - message.author.length - 3), room.members)
+    return `[${message.author}] ${body}`
+  }
+  const isContextMessage = (m: RoomMessage) => !m.authorBotId || !isToolRequest(m.text)
+
+  const botIds = room.members.map((m) => `@${m.name} = ${JSON.stringify(m.botId)}`).join(', ')
+  const frame = plainAssistant
+    ? 'Please help with the user’s request using the discussion and references below.'
+    : [
+        `Collaboration room: ${room.title}. You are @${member.name}.`,
+        `Members: ${room.members.map((m) => '@' + m.name).join(', ')}.`,
+        room.coordinatorId
+          ? isCoordinator
+            ? 'Coordinate the human brief and assign work as needed. Teammates’ replies come back to you.'
+            : 'Answer the administrator’s request. Your reply returns to the administrator for review.'
+          : canDelegate ? 'Review, revise and choose a writer as needed.' : 'Reply to the human brief.',
+        canDelegate && (compactFrame
+          ? `Room protocol: hand off with @ExactName or [HANDOFF] ["<botId>"] on line 1 (never with [FINAL]). Bot IDs: ${botIds}.`
+          : 'To ask a teammate to speak next, use @ExactName in your request or put [HANDOFF] ["<botId>"] on the first line. ' +
+            'Do not start with [FINAL] when handing off. [FINAL] immediately ends the round and prevents @mentions from being delivered. ' +
+            `Bot IDs: ${botIds}.`),
+        (!room.coordinatorId || isCoordinator) &&
+          (compactFrame
+            ? 'Use [FINAL] on its own first line only when no teammate needs to speak and you are giving the final answer.'
+            : 'Use [FINAL] on its own first line only when no teammate needs to speak anymore and you are giving the final answer to the user.')
+      ].filter(Boolean).join('\n\n')
+
   const briefIndex = room.messages.findLastIndex(isHumanRoomMessage)
-  const missedBrief = briefIndex >= member.cursor && briefIndex < start ? room.messages[briefIndex] : undefined
-  const brief = missedBrief ? messageWithReferences(missedBrief) : room.brief
-  const recent = room.messages.slice(start)
-  const context = recent
-    .filter((m) => !m.authorBotId || !isToolRequest(m.text))
-    .map(formatPost)
-    .join('\n')
-  const missedTrigger = trigger && trigger.id !== missedBrief?.id && !recent.some((m) => m.id === trigger.id) ? trigger : undefined
-  if (plainAssistant) {
-    return [
-      'Please help with the user’s request using the discussion and references below.',
-      `User request:\n${brief}`,
-      missedTrigger && `Earlier message relevant to this request:\n${formatPost(missedTrigger)}`,
-      context && `Recent discussion:\n${context}`
-    ].filter(Boolean).join('\n\n')
+  const formatBrief = (missedBrief: RoomMessage | undefined): string => {
+    if (missedBrief) {
+      const raw = messageWithReferences(missedBrief)
+      const cap = Math.min(2_400, Math.max(320, Math.floor(opts.maxChars * 0.3)))
+      return raw.length <= cap ? raw : truncateRoomMessage(raw, cap, room.members)
+    }
+    if (compactFrame && room.brief.length > 240) {
+      const head = room.brief.replace(/\s+/gu, ' ').trim()
+      const preview = head.length > 200 ? `${head.slice(0, 197).trimEnd()}…` : head
+      return `${preview} (full brief earlier in session)`
+    }
+    const cap = Math.min(2_400, Math.max(320, Math.floor(opts.maxChars * 0.3)))
+    return room.brief.length <= cap ? room.brief : truncateRoomMessage(room.brief, cap, room.members)
   }
 
-  const canDelegate = isCoordinator || (!room.coordinatorId && room.mode === 'auto')
-  return [
-    `Collaboration room: ${room.title}. You are @${member.name}.`,
-    `Members: ${room.members.map((m) => '@' + m.name).join(', ')}.`,
-    room.coordinatorId
-      ? isCoordinator
-        ? 'Coordinate the human brief and assign work as needed. Teammates’ replies come back to you.'
-        : 'Answer the administrator’s request. Your reply returns to the administrator for review.'
-      : canDelegate ? 'Review, revise and choose a writer as needed.' : 'Reply to the human brief.',
-    canDelegate && (
-      'To ask a teammate to speak next, use @ExactName in your request or put [HANDOFF] ["<botId>"] on the first line. ' +
-      'Do not start with [FINAL] when handing off. [FINAL] immediately ends the round and prevents @mentions from being delivered. ' +
-      `Bot IDs: ${room.members.map((m) => `@${m.name} = ${JSON.stringify(m.botId)}`).join(', ')}.`
-    ),
-    (!room.coordinatorId || isCoordinator) &&
-      'Use [FINAL] on its own first line only when no teammate needs to speak anymore and you are giving the final answer to the user.',
-    `Human brief: ${brief}`,
-    missedTrigger && `Message that assigned this turn: ${formatPost(missedTrigger)}`,
-    context
-  ].filter(Boolean).join('\n\n')
+  // Newest-first selection under the remaining character budget; any messages
+  // skipped ahead of the window are covered by the bounded room memory block.
+  let windowStart = Math.max(member.cursor, room.messages.length - opts.recentWindow)
+  let chosen: Array<{ index: number; message: RoomMessage; formatted: string }> = []
+  let effectiveStart = windowStart
+  let memorySection = ''
+  let briefSection = ''
+  let triggerSection = ''
+  let includedIds = new Set<string>()
+  let missedBrief: RoomMessage | undefined
+  let missedTrigger: RoomMessage | undefined
+
+  const buildSections = (allowMemory: boolean, recentBudget: number) => {
+    chosen = []
+    let used = 0
+    for (let i = room.messages.length - 1; i >= windowStart; i--) {
+      const message = room.messages[i]!
+      if (!isContextMessage(message)) continue
+      const formatted = formatPost(message)
+      const cost = formatted.length + (chosen.length ? 1 : 0)
+      if (chosen.length > 0 && used + cost > recentBudget) break
+      if (chosen.length === 0 && cost > recentBudget) {
+        const tight = formatPost(message, Math.max(120, recentBudget))
+        chosen.push({ index: i, message, formatted: tight })
+        used += tight.length
+      } else {
+        chosen.push({ index: i, message, formatted })
+        used += cost
+      }
+    }
+    chosen.reverse()
+    effectiveStart = chosen.length ? chosen[0]!.index : room.messages.length
+    includedIds = new Set(chosen.map((c) => c.message.id))
+
+    missedBrief = briefIndex >= member.cursor && briefIndex < effectiveStart ? room.messages[briefIndex] : undefined
+    if (missedBrief) includedIds.add(missedBrief.id)
+    missedTrigger = trigger && trigger.id !== missedBrief?.id && !includedIds.has(trigger.id) ? trigger : undefined
+    if (missedTrigger) includedIds.add(missedTrigger.id)
+
+    const briefText = formatBrief(missedBrief)
+    briefSection = plainAssistant ? `User request:\n${briefText}` : `Human brief: ${briefText}`
+    triggerSection = missedTrigger
+      ? `${plainAssistant ? 'Earlier message relevant to this request' : 'Message that assigned this turn'}:\n${formatPost(missedTrigger)}`
+      : ''
+
+    const needsMissedSlice = member.cursor > 0 && effectiveStart > member.cursor
+    const onlyMessageIds = member.cursor > 0
+      ? new Set(room.messages.slice(member.cursor, effectiveStart).map((m) => m.id))
+      : undefined
+    const memory = allowMemory && (member.cursor === 0 || needsMissedSlice || room.memory?.notes) && opts.memoryMaxChars > 0
+      ? resolveTurnMemory(room, effectiveStart, DEFAULT_MEMORY_MAX_CHARS)
+      : undefined
+    const memoryBody = memory
+      ? roomMemoryBlock(memory, {
+          maxChars: Math.min(opts.memoryMaxChars, Math.floor(opts.maxChars * 0.4)),
+          excludeMessageIds: includedIds,
+          onlyMessageIds,
+          plainAssistant
+        })
+      : ''
+    memorySection = memoryBody
+  }
+
+  const contextFromChosen = (list = chosen): string => {
+    const joined = list.map((c) => c.formatted).join('\n')
+    if (!joined) return ''
+    return plainAssistant ? `Recent discussion:\n${joined}` : joined
+  }
+
+  const assemble = (list = chosen): string =>
+    [frame, briefSection, triggerSection, memorySection, contextFromChosen(list)].filter(Boolean).join('\n\n')
+
+  const fixedOverhead = () =>
+    frame.length + briefSection.length + triggerSection.length + memorySection.length +
+    2 * [frame, briefSection, triggerSection, memorySection].filter(Boolean).length + 20
+
+  buildSections(true, Math.max(160, opts.maxChars - fixedOverhead()))
+  let result = assemble()
+  if (result.length > opts.maxChars && memorySection) {
+    buildSections(false, Math.max(160, opts.maxChars - frame.length - briefSection.length - triggerSection.length - 40))
+    result = assemble()
+  }
+  while (result.length > opts.maxChars && chosen.length > 1) {
+    chosen = chosen.slice(1)
+    result = assemble()
+  }
+  if (result.length > opts.maxChars && briefSection.length > 120) {
+    // Preserve assigning-trigger and routing lines under extreme custom budgets by shrinking the brief first.
+    const label = plainAssistant ? 'User request:\n' : 'Human brief: '
+    briefSection = `${label}${briefSection.slice(label.length, label.length + 80).trimEnd()}…`
+    result = assemble()
+  }
+  if (result.length > opts.maxChars) {
+    result = result.slice(0, opts.maxChars)
+  }
+  return result
 }
 
 export function isFinal(text: string): boolean {

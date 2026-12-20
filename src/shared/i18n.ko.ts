@@ -2715,4 +2715,13 @@ export const KO: Record<string, string> = {
   "Username: {username}": "사용자 이름: {username}",
   "Website: {origin}": "대상 웹사이트: {origin}",
   "{minutes} min": "{minutes}분",
+  "Room memory": "룸 메모리",
+  "{0} turns folded · {1} decisions · {2} artifacts": "{0}개 턴 요약됨 · 결정 {1}개 · 참조 {2}개",
+  "Earlier decisions, constraints, and file references are kept here once turns move past the recent window.": "최근 메시지 범위를 벗어난 이전 결정, 제약, 파일 참조를 여기에 보관해요.",
+  "Pinned memory notes": "고정된 메모리 노트",
+  "Pinned constraints or notes (kept during compaction)": "고정할 제약이나 메모 (압축 시에도 유지됨)",
+  "Save notes": "노트 저장",
+  "{0} / {1} chars": "{0} / {1}자",
+  "Rebuild from the current transcript and clear pinned notes": "현재 대화 기록에서 다시 구성하고 고정된 노트를 지워요",
+  "Reset memory": "메모리 재구성",
 }

@@ -26,6 +26,12 @@ import {
   type RoomMessage,
   type RoomReference
 } from './model'
+import {
+  advanceRoomMemory,
+  normalizeRoomMemory,
+  rebuildRoomMemory,
+  setRoomMemoryNotes
+} from './roomMemory'
 import { createShardedRoomStorage } from './roomStorage'
 import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
 import { requestedTool } from './toolRequests'
@@ -121,7 +127,8 @@ export const useRooms = create<RoomState>()(
                 slackChannel: typeof r.slackChannel === 'string' ? r.slackChannel : undefined,
                 slackThread: typeof r.slackThread === 'string' ? r.slackThread : undefined,
                 finalId: typeof r.finalId === 'string' ? r.finalId : undefined,
-                createdAt: typeof r.createdAt === 'number' ? r.createdAt : undefined
+                createdAt: typeof r.createdAt === 'number' ? r.createdAt : undefined,
+                ...(r.memory !== undefined && normalizeRoomMemory(r.memory) ? { memory: normalizeRoomMemory(r.memory) } : {})
               }))
           : []
         return { ...current, rooms: safeRooms }
@@ -336,7 +343,7 @@ export function appendSpontaneousBotMessage(botId: string, text: string, refId?:
       id: createId('post'), author: member.name, authorBotId: botId, text: body,
       ...(refId ? { sourceMessageId: refId } : {}), createdAt: Date.now()
     }
-    update(room.id, (r) => ({ ...r, messages: [...r.messages, post] }))
+    update(room.id, (r) => advanceRoomMemory({ ...r, messages: [...r.messages, post] }))
   }
 }
 
@@ -414,8 +421,21 @@ export function clearRoomTranscript(id: string) {
     messages: [],
     finalId: undefined,
     brief: '',
+    memory: undefined,
     members: r.members.map((m) => ({ ...m, ...freshRoomSession(m.platform) }))
   }))
+}
+
+export function updateRoomMemoryNotes(id: string, notes: string) {
+  update(id, (r) => {
+    const base = r.memory ?? advanceRoomMemory(r).memory
+    const memory = setRoomMemoryNotes(base, notes)
+    return { ...r, memory }
+  })
+}
+
+export function resetRoomMemory(id: string) {
+  update(id, (r) => rebuildRoomMemory(r))
 }
 
 export function deleteRoom(id: string) {
@@ -1046,7 +1066,7 @@ export async function submitBrief(
     ...(references.length ? { references } : {})
   }
   try {
-    update(id, (r) => ({ ...r, brief: text, finalId: undefined, messages: [...r.messages, message] }))
+    update(id, (r) => advanceRoomMemory({ ...r, brief: text, finalId: undefined, messages: [...r.messages, message] }))
     const coordinator = room.members.find((m) => m.botId === room.coordinatorId)
     const initial = coordinator ? [coordinator] : mentions(text, room.members)
     if (!initial.length && room.mode === 'auto') {
@@ -1183,13 +1203,17 @@ export async function submitBrief(
         } : m)
         : latest.members
       useRooms.setState((s) => ({
-        rooms: s.rooms.map((r) => r.id === id ? {
+        rooms: s.rooms.map((r) => r.id === id ? advanceRoomMemory({
           ...r,
           finalId: done ? post.id : undefined,
           messages: appendPost ? [...r.messages, post] : r.messages,
           members
+<<<<<<< HEAD
         } : r),
         speakers: clearRoomSpeaker(s, id, member.name),
+=======
+        }) : r),
+>>>>>>> e1fe407 (feat(rooms): bounded per-room local memory and budgeted turn prompts (#238))
         liveReplies: { ...s.liveReplies, [id]: undefined }
       }))
       if (done) break
@@ -1226,7 +1250,7 @@ export async function submitBrief(
           ...(toolFailed ? { localOnly: true } : {}),
           ...(!toolFailed && requestedToolName ? { references: [{ label: 'Requested tool', text: requestedToolName }] } : {})
         }
-        update(id, (r) => ({
+        update(id, (r) => advanceRoomMemory({
           ...r,
           messages: [...r.messages, result]
         }))

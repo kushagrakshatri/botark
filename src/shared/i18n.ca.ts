@@ -2714,4 +2714,13 @@ export const CA: Record<string, string> = {
   "Username: {username}": "Nom d'usuari: {username}",
   "Website: {origin}": "Lloc web: {origin}",
   "{minutes} min": "{minutes} min",
+  "Room memory": "Memòria de la sala",
+  "{0} turns folded · {1} decisions · {2} artifacts": "{0} torns resumits · {1} decisions · {2} referències",
+  "Earlier decisions, constraints, and file references are kept here once turns move past the recent window.": "Les decisions, restriccions i referències de fitxers anteriors es conserven aquí quan surten de la finestra recent.",
+  "Pinned memory notes": "Notes fixades de memòria",
+  "Pinned constraints or notes (kept during compaction)": "Restriccions o notes fixades (es conserven en compactar)",
+  "Save notes": "Desa les notes",
+  "{0} / {1} chars": "{0} / {1} caràcters",
+  "Rebuild from the current transcript and clear pinned notes": "Reconstrueix des de la conversa actual i esborra les notes fixades",
+  "Reset memory": "Restableix la memòria",
 }
