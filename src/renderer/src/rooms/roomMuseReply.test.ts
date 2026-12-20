@@ -299,4 +299,42 @@ describe('Collaboration room Muse completion and live preview (#237)', () => {
     expect(useRooms.getState().errors[room.id]).toBeUndefined()
     expect(useRooms.getState().speakers[room.id]).toBeUndefined()
   })
+
+  it('honors [FINAL] on the tail bubble of a multi-bubble Muse reply even when an earlier bubble mentions a peer', async () => {
+    const harkSend = vi.fn()
+    const { room } = setupMuseRoom({
+      mode: 'auto',
+      museSend: async (msg, emit) => {
+        msg.onAccepted?.()
+        emit({
+          type: 'message',
+          message: { id: 'muse_native_bot_1', conversationId: msg.conversationId, accountId: msg.accountId, sessionId: 'sess_muse', text: '@Hark 我先核对一下数据。', createdAt: 1 }
+        })
+        emit({
+          type: 'message',
+          message: { id: 'muse_native_bot_2', conversationId: msg.conversationId, accountId: msg.accountId, sessionId: 'sess_muse', text: '[FINAL]\n最终调研报告已完成。', createdAt: 2 }
+        })
+      },
+      harkSend: async (msg, emit) => {
+        harkSend(msg)
+        msg.onAccepted?.()
+        emit({
+          type: 'message',
+          message: { id: 'hark_unexpected', conversationId: msg.conversationId, accountId: msg.accountId, text: 'Unexpected handoff', createdAt: 3 }
+        })
+      }
+    })
+
+    await submitBrief(room.id, '请调研并定稿')
+    const finalRoom = useRooms.getState().rooms[0]!
+    const posts = finalRoom.messages.filter((m) => m.authorBotId === 'bot_muse')
+    expect(posts).toHaveLength(1)
+    expect(posts[0]).toMatchObject({
+      text: '[FINAL]\n\n@Hark 我先核对一下数据。\n\n最终调研报告已完成。',
+      final: true
+    })
+    expect(finalRoom.finalId).toBe(posts[0]!.id)
+    expect(harkSend).not.toHaveBeenCalled()
+    expect(finalRoom.messages.filter((m) => m.authorBotId === 'bot_hark')).toEqual([])
+  })
 })

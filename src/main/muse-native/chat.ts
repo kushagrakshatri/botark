@@ -10,7 +10,8 @@
  * - Text deltas are only sent when the client advertises `delta_stream`.
  * - Long turns emit multiple assistant message_ids; settle when agent activity
  *   leaves the busy set, or after a bounded post-reply inactivity grace once
- *   every bubble has completed (never 4s after first done), or on hard timeout.
+ *   every bubble has completed and no subagents, approvals, or tools remain
+ *   active (never 4s after first done), or on hard timeout.
  */
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
@@ -36,6 +37,7 @@ import {
   parseMediaParts,
   parseOptionWidgets,
   parseRichWidgets,
+  parseTaskStatus,
   parseToolCall,
   remoteToolId,
   type HistoryRow,
@@ -43,6 +45,7 @@ import {
   type MuseMediaPart,
   type MuseOptionWidget,
   type MuseRichWidget,
+  type MuseTaskStatusKind,
   type MuseToolCall,
   type RemoteCardType
 } from './chatExtractors'
@@ -64,6 +67,7 @@ export {
   parseMuseTimestampMs,
   parseOptionWidgets,
   parseRichWidgets,
+  parseTaskStatus,
   parseToolCall,
   transcriptText
 } from './chatExtractors'
@@ -74,6 +78,8 @@ export type {
   MuseMediaPart,
   MuseOptionWidget,
   MuseRichWidget,
+  MuseTaskStatusKind,
+  MuseTaskStatusUpdate,
   MuseToolCall
 } from './chatExtractors'
 
@@ -83,8 +89,9 @@ export const MUSE_STREAM_STOPPED = 'stopped'
 
 /**
  * Upper bound on post-reply inactivity while `activity_code` stays busy after
- * all observed bubbles emitted `delta.message_done`. New bubbles and tool/media
- * deltas refresh the window so multi-bubble and image-artifact turns still finish.
+ * all observed bubbles emitted `delta.message_done` and no subagents, approvals,
+ * or running tools remain active. New bubbles and tool/media deltas refresh the
+ * window so multi-bubble and image-artifact turns still finish.
  */
 export const MUSE_POST_REPLY_GRACE_MS = 30_000
 
@@ -322,6 +329,8 @@ export async function streamChat(
   let dispatched = false
   let sharedTurnMatches = true
   let lastActivity = ''
+  let lastSubagents = 0
+  const activeTasks = new Map<string, MuseTaskStatusKind>()
   let settle!: () => void
   let fail!: (e: Error) => void
   const finished = new Promise<void>((a, b) => {
@@ -346,23 +355,47 @@ export async function streamChat(
     }
   }
 
+  const hasRunningTools = (): boolean => {
+    for (const list of tools.values()) {
+      if (list.some((t) => t.status === 'running')) return true
+    }
+    return false
+  }
+
+  const hasPendingApproval = (): boolean =>
+    lastActivity === 'needs_approval' || [...activeTasks.values()].includes('approval')
+
+  const hasPostReplyBlockers = (): boolean =>
+    lastSubagents > 0 || hasPendingApproval() || activeTasks.size > 0 || hasRunningTools()
+
   const allBubblesDone = (): boolean =>
     started && doneIds.size > 0 && order.every((id) => doneIds.has(id))
 
+  const canSettleAfterGrace = (): boolean =>
+    allBubblesDone() && !hasPostReplyBlockers()
+
   const armPostReplyGrace = (): void => {
     clearGrace()
-    if (!allBubblesDone()) return
+    if (!canSettleAfterGrace()) return
     graceTimer = setTimeout(() => {
       graceTimer = null
-      settle()
+      if (canSettleAfterGrace()) settle()
     }, postReplyGraceMs)
   }
 
-  /** Arm settle when activity is non-busy; when busy, cap inactivity once every known bubble is done. */
-  const armSettleIfIdle = (): void => {
+  /**
+   * Re-evaluate settle eligibility after bubble, tool, task, or activity changes.
+   * Active subagents, pending approvals, and running tools block both timers;
+   * busy activity caps inactivity once every known bubble is done and unblocked.
+   * An explicit idle/online `agent.status` (with no subagents or pending approvals)
+   * still fast-settles even if a tool/task completion frame was missed.
+   */
+  const armSettleIfIdle = (explicitIdle = false): void => {
     clearSettle()
+    clearGrace()
     if (!started) return
     if (order.length === 0 && doneIds.size === 0) return
+    if (!explicitIdle && hasPostReplyBlockers()) return
     if (lastActivity && !isMuseIdleActivity(lastActivity)) {
       armPostReplyGrace()
       return
@@ -475,7 +508,10 @@ export async function streamChat(
 
   const upsertTool = (id: string, tool: MuseToolCall): void => {
     const prev = tools.get(id) ?? []
-    const idx = prev.findIndex((t) => t.id === tool.id || t.name === tool.name)
+    let idx = prev.findIndex((t) => t.id === tool.id || t.name === tool.name)
+    if (idx < 0 && tool.status !== 'running') {
+      idx = prev.findLastIndex((t) => t.status === 'running')
+    }
     if (idx >= 0) {
       const next = [...prev]
       const previous = prev[idx]!
@@ -556,10 +592,12 @@ export async function streamChat(
     const p = e.payload
     const toolEvent = isMuseToolEvent(e.name)
     const remoteEvent = REMOTE_EVENT.test(e.name)
+    const turnStatusEvent = e.name === 'task.status' || /^(?:subagent|approval)[.:_]/i.test(e.name)
+    const accountStatusEvent = e.name === 'agent.status' || turnStatusEvent
     const watched =
       e.name.startsWith('delta.') ||
       e.name === 'message.user' ||
-      e.name === 'agent.status' ||
+      accountStatusEvent ||
       e.name === 'message.assistant' ||
       toolEvent || remoteEvent ||
       /presentation|attachment|media|artifact/i.test(e.name)
@@ -587,11 +625,12 @@ export async function streamChat(
       }
       return
     }
-    if (e.name !== 'agent.status' && !scoped && parentId && parentId !== ackUserMessageId && !texts.has(id)) return
-    if (!scoped && e.name !== 'agent.status' && !sessionId && (!parentId || parentId !== ackUserMessageId)) return
-    if (!scoped && !sharedTurnMatches && !texts.has(id) && (!parentId || e.name === 'agent.status')) return
+    if (turnStatusEvent && !scoped && ackUserMessageId && parentId && parentId !== ackUserMessageId) return
+    if (!accountStatusEvent && !scoped && parentId && parentId !== ackUserMessageId && !texts.has(id)) return
+    if (!scoped && !accountStatusEvent && !sessionId && (!parentId || parentId !== ackUserMessageId)) return
+    if (!scoped && !sharedTurnMatches && !texts.has(id) && (!parentId || accountStatusEvent)) return
     if (remoteEvent && !scoped && !museEventSessionId(p) && !parentId && (!id || !texts.has(id))) return
-    if (!sessionId && e.name !== 'agent.status' && (scoped || parentId === ackUserMessageId)) {
+    if (!sessionId && !accountStatusEvent && (scoped || parentId === ackUserMessageId)) {
       sessionId = museEventSessionId(p)
       if (sessionId) input.onSessionId?.(sessionId)
     }
@@ -602,6 +641,15 @@ export async function streamChat(
     }
     counts[e.name] = (counts[e.name] ?? 0) + 1
     const updateWidgets = (target: string): boolean => applyWidgets(target, p, e.name, e.seq)
+    if (turnStatusEvent) {
+      const update = parseTaskStatus(e.name, p)
+      if (update) {
+        if (update.active) activeTasks.set(update.id, update.kind)
+        else activeTasks.delete(update.id)
+        armSettleIfIdle()
+      }
+      return
+    }
     if (toolEvent) {
       const toolId = remoteToolId(p, e.name)
       const target = id || (toolId ? toolMessages.get(toolId) : undefined) || order.at(-1) || ''
@@ -614,10 +662,11 @@ export async function streamChat(
         if (tool) upsertTool(target, tool)
         pushUpdate(target, doneIds.has(target))
       }
-      if (target && doneIds.has(target)) armSettleIfIdle()
-      else {
+      if (target && !doneIds.has(target)) {
         clearSettle()
         clearGrace()
+      } else {
+        armSettleIfIdle()
       }
       return
     }
@@ -686,13 +735,20 @@ export async function streamChat(
       case 'agent.status': {
         const act = parseAgentStatus(p)
         lastActivity = act.code
-        if (act.busy) {
+        lastSubagents = act.subagents
+        if (p['count'] !== undefined && p['count'] !== null && act.subagents === 0) {
+          for (const [taskId, kind] of activeTasks) {
+            if (kind === 'subagent') activeTasks.delete(taskId)
+          }
+        }
+        if (act.busy || act.subagents > 0 || hasPendingApproval()) {
           clearSettle()
-          // Repeated busy heartbeats must not push the grace deadline out forever.
-          if (!graceTimer) armPostReplyGrace()
+          // Busy heartbeats must not extend an armed grace timer, but clearing a
+          // blocker (approval resolved / subagents done) while still busy arms it.
+          if (hasPostReplyBlockers()) clearGrace()
+          else if (!graceTimer) armPostReplyGrace()
         } else if (started && (doneIds.size > 0 || order.length > 0)) {
-          clearGrace()
-          armSettleIfIdle()
+          armSettleIfIdle(true)
         }
         break
       }
@@ -811,7 +867,7 @@ export async function streamChat(
       while (!working.aborted && gw.isReady()) {
         await recoverHistory().catch(() => undefined)
         if (working.aborted) return
-        if (order.length && order.every((id) => doneIds.has(id)) && isMuseIdleActivity(lastActivity)) {
+        if (order.length && order.every((id) => doneIds.has(id)) && isMuseIdleActivity(lastActivity) && !hasPostReplyBlockers()) {
           settle()
           return
         }

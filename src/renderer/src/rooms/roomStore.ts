@@ -839,7 +839,8 @@ async function memberReply(
     if (!reply.text && !reply.media.length) return undefined
     // Interpret a final marker from its own bubble while retaining earlier replies.
     const tail = incoming.findLast((message) => message.text.trim())?.text
-    const finalBubble = member.platform === 'grok' && tail && isFinal(tail) && !isFinal(reply.text) ? tail : undefined
+    const finalBubble = (member.platform === 'grok' || member.platform === 'meta-muse') &&
+      tail && isFinal(tail) && !isFinal(reply.text) ? tail : undefined
     return { ...reply, finalBubble, sessionId: resolvedSessionId, hermesSessionKey }
   }
   const hermesSessionKey = member.platform === 'hermes'
