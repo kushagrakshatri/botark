@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, pbkdf2, randomBytes, randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { app } from 'electron'
 import type {
@@ -559,12 +559,6 @@ export class LocalVaultProvider {
 
   async clearAll(): Promise<void> {
     await this.keychain.delete(LOCAL_DEK_KEYCHAIN_KEY).catch(() => undefined)
-    this.writeDisk({
-      version: 1,
-      kdf: { algorithm: 'pbkdf2-sha256', iterations: this.pbkdf2Iterations, salt: randomBytes(16).toString('base64') },
-      wrappedDek: encryptBox(randomBytes(32), randomBytes(32), DEK_WRAP_AAD),
-      keychainWrapped: false,
-      entries: []
-    })
+    if (existsSync(this.filePath)) rmSync(this.filePath, { force: true })
   }
 }

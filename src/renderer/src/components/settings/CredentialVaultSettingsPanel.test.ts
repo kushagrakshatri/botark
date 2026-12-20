@@ -403,4 +403,38 @@ describe('CredentialVaultSettingsPanel', () => {
     }
     expect(consoleError).not.toHaveBeenCalled()
   })
+
+  it('preserves existing accountIds when editing entry scopes in Settings', async () => {
+    const requests: CredentialVaultRequest[] = []
+    const entry: CredentialEntryView = {
+      id: 'local:scoped',
+      provider: 'local',
+      name: 'Scoped Portal',
+      username: 'alice@example.com',
+      domains: ['example.com'],
+      matchMode: 'exact',
+      hasPassword: true,
+      hasTotp: false,
+      scope: { botIds: ['bot_1'], accountIds: ['acc_1'], roomIds: [] },
+      readOnly: false,
+      updatedAtMs: 1
+    }
+    const request = vi.fn<CredentialVaultBridge['request']>(async (req) => {
+      requests.push(req)
+      return baseView({
+        lockState: 'unlocked',
+        activeProvider: 'local',
+        localConfigured: true,
+        localEntryCount: 1,
+        entries: [entry],
+        operationResult: { ok: true }
+      })
+    })
+    await mount(request)
+    await click(findButton(container, 'Edit scopes')!)
+    await click(findButton(container, 'Save entry')!)
+    const upsert = requests.find((r): r is Extract<CredentialVaultRequest, { op: 'upsertLocalEntry' }> => r.op === 'upsertLocalEntry')
+    expect(upsert?.entry.scope).toEqual({ botIds: ['bot_1'], accountIds: ['acc_1'], roomIds: [] })
+    expect(consoleError).not.toHaveBeenCalled()
+  })
 })

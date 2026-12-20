@@ -1,4 +1,4 @@
-import { createCipheriv, createHmac, hkdfSync, pbkdf2Sync, randomBytes } from 'node:crypto'
+import { createCipheriv, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { join } from 'node:path'
@@ -75,10 +75,14 @@ function encryptCipherString(plaintext: Buffer, encKey: Buffer, macKey: Buffer):
   return `2.${iv.toString('base64')}|${ct.toString('base64')}|${mac.toString('base64')}`
 }
 
+function specStretchBlock(prk: Buffer, info: string): Buffer {
+  return createHmac('sha256', prk).update(Buffer.from(info, 'utf8')).update(Buffer.from([0x01])).digest()
+}
+
 function buildBitwardenSyncFixture(email: string, masterPassword: string) {
   const masterKey = pbkdf2Sync(masterPassword, email.toLowerCase(), 5_000, 32, 'sha256')
-  const stretchedEnc = Buffer.from(hkdfSync('sha256', masterKey, Buffer.alloc(0), 'enc', 32))
-  const stretchedMac = Buffer.from(hkdfSync('sha256', masterKey, Buffer.alloc(0), 'mac', 32))
+  const stretchedEnc = specStretchBlock(masterKey, 'enc')
+  const stretchedMac = specStretchBlock(masterKey, 'mac')
   const userKey = randomBytes(64)
   const userEnc = userKey.subarray(0, 32)
   const userMac = userKey.subarray(32, 64)
@@ -437,5 +441,46 @@ describe('E2E: Unified Credential Vault broker, Decision Inbox approval & non-pl
     const bwConfigRaw = await readFile(join(userData, 'botark-credential-bitwarden.json'), 'utf8')
     expect(bwConfigRaw).not.toContain('bw-client-secret-never-on-disk')
     expect(bwConfigRaw).not.toContain(E2E_BW_SECRET)
+  })
+
+  it('purges all vault data, policies, audit logs, and OS keychain secrets via IPC', async () => {
+    await vaultIpc({ op: 'setupLocal', masterPassword: 'e2e-master-passphrase', enableKeychainUnlock: true })
+    await vaultIpc({
+      op: 'upsertLocalEntry',
+      entry: {
+        name: 'Purge Me',
+        username: 'alice@example.com',
+        password: E2E_SECRET,
+        domains: ['example.com'],
+        matchMode: 'exact',
+        scope: { botIds: ['bot-1'], accountIds: ['acc-1'], roomIds: [] }
+      }
+    })
+    await vaultIpc({
+      op: 'configureBitwarden',
+      serverUrl: bwServerUrl,
+      email: 'alice@example.com',
+      clientId: 'user.e2e',
+      clientSecret: 'bw-purge-secret'
+    })
+    const userData = electronHarness.ensureUserDataDir()
+    expect(await readFile(join(userData, 'bothub-vault.json'), 'utf8')).toContain('internal.credentials.local-dek')
+    expect(await readFile(join(userData, 'bothub-vault.json'), 'utf8')).toContain('internal.credentials.bitwarden.client-secret')
+
+    const purged = await vaultIpc({ op: 'purge' })
+    expect(purged.operationResult).toEqual({ ok: true })
+    expect(purged.lockState).toBe('unconfigured')
+    expect(purged.localConfigured).toBe(false)
+    expect(purged.bitwarden.configured).toBe(false)
+    expect(purged.entries).toEqual([])
+    expect((await vaultIpc({ op: 'listAuditLog' })).auditLog).toEqual([])
+    expect((await vaultIpc({ op: 'listPendingDecisions' })).decisions).toEqual([])
+
+    const keychainDisk = await readFile(join(userData, 'bothub-vault.json'), 'utf8')
+    expect(keychainDisk).not.toContain('internal.credentials.')
+    expect(await readFile(join(userData, 'botark-credential-policies.json'), 'utf8')).not.toContain('bot-1')
+    expect(await readFile(join(userData, 'botark-credential-audit.json'), 'utf8')).not.toContain('Purge Me')
+    const ws = (await workspaceIpc('room-1', { op: 'status' })) as WorkspaceView
+    expect(ws.tools.map((t) => t.name)).not.toContain('vault_autofill')
   })
 })

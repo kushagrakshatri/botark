@@ -231,6 +231,10 @@ async function dispatchRequest(request: CredentialVaultRequest): Promise<Credent
     case 'lock':
       active.lock('manual')
       return { ...(await state()), operationResult: { ok: true } }
+    case 'purge': {
+      const operationResult = await active.purge()
+      return { ...(await state()), operationResult }
+    }
     case 'setIdleTimeout': {
       const operationResult = await active.setIdleTimeout(request.idleTimeoutMinutes)
       return { ...(await state()), operationResult }

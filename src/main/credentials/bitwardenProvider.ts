@@ -1,4 +1,5 @@
-import { createDecipheriv, createHmac, hkdfSync, pbkdf2, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createDecipheriv, createHmac, pbkdf2, randomUUID, timingSafeEqual } from 'node:crypto'
+import { rmSync } from 'node:fs'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { app } from 'electron'
@@ -18,12 +19,14 @@ export const BITWARDEN_CLIENT_SECRET_KEY = 'internal.credentials.bitwarden.clien
 const BITWARDEN_REQUEST_TIMEOUT_MS = 15_000
 const MAX_SYNC_RESPONSE_BYTES = 8 * 1024 * 1024
 const MAX_CIPHERS = 2_000
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 interface StoredBitwardenConfig {
   version: 1
   serverUrl: string
   email: string
   clientId: string
+  deviceIdentifier?: string
   lastSyncedAtMs?: number
 }
 
@@ -87,6 +90,65 @@ function pbkdf2Async(password: Buffer, salt: Buffer, iterations: number): Promis
   })
 }
 
+/** Bitwarden `MasterKey::derive`: PBKDF2-HMAC-SHA256(password, lowercase(trim(email)), iterations, 32). */
+export async function deriveBitwardenMasterKey(
+  masterPassword: string,
+  email: string,
+  iterations: number
+): Promise<Buffer> {
+  const passwordBuf = Buffer.from(masterPassword, 'utf8')
+  const saltBuf = Buffer.from(email.trim().toLowerCase(), 'utf8')
+  try {
+    return await pbkdf2Async(passwordBuf, saltBuf, iterations)
+  } finally {
+    passwordBuf.fill(0)
+    saltBuf.fill(0)
+  }
+}
+
+/**
+ * RFC 5869 HKDF-Expand ONLY (no HKDF-Extract), matching `bitwarden/sdk-internal`
+ * `crates/bitwarden-crypto/src/util.rs::hkdf_expand`: the 32-byte KDF master key is
+ * passed directly as the HMAC-SHA256 PRK.
+ */
+export function hkdfExpandSha256(prk: Buffer, info: string, length: number): Buffer {
+  if (prk.length < 32) {
+    throw new CredentialVaultError('bitwarden_sync_failed', 'HKDF PRK must be at least 32 bytes.')
+  }
+  if (!Number.isInteger(length) || length <= 0 || length > 255 * 32) {
+    throw new CredentialVaultError('bitwarden_sync_failed', 'Invalid HKDF output length.')
+  }
+  const infoBytes = Buffer.from(info, 'utf8')
+  const blocks = Math.ceil(length / 32)
+  const out = Buffer.allocUnsafe(blocks * 32)
+  let previous: Buffer | undefined
+  try {
+    for (let i = 1; i <= blocks; i++) {
+      const hmac = createHmac('sha256', prk)
+      if (previous) hmac.update(previous)
+      hmac.update(infoBytes)
+      hmac.update(Buffer.from([i]))
+      const block = hmac.digest()
+      block.copy(out, (i - 1) * 32)
+      previous?.fill(0)
+      previous = block
+    }
+    return Buffer.from(out.subarray(0, length))
+  } finally {
+    previous?.fill(0)
+    out.fill(0)
+    infoBytes.fill(0)
+  }
+}
+
+/** Bitwarden `stretch_key`: HKDF-Expand(masterKey, "enc", 32) and HKDF-Expand(masterKey, "mac", 32). */
+export function stretchBitwardenMasterKey(masterKey: Buffer): { encKey: Buffer; macKey: Buffer } {
+  return {
+    encKey: hkdfExpandSha256(masterKey, 'enc', 32),
+    macKey: hkdfExpandSha256(masterKey, 'mac', 32)
+  }
+}
+
 /**
  * Decrypts a Bitwarden `2.<iv>|<ct>|<mac>` (AES-256-CBC + HMAC-SHA256) CipherString.
  * Verifies the HMAC in constant time BEFORE attempting decryption.
@@ -123,10 +185,65 @@ function decryptUtf8(raw: unknown, encKey: Buffer, macKey: Buffer): string {
   }
 }
 
-function deriveUserKeys(masterKey: Buffer): { encKey: Buffer; macKey: Buffer } {
-  return {
-    encKey: Buffer.from(hkdfSync('sha256', masterKey, Buffer.alloc(0), 'enc', 32)),
-    macKey: Buffer.from(hkdfSync('sha256', masterKey, Buffer.alloc(0), 'mac', 32))
+/**
+ * Decrypts one personal Login cipher. Every plaintext buffer allocated for a cipher is
+ * zeroized in `finally` unless ownership is transferred into the returned entry.
+ */
+export function decryptBitwardenLoginCipher(
+  rawCipher: Record<string, unknown>,
+  userEnc: Buffer,
+  userMac: Buffer,
+  nowMs: number
+): DecryptedCredentialEntry {
+  const id = pickString(rawCipher, 'id', 'Id')
+  if (!id) throw new CredentialVaultError('bitwarden_sync_failed', 'Bitwarden cipher ID is missing.')
+  let passwordBufOut: Buffer | undefined
+  let totp: Buffer | undefined
+  let transferred = false
+  try {
+    const name = decryptUtf8(rawCipher['name'] ?? rawCipher['Name'], userEnc, userMac).slice(0, 160)
+    const loginRaw = rawCipher['login'] ?? rawCipher['Login']
+    const login = isRecord(loginRaw) ? loginRaw : {}
+    const username = decryptUtf8(login['username'] ?? login['Username'], userEnc, userMac).slice(0, 320)
+    passwordBufOut = decryptBitwardenCipherString(login['password'] ?? login['Password'], userEnc, userMac)
+    const totpRaw = login['totp'] ?? login['Totp']
+    totp = totpRaw ? decryptBitwardenCipherString(totpRaw, userEnc, userMac) : undefined
+
+    const urisRaw = login['uris'] ?? login['Uris']
+    const domains: string[] = []
+    let loginUrl: string | undefined
+    if (Array.isArray(urisRaw)) {
+      for (const rawUri of urisRaw.slice(0, 16)) {
+        if (!isRecord(rawUri)) continue
+        const decryptedUri = decryptUtf8(rawUri['uri'] ?? rawUri['Uri'], userEnc, userMac).trim()
+        const domain = domainFromLoginUrl(decryptedUri)
+        if (!domain) continue
+        if (!domains.includes(domain)) domains.push(domain)
+        if (!loginUrl && /^https?:\/\//i.test(decryptedUri)) loginUrl = decryptedUri.slice(0, 2048)
+      }
+    }
+    const entry: DecryptedCredentialEntry = {
+      id: `bitwarden:${id}`,
+      provider: 'bitwarden',
+      name: name || domains[0] || 'Bitwarden Login',
+      username,
+      domains,
+      matchMode: 'exact',
+      ...(loginUrl ? { loginUrl } : {}),
+      hasTotp: Boolean(totp),
+      scope: { botIds: [], accountIds: [], roomIds: [] },
+      password: passwordBufOut,
+      ...(totp ? { totp } : {}),
+      readOnly: true,
+      updatedAtMs: nowMs
+    }
+    transferred = true
+    return entry
+  } finally {
+    if (!transferred) {
+      passwordBufOut?.fill(0)
+      totp?.fill(0)
+    }
   }
 }
 
@@ -144,6 +261,46 @@ function isStoredConfig(raw: unknown): raw is StoredBitwardenConfig {
   )
 }
 
+async function readResponseTextBounded(response: Response, maxBytes: number): Promise<string> {
+  const lengthHeader = Number(response.headers.get('content-length') ?? 0)
+  if (Number.isFinite(lengthHeader) && lengthHeader > maxBytes) {
+    await response.body?.cancel().catch(() => undefined)
+    throw new CredentialVaultError('bitwarden_sync_failed', 'Vault sync response is too large.')
+  }
+  if (!response.body) {
+    const text = await response.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new CredentialVaultError('bitwarden_sync_failed', 'Vault sync response is too large.')
+    }
+    return text
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  const chunks: string[] = []
+  let totalBytes = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new CredentialVaultError('bitwarden_sync_failed', 'Vault sync response is too large.')
+      }
+      chunks.push(decoder.decode(value, { stream: true }))
+    }
+    chunks.push(decoder.decode())
+    return chunks.join('')
+  } catch (error) {
+    if (error instanceof CredentialVaultError) throw error
+    await reader.cancel().catch(() => undefined)
+    throw new CredentialVaultError('bitwarden_sync_failed', 'Failed reading Bitwarden response body.')
+  } finally {
+    reader.releaseLock()
+  }
+}
+
 export class BitwardenVaultProvider {
   private readonly filePath: string
   private readonly keychain: KeychainSecretAdapter
@@ -159,10 +316,25 @@ export class BitwardenVaultProvider {
     this.fetchImpl = opts.fetchImpl ?? fetch
   }
 
+  /**
+   * Reads and revalidates persisted connection config on every load. A tampered
+   * `serverUrl` (cleartext HTTP, userinfo, query/hash, non-HTTP scheme) fails closed
+   * BEFORE any keychain read or network request can occur.
+   */
   private readConfig(): StoredBitwardenConfig | undefined {
     if (!existsSync(this.filePath)) return undefined
     const raw = readJsonFile<unknown>(this.filePath, null, (v) => v === null || isRecord(v))
-    return isStoredConfig(raw) ? raw : undefined
+    if (!isStoredConfig(raw)) return undefined
+    const serverUrl = normalizeBitwardenServerUrl(raw['serverUrl'])
+    return { ...raw, serverUrl }
+  }
+
+  private readConfigSafe(): StoredBitwardenConfig | undefined {
+    try {
+      return this.readConfig()
+    } catch {
+      return undefined
+    }
   }
 
   private writeConfig(cfg: StoredBitwardenConfig): void {
@@ -170,7 +342,7 @@ export class BitwardenVaultProvider {
   }
 
   getConnectionView(hasClientSecret: boolean): BitwardenConnectionView {
-    const cfg = this.readConfig()
+    const cfg = this.readConfigSafe()
     if (!cfg) {
       return { configured: false, serverUrl: 'https://vault.bitwarden.com', email: '' }
     }
@@ -200,16 +372,18 @@ export class BitwardenVaultProvider {
     if (!clientId || clientId.length > 160 || !clientSecret || clientSecret.length > 256) {
       throw new CredentialVaultError('invalid_request', 'Personal API key client_id and client_secret are required.')
     }
-    const previous = this.readConfig()
+    const previous = this.readConfigSafe()
+    const sameConnection = previous?.serverUrl === serverUrl && previous.email === email && previous.clientId === clientId
+    const deviceIdentifier =
+      previous?.deviceIdentifier && UUID_RE.test(previous.deviceIdentifier) ? previous.deviceIdentifier : randomUUID()
     await this.keychain.set(BITWARDEN_CLIENT_SECRET_KEY, clientSecret)
     this.writeConfig({
       version: 1,
       serverUrl,
       email,
       clientId,
-      ...(previous?.serverUrl === serverUrl && previous.email === email && previous.clientId === clientId && previous.lastSyncedAtMs
-        ? { lastSyncedAtMs: previous.lastSyncedAtMs }
-        : {})
+      deviceIdentifier,
+      ...(sameConnection && previous?.lastSyncedAtMs ? { lastSyncedAtMs: previous.lastSyncedAtMs } : {})
     })
   }
 
@@ -219,12 +393,7 @@ export class BitwardenVaultProvider {
 
   async clear(): Promise<void> {
     await this.keychain.delete(BITWARDEN_CLIENT_SECRET_KEY).catch(() => undefined)
-    this.writeConfig({
-      version: 1,
-      serverUrl: 'https://vault.bitwarden.com',
-      email: '',
-      clientId: ''
-    })
+    if (existsSync(this.filePath)) rmSync(this.filePath, { force: true })
   }
 
   private async requestJson(url: string, init: RequestInit): Promise<unknown> {
@@ -238,15 +407,8 @@ export class BitwardenVaultProvider {
     } catch {
       throw new CredentialVaultError('bitwarden_sync_failed', 'Could not reach the Bitwarden / Vaultwarden server.')
     }
-    const lengthHeader = Number(response.headers.get('content-length') ?? 0)
-    if (Number.isFinite(lengthHeader) && lengthHeader > MAX_SYNC_RESPONSE_BYTES) {
-      throw new CredentialVaultError('bitwarden_sync_failed', 'Vault sync response is too large.')
-    }
-    const text = await response.text()
-    if (Buffer.byteLength(text, 'utf8') > MAX_SYNC_RESPONSE_BYTES) {
-      throw new CredentialVaultError('bitwarden_sync_failed', 'Vault sync response is too large.')
-    }
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
       throw new CredentialVaultError(
         init.method === 'POST' ? 'bitwarden_auth_failed' : 'bitwarden_sync_failed',
         response.status === 400 || response.status === 401 || response.status === 403
@@ -254,6 +416,7 @@ export class BitwardenVaultProvider {
           : `Bitwarden server returned HTTP ${response.status}.`
       )
     }
+    const text = await readResponseTextBounded(response, MAX_SYNC_RESPONSE_BYTES)
     try {
       return JSON.parse(text) as unknown
     } catch {
@@ -262,9 +425,16 @@ export class BitwardenVaultProvider {
   }
 
   async unlockAndSync(masterPassword: string): Promise<BitwardenUnlockResult> {
-    const cfg = this.readConfig()
-    if (!cfg?.clientId || !cfg.email) {
+    const loaded = this.readConfig()
+    if (!loaded?.clientId || !loaded.email) {
       throw new CredentialVaultError('bitwarden_not_configured', 'Connect a Bitwarden or Vaultwarden account first.')
+    }
+    let cfg = loaded
+    const deviceIdentifier =
+      cfg.deviceIdentifier && UUID_RE.test(cfg.deviceIdentifier) ? cfg.deviceIdentifier : randomUUID()
+    if (cfg.deviceIdentifier !== deviceIdentifier) {
+      cfg = { ...cfg, deviceIdentifier }
+      this.writeConfig(cfg)
     }
     if (typeof masterPassword !== 'string' || !masterPassword) {
       throw new CredentialVaultError('invalid_master_password', 'Bitwarden master password is required.')
@@ -279,7 +449,7 @@ export class BitwardenVaultProvider {
       scope: 'api',
       client_id: cfg.clientId,
       client_secret: clientSecret,
-      device_identifier: randomUUID(),
+      device_identifier: deviceIdentifier,
       device_type: process.platform === 'darwin' ? '8' : process.platform === 'win32' ? '7' : '9',
       device_name: 'BotArk'
     })
@@ -329,14 +499,13 @@ export class BitwardenVaultProvider {
       throw new CredentialVaultError('bitwarden_sync_failed', 'Bitwarden profile key is missing.')
     }
 
-    const passwordBuf = Buffer.from(masterPassword, 'utf8')
     let masterKey: Buffer | undefined
     let stretchedEnc: Buffer | undefined
     let stretchedMac: Buffer | undefined
     let userKey: Buffer | undefined
     try {
-      masterKey = await pbkdf2Async(passwordBuf, Buffer.from(profileEmail, 'utf8'), iterations)
-      const stretched = deriveUserKeys(masterKey)
+      masterKey = await deriveBitwardenMasterKey(masterPassword, profileEmail, iterations)
+      const stretched = stretchBitwardenMasterKey(masterKey)
       stretchedEnc = stretched.encKey
       stretchedMac = stretched.macKey
       masterKey.fill(0)
@@ -351,7 +520,6 @@ export class BitwardenVaultProvider {
         throw new CredentialVaultError('bitwarden_sync_failed', 'Unsupported Bitwarden symmetric key length.')
       }
     } finally {
-      passwordBuf.fill(0)
       masterKey?.fill(0)
       stretchedEnc?.fill(0)
       stretchedMac?.fill(0)
@@ -372,42 +540,7 @@ export class BitwardenVaultProvider {
         const deleted = pickString(rawCipher, 'deletedDate', 'DeletedDate')
         if (type !== 1 || !id || orgId || deleted) continue
         try {
-          const name = decryptUtf8(rawCipher['name'] ?? rawCipher['Name'], userEnc, userMac).slice(0, 160)
-          const loginRaw = rawCipher['login'] ?? rawCipher['Login']
-          const login = isRecord(loginRaw) ? loginRaw : {}
-          const username = decryptUtf8(login['username'] ?? login['Username'], userEnc, userMac).slice(0, 320)
-          const passwordBufOut = decryptBitwardenCipherString(login['password'] ?? login['Password'], userEnc, userMac)
-          const totpRaw = login['totp'] ?? login['Totp']
-          const totp = totpRaw ? decryptBitwardenCipherString(totpRaw, userEnc, userMac) : undefined
-
-          const urisRaw = login['uris'] ?? login['Uris']
-          const domains: string[] = []
-          let loginUrl: string | undefined
-          if (Array.isArray(urisRaw)) {
-            for (const rawUri of urisRaw.slice(0, 16)) {
-              if (!isRecord(rawUri)) continue
-              const decryptedUri = decryptUtf8(rawUri['uri'] ?? rawUri['Uri'], userEnc, userMac).trim()
-              const domain = domainFromLoginUrl(decryptedUri)
-              if (!domain) continue
-              if (!domains.includes(domain)) domains.push(domain)
-              if (!loginUrl && /^https?:\/\//i.test(decryptedUri)) loginUrl = decryptedUri.slice(0, 2048)
-            }
-          }
-          entries.push({
-            id: `bitwarden:${id}`,
-            provider: 'bitwarden',
-            name: name || domains[0] || 'Bitwarden Login',
-            username,
-            domains,
-            matchMode: 'exact',
-            ...(loginUrl ? { loginUrl } : {}),
-            hasTotp: Boolean(totp),
-            scope: { botIds: [], accountIds: [], roomIds: [] },
-            password: passwordBufOut,
-            ...(totp ? { totp } : {}),
-            readOnly: true,
-            updatedAtMs: Date.now()
-          })
+          entries.push(decryptBitwardenLoginCipher(rawCipher, userEnc, userMac, Date.now()))
         } catch {
           skippedCount += 1
         }

@@ -578,10 +578,42 @@ export class CredentialBroker {
     for (const entry of this.session.entries.values()) {
       const matchesBot = caller.botId ? entry.scope.botIds.includes(caller.botId) : entry.scope.botIds.length > 0
       if (!matchesBot) continue
-      if (caller.roomId && entry.scope.roomIds.length > 0 && !entry.scope.roomIds.includes(caller.roomId)) continue
+      if (entry.scope.accountIds.length > 0 && (!caller.accountId || !entry.scope.accountIds.includes(caller.accountId))) {
+        continue
+      }
+      if (entry.scope.roomIds.length > 0 && (!caller.roomId || !entry.scope.roomIds.includes(caller.roomId))) {
+        continue
+      }
       out.push(toEntryView(entry))
     }
     return { locked: false, entries: out }
+  }
+
+  /**
+   * Destructive factory-reset / credential cleanup: locks and zeroizes all in-memory
+   * secrets, cancels pending approvals, deletes local vault + Bitwarden keychain
+   * secrets and config files, and resets policies and the audit log.
+   */
+  async purge(): Promise<CredentialOperationResult> {
+    this.lock('quit')
+    this.approvals.cancelAll()
+    try {
+      await Promise.all([this.localProvider.clearAll(), this.bitwardenProvider.clear()])
+      this.policies = {
+        version: 1,
+        idleTimeoutMs: CREDENTIAL_VAULT_DEFAULT_IDLE_TIMEOUT_MS,
+        bitwardenScopes: {},
+        bitwardenEntryCount: 0
+      }
+      this.savePolicies()
+      this.audit.clear()
+      this.onStateChanged?.()
+      return { ok: true }
+    } catch (error) {
+      const safe = toCredentialError(error)
+      this.onStateChanged?.()
+      return { ok: false, code: safe.code, message: safe.message }
+    }
   }
 
   async requestAutofill(request: CredentialAutofillRequest): Promise<CredentialAutofillResult> {

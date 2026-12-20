@@ -1,10 +1,11 @@
-import { createCipheriv, createHmac, hkdfSync, pbkdf2Sync, randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createCipheriv, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { BitwardenVaultProvider } from './bitwardenProvider'
+import { ReadableStream } from 'node:stream/web'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { BitwardenVaultProvider, decryptBitwardenLoginCipher } from './bitwardenProvider'
 import type { KeychainSecretAdapter } from './localVaultProvider'
 
 const EMAIL = 'Alice@Example.com'
@@ -19,10 +20,18 @@ function encryptCipherString(plaintext: Buffer, encKey: Buffer, macKey: Buffer):
   return `2.${iv.toString('base64')}|${ct.toString('base64')}|${mac.toString('base64')}`
 }
 
+/**
+ * Independent RFC 5869 HKDF-Expand-only helper (single 32-byte block: HMAC-SHA256(PRK, info || 0x01)),
+ * written directly from Bitwarden's SDK spec rather than importing production code.
+ */
+function specStretchBlock(prk: Buffer, info: string): Buffer {
+  return createHmac('sha256', prk).update(Buffer.from(info, 'utf8')).update(Buffer.from([0x01])).digest()
+}
+
 function buildFixture(opts: { kdfType?: number; tamperCipherMac?: boolean } = {}) {
   const masterKey = pbkdf2Sync(MASTER_PASSWORD, EMAIL.toLowerCase(), ITERATIONS, 32, 'sha256')
-  const stretchedEnc = Buffer.from(hkdfSync('sha256', masterKey, Buffer.alloc(0), 'enc', 32))
-  const stretchedMac = Buffer.from(hkdfSync('sha256', masterKey, Buffer.alloc(0), 'mac', 32))
+  const stretchedEnc = specStretchBlock(masterKey, 'enc')
+  const stretchedMac = specStretchBlock(masterKey, 'mac')
   const userKey = randomBytes(64)
   const userEnc = userKey.subarray(0, 32)
   const userMac = userKey.subarray(32, 64)
@@ -200,5 +209,156 @@ describe('BitwardenVaultProvider', () => {
     await expect(provider.unlockAndSync(MASTER_PASSWORD)).rejects.toMatchObject({
       code: 'bitwarden_auth_failed'
     })
+  })
+
+  it('revalidates tampered on-disk serverUrl before reading client_secret or making any network call', async () => {
+    const filePath = join(dir, 'botark-credential-bitwarden.json')
+    const fetchSpy = vi.fn<typeof fetch>()
+    const keychainGet = vi.spyOn(keychain, 'get')
+    const provider = new BitwardenVaultProvider({ filePath, keychain, fetchImpl: fetchSpy })
+    await provider.configure({ serverUrl, email: EMAIL, clientId: 'user.1234', clientSecret: 'top-secret' })
+    keychainGet.mockClear()
+
+    for (const tamperedUrl of [
+      'http://attacker.example.com',
+      'https://user:pass@vault.example.com',
+      'https://vault.example.com/?redirect=http://evil.example',
+      'javascript:alert(1)'
+    ]) {
+      const disk = JSON.parse(readFileSync(filePath, 'utf8'))
+      writeFileSync(filePath, JSON.stringify({ ...disk, serverUrl: tamperedUrl }), { mode: 0o600 })
+      await expect(provider.unlockAndSync(MASTER_PASSWORD), tamperedUrl).rejects.toMatchObject({
+        code: 'invalid_url'
+      })
+    }
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(keychainGet).not.toHaveBeenCalled()
+  })
+
+  it('zeroizes decrypted password and TOTP buffers when a later field in the same cipher fails', () => {
+    const userKey = randomBytes(64)
+    const userEnc = userKey.subarray(0, 32)
+    const userMac = userKey.subarray(32, 64)
+    const passwordPlain = 'PerCipher-Password!LeakCheck'
+    const totpPlain = 'otpauth://totp/Acme?secret=JBSWY3DPEHPK3PXP'
+    const enc = (s: string) => encryptCipherString(Buffer.from(s, 'utf8'), userEnc, userMac)
+
+    const seenBeforeFill: string[] = []
+    const originalFill = Buffer.prototype.fill
+    const fillSpy = vi.spyOn(Buffer.prototype, 'fill').mockImplementation(function (
+      this: Buffer,
+      ...args: unknown[]
+    ) {
+      if (args[0] === 0 && this.length > 0) {
+        const asText = this.toString('utf8')
+        if (asText === passwordPlain || asText === totpPlain) seenBeforeFill.push(asText)
+      }
+      return (originalFill as (...rest: unknown[]) => Buffer).apply(this, args)
+    })
+
+    try {
+      expect(() =>
+        decryptBitwardenLoginCipher(
+          {
+            id: 'cipher-bad-uri',
+            type: 1,
+            name: enc('Partially Corrupt'),
+            login: {
+              username: enc('alice@example.com'),
+              password: enc(passwordPlain),
+              totp: enc(totpPlain),
+              uris: [{ uri: '2.invalid|mac|payload' }]
+            }
+          },
+          userEnc,
+          userMac,
+          1_700_000_000_000
+        )
+      ).toThrow()
+    } finally {
+      fillSpy.mockRestore()
+    }
+    expect(seenBeforeFill).toContain(passwordPlain)
+    expect(seenBeforeFill).toContain(totpPlain)
+  })
+
+  it('aborts streaming sync responses before buffering more than 8 MiB when Content-Length is absent', async () => {
+    const provider = makeProvider()
+    await provider.configure({ serverUrl, email: EMAIL, clientId: 'user.1234', clientSecret: 'secret' })
+    let bytesProduced = 0
+    let cancelled = false
+    const chunk = new Uint8Array(256 * 1024).fill(0x61)
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        bytesProduced += chunk.byteLength
+        controller.enqueue(chunk)
+      },
+      cancel() {
+        cancelled = true
+      }
+    })
+    let tokenCalls = 0
+    const streamFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/identity/connect/token')) {
+        tokenCalls += 1
+        return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 })
+      }
+      return new Response(stream, { status: 200 })
+    })
+    const streamingProvider = new BitwardenVaultProvider({
+      filePath: join(dir, 'botark-credential-bitwarden.json'),
+      keychain,
+      fetchImpl: streamFetch
+    })
+    await expect(streamingProvider.unlockAndSync(MASTER_PASSWORD)).rejects.toMatchObject({
+      code: 'bitwarden_sync_failed'
+    })
+    expect(tokenCalls).toBe(1)
+    expect(bytesProduced).toBeLessThanOrEqual(9 * 1024 * 1024)
+    expect(cancelled).toBe(true)
+  })
+
+  it('persists and reuses a stable device_identifier across unlocks', async () => {
+    const seenDeviceIds: string[] = []
+    const captureServer = createServer((req, res) => {
+      if (req.url === '/identity/connect/token' && req.method === 'POST') {
+        let body = ''
+        req.on('data', (c: Buffer) => { body += c.toString('utf8') })
+        req.on('end', () => {
+          seenDeviceIds.push(new URLSearchParams(body).get('device_identifier') ?? '')
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ access_token: 'tok' }))
+        })
+        return
+      }
+      if (req.url === '/api/sync') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(buildFixture()))
+        return
+      }
+      res.writeHead(404).end()
+    })
+    await new Promise<void>((resolve) => captureServer.listen(0, '127.0.0.1', resolve))
+    const addr = captureServer.address()
+    if (!addr || typeof addr === 'string') throw new Error('No port')
+    try {
+      const provider = makeProvider()
+      await provider.configure({
+        serverUrl: `http://127.0.0.1:${addr.port}`,
+        email: EMAIL,
+        clientId: 'user.1234',
+        clientSecret: 'secret'
+      })
+      await provider.unlockAndSync(MASTER_PASSWORD)
+      await makeProvider().unlockAndSync(MASTER_PASSWORD)
+      expect(seenDeviceIds).toHaveLength(2)
+      expect(seenDeviceIds[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)
+      expect(seenDeviceIds[1]).toBe(seenDeviceIds[0])
+      const disk = JSON.parse(readFileSync(join(dir, 'botark-credential-bitwarden.json'), 'utf8'))
+      expect(disk.deviceIdentifier).toBe(seenDeviceIds[0])
+    } finally {
+      await new Promise<void>((resolve) => captureServer.close(() => resolve()))
+    }
   })
 })

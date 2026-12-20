@@ -2,88 +2,83 @@ import { isIP } from 'node:net'
 import { domainToASCII } from 'node:url'
 import type { CredentialDomainMatchMode } from '@shared/credentialVault'
 import { CredentialVaultError } from './errors'
-
-/**
- * Multi-label public suffixes (country-code registries and multi-tenant hosting zones).
- * Without an external PSL dependency we fail closed on these well-known shared zones so
- * `alice.co.uk` / `bob.co.uk` and `alice.github.io` / `bob.github.io` never share an eTLD+1.
- */
-const MULTI_LABEL_PUBLIC_SUFFIXES: ReadonlySet<string> = new Set([
-  // United Kingdom & Commonwealth
-  'ac.uk', 'co.uk', 'gov.uk', 'ltd.uk', 'me.uk', 'net.uk', 'nhs.uk', 'org.uk', 'plc.uk', 'sch.uk',
-  'ac.nz', 'co.nz', 'geek.nz', 'gen.nz', 'govt.nz', 'iwi.nz', 'maori.nz', 'net.nz', 'org.nz', 'school.nz',
-  'asn.au', 'com.au', 'edu.au', 'gov.au', 'id.au', 'net.au', 'org.au',
-  'ac.za', 'co.za', 'edu.za', 'gov.za', 'net.za', 'org.za', 'web.za',
-  'ab.ca', 'bc.ca', 'gc.ca', 'mb.ca', 'nb.ca', 'nf.ca', 'nl.ca', 'ns.ca', 'nt.ca', 'nu.ca', 'on.ca', 'pe.ca', 'qc.ca', 'sk.ca', 'yk.ca',
-  // East & South-East Asia
-  'ac.jp', 'ad.jp', 'co.jp', 'ed.jp', 'go.jp', 'gr.jp', 'lg.jp', 'ne.jp', 'or.jp',
-  'ac.cn', 'com.cn', 'edu.cn', 'gov.cn', 'mil.cn', 'net.cn', 'org.cn',
-  'ac.hk', 'com.hk', 'edu.hk', 'gov.hk', 'idv.hk', 'net.hk', 'org.hk',
-  'ac.tw', 'club.tw', 'com.tw', 'ebiz.tw', 'edu.tw', 'game.tw', 'gov.tw', 'idv.tw', 'mil.tw', 'net.tw', 'org.tw',
-  'ac.kr', 'co.kr', 'es.kr', 'go.kr', 'hs.kr', 'kg.kr', 'mil.kr', 'ms.kr', 'ne.kr', 'or.kr', 'pe.kr', 're.kr', 'sc.kr',
-  'ac.in', 'co.in', 'edu.in', 'ernet.in', 'firm.in', 'gen.in', 'gov.in', 'ind.in', 'mil.in', 'net.in', 'nic.in', 'org.in', 'res.in',
-  'com.sg', 'edu.sg', 'gov.sg', 'net.sg', 'org.sg', 'per.sg',
-  'com.my', 'edu.my', 'gov.my', 'mil.my', 'name.my', 'net.my', 'org.my',
-  'ac.id', 'co.id', 'go.id', 'mil.id', 'my.id', 'net.id', 'or.id', 'sch.id', 'web.id',
-  'ac.th', 'co.th', 'go.th', 'in.th', 'mi.th', 'net.th', 'or.th',
-  'com.ph', 'edu.ph', 'gov.ph', 'mil.ph', 'net.ph', 'ngo.ph', 'org.ph',
-  'com.vn', 'edu.vn', 'gov.vn', 'net.vn', 'org.vn',
-  // Americas, Europe, Middle East & Africa
-  'adm.br', 'adv.br', 'com.br', 'edu.br', 'gov.br', 'mil.br', 'net.br', 'org.br',
-  'com.mx', 'edu.mx', 'gob.mx', 'net.mx', 'org.mx',
-  'com.ar', 'edu.ar', 'gob.ar', 'gov.ar', 'int.ar', 'mil.ar', 'net.ar', 'org.ar', 'tur.ar',
-  'co.cl', 'gob.cl', 'gov.cl', 'mil.cl',
-  'com.co', 'edu.co', 'gov.co', 'mil.co', 'net.co', 'nom.co', 'org.co',
-  'com.tr', 'edu.tr', 'gov.tr', 'mil.tr', 'net.tr', 'org.tr',
-  'ac.il', 'co.il', 'gov.il', 'idf.il', 'k12.il', 'muni.il', 'net.il', 'org.il',
-  'co.ke', 'go.ke', 'or.ke', 'com.ng', 'gov.ng', 'org.ng', 'com.eg', 'edu.eg', 'gov.eg',
-  'co.ae', 'gov.ae', 'net.ae', 'org.ae', 'com.sa', 'edu.sa', 'gov.sa', 'net.sa', 'org.sa',
-  'com.ua', 'edu.ua', 'gov.ua', 'net.ua', 'org.ua',
-  'com.pl', 'edu.pl', 'gov.pl', 'net.pl', 'org.pl',
-  'com.ro', 'org.ro', 'com.gr', 'edu.gr', 'gov.gr', 'net.gr', 'org.gr',
-  'com.pt', 'edu.pt', 'gov.pt', 'net.pt', 'org.pt',
-  'co.hu', 'org.hu', 'com.ru', 'net.ru', 'org.ru', 'pp.ru',
-  // Multi-tenant hosting / private suffixes (must not collapse tenants into one eTLD+1)
-  'github.io', 'gitlab.io', 'bitbucket.io', 'vercel.app', 'netlify.app', 'pages.dev', 'workers.dev',
-  'web.app', 'firebaseapp.com', 'herokuapp.com', 'herokussl.com', 'azurewebsites.net', 'cloudapp.net',
-  'cloudfront.net', 'elasticbeanstalk.com', 's3.amazonaws.com', 's3-website-us-east-1.amazonaws.com',
-  'blogspot.com', 'wordpress.com', 'tumblr.com', 'wixsite.com', 'weebly.com', 'squarespace.com',
-  'fly.dev', 'onrender.com', 'railway.app', 'surge.sh', 'ngrok.io', 'ngrok-free.app', 'trycloudflare.com',
-  'myshopify.com', 'zendesk.com', 'atlassian.net', 'sharepoint.com', 'salesforce.com', 'force.com',
-  'eu.org', 'uk.com', 'us.com', 'co.com', 'dyndns.org', 'ddns.net', 'duckdns.org'
-])
+import {
+  PSL_EXACT_RULES,
+  PSL_ICANN_TLDS,
+  PSL_EXCEPTION_RULES,
+  PSL_WILDCARD_PARENTS
+} from './pslSnapshot'
 
 const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+
+const EXACT_RULES = new Set(PSL_EXACT_RULES.split('\n'))
+const WILDCARD_PARENTS = new Set(PSL_WILDCARD_PARENTS.split('\n'))
+const EXCEPTION_RULES = new Set(PSL_EXCEPTION_RULES.split('\n'))
+const ICANN_TLDS = new Set(PSL_ICANN_TLDS.split('\n'))
 
 function stripIpv6Brackets(host: string): string {
   return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
 }
 
-function publicSuffixLabelCount(labels: readonly string[]): number {
-  if (labels.length >= 3) {
-    const last3 = labels.slice(-3).join('.')
-    if (MULTI_LABEL_PUBLIC_SUFFIXES.has(last3)) return 3
-    if (labels[labels.length - 1] === 'us' && labels[labels.length - 2]?.length === 2 && labels[labels.length - 3] === 'k12') {
-      return 3
+function canonicalizeIpv6(inner: string): string {
+  try {
+    return stripIpv6Brackets(new URL(`http://[${inner}]/`).hostname.toLowerCase())
+  } catch {
+    throw new CredentialVaultError('invalid_domain', 'Invalid IPv6 host.')
+  }
+}
+
+/**
+ * Official Public Suffix List algorithm (https://publicsuffix.org/list/):
+ * 1. An exception rule (!a.b.c) wins and its public suffix drops the leftmost label (b.c).
+ * 2. Otherwise the longest matching exact or wildcard (*.) rule wins.
+ * 3. Returns undefined for unrecognized TLDs so callers fail closed to exact-host matching.
+ */
+function publicSuffixLabelCount(labels: readonly string[]): number | undefined {
+  for (let i = 0; i < labels.length; i++) {
+    const candidate = labels.slice(i).join('.')
+    if (EXCEPTION_RULES.has(candidate)) {
+      return Math.max(1, labels.length - i - 1)
     }
   }
-  if (labels.length >= 2) {
-    const last2 = labels.slice(-2).join('.')
-    if (MULTI_LABEL_PUBLIC_SUFFIXES.has(last2)) return 2
+  let matched = 0
+  for (let i = 0; i < labels.length; i++) {
+    const candidate = labels.slice(i).join('.')
+    if (EXACT_RULES.has(candidate)) {
+      matched = labels.length - i
+      break
+    }
   }
-  return 1
+  for (let i = 1; i < labels.length; i++) {
+    const parent = labels.slice(i).join('.')
+    if (WILDCARD_PARENTS.has(parent)) {
+      matched = Math.max(matched, labels.length - i + 1)
+      break
+    }
+  }
+  if (matched > 0) return matched
+  const tld = labels[labels.length - 1] ?? ''
+  if (ICANN_TLDS.has(tld)) return 1
+  return undefined
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
-  const host = stripIpv6Brackets(hostname.trim().toLowerCase().replace(/\.$/, ''))
-  return host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1' || /^127(?:\.\d{1,3}){3}$/.test(host)
+  let host = stripIpv6Brackets(hostname.trim().toLowerCase().replace(/\.$/, ''))
+  if (isIP(host) === 6) {
+    try {
+      host = canonicalizeIpv6(host)
+    } catch {
+      return false
+    }
+  }
+  return host === 'localhost' || host === '::1' || /^127(?:\.\d{1,3}){3}$/.test(host)
 }
 
 export function normalizeDomain(raw: unknown): string {
   if (typeof raw !== 'string') {
     throw new CredentialVaultError('invalid_domain', 'Domain must be a non-empty hostname without wildcards.')
   }
-  let value = raw.trim().toLowerCase().replace(/\.$/, '')
+  const value = raw.trim().toLowerCase().replace(/\.$/, '')
   if (!value || value.length > 253) {
     throw new CredentialVaultError('invalid_domain', 'Domain must be a non-empty hostname without wildcards.')
   }
@@ -99,9 +94,9 @@ export function normalizeDomain(raw: unknown): string {
     if (isIP(inner) !== 6) {
       throw new CredentialVaultError('invalid_domain', 'Invalid IPv6 host.')
     }
-    return inner
+    return canonicalizeIpv6(inner)
   }
-  if (isIP(value) === 6) return value
+  if (isIP(value) === 6) return canonicalizeIpv6(value)
   if (isIP(value) === 4) {
     const parts = value.split('.').map(Number)
     if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
@@ -123,12 +118,20 @@ export function normalizeDomain(raw: unknown): string {
   if (labels.length === 1 && ascii !== 'localhost') {
     throw new CredentialVaultError('invalid_domain', 'Single-label hostnames and bare top-level domains cannot be used as credential domains.')
   }
-  if (labels.length >= 2 && publicSuffixLabelCount(labels) >= labels.length) {
-    throw new CredentialVaultError('invalid_domain', `"${ascii}" is a shared public suffix; specify your full site domain instead.`)
+  if (labels.length >= 2) {
+    const suffixCount = publicSuffixLabelCount(labels)
+    if (suffixCount !== undefined && suffixCount >= labels.length) {
+      throw new CredentialVaultError('invalid_domain', `"${ascii}" is a shared public suffix; specify your full site domain instead.`)
+    }
   }
   return ascii
 }
 
+/**
+ * Returns the registrable domain (eTLD+1) per the bundled ICANN + PRIVATE PSL snapshot,
+ * or undefined when it cannot be confidently determined (IPs, localhost, bare public
+ * suffixes, or unrecognized TLDs) so authorization fails closed to exact-host matching.
+ */
 export function registrableDomain(rawHostname: string): string | undefined {
   let host: string
   try {
@@ -140,7 +143,7 @@ export function registrableDomain(rawHostname: string): string | undefined {
   const labels = host.split('.')
   if (labels.length < 2) return undefined
   const suffixCount = publicSuffixLabelCount(labels)
-  if (labels.length <= suffixCount) return undefined
+  if (suffixCount === undefined || labels.length <= suffixCount) return undefined
   return labels.slice(-(suffixCount + 1)).join('.')
 }
 

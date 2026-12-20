@@ -304,7 +304,7 @@ export function CredentialVaultSettingsPanel() {
     const domains = entryDomains.split(/[,\n]+/).map((d) => d.trim()).filter(Boolean)
     const scope = {
       botIds: entryBotIds,
-      accountIds: [],
+      accountIds: editingEntry ? [...editingEntry.scope.accountIds] : [],
       roomIds: entryRoomId.trim() ? [entryRoomId.trim()] : []
     }
     const pwd = entryPassword

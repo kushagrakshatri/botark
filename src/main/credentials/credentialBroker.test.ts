@@ -26,7 +26,8 @@ function createMockWebContents(initialUrl: string) {
     if (!configMatch) throw new Error('Missing CFG in autofill script')
     const cfg = JSON.parse(configMatch[1]!)
     const parsed = new URL(currentUrl)
-    if (parsed.protocol !== cfg.expectedProtocol || parsed.hostname !== cfg.expectedHostname) {
+    const bareHost = parsed.hostname.replace(/^\[|\]$/g, '')
+    if (parsed.protocol !== cfg.expectedProtocol || bareHost !== cfg.expectedHostname) {
       return { ok: false, error: 'origin_mismatch' }
     }
     domState = {
@@ -97,6 +98,22 @@ describe('credential autofill script & origin guard', () => {
     })
     expect(result).toMatchObject({
       origin: 'https://sso.example.com',
+      filled: ['username', 'password'],
+      submitted: false
+    })
+  })
+
+  it('autofills canonicalized IPv6 HTTPS origins matching uncompressed entry domains', async () => {
+    const mock = createMockWebContents('https://[2001:db8::1]:8443/login')
+    const result = await autofillIntoWebContents(mock.contents, {
+      username: 'alice',
+      password: Buffer.from('ipv6-secret'),
+      allowedDomains: ['[2001:0db8:0000:0000:0000:0000:0000:0001]'],
+      matchMode: 'exact',
+      submit: false
+    })
+    expect(result).toMatchObject({
+      origin: 'https://[2001:db8::1]:8443',
       filled: ['username', 'password'],
       submitted: false
     })
@@ -313,5 +330,55 @@ describe('CredentialBroker', () => {
     const lockedResult = await pending
     expect(lockedResult).toMatchObject({ ok: false, code: 'approval_denied' })
     shortBroker.dispose()
+  })
+
+  it('enforces accountIds and roomIds when listing scoped entry metadata for vault_list_entries', async () => {
+    const entries = (await broker.getStateView()).entries
+    expect(entries).toHaveLength(1)
+    expect(
+      broker.listScopedEntriesForCaller({ botId: 'bot-research', accountId: 'acc-2', roomId: 'room-1' }).entries
+    ).toEqual([])
+    expect(
+      broker.listScopedEntriesForCaller({ botId: 'bot-research', accountId: 'acc-1', roomId: 'room-2' }).entries
+    ).toEqual([])
+    expect(
+      broker.listScopedEntriesForCaller({ botId: 'bot-research', accountId: 'acc-1' }).entries
+    ).toEqual([])
+    const allowed = broker.listScopedEntriesForCaller({
+      botId: 'bot-research',
+      accountId: 'acc-1',
+      roomId: 'room-1'
+    })
+    expect(allowed.entries).toHaveLength(1)
+    expect(allowed.entries[0]!.name).toBe('Acme Portal')
+  })
+
+  it('purges local vault, Bitwarden connection and keychain secrets, policies, audit log, and zeroizes memory', async () => {
+    const liveBuffer = broker.debugFirstEntryBufferForTest()!
+    expect(liveBuffer.toString('utf8')).toBe('BrokerSecret!987')
+    await broker.configureBitwarden({
+      serverUrl: 'https://vault.bitwarden.com',
+      email: 'alice@example.com',
+      clientId: 'user.1234',
+      clientSecret: 'purge-bw-secret'
+    })
+    keychain.store.set('internal.credentials.bitwarden.client-secret', 'purge-bw-secret')
+    expect(keychain.store.size).toBeGreaterThan(0)
+
+    const result = await broker.purge()
+    expect(result).toEqual({ ok: true })
+    expect(liveBuffer.every((b) => b === 0)).toBe(true)
+    const state = await broker.getStateView()
+    expect(state.lockState).toBe('unconfigured')
+    expect(state.localConfigured).toBe(false)
+    expect(state.localEntryCount).toBe(0)
+    expect(state.bitwarden.configured).toBe(false)
+    expect(state.bitwarden.email).toBe('')
+    expect(state.entries).toEqual([])
+    expect(broker.listPendingDecisions()).toEqual([])
+    expect(broker.listAuditLog()).toEqual([])
+    expect([...keychain.store.keys()].filter((k) => k.startsWith('internal.credentials.'))).toEqual([])
+    expect(readFileSync(join(dir, 'botark-credential-policies.json'), 'utf8')).not.toContain('bot-research')
+    expect(readFileSync(join(dir, 'botark-credential-audit.json'), 'utf8')).not.toContain('Acme Portal')
   })
 })

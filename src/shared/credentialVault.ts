@@ -217,6 +217,7 @@ export type CredentialVaultRequest =
   | { op: 'clearBitwarden' }
   | { op: 'unlockBitwarden'; masterPassword: string }
   | { op: 'lock' }
+  | { op: 'purge' }
   | { op: 'setIdleTimeout'; idleTimeoutMinutes: number }
   | { op: 'setKeychainUnlock'; enabled: boolean }
   | { op: 'upsertLocalEntry'; entry: CredentialEntryInput }
