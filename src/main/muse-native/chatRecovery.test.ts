@@ -634,3 +634,134 @@ describe('Muse turn ownership and deadline', () => {
     }
   })
 })
+
+describe('streamChat post-reply settle (#237)', () => {
+  it.each(['responding', 'working', 'waiting_for_subagents'] as const)(
+    'settles after the post-reply grace when activity_code stays %s after delta.message_done, despite status heartbeats',
+    async (activityCode) => {
+      vi.useFakeTimers()
+      const fake = new FakeGateway()
+      const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+      const accepted = deferred<void>()
+      const updates: Array<{ messageId: string; text: string; done: boolean }> = []
+      const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+        text: 'room question', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve()
+      }, (u) => updates.push({ messageId: u.messageId, text: u.text, done: u.done }), {
+        settleMs: 20, postReplyGraceMs: 100, timeoutMs: 5_000
+      })
+      try {
+        await accepted.promise
+        fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: activityCode }, 1)
+        fake.pushChatEvent('delta.message_start', { session_id: 'sess_1', message_id: 'bot_1' }, 2)
+        fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'bot_1', text: 'Room reply done.' }, 3)
+        fake.pushChatEvent('delta.message_done', {
+          session_id: 'sess_1', message_id: 'bot_1', status: 'completed', display_text: 'Room reply done.'
+        }, 4)
+        expect(updates.at(-1)).toEqual({ messageId: 'bot_1', text: 'Room reply done.', done: true })
+
+        // Repeated busy status heartbeats must not postpone the post-reply grace forever.
+        await vi.advanceTimersByTimeAsync(40)
+        fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: activityCode }, 5)
+        await vi.advanceTimersByTimeAsync(40)
+        fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: activityCode }, 6)
+        await vi.advanceTimersByTimeAsync(60)
+
+        await expect(turn).resolves.toMatchObject({ text: 'Room reply done.', assistantMessageIds: ['bot_1'] })
+      } finally {
+        channel.stop()
+        vi.useRealTimers()
+      }
+    }
+  )
+
+  it('keeps waiting across tool deltas and a second streaming bubble within the busy grace window (#169/#173)', async () => {
+    vi.useFakeTimers()
+    const fake = new FakeGateway()
+    const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+    const accepted = deferred<void>()
+    const finalById = new Map<string, { text: string; media?: Array<{ path: string }> }>()
+    let settled = false
+    const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+      text: '生成一张图片并总结', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve()
+    }, (u) => {
+      if (u.done) finalById.set(u.messageId, { text: u.text, media: u.media })
+    }, { settleMs: 20, postReplyGraceMs: 100, timeoutMs: 5_000 }).then((res) => {
+      settled = true
+      return res
+    })
+    try {
+      await accepted.promise
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'working' }, 1)
+      fake.pushChatEvent('delta.message_start', { session_id: 'sess_1', message_id: 'bot_1' }, 2)
+      fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'bot_1', text: 'Magic，生成好了。' }, 3)
+      fake.pushChatEvent('delta.message_done', {
+        session_id: 'sess_1', message_id: 'bot_1', status: 'completed', display_text: 'Magic，生成好了。'
+      }, 4)
+
+      // Tool work resumes 60ms into the 100ms grace window and refreshes inactivity.
+      await vi.advanceTimersByTimeAsync(60)
+      expect(settled).toBe(false)
+      fake.pushChatEvent('delta.tool_start', {
+        session_id: 'sess_1', message_id: 'bot_1', tool_id: 'img_call', name: 'generate_image'
+      }, 5)
+      await vi.advanceTimersByTimeAsync(60)
+      expect(settled).toBe(false)
+      fake.pushChatEvent('delta.tool_done', {
+        session_id: 'sess_1', message_id: 'bot_1', tool_id: 'img_call',
+        result: { output_path: '/home/muse/workspace/generated/park.png', image_id: 'park_1' }
+      }, 6)
+
+      // Second bubble streams for longer than the grace window; must not settle mid-bubble.
+      await vi.advanceTimersByTimeAsync(50)
+      fake.pushChatEvent('delta.message_start', { session_id: 'sess_1', message_id: 'bot_2' }, 7)
+      await vi.advanceTimersByTimeAsync(120)
+      expect(settled).toBe(false)
+      fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'bot_2', text: '公园的照片已附上。' }, 8)
+      await vi.advanceTimersByTimeAsync(60)
+      expect(settled).toBe(false)
+      fake.pushChatEvent('delta.message_done', {
+        session_id: 'sess_1', message_id: 'bot_2', status: 'completed', display_text: '公园的照片已附上。',
+        attachments: [{ type: 'image', path: '/fs/raw/workspace/generated/park.png', image_id: 'park_1' }]
+      }, 9)
+
+      await vi.advanceTimersByTimeAsync(120)
+      const res = await turn
+      expect(res.assistantMessageIds).toEqual(['bot_1', 'bot_2'])
+      expect(res.text).toBe('Magic，生成好了。\n\n公园的照片已附上。')
+      expect([...finalById.values()].flatMap((row) => row.media ?? []).map((m) => m.path)).toEqual([
+        'workspace/generated/park.png'
+      ])
+    } finally {
+      channel.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it('resolves once finished settles even when chat.stream stays open, and cancels the send subscription', async () => {
+    const fake = new FakeGateway()
+    const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+    const accepted = deferred<void>()
+    const cancel = vi.fn()
+    const subscribe = fake.subscribe.bind(fake)
+    vi.spyOn(fake, 'subscribe').mockImplementation(async (...args) => {
+      const handle = await subscribe(...args)
+      if (args[0] !== 'chat.stream') return handle
+      return { ack: handle.ack, done: new Promise<void>(() => undefined), cancel }
+    })
+    const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+      text: 'hello', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve()
+    }, vi.fn(), { settleMs: 10, timeoutMs: 1_000 })
+    try {
+      await accepted.promise
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'responding' }, 1)
+      fake.pushChatEvent('delta.message_done', {
+        session_id: 'sess_1', message_id: 'bot_1', status: 'completed', display_text: 'Done.'
+      }, 2)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' }, 3)
+      await expect(turn).resolves.toMatchObject({ text: 'Done.' })
+      expect(cancel).toHaveBeenCalledOnce()
+    } finally {
+      channel.stop()
+    }
+  })
+})

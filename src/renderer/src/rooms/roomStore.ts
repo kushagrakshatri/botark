@@ -379,6 +379,10 @@ function setError(id: string, error?: string) {
   useRooms.setState((s) => ({ errors: { ...s.errors, [id]: error } }))
 }
 
+function clearRoomSpeaker(state: RoomState, id: string, memberName: string) {
+  return state.speakers[id] === memberName ? { ...state.speakers, [id]: undefined } : state.speakers
+}
+
 export function renameRoom(id: string, title: string) {
   const trimmed = title.trim()
   if (!trimmed) return
@@ -791,14 +795,21 @@ async function memberReply(
   const conversationId = 'room-turn-' + createId('turn')
   let accepted = false
   let dispatched = false
+  let sessionId = member.sessionId
   const replies = new Map<string, RoomIncomingReply>()
   const unsubscribe = adapter.onMessage((m) => {
     if (m.conversationId === conversationId && m.accountId === member.accountId && (m.text.trim() || m.media?.length)) {
       replies.set(m.id, m)
+      if (m.sessionId && !sessionId) sessionId = m.sessionId
     }
   })
-  let sessionId = member.sessionId
   const live = new Map<string, RoomIncomingReply>()
+  const publishLiveReply = () => {
+    const draft = collectRoomReply(live.values(), member, sessionId)
+    useRooms.setState((s) => ({ liveReplies: { ...s.liveReplies, [room.id]: live.size
+      ? { id: postId, author: member.name, authorBotId: member.botId, ...draft }
+      : undefined } }))
+  }
   const unsubscribeLive = member.platform === 'grok' ? getBridge()?.grok?.onEvent?.((event) => {
     if (signal.aborted || event.type !== 'stream' || event.conversationId !== conversationId ||
         event.accountId !== member.accountId || (member.agentId && event.agentId !== member.agentId)) return
@@ -808,11 +819,29 @@ async function memberReply(
     } else if (!live.delete(event.messageId)) {
       return
     }
-    const draft = collectRoomReply(live.values(), member, sessionId)
-    useRooms.setState((s) => ({ liveReplies: { ...s.liveReplies, [room.id]: live.size
-      ? { id: postId, author: member.name, authorBotId: member.botId, ...draft }
-      : undefined } }))
+    publishLiveReply()
+  }) : member.platform === 'meta-muse' ? getBridge()?.muse?.onEvent?.((event) => {
+    if (signal.aborted || event.type !== 'stream' || event.conversationId !== conversationId ||
+        event.accountId !== member.accountId) return
+    const eventSessionId = (event as { sessionId?: string }).sessionId
+    if (eventSessionId && !sessionId) sessionId = eventSessionId
+    const text = stripFinalPrefix(event.text)
+    if (text.trim() || event.media?.length) {
+      live.set(event.messageId, { text, media: event.media, sessionId: eventSessionId })
+    } else if (!live.delete(event.messageId)) {
+      return
+    }
+    publishLiveReply()
   }) : undefined
+  const buildReply = (resolvedSessionId?: string) => {
+    const incoming = [...replies.values()]
+    const reply = collectRoomReply(incoming, member, resolvedSessionId)
+    if (!reply.text && !reply.media.length) return undefined
+    // Interpret a final marker from its own bubble while retaining earlier replies.
+    const tail = incoming.findLast((message) => message.text.trim())?.text
+    const finalBubble = member.platform === 'grok' && tail && isFinal(tail) && !isFinal(reply.text) ? tail : undefined
+    return { ...reply, finalBubble, sessionId: resolvedSessionId, hermesSessionKey }
+  }
   const hermesSessionKey = member.platform === 'hermes'
     ? member.hermesSessionKey || `${room.id}-${member.botId}` : undefined
   const cancel = () => {
@@ -933,15 +962,18 @@ async function memberReply(
     }), timeouts.turnMs)
     signal.throwIfAborted()
     const resolvedSessionId = receipt.sessionId || sessionId
-    const incoming = [...replies.values()]
-    const reply = collectRoomReply(incoming, member, resolvedSessionId)
-    if (!reply.text && !reply.media.length) throw new RoomTurnError(NO_REPLY_ERROR, true)
-    // Interpret a final marker from its own bubble while retaining earlier replies.
-    const tail = incoming.findLast((message) => message.text.trim())?.text
-    const finalBubble = member.platform === 'grok' && tail && isFinal(tail) && !isFinal(reply.text) ? tail : undefined
-    return { ...reply, finalBubble, sessionId: resolvedSessionId, hermesSessionKey }
+    const reply = buildReply(resolvedSessionId)
+    if (!reply) throw new RoomTurnError(NO_REPLY_ERROR, true)
+    return reply
   } catch (error) {
-    if (signal.aborted || error instanceof RoomTurnError) throw error
+    if (signal.aborted || error instanceof RoomTurnError || isSupersededTurnError(error)) throw error
+    if (dispatched) {
+      const completed = buildReply(sessionId)
+      if (completed) {
+        if (error instanceof SendTimeoutError) cancel()
+        return completed
+      }
+    }
     if (error instanceof SendTimeoutError) {
       if (dispatched) cancel()
       throw new RoomTurnError(SEND_TIMEOUT_TEXT, accepted || dispatched)
@@ -1088,7 +1120,10 @@ export async function submitBrief(
       } catch (error) {
         signal.throwIfAborted()
         if (isSupersededTurnError(error)) {
-          useRooms.setState((s) => ({ liveReplies: { ...s.liveReplies, [id]: undefined } }))
+          useRooms.setState((s) => ({
+            speakers: clearRoomSpeaker(s, id, member.name),
+            liveReplies: { ...s.liveReplies, [id]: undefined }
+          }))
           break
         }
         failed.add(member.botId)
@@ -1104,6 +1139,7 @@ export async function submitBrief(
         }
         useRooms.setState((s) => ({
           rooms: s.rooms.map((r) => r.id === id ? { ...r, messages: [...r.messages, notice] } : r),
+          speakers: clearRoomSpeaker(s, id, member.name),
           liveReplies: { ...s.liveReplies, [id]: undefined }
         }))
         if (isCoordinator) break
@@ -1152,6 +1188,7 @@ export async function submitBrief(
           messages: appendPost ? [...r.messages, post] : r.messages,
           members
         } : r),
+        speakers: clearRoomSpeaker(s, id, member.name),
         liveReplies: { ...s.liveReplies, [id]: undefined }
       }))
       if (done) break

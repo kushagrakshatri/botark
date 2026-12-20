@@ -181,7 +181,10 @@ export async function watchUntilReply(
     } else {
       roomProgressUntil = undefined
     }
-    settleTimer = setTimeout(() => ac.abort(), ms)
+    settleTimer = setTimeout(() => {
+      settleTimer = undefined
+      ac.abort()
+    }, ms)
   }
 
   const lookupEchoEntryId = async (readSignal: AbortSignal): Promise<string | undefined> => {
@@ -374,9 +377,18 @@ export async function watchUntilReply(
     if (state && matchesScope(state)) {
       isAgentRunning = Boolean(state['isRunning'] ?? state['is_running']) ||
         Boolean(state['isComposingMessage'] ?? state['is_composing_message'])
+      const hasCompletedBubble = [...bubbles.values()].some(({ entry }) => !entry.isStreaming)
       if (isAgentRunning) {
-        if (roomProgressUntil === undefined) clearTimeout(settleTimer)
-      } else if ([...bubbles.values()].some(({ entry }) => !entry.isStreaming)) {
+        if (roomProgressUntil === undefined) {
+          // Keep the bounded settle armed once a reply is visible; isRunning heartbeats
+          // on multi-message/tool turns must not leave the room in Thinking… until timeout.
+          if (hasCompletedBubble) {
+            if (!settleTimer) armSettle(GROK_REPLY_SETTLE_MS)
+          } else {
+            clearTimeout(settleTimer)
+          }
+        }
+      } else if (hasCompletedBubble) {
         armSettle(1_800)
       }
     }

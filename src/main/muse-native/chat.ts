@@ -8,8 +8,9 @@
  * - `delta.message_start` → `delta.text_append` (payload.text) → `delta.message_done`
  *   (payload.status="completed", payload.transcript.messages[].content[].text).
  * - Text deltas are only sent when the client advertises `delta_stream`.
- * - Long turns emit multiple assistant message_ids; settle only when agent
- *   activity leaves the busy set (or hard timeout), never 4s after first done.
+ * - Long turns emit multiple assistant message_ids; settle when agent activity
+ *   leaves the busy set, or after a bounded post-reply inactivity grace once
+ *   every bubble has completed (never 4s after first done), or on hard timeout.
  */
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
@@ -79,6 +80,13 @@ export type {
 /** Abort reason for a turn replaced by a newer send: stop locally, keep it running server-side. */
 export const MUSE_STREAM_SUPERSEDED = 'superseded'
 export const MUSE_STREAM_STOPPED = 'stopped'
+
+/**
+ * Upper bound on post-reply inactivity while `activity_code` stays busy after
+ * all observed bubbles emitted `delta.message_done`. New bubbles and tool/media
+ * deltas refresh the window so multi-bubble and image-artifact turns still finish.
+ */
+export const MUSE_POST_REPLY_GRACE_MS = 30_000
 
 export function isMuseStop(signal: AbortSignal): boolean {
   return signal.reason === MUSE_STREAM_STOPPED ||
@@ -267,7 +275,8 @@ export function buildChatStreamItems(text: string, extra?: MuseChatItem[]): Muse
 
 /**
  * Send one user turn and stream the assistant reply(ies) until the agent leaves
- * the busy activity set (debounced) or the hard timeout fires.
+ * the busy activity set (debounced), post-reply inactivity exceeds `postReplyGraceMs`
+ * after all known bubbles complete while still busy, or the hard timeout fires.
  *
  * Does **not** end ~4s after the first `message_done` — long jobs emit a second
  * (or Nth) bubble with a new `message_id` after tools finish.
@@ -277,7 +286,7 @@ export async function streamChat(
   channel: MuseChatChannel,
   input: StreamChatInput,
   onUpdate: (u: ChatStreamUpdate) => void,
-  opts: { timeoutMs?: number; settleMs?: number; recoverMs?: number; signal?: AbortSignal; deadline?: AbortSignal } = {}
+  opts: { timeoutMs?: number; settleMs?: number; postReplyGraceMs?: number; recoverMs?: number; signal?: AbortSignal; deadline?: AbortSignal } = {}
 ): Promise<ChatStreamResult> {
   const ownDeadline = opts.deadline ? undefined : createMuseTurnDeadline(opts)
   const signal = opts.deadline ?? ownDeadline!.signal
@@ -285,6 +294,7 @@ export async function streamChat(
   const working = AbortSignal.any([signal, cleanup.signal])
 
   const settleMs = opts.settleMs ?? 1500
+  const postReplyGraceMs = opts.postReplyGraceMs ?? MUSE_POST_REPLY_GRACE_MS
   const counts: Record<string, number> = {}
   const texts = new Map<string, string>()
   const liveTexts = new Map<string, { text: string; deltas: Array<{ seq: number; text: string }> }>()
@@ -320,6 +330,7 @@ export async function streamChat(
   })
   void finished.catch(() => undefined)
   let settleTimer: ReturnType<typeof setTimeout> | null = null
+  let graceTimer: ReturnType<typeof setTimeout> | null = null
 
   const clearSettle = (): void => {
     if (settleTimer) {
@@ -328,12 +339,34 @@ export async function streamChat(
     }
   }
 
-  /** Arm settle only when activity is non-busy and we have at least one bubble. */
+  const clearGrace = (): void => {
+    if (graceTimer) {
+      clearTimeout(graceTimer)
+      graceTimer = null
+    }
+  }
+
+  const allBubblesDone = (): boolean =>
+    started && doneIds.size > 0 && order.every((id) => doneIds.has(id))
+
+  const armPostReplyGrace = (): void => {
+    clearGrace()
+    if (!allBubblesDone()) return
+    graceTimer = setTimeout(() => {
+      graceTimer = null
+      settle()
+    }, postReplyGraceMs)
+  }
+
+  /** Arm settle when activity is non-busy; when busy, cap inactivity once every known bubble is done. */
   const armSettleIfIdle = (): void => {
     clearSettle()
     if (!started) return
-    if (lastActivity && !isMuseIdleActivity(lastActivity)) return
     if (order.length === 0 && doneIds.size === 0) return
+    if (lastActivity && !isMuseIdleActivity(lastActivity)) {
+      armPostReplyGrace()
+      return
+    }
     settleTimer = setTimeout(() => {
       settleTimer = null
       settle()
@@ -582,7 +615,10 @@ export async function streamChat(
         pushUpdate(target, doneIds.has(target))
       }
       if (target && doneIds.has(target)) armSettleIfIdle()
-      else clearSettle()
+      else {
+        clearSettle()
+        clearGrace()
+      }
       return
     }
     switch (e.name) {
@@ -592,6 +628,7 @@ export async function streamChat(
         ensureBubble(id)
         updateWidgets(id)
         clearSettle()
+        clearGrace()
         pushUpdate(id, false)
         break
       case 'delta.text_append': {
@@ -599,6 +636,8 @@ export async function streamChat(
         ensureBubble(id)
         const chunk = p['text']
         appendLiveText(id, typeof chunk === 'string' ? chunk : '', e.seq)
+        clearSettle()
+        clearGrace()
         pushUpdate(id, false)
         break
       }
@@ -611,6 +650,7 @@ export async function streamChat(
           if (placeholder) texts.set(id, placeholder)
         }
         clearSettle()
+        clearGrace()
         pushUpdate(id, false)
         break
       }
@@ -624,6 +664,11 @@ export async function streamChat(
           if (!texts.get(targetId)) {
             const t = assistantTextFromPayload(p)
             if (t) texts.set(targetId, t)
+          }
+          if (doneIds.has(targetId)) armSettleIfIdle()
+          else {
+            clearSettle()
+            clearGrace()
           }
           pushUpdate(targetId, doneIds.has(targetId))
         } else {
@@ -643,7 +688,10 @@ export async function streamChat(
         lastActivity = act.code
         if (act.busy) {
           clearSettle()
+          // Repeated busy heartbeats must not push the grace deadline out forever.
+          if (!graceTimer) armPostReplyGrace()
         } else if (started && (doneIds.size > 0 || order.length > 0)) {
+          clearGrace()
           armSettleIfIdle()
         }
         break
@@ -655,6 +703,11 @@ export async function streamChat(
         const changedWidgets = updateWidgets(targetId)
         const added = applyMedia(targetId, p)
         if ((changedWidgets || added) && targetId) {
+          if (doneIds.has(targetId)) armSettleIfIdle()
+          else {
+            clearSettle()
+            clearGrace()
+          }
           pushUpdate(targetId, doneIds.has(targetId))
         }
         break
@@ -715,6 +768,7 @@ export async function streamChat(
       if (row.completed && !doneIds.has(row.id)) {
         doneIds.add(row.id)
         pushUpdate(row.id, true)
+        armSettleIfIdle()
       } else if (changed) {
         pushUpdate(row.id, doneIds.has(row.id))
       }
@@ -827,7 +881,8 @@ export async function streamChat(
     sharedTurnMatches = !earlyEvents.some(({ event, scoped }) => !scoped && event.name === 'message.user' && mine(event.payload))
     for (const { event, scoped } of earlyEvents) onEvent(event, scoped)
     earlyEvents.length = 0
-    await abortable(signal, () => Promise.all([h.done.catch(() => undefined), finished]))
+    await abortable(signal, () => finished)
+    releaseSendHandle(h)
     await abortable(signal, recoverHistory).catch(() => signal.throwIfAborted())
     for (const id of order) if (!doneIds.has(id)) pushUpdate(id, true)
   } catch (error) {
@@ -839,6 +894,7 @@ export async function streamChat(
     signal.removeEventListener('abort', onAbort)
     ownDeadline?.dispose()
     clearSettle()
+    clearGrace()
     clearGap()
     channel.off('event', onEvent)
     channel.off('ended', onEnded)
@@ -893,7 +949,7 @@ export async function selectOptionWidget(
     canCancel?: StreamChatInput['canCancel']
   },
   onUpdate: (u: ChatStreamUpdate) => void,
-  opts?: { timeoutMs?: number; settleMs?: number; signal?: AbortSignal; deadline?: AbortSignal }
+  opts?: { timeoutMs?: number; settleMs?: number; postReplyGraceMs?: number; signal?: AbortSignal; deadline?: AbortSignal }
 ): Promise<ChatStreamResult> {
   const mutationId = randomUUID()
   return streamChat(

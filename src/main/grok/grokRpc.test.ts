@@ -416,3 +416,35 @@ it('rejects an unauthenticated Connect stream trailer as 401 without retrying th
   await expect(watchUntilReply(client, { ...scope, timeoutMs: 10_000 })).rejects.toMatchObject({ status: 401 })
   expect(fetchImpl).toHaveBeenCalledTimes(1)
 })
+
+it('settles a visible completed room reply even when agent_state keeps reporting isRunning (#237)', async () => {
+  vi.useFakeTimers()
+  const controller = new AbortController()
+  const answer = reply('answer', '9', { content: '[FINAL]\nRoom reply ready.' })
+  const watchTranscripts = async function* (_params: unknown, signal: AbortSignal) {
+    yield { agent_state: { ...wireScope, is_running: true } }
+    yield rows([user, answer])
+    for (let beat = 0; beat < 5 && !signal.aborted; beat++) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1_000)
+        signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+      })
+      if (!signal.aborted) yield { agent_state: { ...wireScope, is_running: true } }
+    }
+    await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+  }
+  const delivered = vi.fn()
+  const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+    ...scope, conversationId: 'room-turn-fixture', afterMessageId: 'nonce', timeoutMs: 90_000, signal: controller.signal
+  }).then(delivered, () => undefined)
+  try {
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      messages: [expect.objectContaining({ messageId: 'grok_answer', text: '[FINAL]\nRoom reply ready.' })]
+    }))
+  } finally {
+    controller.abort()
+    await pending
+    vi.useRealTimers()
+  }
+})
