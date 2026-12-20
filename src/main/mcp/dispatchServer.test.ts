@@ -854,5 +854,85 @@ describe('dispatch MCP HTTP server', () => {
       expect(JSON.stringify(body)).not.toContain('LATE_SECRET_RESULT')
       expect(audit.some((e) => e['tokenId'] === 'tok_inflight' && e['decision'] === 'revoked')).toBe(true)
     })
+
+    it('keys revocation and task ownership by credentialId so aborting an old credential never poisons its replacement on the same slot id', async () => {
+      const tokenOld = generateDispatchToken()
+      const tokenNew = generateDispatchToken()
+      const hashOld = hashDispatchToken(tokenOld)
+      const hashNew = hashDispatchToken(tokenNew)
+      let releaseOld!: (v: string) => void
+      let oldActive = true
+
+      server = await startDispatchMcpServer({
+        authenticate: (header) => {
+          const raw = typeof header === 'string' ? header.replace(/^Bearer\s+/i, '') : ''
+          const hash = hashDispatchToken(raw)
+          if (hash === hashOld) {
+            return {
+              status: 'ok',
+              caller: {
+                tokenId: 'default',
+                credentialId: hashOld,
+                tokenLabel: 'Default',
+                kind: 'default',
+                allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-research' }]
+              }
+            }
+          }
+          if (hash === hashNew) {
+            return {
+              status: 'ok',
+              caller: {
+                tokenId: 'default',
+                credentialId: hashNew,
+                tokenLabel: 'Default',
+                kind: 'default',
+                allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-research' }]
+              }
+            }
+          }
+          return { status: 'revoked', tokenId: 'default', tokenLabel: 'Default' }
+        },
+        isCallerActive: (_tokenId, credentialId) =>
+          credentialId === hashNew || (credentialId === hashOld && oldActive),
+        getCallerScope: (_tokenId, credentialId) =>
+          credentialId === hashNew || (credentialId === hashOld && oldActive)
+            ? [{ accountId: 'acc-1', agentId: 'agent-research' }]
+            : undefined,
+        getPolicy: () => 'allow',
+        listAgents: async () => ALL_AGENTS.slice(0, 1),
+        runTask: (_target, task) =>
+          task === 'old'
+            ? new Promise<string>((resolve) => { releaseOld = resolve })
+            : Promise.resolve(`ok:${task}`)
+      })
+
+      const callRaw = (bearer: string, name: string, args: Record<string, unknown>) =>
+        fetch(server!.mcpUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${bearer}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream'
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+        })
+
+      const oldPending = callRaw(tokenOld, 'delegate_task', { agent_id: 'acc-1:agent-research', task: 'old' })
+      await vi.waitFor(() => expect(releaseOld).toBeDefined())
+      oldActive = false
+      server.abortToken(hashOld)
+      releaseOld('late')
+      expect((await oldPending).status).toBe(401)
+
+      // Replacement credential reusing tokenId 'default' works immediately.
+      const newList = await callRaw(tokenNew, 'list_agents', {})
+      expect(newList.status).toBe(200)
+      const newTaskRes = await callRaw(tokenNew, 'delegate_task', { agent_id: 'acc-1:agent-research', task: 'new' })
+      expect(newTaskRes.status).toBe(200)
+      const newTaskJson = await newTaskRes.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }
+      expect(newTaskJson.result.isError).toBeFalsy()
+      expect(parseToolJson(newTaskJson.result as never)['result']).toBe('ok:new')
+    })
   })
 })

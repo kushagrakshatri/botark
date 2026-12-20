@@ -74,6 +74,8 @@ const DISPATCH_TOOLS: Tool[] = [
 
 export interface DispatchCallerContext {
   tokenId: string
+  /** Per-issuance credential key (SHA-256 hash of the bearer token); survives recycled slot ids like `default`. */
+  credentialId?: string
   tokenLabel: string
   kind: DispatchTokenKind
   /** Effective scope (already intersected with the connector-wide allowlist). */
@@ -91,9 +93,9 @@ export interface DispatchServerDeps {
   /** Multi-token authenticator with revocation state (#219). */
   authenticate?: (header: string | string[] | undefined, clientAddress: string) => DispatchAuthResult
   /** Live check used after an async approval resolves so mid-approval revocation takes effect immediately. */
-  isCallerActive?: (tokenId: string) => boolean
+  isCallerActive?: (tokenId: string, credentialId?: string) => boolean
   /** Re-resolves the caller's live effective scope (global allowlist ∩ token scope) at execution time. */
-  getCallerScope?: (tokenId: string) => DispatchAgentTarget[] | undefined
+  getCallerScope?: (tokenId: string, credentialId?: string) => DispatchAgentTarget[] | undefined
   getAllowlist?: () => DispatchAgentTarget[]
   getPolicy?: (category: DispatchOperationCategory) => DispatchPolicyMode
   listAgents: (targets: DispatchAgentTarget[]) => Promise<DispatchGrokAgentOption[]>
@@ -118,8 +120,9 @@ export interface RunningDispatchServer {
   readonly mcpUrl: string
   readonly healthUrl: string
   readonly port: number
-  /** Immediately aborts all in-flight executions started by `tokenId` and marks it revoked for this server lifetime. */
-  abortToken(tokenId: string): void
+  /** Immediately aborts all in-flight executions started by `credentialKey` (SHA-256 hash or token id) and marks it revoked for this server lifetime. */
+  abortToken(credentialKey: string): void
+  isCredentialRevoked(credentialKey: string): boolean
   close(): Promise<void>
 }
 
@@ -215,16 +218,20 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
   const port = deps.port ?? 0
   const startedAtMs = Date.now()
   const inFlight = new Map<string, AbortController>()
-  const inFlightByToken = new Map<string, Set<AbortController>>()
+  const inFlightByCredential = new Map<string, Set<AbortController>>()
   const revocationListeners = new Map<string, Set<() => void>>()
-  const revokedTokenIds = new Set<string>()
+  const revokedCredentialIds = new Set<string>()
   let closed = false
 
-  const isCallerRevoked = (tokenId: string): boolean =>
-    revokedTokenIds.has(tokenId) || deps.isCallerActive?.(tokenId) === false
+  const credentialKey = (caller: DispatchCallerContext): string => caller.credentialId ?? caller.tokenId
+
+  const isCallerRevoked = (caller: DispatchCallerContext): boolean => {
+    const key = credentialKey(caller)
+    return revokedCredentialIds.has(key) || deps.isCallerActive?.(caller.tokenId, key) === false
+  }
 
   const liveScopeFor = (caller: DispatchCallerContext): DispatchAgentTarget[] => {
-    if (deps.getCallerScope) return deps.getCallerScope(caller.tokenId) ?? []
+    if (deps.getCallerScope) return deps.getCallerScope(caller.tokenId, credentialKey(caller)) ?? []
     if (deps.getAllowlist) return deps.getAllowlist()
     return caller.allowedTargets
   }
@@ -373,7 +380,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
           )
         }
       }
-      if (resolution === 'revoked' || isCallerRevoked(caller.tokenId)) {
+      if (resolution === 'revoked' || isCallerRevoked(caller)) {
         onRevokedMidFlight()
         emitAudit({ ...withTarget, decision: 'revoked', outcome: 'error', errorCategory: 'revoked' })
         return {
@@ -421,7 +428,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         return jsonResult({ agents: [] })
       }
       const agents = await deps.listAgents(scopeTargets)
-      if (isCallerRevoked(caller.tokenId)) {
+      if (isCallerRevoked(caller)) {
         onRevokedMidFlight()
         emitAudit({ ...auditBase, decision: 'revoked', outcome: 'error', errorCategory: 'revoked' })
         return jsonResult({ error: 'token_revoked', message: 'This access token was revoked.' }, true)
@@ -540,7 +547,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         decision = gate.decision
       }
 
-      if (isCallerRevoked(caller.tokenId)) {
+      if (isCallerRevoked(caller)) {
         onRevokedMidFlight()
         emitAudit({
           ...auditBase,
@@ -556,24 +563,25 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         )
       }
 
-      const record = registry.create(target, undefined, caller.tokenId)
+      const callerCredKey = credentialKey(caller)
+      const record = registry.create(target, undefined, callerCredKey)
       const taskId = record.taskId
       const controller = new AbortController()
       inFlight.set(taskId, controller)
-      let tokenControllers = inFlightByToken.get(caller.tokenId)
+      let tokenControllers = inFlightByCredential.get(callerCredKey)
       if (!tokenControllers) {
         tokenControllers = new Set()
-        inFlightByToken.set(caller.tokenId, tokenControllers)
+        inFlightByCredential.set(callerCredKey, tokenControllers)
       }
       tokenControllers.add(controller)
       let notifyRevoked!: () => void
       const revokedDuringRun = new Promise<void>((resolve) => {
         notifyRevoked = resolve
       })
-      let tokenRevListeners = revocationListeners.get(caller.tokenId)
+      let tokenRevListeners = revocationListeners.get(callerCredKey)
       if (!tokenRevListeners) {
         tokenRevListeners = new Set()
-        revocationListeners.set(caller.tokenId, tokenRevListeners)
+        revocationListeners.set(callerCredKey, tokenRevListeners)
       }
       tokenRevListeners.add(notifyRevoked)
       const timeout = setTimeout(() => controller.abort(), maxWaitMs)
@@ -582,7 +590,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       const execution = deps
         .runTask(target, task, controller.signal)
         .then((result) => {
-          if (isCallerRevoked(caller.tokenId)) {
+          if (isCallerRevoked(caller)) {
             registry.fail(taskId, 'Access token was revoked before completion.')
             return
           }
@@ -593,7 +601,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
           registry.complete(taskId, result)
         })
         .catch((error: unknown) => {
-          const message = isCallerRevoked(caller.tokenId)
+          const message = isCallerRevoked(caller)
             ? 'Access token was revoked.'
             : controller.signal.aborted
               ? 'Timed out waiting for the Grok agent reply.'
@@ -606,9 +614,9 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
           clearTimeout(timeout)
           inFlight.delete(taskId)
           tokenControllers.delete(controller)
-          if (tokenControllers.size === 0) inFlightByToken.delete(caller.tokenId)
+          if (tokenControllers.size === 0) inFlightByCredential.delete(callerCredKey)
           tokenRevListeners.delete(notifyRevoked)
-          if (tokenRevListeners.size === 0) revocationListeners.delete(caller.tokenId)
+          if (tokenRevListeners.size === 0) revocationListeners.delete(callerCredKey)
         })
 
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -622,9 +630,9 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       ])
       clearTimeout(timer)
       tokenRevListeners.delete(notifyRevoked)
-      if (tokenRevListeners.size === 0) revocationListeners.delete(caller.tokenId)
+      if (tokenRevListeners.size === 0) revocationListeners.delete(callerCredKey)
       deps.onActivity?.()
-      if (isCallerRevoked(caller.tokenId)) {
+      if (isCallerRevoked(caller)) {
         onRevokedMidFlight()
         emitAudit({
           ...auditBase,
@@ -664,7 +672,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         const record = registry.get(taskId)
         return Boolean(
           record &&
-            ((record.tokenId && record.tokenId !== caller.tokenId) ||
+            ((record.tokenId && record.tokenId !== credentialKey(caller)) ||
               !resolveAllowedTarget(canonicalDispatchAgentId(record.accountId, record.agentId), scopeTargets))
         )
       }
@@ -700,7 +708,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         }
         decision = gate.decision
       }
-      if (isCallerRevoked(caller.tokenId)) {
+      if (isCallerRevoked(caller)) {
         onRevokedMidFlight()
         emitAudit({ ...auditBase, target: taskId, decision: 'revoked', outcome: 'error', errorCategory: 'revoked' })
         return jsonResult({ error: 'token_revoked', message: 'This access token was revoked.' }, true)
@@ -833,7 +841,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
             revokedMidFlight = true
           })
         } catch (error) {
-          if (isCallerRevoked(caller.tokenId)) revokedMidFlight = true
+          if (isCallerRevoked(caller)) revokedMidFlight = true
           emitAudit({
             tokenId: caller.tokenId,
             tokenLabel: caller.tokenLabel,
@@ -895,23 +903,26 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
     mcpUrl: `${localUrl}/mcp`,
     healthUrl: `${localUrl}/healthz`,
     port: address.port,
-    abortToken(tokenId: string): void {
-      revokedTokenIds.add(tokenId)
-      const listeners = revocationListeners.get(tokenId)
+    abortToken(credentialId: string): void {
+      revokedCredentialIds.add(credentialId)
+      const listeners = revocationListeners.get(credentialId)
       if (listeners) {
         for (const notify of [...listeners]) notify()
-        revocationListeners.delete(tokenId)
+        revocationListeners.delete(credentialId)
       }
-      const controllers = inFlightByToken.get(tokenId)
+      const controllers = inFlightByCredential.get(credentialId)
       if (!controllers) return
       for (const controller of controllers) controller.abort()
-      inFlightByToken.delete(tokenId)
+      inFlightByCredential.delete(credentialId)
+    },
+    isCredentialRevoked(credentialId: string): boolean {
+      return revokedCredentialIds.has(credentialId)
     },
     async close(): Promise<void> {
       closed = true
       for (const controller of inFlight.values()) controller.abort()
       inFlight.clear()
-      inFlightByToken.clear()
+      inFlightByCredential.clear()
       revocationListeners.clear()
       await new Promise<void>((resolve) => {
         http.closeAllConnections?.()

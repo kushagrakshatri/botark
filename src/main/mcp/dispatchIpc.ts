@@ -216,7 +216,7 @@ function ensureSessionToken(): string {
   }
   const token = generateDispatchToken()
   const now = Date.now()
-  const others = cfg.tokens.filter((t) => t.kind !== 'default')
+  const others = cfg.tokens.filter((t) => t.kind !== 'default' || t.revokedAtMs !== undefined)
   const entry: StoredDispatchToken = {
     id: 'default',
     label: 'Default',
@@ -255,6 +255,7 @@ function authenticateCaller(header: string | string[] | undefined): DispatchAuth
       status: 'ok',
       caller: {
         tokenId: token.id,
+        credentialId: token.tokenSha256,
         tokenLabel: token.label,
         kind: token.kind,
         allowedTargets: effectiveDispatchTargets(cfg.allowedTargets, token.allowedTargets)
@@ -268,28 +269,38 @@ function authenticateCaller(header: string | string[] | undefined): DispatchAuth
       status: 'ok',
       caller: {
         tokenId: 'env',
+        credentialId: envHash,
         tokenLabel: 'Environment token',
         kind: 'env',
         allowedTargets: [...cfg.allowedTargets]
       }
     }
   }
+  if (active?.server.isCredentialRevoked(suppliedHash)) {
+    return { status: 'revoked', tokenId: 'revoked', tokenLabel: 'Revoked token' }
+  }
   return { status: 'unauthorized' }
 }
 
-function isCallerActive(tokenId: string): boolean {
-  if (tokenId === 'env') return Boolean(active?.envTokenHash)
+function isCallerActive(tokenId: string, credentialId?: string): boolean {
+  if (tokenId === 'env') {
+    return Boolean(active?.envTokenHash && (!credentialId || active.envTokenHash === credentialId))
+  }
   const token = config().tokens.find((t) => t.id === tokenId)
-  return Boolean(token && token.revokedAtMs === undefined)
+  return Boolean(token && token.revokedAtMs === undefined && (!credentialId || token.tokenSha256 === credentialId))
 }
 
-function resolveCallerEffectiveScope(tokenId: string): DispatchAgentTarget[] | undefined {
+function resolveCallerEffectiveScope(tokenId: string, credentialId?: string): DispatchAgentTarget[] | undefined {
   const cfg = config()
   if (tokenId === 'env') {
-    return active?.envTokenHash ? [...cfg.allowedTargets] : undefined
+    return active?.envTokenHash && (!credentialId || active.envTokenHash === credentialId)
+      ? [...cfg.allowedTargets]
+      : undefined
   }
   const token = cfg.tokens.find((t) => t.id === tokenId)
-  if (!token || token.revokedAtMs !== undefined) return undefined
+  if (!token || token.revokedAtMs !== undefined || (credentialId && token.tokenSha256 !== credentialId)) {
+    return undefined
+  }
   return effectiveDispatchTargets(cfg.allowedTargets, token.allowedTargets)
 }
 
@@ -663,17 +674,19 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         const cfg = config()
         if (tokenId === 'env') {
           if (active?.envTokenHash) {
+            const revokedEnvHash = active.envTokenHash
             active.envTokenHash = undefined
-            active.server.abortToken('env')
+            active.server.abortToken(revokedEnvHash)
             approvals?.cancelForToken('env')
           }
           return stateView()
         }
         const index = cfg.tokens.findIndex((t) => t.id === tokenId)
         if (index >= 0 && cfg.tokens[index]!.revokedAtMs === undefined) {
+          const revokedHash = cfg.tokens[index]!.tokenSha256
           cfg.tokens[index] = { ...cfg.tokens[index]!, revokedAtMs: Date.now() }
           persist({ ...cfg, tokens: [...cfg.tokens] })
-          active?.server.abortToken(tokenId)
+          active?.server.abortToken(revokedHash)
           approvals?.cancelForToken(tokenId)
           if (cfg.tokens[index]!.kind === 'default') sessionToken = undefined
         }
@@ -697,27 +710,40 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         return stateView({ includeToken: isDefaultTokenRevealable(config()) })
       }
       case 'rotateToken': {
+        const cfg = config()
+        const now = Date.now()
+        // Retire the outgoing default credential under a unique historical id so callers get 401 token_revoked
+        // while the replacement 'default' slot stays unpoisoned on the running server.
+        const retained = cfg.tokens
+          .filter((t) => !(t.id === 'default' && t.revokedAtMs === undefined))
+          .map((t) =>
+            t.kind === 'default' && t.revokedAtMs === undefined
+              ? { ...t, id: `default_${randomUUID().replace(/-/g, '').slice(0, 12)}`, revokedAtMs: now }
+              : t
+          )
+        const outgoingDefault = cfg.tokens.find((t) => t.id === 'default' && t.revokedAtMs === undefined)
         // Explicit UI token rotation supersedes a running headless connector's env token in place.
         if (active?.envTokenHash) {
+          const previousEnvHash = active.envTokenHash
           active.envTokenHash = undefined
-          active?.server.abortToken('env')
+          active.server.abortToken(previousEnvHash)
           approvals?.cancelForToken('env')
         }
-        active?.server.abortToken('default')
+        // Abort only the outgoing credential hash, never the recycled 'default' slot id.
+        if (outgoingDefault) active?.server.abortToken(outgoingDefault.tokenSha256)
         approvals?.cancelForToken('default')
         const token = generateDispatchToken()
-        const cfg = config()
         const entry: StoredDispatchToken = {
           id: 'default',
           label: 'Default',
           kind: 'default',
           tokenSha256: hashDispatchToken(token),
-          createdAtMs: Date.now(),
+          createdAtMs: now,
           allowedTargets: [...cfg.allowedTargets]
         }
         persist({
           ...cfg,
-          tokens: [entry, ...cfg.tokens.filter((t) => t.kind !== 'default')]
+          tokens: [entry, ...retained]
         })
         sessionToken = token
         return stateView({ includeToken: true })

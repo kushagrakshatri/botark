@@ -760,6 +760,132 @@ describe('dispatch MCP IPC controller', () => {
     const defaultRes = await defaultPending
     expect(defaultRes.status).toBe(401)
     expect(await defaultRes.json()).toMatchObject({ error: 'token_revoked' })
+
+    // 3. Replacement default token must still execute real tools/call on the same running server.
+    const replacementRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${rotated.token!}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream'
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_agents', arguments: {} } })
+    })
+    expect(replacementRes.status).toBe(200)
+    const replacementBody = await replacementRes.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }
+    expect(replacementBody.result.isError).toBeFalsy()
+    expect(JSON.parse(replacementBody.result.content[0]!.text)).toHaveProperty('agents')
+  })
+
+  it('rotates or reissues the default slot on a running connector and serves real tools/call with the new token while rejecting the old', async () => {
+    await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    await ipc({ op: 'setCategoryPolicy', category: 'send', policy: 'allow' })
+    const started = await ipc({ op: 'start' })
+    const mcpUrl = started.runtime.mcpUrl!
+    const firstToken = started.token!
+
+    const callTool = (bearer: string, name: string, args: Record<string, unknown>, id = 1) =>
+      fetch(mcpUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bearer}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })
+      }).then(async (r) => ({
+        status: r.status,
+        body: (await r.json()) as { error?: string; result?: { isError?: boolean; content: Array<{ text: string }> } }
+      }))
+
+    // 1. Direct rotation on the running server.
+    const rotated = await ipc({ op: 'rotateToken' })
+    expect(rotated.runtime.running).toBe(true)
+    expect(rotated.runtime.mcpUrl).toBe(mcpUrl)
+    const secondToken = rotated.token!
+    expect(secondToken).not.toBe(firstToken)
+
+    const listed = await callTool(secondToken, 'list_agents', {})
+    expect(listed.status).toBe(200)
+    expect(JSON.parse(listed.body.result!.content[0]!.text)).toEqual({
+      agents: [
+        { id: 'acc-1:agent-1', name: 'Research Bot', description: 'Finds sources' },
+        { id: 'acc-1:agent-2', name: 'Writer Bot', description: 'Drafts docs' }
+      ].slice(0, 1)
+    })
+
+    const delegated = await callTool(secondToken, 'delegate_task', { agent_id: 'acc-1:agent-1', task: 'Post-rotation task' }, 2)
+    expect(delegated.status).toBe(200)
+    const delegatedPayload = JSON.parse(delegated.body.result!.content[0]!.text)
+    expect(delegatedPayload['status']).toBe('completed')
+
+    const taskResult = await callTool(secondToken, 'get_task_result', { task_id: delegatedPayload['task_id'] }, 3)
+    expect(taskResult.status).toBe(200)
+    expect(JSON.parse(taskResult.body.result!.content[0]!.text)['status']).toBe('completed')
+
+    const oldAfterRotate = await callTool(firstToken, 'list_agents', {}, 4)
+    expect(oldAfterRotate.status).toBe(401)
+    expect(oldAfterRotate.body.error).toBe('token_revoked')
+
+    // 2. Revoke-then-reissue on the 'default' slot without restarting the server.
+    await ipc({ op: 'revokeToken', tokenId: 'default' })
+    const reissued = await ipc({ op: 'rotateToken' })
+    const thirdToken = reissued.token!
+    expect(thirdToken).not.toBe(secondToken)
+
+    const reissuedCall = await callTool(thirdToken, 'delegate_task', { agent_id: 'acc-1:agent-1', task: 'After revoke + reissue' }, 5)
+    expect(reissuedCall.status).toBe(200)
+    expect(JSON.parse(reissuedCall.body.result!.content[0]!.text)['status']).toBe('completed')
+
+    const revokedCall = await callTool(secondToken, 'list_agents', {}, 6)
+    expect(revokedCall.status).toBe(401)
+    expect(revokedCall.body.error).toBe('token_revoked')
+
+    // 3. Revoke-then-reissue via start (ensureSessionToken) while the server stays running.
+    await ipc({ op: 'revokeToken', tokenId: 'default' })
+    const restartedInPlace = await ipc({ op: 'start' })
+    const fourthToken = restartedInPlace.token!
+    expect(fourthToken).not.toBe(thirdToken)
+    const fourthCall = await callTool(fourthToken, 'list_agents', {}, 7)
+    expect(fourthCall.status).toBe(200)
+    const thirdRevoked = await callTool(thirdToken, 'list_agents', {}, 8)
+    expect(thirdRevoked.status).toBe(401)
+    expect(thirdRevoked.body.error).toBe('token_revoked')
+  })
+
+  it('supersedes a running headless env token on UI rotation and serves real tools/call with the new default token', async () => {
+    await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    const envToken = 'headless-env-token-real-call-123456'
+    const started = await maybeStartDispatchConnectorFromEnv({
+      BOTARK_DISPATCH_AUTOSTART: '1',
+      BOTARK_DISPATCH_PERSISTENT: '1',
+      BOTARK_DISPATCH_TOKEN: envToken
+    })
+    const mcpUrl = started!.runtime.mcpUrl!
+
+    const callList = (bearer: string) =>
+      fetch(mcpUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bearer}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_agents', arguments: {} } })
+      })
+
+    expect((await callList(envToken)).status).toBe(200)
+
+    const rotated = await ipc({ op: 'rotateToken' })
+    const uiRes = await callList(rotated.token!)
+    expect(uiRes.status).toBe(200)
+    const uiBody = await uiRes.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }
+    expect(uiBody.result.isError).toBeFalsy()
+    expect(JSON.parse(uiBody.result.content[0]!.text)).toHaveProperty('agents')
+
+    const envAfterRotate = await callList(envToken)
+    expect(envAfterRotate.status).toBe(401)
+    expect(await envAfterRotate.json()).toMatchObject({ error: 'token_revoked' })
   })
 
   it('intersects issueToken targets with the current global allowlist so widening it later never widens existing tokens', async () => {
