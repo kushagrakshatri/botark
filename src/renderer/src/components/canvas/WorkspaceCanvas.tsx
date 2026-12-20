@@ -34,6 +34,7 @@ import {
   type WorkingItem
 } from '@/workspace/canvasModel'
 import type { BotAccount } from '@/types'
+import type { DecisionItem } from '@/workspace/decisionsModel'
 import {
   buildBriefTargets,
   canSubmitBrief,
@@ -256,7 +257,15 @@ export function WorkspaceCanvas() {
     () => selectNeedsYou({ bots, accounts, messages, rooms, roomErrors, approvals }),
     [bots, accounts, messages, rooms, roomErrors, approvals]
   )
-  const decisionItems = useMemo(() => collectWorkspaceDecisionItems(approvals), [approvals])
+  const [externalDecisions, setExternalDecisions] = useState<readonly DecisionItem[]>([])
+  const decisionItems = useMemo(() => {
+    const mapped = collectWorkspaceDecisionItems(approvals)
+    const byId = new Map<string, DecisionItem>()
+    for (const item of [...mapped, ...externalDecisions]) {
+      if (!byId.has(item.id)) byId.set(item.id, item)
+    }
+    return [...byId.values()]
+  }, [approvals, externalDecisions])
   const nonApprovalNeedsYou = useMemo(() => {
     const handledApprovalKeys = new Set(
       decisionItems.map((item) => (item.approvalId ? `${item.accountId}:${item.approvalId}` : item.id))
@@ -357,7 +366,7 @@ export function WorkspaceCanvas() {
                   <ArkRelayOrbSvg className="size-4 text-status-attention-ink" />
                   <h3 className="text-[13.5px] font-semibold text-ink">{desktopCopy('待你处理', 'Needs you')}</h3>
                   <span className="rounded-full bg-sunken px-1.5 py-0.5 text-[11px] leading-3.5 font-medium text-ink-secondary tabular-nums">
-                    {summary.needsYouCount}
+                    {summary.needsYouCount + externalDecisions.filter((d) => d.status === 'pending').length}
                   </span>
                 </div>
                 {approvalError && (
@@ -365,7 +374,12 @@ export function WorkspaceCanvas() {
                     {desktopNotice(approvalError)}
                   </p>
                 )}
-                <WorkspaceDecisionInbox approvals={approvals} showHeader={false} hideWhenEmpty />
+                <WorkspaceDecisionInbox
+                  approvals={approvals}
+                  onExternalItemsChange={setExternalDecisions}
+                  showHeader={false}
+                  hideWhenEmpty
+                />
                 {nonApprovalNeedsYou.length === 0 && decisionItems.length === 0 ? (
                   <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-line bg-surface/60 px-4 py-10 text-center">
                     <span className="grid size-10 place-items-center rounded-full bg-status-online/12 text-status-online-ink">

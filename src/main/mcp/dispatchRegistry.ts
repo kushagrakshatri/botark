@@ -6,6 +6,8 @@ export interface DispatchTaskRecord {
   taskId: string
   accountId: string
   agentId: string
+  /** Owning token id; tasks are only visible to the token that created them. */
+  tokenId?: string
   status: DispatchTaskStatus
   createdAtMs: number
   updatedAtMs: number
@@ -55,7 +57,11 @@ export class DispatchTaskRegistry {
     }
   }
 
-  create(target: { accountId: string; agentId: string }, taskId: string = randomUUID()): DispatchTaskRecord {
+  create(
+    target: { accountId: string; agentId: string },
+    taskId: string = randomUUID(),
+    tokenId?: string
+  ): DispatchTaskRecord {
     this.prune()
     const max = this.opts.maxEntries ?? DISPATCH_TASK_MAX_ENTRIES
     if (max < 1) throw new Error('Task registry capacity must be positive')
@@ -70,6 +76,7 @@ export class DispatchTaskRegistry {
       taskId,
       accountId: target.accountId,
       agentId: target.agentId,
+      ...(tokenId ? { tokenId } : {}),
       status: 'running',
       createdAtMs: now,
       updatedAtMs: now,

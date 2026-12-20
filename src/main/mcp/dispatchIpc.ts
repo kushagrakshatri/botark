@@ -1,27 +1,43 @@
 import type { ChildProcessByStdio } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import type { Readable } from 'node:stream'
 import { BrowserWindow, dialog, ipcMain } from 'electron'
 import {
   DISPATCH_MCP_CHANNEL,
+  DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL,
   type DispatchAgentTarget,
   type DispatchMcpRequest,
-  type DispatchMcpStateView
+  type DispatchMcpStateView,
+  type DispatchTokenView
 } from '@shared/dispatchMcp'
 import { nativeDisplayCopy } from '../nativeDisplayCopy'
 import { startCloudflaredQuickTunnel } from './cloudflaredTunnel'
+import { DispatchApprovalCoordinator, DISPATCH_APPROVAL_DEFAULT_TIMEOUT_MS } from './dispatchApprovals'
+import { DispatchAuditLog } from './dispatchAuditLog'
 import { listGrokAgentsForAccounts, runDelegatedGrokTask } from './dispatchGrok'
+import { effectiveDispatchTargets, isHardDeniedDispatchCategory, resolveDispatchCategoryPolicy, sanitizeDispatchCategoryPolicies } from './dispatchPolicy'
 import {
+  dispatchTokenHashMatches,
+  extractDispatchBearerToken,
   generateDispatchToken,
   hashDispatchToken,
   startDispatchMcpServer,
+  type DispatchAuthResult,
   type RunningDispatchServer
 } from './dispatchServer'
-import { loadDispatchMcpConfig, sanitizeDispatchTargets, saveDispatchMcpConfig, type StoredDispatchMcpConfig } from './dispatchStore'
+import {
+  loadDispatchMcpConfig,
+  sanitizeDispatchTargets,
+  saveDispatchMcpConfig,
+  type StoredDispatchMcpConfig,
+  type StoredDispatchToken
+} from './dispatchStore'
 
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000
 const LOOPBACK_HOST = '127.0.0.1'
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
 const MIN_ENV_TOKEN_LEN = 16
+const LAST_USED_PERSIST_INTERVAL_MS = 30_000
 
 /**
  * Optional environment variables for server / headless deployments (ignored for manual UI starts):
@@ -124,10 +140,11 @@ interface ActiveConnector {
   idleTimer: ReturnType<typeof setTimeout> | null
   /** SHA-256 hash committed after a headless server starts cleanly (memory only); cleared by explicit UI token rotation. */
   envTokenHash?: string
+  envTokenCreatedAtMs?: number
 }
 
 let cachedConfig: StoredDispatchMcpConfig | undefined
-/** Kept only in main-process memory for the current session so the user can copy it; never logged or written to disk. */
+/** Kept only in main-process memory for the current session so the user can copy the default token; never logged or written to disk. */
 let sessionToken: string | undefined
 /** Last start/autostart failure surfaced in `stateView()` until a successful start or explicit stop. */
 let lastRuntimeError: string | undefined
@@ -137,7 +154,11 @@ let stopGeneration = 0
 let currentOwner: (() => BrowserWindow | null) | null = null
 let tunnelEnabled = true
 let idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS
+let approvalTimeoutMs = DISPATCH_APPROVAL_DEFAULT_TIMEOUT_MS
 let registered = false
+let auditLog: DispatchAuditLog | undefined
+let approvals: DispatchApprovalCoordinator | undefined
+const lastUsedPersistedAt = new Map<string, number>()
 
 function config(): StoredDispatchMcpConfig {
   if (!cachedConfig) cachedConfig = loadDispatchMcpConfig()
@@ -145,23 +166,121 @@ function config(): StoredDispatchMcpConfig {
 }
 
 function persist(next: StoredDispatchMcpConfig): void {
-  saveDispatchMcpConfig(next)
-  cachedConfig = next
+  cachedConfig = saveDispatchMcpConfig(next)
+}
+
+function getAuditLog(): DispatchAuditLog {
+  if (!auditLog) auditLog = new DispatchAuditLog()
+  return auditLog
+}
+
+function notifyDecisionsChanged(): void {
+  for (const win of BrowserWindow.getAllWindows?.() ?? []) {
+    if (win.isDestroyed() || win.webContents.isDestroyed()) continue
+    try {
+      win.webContents.send(DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL)
+    } catch {
+      /* renderer may be reloading */
+    }
+  }
+}
+
+function getApprovals(): DispatchApprovalCoordinator {
+  if (!approvals) {
+    approvals = new DispatchApprovalCoordinator({
+      timeoutMs: approvalTimeoutMs,
+      onChanged: notifyDecisionsChanged
+    })
+  }
+  return approvals
+}
+
+function hasActiveStoredToken(cfg: StoredDispatchMcpConfig): boolean {
+  return cfg.tokens.some((t) => t.revokedAtMs === undefined)
+}
+
+function defaultToken(cfg: StoredDispatchMcpConfig): StoredDispatchToken | undefined {
+  return cfg.tokens.find((t) => t.kind === 'default' && t.revokedAtMs === undefined)
+}
+
+function isDefaultTokenRevealable(cfg: StoredDispatchMcpConfig): boolean {
+  const def = defaultToken(cfg)
+  return Boolean(sessionToken && def && dispatchTokenHashMatches(hashDispatchToken(sessionToken), def.tokenSha256))
 }
 
 function ensureSessionToken(): string {
   const cfg = config()
-  if (sessionToken && cfg.tokenSha256 && hashDispatchToken(sessionToken) === cfg.tokenSha256) {
+  const existing = defaultToken(cfg)
+  if (sessionToken && existing && dispatchTokenHashMatches(hashDispatchToken(sessionToken), existing.tokenSha256)) {
     return sessionToken
   }
   const token = generateDispatchToken()
+  const now = Date.now()
+  const others = cfg.tokens.filter((t) => t.kind !== 'default')
+  const entry: StoredDispatchToken = {
+    id: 'default',
+    label: 'Default',
+    kind: 'default',
+    tokenSha256: hashDispatchToken(token),
+    createdAtMs: now,
+    allowedTargets: [...cfg.allowedTargets]
+  }
   persist({
     ...cfg,
-    tokenSha256: hashDispatchToken(token),
-    tokenCreatedAtMs: Date.now()
+    tokens: [entry, ...others]
   })
   sessionToken = token
   return token
+}
+
+function authenticateCaller(header: string | string[] | undefined): DispatchAuthResult {
+  const raw = extractDispatchBearerToken(header)
+  if (!raw) return { status: 'unauthorized' }
+  const suppliedHash = hashDispatchToken(raw)
+  const cfg = config()
+
+  for (const token of cfg.tokens) {
+    if (!dispatchTokenHashMatches(suppliedHash, token.tokenSha256)) continue
+    if (token.revokedAtMs !== undefined) {
+      return { status: 'revoked', tokenId: token.id, tokenLabel: token.label }
+    }
+    const now = Date.now()
+    token.lastUsedAtMs = now
+    const prevPersist = lastUsedPersistedAt.get(token.id) ?? 0
+    if (now - prevPersist >= LAST_USED_PERSIST_INTERVAL_MS) {
+      lastUsedPersistedAt.set(token.id, now)
+      persist(cfg)
+    }
+    return {
+      status: 'ok',
+      caller: {
+        tokenId: token.id,
+        tokenLabel: token.label,
+        kind: token.kind,
+        allowedTargets: effectiveDispatchTargets(cfg.allowedTargets, token.allowedTargets)
+      }
+    }
+  }
+
+  const envHash = active?.envTokenHash
+  if (envHash && dispatchTokenHashMatches(suppliedHash, envHash)) {
+    return {
+      status: 'ok',
+      caller: {
+        tokenId: 'env',
+        tokenLabel: 'Environment token',
+        kind: 'env',
+        allowedTargets: [...cfg.allowedTargets]
+      }
+    }
+  }
+  return { status: 'unauthorized' }
+}
+
+function isCallerActive(tokenId: string): boolean {
+  if (tokenId === 'env') return Boolean(active?.envTokenHash)
+  const token = config().tokens.find((t) => t.id === tokenId)
+  return Boolean(token && token.revokedAtMs === undefined)
 }
 
 function touchConnector(): void {
@@ -181,16 +300,44 @@ function touchConnector(): void {
   active.idleTimer.unref?.()
 }
 
+function tokenViews(cfg: StoredDispatchMcpConfig): DispatchTokenView[] {
+  const revealable = isDefaultTokenRevealable(cfg)
+  const views: DispatchTokenView[] = cfg.tokens.map((t) => ({
+    id: t.id,
+    label: t.label,
+    kind: t.kind,
+    createdAtMs: t.createdAtMs,
+    allowedTargets: t.allowedTargets.map((target) => ({ ...target })),
+    ...(t.revokedAtMs !== undefined ? { revokedAtMs: t.revokedAtMs } : {}),
+    ...(t.lastUsedAtMs !== undefined ? { lastUsedAtMs: t.lastUsedAtMs } : {}),
+    ...(t.kind === 'default' && revealable ? { sessionRevealable: true } : {})
+  }))
+  if (active?.envTokenHash) {
+    views.unshift({
+      id: 'env',
+      label: 'Environment token',
+      kind: 'env',
+      createdAtMs: active.envTokenCreatedAtMs ?? Date.now(),
+      allowedTargets: cfg.allowedTargets.map((target) => ({ ...target }))
+    })
+  }
+  return views
+}
+
 function stateView(opts: { includeToken?: boolean; error?: string } = {}): DispatchMcpStateView {
   const cfg = config()
   const envHash = active?.envTokenHash
+  const def = defaultToken(cfg)
   const error = opts.error ?? (!active ? lastRuntimeError : undefined)
+  const revealable = isDefaultTokenRevealable(cfg)
   return {
     config: {
-      allowedTargets: cfg.allowedTargets,
-      confirmEachTask: cfg.confirmEachTask,
-      hasToken: Boolean(envHash || cfg.tokenSha256),
-      ...(cfg.tokenCreatedAtMs ? { tokenCreatedAtMs: cfg.tokenCreatedAtMs } : {})
+      allowedTargets: cfg.allowedTargets.map((target) => ({ ...target })),
+      confirmEachTask: cfg.categoryPolicies.send === 'ask',
+      categoryPolicies: { ...cfg.categoryPolicies },
+      hasToken: Boolean(envHash || hasActiveStoredToken(cfg)),
+      ...(def ? { tokenCreatedAtMs: def.createdAtMs } : {}),
+      tokens: tokenViews(cfg)
     },
     runtime: {
       running: Boolean(active),
@@ -198,7 +345,7 @@ function stateView(opts: { includeToken?: boolean; error?: string } = {}): Dispa
       ...(active?.expiresAt !== undefined ? { expiresAt: active.expiresAt } : {}),
       ...(error ? { error } : {})
     },
-    ...(opts.includeToken && sessionToken && !envHash ? { token: sessionToken } : {})
+    ...(opts.includeToken && sessionToken && !envHash && revealable ? { token: sessionToken } : {})
   }
 }
 
@@ -224,34 +371,6 @@ async function confirmPublicTunnel(owner: BrowserWindow, agentCount: number): Pr
     buttons: [
       nativeDisplayCopy('取消', 'Cancel'),
       nativeDisplayCopy('开启连接器', 'Enable connector')
-    ],
-    defaultId: 0,
-    cancelId: 0,
-    noLink: true
-  })
-  return choice.response === 1
-}
-
-async function confirmTaskDispatch(info: { agentName: string; task: string }): Promise<boolean> {
-  const owner = currentOwner?.()
-  if (!owner || owner.isDestroyed()) return false
-  const preview = info.task.length > 1200 ? `${info.task.slice(0, 1200)}…` : info.task
-  const choice = await dialog.showMessageBox(owner, {
-    type: 'question',
-    message: nativeDisplayCopy(
-      'Dot / ChatGPT 请求委派任务给 {0}',
-      'Dot / ChatGPT wants to delegate a task to {0}',
-      [info.agentName]
-    ),
-    detail:
-      nativeDisplayCopy(
-        '以下内容将作为唯一消息发送到该智能体的一个全新对话：\n\n{0}\n\n允许发送本次任务？',
-        'The following text will be sent as the only message in a fresh conversation with this agent:\n\n{0}\n\nSend this task?',
-        [preview]
-      ),
-    buttons: [
-      nativeDisplayCopy('拒绝', 'Decline'),
-      nativeDisplayCopy('允许一次', 'Allow once')
     ],
     defaultId: 0,
     cancelId: 0,
@@ -320,7 +439,7 @@ async function startConnectorInternal(
   // Commit the env token onto `active` only after the listener (and optional tunnel) start cleanly.
   const candidateEnvTokenHash = isHeadless ? envCfg?.tokenSha256 : undefined
   if (isHeadless) {
-    if (!candidateEnvTokenHash && !cfg.tokenSha256) {
+    if (!candidateEnvTokenHash && !hasActiveStoredToken(config())) {
       return failStart(
         'Set BOTARK_DISPATCH_TOKEN_SHA256 (or configure a token in Settings) before enabling headless autostart.'
       )
@@ -333,13 +452,13 @@ async function startConnectorInternal(
   let server: RunningDispatchServer
   try {
     server = await startDispatchMcpServer({
-      getTokenHash: () =>
-        (connector && active === connector ? connector.envTokenHash : candidateEnvTokenHash) ?? config().tokenSha256,
-      getAllowlist: () => config().allowedTargets,
+      authenticate: authenticateCaller,
+      isCallerActive,
+      getPolicy: (category) => resolveDispatchCategoryPolicy(config().categoryPolicies, category),
       listAgents: listAllowedAgents,
       runTask: runDelegatedGrokTask,
-      shouldConfirmTask: () => config().confirmEachTask,
-      confirmTask: confirmTaskDispatch,
+      requestApproval: (request) => getApprovals().requestApproval({ ...request, timeoutMs: approvalTimeoutMs }),
+      onAudit: (entry) => getAuditLog().record(entry),
       host,
       port,
       onActivity: touchConnector
@@ -379,7 +498,7 @@ async function startConnectorInternal(
     idleTimeoutMs: effectiveIdleTimeoutMs,
     ...(persistent ? {} : { expiresAt: Date.now() + effectiveIdleTimeoutMs }),
     idleTimer: null,
-    ...(candidateEnvTokenHash ? { envTokenHash: candidateEnvTokenHash } : {})
+    ...(candidateEnvTokenHash ? { envTokenHash: candidateEnvTokenHash, envTokenCreatedAtMs: Date.now() } : {})
   }
   active = connector
   tunnel?.once('exit', () => {
@@ -435,6 +554,7 @@ export async function stopDispatchConnector(opts: { awaitPending?: boolean } = {
   const inflightStart = pendingStart?.promise
   const connector = active
   active = undefined
+  approvals?.cancelAll()
   if (connector) {
     if (connector.idleTimer) clearTimeout(connector.idleTimer)
     try {
@@ -447,6 +567,11 @@ export async function stopDispatchConnector(opts: { awaitPending?: boolean } = {
   if (opts.awaitPending && inflightStart) {
     await inflightStart.catch(() => undefined)
   }
+}
+
+function sanitizeNewTokenLabel(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  return raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 80)
 }
 
 export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void {
@@ -467,25 +592,117 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         return { ...stateView(), agents }
       }
       case 'setAllowlist': {
+        const cfg = config()
         const targets = sanitizeDispatchTargets(request.targets)
-        persist({ ...config(), allowedTargets: targets })
+        persist({
+          ...cfg,
+          allowedTargets: targets,
+          tokens: cfg.tokens.map((t) => (t.kind === 'default' && t.revokedAtMs === undefined ? { ...t, allowedTargets: targets } : t))
+        })
         return stateView()
       }
       case 'setConfirmEachTask': {
-        persist({ ...config(), confirmEachTask: Boolean(request.enabled) })
+        const cfg = config()
+        persist({
+          ...cfg,
+          categoryPolicies: sanitizeDispatchCategoryPolicies({
+            ...cfg.categoryPolicies,
+            send: request.enabled ? 'ask' : 'allow'
+          })
+        })
         return stateView()
+      }
+      case 'setCategoryPolicy': {
+        const cfg = config()
+        const category = request.category
+        const policy = isHardDeniedDispatchCategory(category) ? 'deny' : request.policy
+        persist({
+          ...cfg,
+          categoryPolicies: sanitizeDispatchCategoryPolicies({
+            ...cfg.categoryPolicies,
+            [category]: policy
+          })
+        })
+        return stateView()
+      }
+      case 'issueToken': {
+        const label = sanitizeNewTokenLabel(request.label)
+        if (!label) throw new Error('Token label is required')
+        const targets = sanitizeDispatchTargets(request.targets)
+        const cfg = config()
+        const token = generateDispatchToken()
+        const id = `tok_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+        const entry: StoredDispatchToken = {
+          id,
+          label,
+          kind: 'named',
+          tokenSha256: hashDispatchToken(token),
+          createdAtMs: Date.now(),
+          allowedTargets: targets
+        }
+        persist({ ...cfg, tokens: [...cfg.tokens, entry] })
+        return {
+          ...stateView(),
+          issuedToken: { id, label, token }
+        }
+      }
+      case 'revokeToken': {
+        const tokenId = typeof request.tokenId === 'string' ? request.tokenId.trim() : ''
+        const cfg = config()
+        if (tokenId === 'env') {
+          if (active?.envTokenHash) {
+            active.envTokenHash = undefined
+            approvals?.cancelForToken('env')
+          }
+          return stateView()
+        }
+        const index = cfg.tokens.findIndex((t) => t.id === tokenId)
+        if (index >= 0 && cfg.tokens[index]!.revokedAtMs === undefined) {
+          cfg.tokens[index] = { ...cfg.tokens[index]!, revokedAtMs: Date.now() }
+          persist({ ...cfg, tokens: [...cfg.tokens] })
+          approvals?.cancelForToken(tokenId)
+          if (cfg.tokens[index]!.kind === 'default') sessionToken = undefined
+        }
+        return stateView()
+      }
+      case 'listAuditLog':
+        return { ...stateView(), auditLog: getAuditLog().list(50) }
+      case 'clearAuditLog':
+        getAuditLog().clear()
+        return { ...stateView(), auditLog: [] }
+      case 'listPendingDecisions':
+        return { ...stateView(), decisions: getApprovals().list() }
+      case 'decideApproval': {
+        const decisionId = typeof request.decisionId === 'string' ? request.decisionId : ''
+        const optionId = typeof request.optionId === 'string' ? request.optionId : ''
+        const decisionResult = await getApprovals().decide(decisionId, optionId)
+        return { ...stateView(), decisionResult }
       }
       case 'revealToken': {
         if (active?.envTokenHash) return stateView({ includeToken: false })
-        const cfg = config()
-        const matches = sessionToken && cfg.tokenSha256 && hashDispatchToken(sessionToken) === cfg.tokenSha256
-        return stateView({ includeToken: Boolean(matches) })
+        return stateView({ includeToken: isDefaultTokenRevealable(config()) })
       }
       case 'rotateToken': {
         // Explicit UI token rotation supersedes a running headless connector's env token in place.
-        if (active) active.envTokenHash = undefined
+        if (active?.envTokenHash) {
+          active.envTokenHash = undefined
+          approvals?.cancelForToken('env')
+        }
+        approvals?.cancelForToken('default')
         const token = generateDispatchToken()
-        persist({ ...config(), tokenSha256: hashDispatchToken(token), tokenCreatedAtMs: Date.now() })
+        const cfg = config()
+        const entry: StoredDispatchToken = {
+          id: 'default',
+          label: 'Default',
+          kind: 'default',
+          tokenSha256: hashDispatchToken(token),
+          createdAtMs: Date.now(),
+          allowedTargets: [...cfg.allowedTargets]
+        }
+        persist({
+          ...cfg,
+          tokens: [entry, ...cfg.tokens.filter((t) => t.kind !== 'default')]
+        })
         sessionToken = token
         return stateView({ includeToken: true })
       }
@@ -517,10 +734,22 @@ export function setDispatchIdleTimeoutMs(ms: number): void {
   idleTimeoutMs = ms
 }
 
+export function setDispatchApprovalTimeoutMs(ms: number): void {
+  approvalTimeoutMs = Math.max(1, ms)
+  if (approvals) {
+    approvals.cancelAll()
+    approvals = undefined
+  }
+}
+
 export function resetDispatchMcpForTests(): void {
   stopGeneration += 1
   pendingStart = undefined
   cachedConfig = undefined
   sessionToken = undefined
   lastRuntimeError = undefined
+  approvals?.cancelAll()
+  approvals = undefined
+  auditLog = undefined
+  lastUsedPersistedAt.clear()
 }

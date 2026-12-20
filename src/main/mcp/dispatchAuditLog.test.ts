@@ -1,0 +1,103 @@
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { DispatchAuditLog, redactDispatchSummary } from './dispatchAuditLog'
+
+describe('redactDispatchSummary', () => {
+  it('redacts bearer tokens, API keys, passwords, long token-like strings, and card numbers', () => {
+    const fakeBearer = 'abcdef1234567890_TOKENSECRET'
+    const fakeApiKey = ['sk', 'testfixture1234567890abcdef'].join('-')
+    const fakeGithub = ['ghp', '1234567890abcdefghijklmnop'].join('_')
+    const fakeSlack = ['xoxb', '123456789012', 'abcdefghijklmnop'].join('-')
+    const fakeCard = '4111 1111 1111 1111'
+    const raw =
+      `Send Authorization: Bearer ${fakeBearer} with api_key=${fakeApiKey} ` +
+      `password="hunter2-secret" token: ${fakeGithub} ` +
+      `card ${fakeCard} and key ${fakeSlack}`
+    const out = redactDispatchSummary(raw)
+    expect(out).not.toContain(fakeBearer)
+    expect(out).not.toContain(fakeApiKey)
+    expect(out).not.toContain('hunter2-secret')
+    expect(out).not.toContain(fakeGithub)
+    expect(out).not.toContain(fakeCard)
+    expect(out).not.toContain(fakeSlack)
+    expect(out).toContain('[REDACTED]')
+  })
+
+  it('collapses whitespace/control chars and truncates long private bodies', () => {
+    const long = `Line one\nLine two\u0000 ${'x'.repeat(600)}`
+    const out = redactDispatchSummary(long, 120)
+    expect(out.length).toBeLessThanOrEqual(121)
+    expect(out).not.toContain('\n')
+    expect(out).not.toContain('\u0000')
+    expect(out.startsWith('Line one Line two')).toBe(true)
+    expect(out.endsWith('…')).toBe(true)
+  })
+})
+
+describe('DispatchAuditLog', () => {
+  let dir: string
+  let filePath: string
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'botark-dispatch-audit-'))
+    filePath = join(dir, 'audit.json')
+  })
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  it('bounds entries as a ring buffer and persists atomically with 0600 permissions', async () => {
+    let clock = 1_000
+    const log = new DispatchAuditLog({ filePath, maxEntries: 3, now: () => ++clock })
+    for (let i = 1; i <= 5; i++) {
+      log.record({
+        tokenId: `tok_${i}`,
+        tokenLabel: `Token ${i}`,
+        clientAddress: '127.0.0.1',
+        tool: 'delegate_task',
+        category: 'send',
+        target: 'acc-1:agent-a',
+        summary: `task ${i} Bearer super-secret-raw-token-123456`,
+        decision: 'allow',
+        outcome: 'ok'
+      })
+    }
+
+    const entries = log.list()
+    expect(entries.map((e) => e.tokenId)).toEqual(['tok_5', 'tok_4', 'tok_3'])
+    expect(entries.every((e) => !e.summary?.includes('super-secret-raw-token-123456'))).toBe(true)
+
+    const info = await stat(filePath)
+    if (process.platform !== 'win32') expect(info.mode & 0o777).toBe(0o600)
+    const raw = await readFile(filePath, 'utf8')
+    expect(raw).not.toContain('super-secret-raw-token-123456')
+
+    const reloaded = new DispatchAuditLog({ filePath, maxEntries: 3 })
+    expect(reloaded.list().map((e) => e.tokenId)).toEqual(['tok_5', 'tok_4', 'tok_3'])
+
+    expect(log.list(2).map((e) => e.tokenId)).toEqual(['tok_5', 'tok_4'])
+  })
+
+  it('clears entries and recovers safely from malformed files', async () => {
+    const log = new DispatchAuditLog({ filePath, maxEntries: 5 })
+    log.record({
+      tokenId: 'default',
+      tokenLabel: 'Default',
+      clientAddress: '127.0.0.1',
+      tool: 'list_agents',
+      category: 'read',
+      decision: 'allow',
+      outcome: 'ok'
+    })
+    expect(log.list()).toHaveLength(1)
+    log.clear()
+    expect(log.list()).toEqual([])
+    expect(new DispatchAuditLog({ filePath }).list()).toEqual([])
+
+    await writeFile(filePath, '{not valid json', 'utf8')
+    expect(new DispatchAuditLog({ filePath }).list()).toEqual([])
+  })
+})

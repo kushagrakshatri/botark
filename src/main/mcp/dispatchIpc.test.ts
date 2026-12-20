@@ -40,6 +40,7 @@ import {
   readDispatchServerEnvConfig,
   registerDispatchMcpIpc,
   resetDispatchMcpForTests,
+  setDispatchApprovalTimeoutMs,
   setDispatchIdleTimeoutMs,
   setDispatchTunnelEnabled,
   stopDispatchConnector
@@ -69,15 +70,34 @@ describe('dispatch MCP IPC controller', () => {
     mocks.confirm.mockReset()
     mocks.confirm.mockResolvedValue({ response: 1 })
     mocks.runGrokRpc.mockReset()
+    mocks.runGrokRpc.mockImplementation(async (req: { op: string; method?: string }) => {
+      if (req.op === 'listAgents') {
+        return {
+          ok: true,
+          data: {
+            agents: [
+              { agentId: 'agent-1', name: 'Research Bot', description: 'Finds sources' },
+              { agentId: 'agent-2', name: 'Writer Bot', description: 'Drafts docs' }
+            ]
+          }
+        }
+      }
+      if (req.method === 'StartFreshGrokBotConversation') return { ok: true, data: { sessionId: 'sess_1' } }
+      if (req.op === 'sendUserMessage') return { ok: true }
+      if (req.op === 'watchUntilReply') return { ok: true, data: { messages: [{ text: 'Task complete' }] } }
+      return { ok: true, data: {} }
+    })
     mocks.startTunnel.mockReset()
     resetDispatchMcpForTests()
     setDispatchTunnelEnabled(false)
     setDispatchIdleTimeoutMs(15 * 60 * 1000)
+    setDispatchApprovalTimeoutMs(60_000)
     registerDispatchMcpIpc(() => win as unknown as BrowserWindow)
   })
 
   afterEach(async () => {
     setDispatchIdleTimeoutMs(15 * 60 * 1000)
+    setDispatchApprovalTimeoutMs(60_000)
     await stopDispatchConnector()
     resetDispatchMcpForTests()
     await rm(tempDir, { recursive: true, force: true })
@@ -442,5 +462,167 @@ describe('dispatch MCP IPC controller', () => {
     expect(stopSettled).toBe(true)
     expect(kill).toHaveBeenCalledTimes(1)
     expect((await ipc({ op: 'getState' })).runtime.running).toBe(false)
+  })
+
+  it('issues copy-once named scoped tokens, enforces scope isolation, and revokes immediately', async () => {
+    const targets = [
+      { accountId: 'acc-1', agentId: 'agent-1' },
+      { accountId: 'acc-1', agentId: 'agent-2' }
+    ]
+    await ipc({ op: 'setAllowlist', targets })
+    await ipc({ op: 'setCategoryPolicy', category: 'send', policy: 'allow' })
+    const started = await ipc({ op: 'start' })
+    const mcpUrl = started.runtime.mcpUrl!
+    expect(started.config.categoryPolicies).toMatchObject({ read: 'allow', send: 'allow', manage: 'deny' })
+
+    const issued = await ipc({
+      op: 'issueToken',
+      label: 'Claude Research',
+      targets: [{ accountId: 'acc-1', agentId: 'agent-1' }]
+    })
+    expect(issued.issuedToken?.label).toBe('Claude Research')
+    const scopedToken = issued.issuedToken!.token
+    expect(scopedToken).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(issued.token).toBeUndefined()
+
+    const later = await ipc({ op: 'getState' })
+    expect(JSON.stringify(later)).not.toContain(scopedToken)
+    const namedEntry = later.config.tokens.find((t) => t.id === issued.issuedToken!.id)
+    expect(namedEntry).toMatchObject({ label: 'Claude Research', kind: 'named', allowedTargets: [targets[0]] })
+
+    const callTool = async (bearer: string, name: string, args: Record<string, unknown>) => {
+      const res = await fetch(mcpUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bearer}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+      })
+      return { status: res.status, body: (await res.json()) as { result?: { isError?: boolean; content: Array<{ text: string }> } } }
+    }
+
+    const listed = await callTool(scopedToken, 'list_agents', {})
+    expect(listed.status).toBe(200)
+    expect(JSON.parse(listed.body.result!.content[0]!.text)).toEqual({
+      agents: [{ id: 'acc-1:agent-1', name: 'Research Bot', description: 'Finds sources' }]
+    })
+
+    const outOfScope = await callTool(scopedToken, 'delegate_task', { agent_id: 'acc-1:agent-2', task: 'Nope' })
+    expect(JSON.parse(outOfScope.body.result!.content[0]!.text)['error']).toBe('agent_not_allowed')
+
+    const revoked = await ipc({ op: 'revokeToken', tokenId: issued.issuedToken!.id })
+    expect(revoked.config.tokens.find((t) => t.id === issued.issuedToken!.id)?.revokedAtMs).toBeTypeOf('number')
+
+    const afterRevoke = await callTool(scopedToken, 'list_agents', {})
+    expect(afterRevoke.status).toBe(401)
+
+    // Default session token continues to work for both globally allowed targets.
+    const defaultCall = await callTool(started.token!, 'delegate_task', { agent_id: 'acc-1:agent-2', task: 'Hello' })
+    expect(defaultCall.status).toBe(200)
+  })
+
+  it('enforces category policies immediately, rejects changes to hard-denied categories, and maps legacy setConfirmEachTask', async () => {
+    await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    const started = await ipc({ op: 'start' })
+    const mcpUrl = started.runtime.mcpUrl!
+    const token = started.token!
+
+    const callList = () =>
+      fetch(mcpUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_agents', arguments: {} } })
+      }).then(async (r) => (await r.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } })
+
+    const ok = await callList()
+    expect(ok.result.isError).toBeFalsy()
+
+    await ipc({ op: 'setCategoryPolicy', category: 'read', policy: 'deny' })
+    const denied = await callList()
+    expect(denied.result.isError).toBe(true)
+    expect(JSON.parse(denied.result.content[0]!.text)['error']).toBe('policy_denied')
+
+    const tampered = await ipc({ op: 'setCategoryPolicy', category: 'credentials', policy: 'allow' })
+    expect(tampered.config.categoryPolicies.credentials).toBe('deny')
+    const tamperedPay = await ipc({ op: 'setCategoryPolicy', category: 'payment', policy: 'ask' })
+    expect(tamperedPay.config.categoryPolicies.payment).toBe('deny')
+
+    const legacyOff = await ipc({ op: 'setConfirmEachTask', enabled: false })
+    expect(legacyOff.config.categoryPolicies.send).toBe('allow')
+    expect(legacyOff.config.confirmEachTask).toBe(false)
+    const legacyOn = await ipc({ op: 'setConfirmEachTask', enabled: true })
+    expect(legacyOn.config.categoryPolicies.send).toBe('ask')
+    expect(legacyOn.config.confirmEachTask).toBe(true)
+  })
+
+  it('routes ask decisions through Decision Inbox IPC with caller/category/target/summary and auto-denies on timeout', async () => {
+    await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    const issued = await ipc({
+      op: 'issueToken',
+      label: 'ChatGPT Connector',
+      targets: [{ accountId: 'acc-1', agentId: 'agent-1' }]
+    })
+    const started = await ipc({ op: 'start' })
+    const mcpUrl = started.runtime.mcpUrl!
+    const token = issued.issuedToken!.token
+
+    const delegate = (task: string) =>
+      fetch(mcpUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'delegate_task', arguments: { agent_id: 'acc-1:agent-1', task } }
+        })
+      }).then(async (r) => (await r.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } })
+
+    const pending = delegate('Draft release notes with Bearer raw-secret-token-1234567890')
+    let cards: DispatchMcpStateView['decisions'] = []
+    await vi.waitFor(async () => {
+      cards = (await ipc({ op: 'listPendingDecisions' })).decisions
+      expect(cards?.length ?? 0).toBe(1)
+    })
+    expect(cards![0]).toMatchObject({
+      tokenLabel: 'ChatGPT Connector',
+      category: 'send',
+      target: 'acc-1:agent-1',
+      status: 'pending'
+    })
+    expect(cards![0]!.summary).not.toContain('raw-secret-token-1234567890')
+
+    const decided = await ipc({ op: 'decideApproval', decisionId: cards![0]!.id, optionId: 'allow_once' })
+    expect(decided.decisionResult).toEqual({ ok: true, optionId: 'allow_once' })
+    const completed = await pending
+    expect(completed.result.isError).toBeFalsy()
+    expect((await ipc({ op: 'listPendingDecisions' })).decisions).toEqual([])
+
+    // Timeout auto-deny without any user click.
+    setDispatchApprovalTimeoutMs(40)
+    const timedOut = await delegate('Unattended task')
+    expect(timedOut.result.isError).toBe(true)
+    expect(JSON.parse(timedOut.result.content[0]!.text)['error']).toBe('approval_timeout')
+    expect((await ipc({ op: 'listPendingDecisions' })).decisions).toEqual([])
+
+    const audited = await ipc({ op: 'listAuditLog' })
+    const entries = audited.auditLog ?? []
+    expect(entries.some((e) => e.decision === 'approved' && e.tokenLabel === 'ChatGPT Connector')).toBe(true)
+    expect(entries.some((e) => e.decision === 'timeout')).toBe(true)
+    expect(JSON.stringify(entries)).not.toContain('raw-secret-token-1234567890')
+    expect(JSON.stringify(entries)).not.toContain(token)
+
+    const cleared = await ipc({ op: 'clearAuditLog' })
+    expect(cleared.auditLog).toEqual([])
   })
 })

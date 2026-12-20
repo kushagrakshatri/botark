@@ -1,5 +1,5 @@
 import { DISPLAY_LOCALE_CHANNEL, isDisplayLocale } from '@shared/displayLocale'
-import { DISPATCH_MCP_CHANNEL } from '@shared/dispatchMcp'
+import { DISPATCH_MCP_CHANNEL, DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL } from '@shared/dispatchMcp'
 import type { GeminiEvent } from '@shared/gemini'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
@@ -301,7 +301,12 @@ const bridge: BotHubBridge = {
     manage: (request) => ipcRenderer.invoke(WORKSPACE_PORTAL_CHANNEL, request)
   },
   dispatchMcp: {
-    request: (request) => ipcRenderer.invoke(DISPATCH_MCP_CHANNEL, request)
+    request: (request) => ipcRenderer.invoke(DISPATCH_MCP_CHANNEL, request),
+    onDecisionsChanged: (listener) => {
+      const handler = () => listener()
+      ipcRenderer.on(DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL, handler) }
+    }
   },
   mobileSync: {
     getState: () => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.getState),

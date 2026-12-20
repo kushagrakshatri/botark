@@ -1,7 +1,7 @@
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { DispatchMcpBridge, DispatchMcpStateView } from '@shared/dispatchMcp'
+import { DEFAULT_DISPATCH_CATEGORY_POLICIES, type DispatchMcpBridge, type DispatchMcpStateView } from '@shared/dispatchMcp'
 import { ErrorBoundary } from '@/components/ui/ErrorBoundary'
 import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
@@ -269,7 +269,9 @@ function baseState(): DispatchMcpStateView {
     config: {
       allowedTargets: [{ accountId: 'acc_grok_1', agentId: 'agent_cached' }],
       confirmEachTask: true,
-      hasToken: false
+      categoryPolicies: { ...DEFAULT_DISPATCH_CATEGORY_POLICIES },
+      hasToken: false,
+      tokens: []
     },
     runtime: { running: false }
   }

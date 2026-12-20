@@ -42,12 +42,15 @@ import {
   type DecisionItem,
   type DecisionSource
 } from '@/workspace/decisionsModel'
+import { dispatchDecisionSource } from '@/workspace/dispatchDecisionSource'
 
 const SNAPSHOT_DEBOUNCE_MS = 750
 const SNAPSHOT_MAX_WAIT_MS = 3_000
 const MAX_RECENT_ROOM_CREATES = 256
+const DEFAULT_MOBILE_DECISION_SOURCES: readonly DecisionSource[] = [dispatchDecisionSource]
 
 let latestApprovals: Record<string, MobileSyncedApproval[]> = {}
+let latestExternalDecisions: DecisionItem[] = []
 let latestDecisions: DecisionItem[] = []
 let latestSyncedDecisions: MobileSyncedDecision[] = []
 const approvalTimestamps = createDecisionTimestampTracker()
@@ -79,7 +82,7 @@ function recomputeDecisions(extra: readonly DecisionItem[] = []): MobileSyncedDe
   const targets = selectMobileApprovalTargets(store.accounts, store.bots)
   const approvalDecisions = collectApprovalDecisions(latestApprovals, targets, Date.now(), approvalTimestamps)
   const byId = new Map<string, DecisionItem>()
-  for (const item of [...approvalDecisions, ...extra]) {
+  for (const item of [...approvalDecisions, ...latestExternalDecisions, ...extra]) {
     if (!byId.has(item.id)) byId.set(item.id, item)
   }
   const nextDecisions = [...byId.values()].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
@@ -258,6 +261,7 @@ export interface MobileSyncBridgeOptions {
 export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): () => void {
   const mobileSync = getBridge()?.mobileSync
   if (!mobileSync) return () => undefined
+  const externalSources = options.decisionSources ?? DEFAULT_MOBILE_DECISION_SOURCES
 
   const buildSnapshot = createMobileSnapshotBuilder()
   const syncEpoch = createId('msync')
@@ -353,8 +357,29 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
 
   const decisionRegistry = createDecisionSourceRegistry([
     createAdapterApprovalDecisionSource((platformId) => adapterRegistry.get(platformId)),
-    ...(options.decisionSources ?? [])
+    ...externalSources
   ])
+
+  const refreshExternalDecisions = async (): Promise<void> => {
+    if (disposed || externalSources.length === 0) return
+    const lists = await Promise.all(
+      externalSources.map(async (source) => {
+        try {
+          return (await source.list?.()) ?? []
+        } catch {
+          return []
+        }
+      })
+    )
+    if (disposed) return
+    const prevWire = latestSyncedDecisions
+    latestExternalDecisions = lists.flat()
+    const syncedDecisions = recomputeDecisions()
+    if (syncedDecisions !== prevWire && hasClients()) {
+      mobileSync.pushEvent({ type: 'decisions', decisions: syncedDecisions })
+      scheduleSnapshotPush()
+    }
+  }
 
   const handleDecideDecisionCommand = async (
     command: MobileDecisionDecideCommand
@@ -372,6 +397,7 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     if ((outcome.ok || outcome.code === 'already_resolved') && item.approvalId) {
       await refreshAccountApprovals(item.accountId, item.platformId, item.approvalId)
     } else if (outcome.ok) {
+      await refreshExternalDecisions()
       const syncedDecisions = recomputeDecisions()
       if (hasClients()) mobileSync.pushEvent({ type: 'decisions', decisions: syncedDecisions })
       scheduleSnapshotPush()
@@ -551,13 +577,24 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
         snapshotRequestId: st.snapshotRequestId,
         publishSnapshot
       })
-      if (hasClients()) refreshApprovalTargets()
+      if (hasClients()) {
+        refreshApprovalTargets()
+        void refreshExternalDecisions()
+      }
     }
   })
+  const unsubDispatchDecisions = externalSources.length > 0
+    ? getBridge()?.dispatchMcp?.onDecisionsChanged?.(() => {
+        void refreshExternalDecisions()
+      })
+    : undefined
   void mobileSync.getState().then((st) => {
     if (disposed || status) return
     status = st
-    if (hasClients()) refreshApprovalTargets()
+    if (hasClients()) {
+      refreshApprovalTargets()
+      void refreshExternalDecisions()
+    }
     scheduleSnapshotPush()
   }).catch(() => undefined)
 
@@ -572,6 +609,7 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     unsubscribeDecisionDecide?.()
     unsubCommands()
     unsubState()
+    unsubDispatchDecisions?.()
     for (const u of adapterUnsubs) u()
   }
 }

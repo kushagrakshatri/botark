@@ -15,6 +15,7 @@ import { formatRelativeTime, type WorkspaceApprovalEntry } from '@/components/ca
 import { useWorkspaceApprovals } from '@/components/canvas/useWorkspaceApprovals'
 import { ArkRelayOrbSvg, ArkShieldVaultSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
+import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { decisionCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useBotStore } from '@/store/botStore'
@@ -36,6 +37,7 @@ import {
   type DecisionSource,
   type DecisionSourceKind
 } from '@/workspace/decisionsModel'
+import { dispatchDecisionSource, dispatchDecisionSourceName } from '@/workspace/dispatchDecisionSource'
 
 export interface DecisionInboxProps {
   items: readonly DecisionItem[]
@@ -471,11 +473,13 @@ export interface WorkspaceDecisionInboxProps {
   onDecide?: (item: DecisionItem, optionId: string) => Promise<DecisionDecideOutcome>
   onOpen?: (item: DecisionItem) => void
   extraSources?: readonly DecisionSource[]
+  onExternalItemsChange?: (items: readonly DecisionItem[]) => void
   hideWhenEmpty?: boolean
   showHeader?: boolean
 }
 
 const defaultDecisionTimestampTracker = createDecisionTimestampTracker()
+const DEFAULT_EXTRA_DECISION_SOURCES: readonly DecisionSource[] = [dispatchDecisionSource]
 
 export function collectWorkspaceDecisionItems(
   approvals: readonly WorkspaceApprovalEntry[],
@@ -523,7 +527,8 @@ export function WorkspaceDecisionInbox({
   decisions: decisionsProp,
   onDecide: onDecideProp,
   onOpen: onOpenProp,
-  extraSources = [],
+  extraSources = DEFAULT_EXTRA_DECISION_SOURCES,
+  onExternalItemsChange,
   hideWhenEmpty = true,
   showHeader = true
 }: WorkspaceDecisionInboxProps) {
@@ -545,21 +550,42 @@ export function WorkspaceDecisionInbox({
     [extraSources]
   )
 
+  const applyExternalItems = useCallback(
+    (items: DecisionItem[]) => {
+      setExternalItems((prev) => {
+        const same =
+          prev.length === items.length &&
+          prev.every((item, index) => {
+            const next = items[index]
+            return next && item.id === next.id && item.status === next.status && item.expiresAt === next.expiresAt
+          })
+        return same ? prev : items
+      })
+    },
+    []
+  )
+
+  useEffect(() => {
+    onExternalItemsChange?.(shouldPullExternal ? externalItems : [])
+  }, [externalItems, onExternalItemsChange, shouldPullExternal])
+
   useEffect(() => {
     if (!shouldPullExternal) return
     let cancelled = false
     const pull = () => {
       void registry.list().then((items) => {
-        if (!cancelled) setExternalItems(items)
+        if (!cancelled) applyExternalItems(items)
       })
     }
     pull()
     const timer = setInterval(pull, 5_000)
+    const unsubscribe = getBridge()?.dispatchMcp?.onDecisionsChanged?.(pull)
     return () => {
       cancelled = true
       clearInterval(timer)
+      unsubscribe?.()
     }
-  }, [registry, shouldPullExternal])
+  }, [registry, shouldPullExternal, applyExternalItems])
 
   const items = useMemo(() => {
     const mapped = collectWorkspaceDecisionItems(approvals, trackerRef.current)
@@ -575,11 +601,11 @@ export function WorkspaceDecisionInbox({
       const outcome = await registry.decide(item, optionId)
       if (outcome.ok && item.source === 'internal' && shouldPullExternal) {
         const remaining = await registry.list()
-        setExternalItems(remaining)
+        applyExternalItems(remaining)
       }
       return outcome
     },
-    [registry, shouldPullExternal]
+    [registry, shouldPullExternal, applyExternalItems]
   )
 
   const defaultOpen = useCallback((item: DecisionItem) => {
@@ -588,6 +614,8 @@ export function WorkspaceDecisionInbox({
 
   const resolveSourceName = useCallback(
     (item: DecisionItem) => {
+      const dispatchLabel = dispatchDecisionSourceName(item)
+      if (dispatchLabel) return dispatchLabel
       if (item.roomId) return rooms.find((room) => room.id === item.roomId)?.title ?? item.roomId
       if (item.botId) return bots.find((bot) => bot.id === item.botId)?.name ?? item.botId
       return undefined

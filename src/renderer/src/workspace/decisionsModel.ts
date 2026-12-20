@@ -56,6 +56,8 @@ export interface DecisionItem {
   options: DecisionOption[]
   /** Upstream approval identifier when backed by Hermes / Muse Sentinel. */
   approvalId?: string
+  /** Caller / token label for internal connector approvals (e.g. external MCP callers). */
+  callerLabel?: string
   resolvedOptionId?: string
   optionRoutes?: Record<string, DecisionOptionRoute>
 }

@@ -24,11 +24,88 @@ describe('dispatchStore', () => {
     await rm(dir, { recursive: true, force: true })
   })
 
-  it('defaults to an empty allowlist with confirmation off', () => {
-    expect(loadDispatchMcpConfig()).toEqual({ allowedTargets: [], confirmEachTask: false })
+  it('defaults to an empty allowlist with safe category policies (send=ask, manage/file/credentials/payment=deny)', () => {
+    const cfg = loadDispatchMcpConfig()
+    expect(cfg.allowedTargets).toEqual([])
+    expect(cfg.tokens).toEqual([])
+    expect(cfg.categoryPolicies).toEqual({
+      read: 'allow',
+      send: 'ask',
+      manage: 'deny',
+      file: 'deny',
+      credentials: 'deny',
+      payment: 'deny'
+    })
   })
 
-  it('persists only the token hash, allowlist, and confirmation flag with 0600 permissions', async () => {
+  it('migrates legacy single-token config and confirmEachTask into a default token entry and category policy', async () => {
+    const { writeFile } = await import('node:fs/promises')
+    const legacyHash = hashDispatchToken('legacy-single-token-123456')
+    await writeFile(
+      join(dir, 'botark-dispatch-mcp.json'),
+      JSON.stringify({
+        tokenSha256: legacyHash,
+        tokenCreatedAtMs: 999,
+        allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-1' }],
+        confirmEachTask: false
+      }),
+      'utf8'
+    )
+    const cfg = loadDispatchMcpConfig()
+    expect(cfg.categoryPolicies.send).toBe('allow')
+    expect(cfg.tokens).toEqual([
+      {
+        id: 'default',
+        label: 'Default',
+        kind: 'default',
+        tokenSha256: legacyHash,
+        createdAtMs: 999,
+        allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-1' }]
+      }
+    ])
+  })
+
+  it('persists multiple named scoped tokens as SHA-256 hashes only and preserves revocation state', async () => {
+    const rawToken = generateDispatchToken()
+    saveDispatchMcpConfig({
+      allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-1' }],
+      categoryPolicies: {
+        read: 'allow',
+        send: 'ask',
+        manage: 'deny',
+        file: 'deny',
+        credentials: 'allow',
+        payment: 'ask'
+      },
+      tokens: [
+        {
+          id: 'tok_named_1',
+          label: 'Claude Desktop',
+          kind: 'named',
+          tokenSha256: hashDispatchToken(rawToken),
+          createdAtMs: 1000,
+          allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-1' }],
+          revokedAtMs: 2000
+        }
+      ]
+    })
+    const raw = await readFile(join(dir, 'botark-dispatch-mcp.json'), 'utf8')
+    expect(raw).not.toContain(rawToken)
+    const loaded = loadDispatchMcpConfig()
+    expect(loaded.tokens).toHaveLength(1)
+    expect(loaded.tokens[0]).toMatchObject({
+      id: 'tok_named_1',
+      label: 'Claude Desktop',
+      revokedAtMs: 2000,
+      allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-1' }]
+    })
+    // Hard-denied categories are always forced back to deny on load.
+    expect(loaded.categoryPolicies.credentials).toBe('deny')
+    expect(loaded.categoryPolicies.payment).toBe('deny')
+  })
+
+  it('persists only the token hash, allowlist, and category policies with 0600 permissions', async () => {
+    const { stat } = await import('node:fs/promises')
     const token = generateDispatchToken()
     saveDispatchMcpConfig({
       tokenSha256: hashDispatchToken(token),
@@ -40,15 +117,33 @@ describe('dispatchStore', () => {
       confirmEachTask: true
     })
 
-    const raw = await readFile(join(dir, 'botark-dispatch-mcp.json'), 'utf8')
+    const filePath = join(dir, 'botark-dispatch-mcp.json')
+    const raw = await readFile(filePath, 'utf8')
     expect(raw).not.toContain(token)
-    expect(JSON.parse(raw)).toEqual({
-      tokenSha256: hashDispatchToken(token),
-      tokenCreatedAtMs: 12345,
+    if (process.platform !== 'win32') expect((await stat(filePath)).mode & 0o777).toBe(0o600)
+    const parsed = JSON.parse(raw)
+    expect(parsed).toEqual({
+      tokens: [
+        {
+          id: 'default',
+          label: 'Default',
+          kind: 'default',
+          tokenSha256: hashDispatchToken(token),
+          createdAtMs: 12345,
+          allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-1' }]
+        }
+      ],
       allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-1' }],
-      confirmEachTask: true
+      categoryPolicies: {
+        read: 'allow',
+        send: 'ask',
+        manage: 'deny',
+        file: 'deny',
+        credentials: 'deny',
+        payment: 'deny'
+      }
     })
-    expect(loadDispatchMcpConfig()).toEqual(JSON.parse(raw))
+    expect(loadDispatchMcpConfig()).toEqual(parsed)
   })
 
   it('drops malformed allowlist entries', () => {

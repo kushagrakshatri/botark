@@ -1,24 +1,89 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Check, Copy, Eye, Power, RefreshCw, RotateCw } from 'lucide-react'
+import { Check, Copy, Eye, KeyRound, Lock, Plus, Power, RefreshCw, RotateCw, ScrollText, ShieldCheck, X } from 'lucide-react'
 import {
+  DEFAULT_DISPATCH_CATEGORY_POLICIES,
   DISPATCH_DOT_INSTRUCTION,
+  DISPATCH_OPERATION_CATEGORIES,
   type DispatchAgentTarget,
+  type DispatchAuditDecision,
+  type DispatchAuditEntry,
   type DispatchGrokAgentOption,
   type DispatchMcpRequest,
-  type DispatchMcpStateView
+  type DispatchMcpStateView,
+  type DispatchOperationCategory,
+  type DispatchPolicyMode,
+  type DispatchTokenView
 } from '@shared/dispatchMcp'
 import { Button } from '@/components/ui/Button'
-import { SwitchPill } from '@/components/ui/Controls'
+import { SegmentedControl, type SegmentedOption } from '@/components/ui/SegmentedControl'
 import { StatusBadge } from '@/components/ui/Status'
 import { getBridge } from '@/lib/bridge'
+import { cn } from '@/lib/cn'
 import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
-import { useT } from '@/lib/i18n'
+import { useT, type TFn } from '@/lib/i18n'
 import { useBotStore } from '@/store/botStore'
 
-type CopyTarget = 'url' | 'token' | 'instruction'
+type CopyTarget = 'url' | 'token' | 'issued-token' | 'instruction'
+
+const HARD_DENIED_CATEGORIES: ReadonlySet<DispatchOperationCategory> = new Set(['credentials', 'payment'])
+
+const CATEGORY_DESCRIPTION_KEYS: Record<DispatchOperationCategory, string> = {
+  read: 'List allowed agents, connector status, and task results',
+  send: 'Delegate tasks and send messages to allowed agents',
+  manage: 'Create or edit bots, room members, pins, groups, and settings',
+  file: 'Read, upload, or delete local files',
+  credentials: 'Passwords, verification codes, passkeys, and linked cards',
+  payment: 'Purchases, transfers, and checkouts'
+}
 
 function targetKey(target: DispatchAgentTarget): string {
   return `${target.accountId}:${target.agentId}`
+}
+
+function categoryLabel(category: DispatchOperationCategory, tr: TFn): string {
+  switch (category) {
+    case 'read':
+      return tr('Read status, lists & results')
+    case 'send':
+      return tr('Send messages & delegate tasks')
+    case 'manage':
+      return tr('Manage bots, rooms & settings')
+    case 'file':
+      return tr('File access & deletion')
+    case 'credentials':
+      return tr('Credentials, codes & passkeys')
+    case 'payment':
+      return tr('Payments & cards')
+  }
+}
+
+function decisionBadgeLabel(decision: DispatchAuditDecision, tr: TFn): string {
+  switch (decision) {
+    case 'allow':
+      return tr('Allowed')
+    case 'approved':
+      return tr('Approved')
+    case 'denied':
+      return tr('Denied')
+    case 'timeout':
+      return tr('Timed out')
+    case 'revoked':
+      return tr('Revoked')
+    case 'out_of_scope':
+      return tr('Out of scope')
+  }
+}
+
+function decisionBadgeClass(decision: DispatchAuditDecision): string {
+  if (decision === 'allow' || decision === 'approved') return 'bg-status-online/12 text-status-online-ink'
+  if (decision === 'timeout' || decision === 'out_of_scope') return 'bg-status-attention/12 text-status-attention-ink'
+  return 'bg-status-error/10 text-status-error'
+}
+
+function tokenDisplayLabel(token: DispatchTokenView, tr: TFn): string {
+  if (token.kind === 'env') return tr('Environment token')
+  if (token.kind === 'default' && token.label === 'Default') return tr('Default token')
+  return token.label
 }
 
 export function DispatchMcpSettingsPanel() {
@@ -29,6 +94,9 @@ export function DispatchMcpSettingsPanel() {
   const accounts = useBotStore((s) => s.accounts)
   const [state, setState] = useState<DispatchMcpStateView | null>(null)
   const [catalog, setCatalog] = useState<DispatchGrokAgentOption[]>([])
+  const [issuedToken, setIssuedToken] = useState<DispatchMcpStateView['issuedToken']>()
+  const [tokenLabel, setTokenLabel] = useState('')
+  const [scopeOverride, setScopeOverride] = useState<Set<string> | null>(null)
   const [busy, setBusy] = useState(false)
   const [loadingAgents, setLoadingAgents] = useState(false)
   const [showToken, setShowToken] = useState(false)
@@ -41,11 +109,16 @@ export function DispatchMcpSettingsPanel() {
     return () => { mounted.current = false }
   }, [])
 
-  // `setAllowlist`, `setConfirmEachTask`, and `stop` return a state view without
+  // `setAllowlist`, `setCategoryPolicy`, and `stop` return a state view without
   // `token`; keep the current session's revealed/generated token unless a new one
   // is issued or the stored token was cleared.
   const applyState = useCallback((next: DispatchMcpStateView) => {
-    setState((prev) => (next.token || !next.config.hasToken || !prev?.token ? next : { ...next, token: prev.token }))
+    setState((prev) => {
+      const merged = next.token || !next.config.hasToken || !prev?.token ? next : { ...next, token: prev.token }
+      if (next.auditLog !== undefined || prev?.auditLog === undefined) return merged
+      return { ...merged, auditLog: prev.auditLog }
+    })
+    if (next.issuedToken) setIssuedToken(next.issuedToken)
   }, [])
 
   const loadState = useCallback(async () => {
@@ -56,6 +129,9 @@ export function DispatchMcpSettingsPanel() {
       if (!mounted.current) return
       applyState(next)
       setError(next.runtime.error)
+      const audited = await bridge.request({ op: 'listAuditLog' })
+      if (!mounted.current) return
+      applyState(audited)
     } catch (err) {
       if (mounted.current) setError(err instanceof Error ? err.message : String(err))
     }
@@ -100,10 +176,11 @@ export function DispatchMcpSettingsPanel() {
     return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name))
   }, [grokBots, accounts, catalog])
 
-  const allowedSet = useMemo(
-    () => new Set((state?.config.allowedTargets ?? []).map(targetKey)),
-    [state?.config.allowedTargets]
-  )
+  const allowedTargets = state?.config.allowedTargets ?? []
+  const allowedSet = useMemo(() => new Set(allowedTargets.map(targetKey)), [allowedTargets])
+  const policies = state?.config.categoryPolicies ?? DEFAULT_DISPATCH_CATEGORY_POLICIES
+  const tokens = useMemo(() => state?.config.tokens ?? [], [state?.config.tokens])
+  const auditLog = useMemo(() => state?.auditLog ?? [], [state?.auditLog])
 
   const runOp = async (request: DispatchMcpRequest) => {
     const bridge = getBridge()?.dispatchMcp
@@ -124,12 +201,35 @@ export function DispatchMcpSettingsPanel() {
   }
 
   const toggleAgent = (option: DispatchGrokAgentOption) => {
-    const current = state?.config.allowedTargets ?? []
     const key = option.id
     const next = allowedSet.has(key)
-      ? current.filter((t) => targetKey(t) !== key)
-      : [...current, { accountId: option.accountId, agentId: option.agentId }]
+      ? allowedTargets.filter((t) => targetKey(t) !== key)
+      : [...allowedTargets, { accountId: option.accountId, agentId: option.agentId }]
+    setScopeOverride(null)
     void runOp({ op: 'setAllowlist', targets: next })
+  }
+
+  const effectiveScopeKeys = useMemo(
+    () => scopeOverride ?? new Set(allowedTargets.map(targetKey)),
+    [scopeOverride, allowedTargets]
+  )
+
+  const toggleScopeTarget = (id: string) => {
+    setScopeOverride((prev) => {
+      const next = new Set(prev ?? allowedTargets.map(targetKey))
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const issueScopedToken = () => {
+    const label = tokenLabel.trim()
+    if (!label || busy) return
+    const targets = allowedTargets.filter((t) => effectiveScopeKeys.has(targetKey(t)))
+    setTokenLabel('')
+    setScopeOverride(null)
+    void runOp({ op: 'issueToken', label, targets })
   }
 
   const copyText = (text: string, kind: CopyTarget) => {
@@ -143,6 +243,15 @@ export function DispatchMcpSettingsPanel() {
       if (mounted.current) setError(err instanceof Error && err.message ? err.message : tr('Clipboard unavailable'))
     })
   }
+
+  const policyOptions = useMemo<ReadonlyArray<SegmentedOption<DispatchPolicyMode>>>(
+    () => [
+      { value: 'allow', label: tr('Allow') },
+      { value: 'ask', label: tr('Ask every time') },
+      { value: 'deny', label: tr('Block') }
+    ],
+    [tr]
+  )
 
   const running = Boolean(state?.runtime.running)
   const mcpUrl = state?.runtime.mcpUrl
@@ -232,21 +341,53 @@ export function DispatchMcpSettingsPanel() {
             })}
           </ul>
         )}
+      </section>
 
-        <div className="mt-4 flex items-center justify-between gap-3 border-t border-line/60 pt-4">
+      {/* Per-category approval policies */}
+      <section className="rounded-2xl border border-line/70 bg-surface p-5 shadow-soft">
+        <div className="flex items-start gap-2.5">
+          <ShieldCheck className="mt-0.5 size-4 shrink-0 text-accent-600" />
           <div>
-            <div className="text-[13px] font-medium text-ink">{tr('Confirm each task on desktop before sending')}</div>
-            <div className="mt-0.5 text-[12px] text-ink-secondary">
-              {tr('Show an approval prompt in BotArk every time Dot asks to delegate a task.')}
-            </div>
+            <h3 className="text-[14px] font-semibold text-ink">{tr('Category approval policies')}</h3>
+            <p className="mt-0.5 text-[12.5px] text-ink-secondary">
+              {tr('Choose how external AI callers are approved per action category. “Ask every time” sends an approval card to your Decision inbox and auto-denies on timeout. Changes apply immediately.')}
+            </p>
           </div>
-          <SwitchPill
-            checked={Boolean(state?.config.confirmEachTask)}
-            disabled={busy}
-            aria-label={tr('Confirm each task on desktop before sending')}
-            onCheckedChange={(enabled) => void runOp({ op: 'setConfirmEachTask', enabled })}
-          />
         </div>
+
+        <ul className="mt-3.5 flex flex-col divide-y divide-line/60 rounded-xl bg-main ring-1 ring-line/60">
+          {DISPATCH_OPERATION_CATEGORIES.map((category) => {
+            const label = categoryLabel(category, tr)
+            const hardDenied = HARD_DENIED_CATEGORIES.has(category)
+            return (
+              <li key={category} className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
+                    {hardDenied && <Lock className="size-3.5 shrink-0 text-ink-muted" />}
+                    <span>{label}</span>
+                  </div>
+                  <p className="mt-0.5 text-[11.5px] text-ink-muted">{tr(CATEGORY_DESCRIPTION_KEYS[category])}</p>
+                </div>
+                {hardDenied ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-status-error/10 px-2.5 py-1 text-[11.5px] font-medium text-status-error">
+                    <Lock className="size-3" />
+                    {tr('Always blocked')}
+                  </span>
+                ) : (
+                  <SegmentedControl<DispatchPolicyMode>
+                    size="xs"
+                    aria-label={label}
+                    value={policies[category]}
+                    options={policyOptions}
+                    onValueChange={(policy) => {
+                      if (!busy) void runOp({ op: 'setCategoryPolicy', category, policy })
+                    }}
+                  />
+                )}
+              </li>
+            )
+          })}
+        </ul>
       </section>
 
       {/* Credentials & connection */}
@@ -317,7 +458,186 @@ export function DispatchMcpSettingsPanel() {
               </p>
             )}
           </div>
+
+          {/* Scoped tokens */}
+          <div className="mt-2 border-t border-line/60 pt-4">
+            <div className="flex items-center gap-2">
+              <KeyRound className="size-4 text-ink-muted" />
+              <div>
+                <h4 className="text-[13px] font-semibold text-ink">{tr('Scoped access tokens')}</h4>
+                <p className="mt-0.5 text-[12px] text-ink-secondary">
+                  {tr('Issue separate named tokens for each AI app, limited to specific agents and revocable at any time. Full tokens are shown only once.')}
+                </p>
+              </div>
+            </div>
+
+            {issuedToken && (
+              <div className="mt-3 rounded-xl border border-status-online/30 bg-status-online/8 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] font-medium text-status-online-ink">
+                    {tr('Copy “{label}” now — it will not be shown again', { label: issuedToken.label })}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <Button size="sm" variant="secondary" onClick={() => copyText(issuedToken.token, 'issued-token')}>
+                      {copied === 'issued-token' ? <Check /> : <Copy />}
+                      {copied === 'issued-token' ? tr('Copied') : tr('Copy')}
+                    </Button>
+                    <Button size="sm" variant="ghost" aria-label={tr('Dismiss')} onClick={() => setIssuedToken(undefined)}>
+                      <X />
+                    </Button>
+                  </div>
+                </div>
+                <code className="mt-2 block break-all rounded-lg bg-main px-2.5 py-1.5 font-mono text-[12px] text-ink select-all">
+                  {issuedToken.token}
+                </code>
+              </div>
+            )}
+
+            <div className="mt-3 flex flex-col gap-2 rounded-xl bg-main p-3 ring-1 ring-line/60">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  data-token-label-input="true"
+                  value={tokenLabel}
+                  disabled={busy}
+                  onChange={(event) => setTokenLabel(event.target.value)}
+                  placeholder={tr('Token name (e.g. Claude Desktop)')}
+                  aria-label={tr('Token name (e.g. Claude Desktop)')}
+                  className="h-8 min-w-0 flex-1 rounded-lg border border-line bg-surface px-2.5 text-[12.5px] text-ink"
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={busy || !tokenLabel.trim() || allowedTargets.length === 0 || effectiveScopeKeys.size === 0}
+                  onClick={issueScopedToken}
+                >
+                  <Plus />{tr('Issue token')}
+                </Button>
+              </div>
+              {allowedTargets.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11.5px] text-ink-muted">{tr('Scope:')}</span>
+                  {options.filter((opt) => allowedSet.has(opt.id)).map((opt) => {
+                    const activeScope = effectiveScopeKeys.has(opt.id)
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={activeScope}
+                        disabled={busy}
+                        onClick={() => toggleScopeTarget(opt.id)}
+                        className={cn(
+                          'rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors',
+                          activeScope
+                            ? 'bg-accent-600/12 text-accent-700 ring-1 ring-accent-600/30'
+                            : 'bg-surface text-ink-muted ring-1 ring-line hover:text-ink'
+                        )}
+                      >
+                        {opt.name}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+
+            {tokens.length > 0 && (
+              <ul className="mt-2.5 flex flex-col divide-y divide-line/60 rounded-xl bg-main ring-1 ring-line/60">
+                {tokens.map((item) => {
+                  const revoked = item.revokedAtMs !== undefined
+                  return (
+                    <li key={item.id} className="flex items-center justify-between gap-3 px-3.5 py-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className={cn('truncate text-[12.5px] font-medium', revoked ? 'text-ink-muted line-through' : 'text-ink')}>
+                            {tokenDisplayLabel(item, tr)}
+                          </span>
+                          <span
+                            className={cn(
+                              'rounded-full px-1.5 py-0.5 text-[10.5px] font-medium',
+                              revoked ? 'bg-sunken text-ink-muted' : 'bg-status-online/12 text-status-online-ink'
+                            )}
+                          >
+                            {revoked ? tr('Revoked') : tr('Active')}
+                          </span>
+                        </div>
+                        <span className="mt-0.5 block truncate text-[11px] text-ink-muted">
+                          {item.kind === 'env'
+                            ? tr('All allowed agents · from environment')
+                            : tr('{count} agents in scope', { count: item.allowedTargets.length })}
+                        </span>
+                      </div>
+                      {!revoked && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => void runOp({ op: 'revokeToken', tokenId: item.id })}
+                          className="text-status-error hover:bg-status-error/8"
+                        >
+                          {tr('Revoke')}
+                        </Button>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </div>
         </div>
+      </section>
+
+      {/* Recent audit log */}
+      <section className="rounded-2xl border border-line/70 bg-surface p-5 shadow-soft">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <ScrollText className="mt-0.5 size-4 shrink-0 text-ink-muted" />
+            <div>
+              <h3 className="text-[14px] font-semibold text-ink">{tr('Recent audit log')}</h3>
+              <p className="mt-0.5 text-[12.5px] text-ink-secondary">
+                {tr('Local record of external AI calls, policy decisions, and token scope checks. Secrets and full message bodies are never stored.')}
+              </p>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runOp({ op: 'listAuditLog' })}>
+              <RefreshCw />{tr('Refresh')}
+            </Button>
+            <Button size="sm" variant="ghost" disabled={busy || auditLog.length === 0} onClick={() => void runOp({ op: 'clearAuditLog' })}>
+              {tr('Clear')}
+            </Button>
+          </div>
+        </div>
+
+        {auditLog.length === 0 ? (
+          <p className="mt-3 rounded-xl bg-main px-3.5 py-3 text-[12.5px] text-ink-muted ring-1 ring-line/60">
+            {tr('No external AI API calls recorded yet.')}
+          </p>
+        ) : (
+          <ul className="mt-3 flex max-h-[320px] flex-col divide-y divide-line/60 overflow-y-auto rounded-xl bg-main ring-1 ring-line/60">
+            {auditLog.map((entry: DispatchAuditEntry) => (
+              <li key={entry.id} className="px-3.5 py-2.5">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                  <span className="text-ink-faint tabular-nums">
+                    {new Date(entry.timestampMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                  </span>
+                  <span className="font-medium text-ink">{entry.tokenLabel}</span>
+                  <code className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">{entry.tool}</code>
+                  <span className="text-ink-muted">{categoryLabel(entry.category, tr)}</span>
+                  <span className={cn('ml-auto rounded-full px-2 py-0.5 text-[10.5px] font-medium', decisionBadgeClass(entry.decision))}>
+                    {decisionBadgeLabel(entry.decision, tr)}
+                  </span>
+                </div>
+                {(entry.target || entry.summary) && (
+                  <p className="mt-1 truncate text-[12px] text-ink-secondary" title={entry.summary ?? entry.target}>
+                    {entry.target ? <span className="font-mono text-[11px] text-ink-muted">{entry.target} · </span> : null}
+                    {entry.summary}
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
 
       {/* Dot setup steps */}
