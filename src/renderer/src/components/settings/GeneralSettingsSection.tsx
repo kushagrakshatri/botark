@@ -143,6 +143,11 @@ async function purgeCredentials() {
     })
   }
 
+  await attempt(t('Password Vault'), async () => {
+    const credentialVault = bridge?.credentialVault
+    if (!credentialVault) return
+    await credentialVault.request({ op: 'lock' })
+  })
   await attempt(t('Security vault'), clearVaultCredentials)
   const vault = bridge?.vault
   if (vault?.status) {
