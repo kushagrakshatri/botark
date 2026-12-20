@@ -134,6 +134,8 @@ export interface DispatchMcpStateView {
   agents?: DispatchGrokAgentOption[]
   /** Present only when the current process generated or revealed the default session token. */
   token?: string
+  /** Identifies which token entry `token` belongs to (currently `default`). */
+  tokenId?: string
   /** Copy-once plaintext for a newly issued named token; never persisted or returned again. */
   issuedToken?: { id: string; label: string; token: string }
   auditLog?: DispatchAuditEntry[]

@@ -927,6 +927,7 @@ export const ZH: Record<string, string> = {
   "Could not update vault file permissions. Check file access and try again.": "无法更新保险库文件权限，请检查文件访问权限后重试。",
   "Clipboard unavailable": "剪贴板不可用",
   "Invalid proxy host": "代理主机格式无效",
+  "Clear": "清空",
   "Ask every time": "每次确认",
   "Block": "禁止",
   "Always blocked": "始终禁止",

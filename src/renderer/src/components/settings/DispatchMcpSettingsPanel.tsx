@@ -110,13 +110,29 @@ export function DispatchMcpSettingsPanel() {
   }, [])
 
   // `setAllowlist`, `setCategoryPolicy`, and `stop` return a state view without
-  // `token`; keep the current session's revealed/generated token unless a new one
-  // is issued or the stored token was cleared.
+  // `token`; keep the current session's revealed/generated token only while that
+  // exact token entry is still active (not revoked, rotated away, or absent).
   const applyState = useCallback((next: DispatchMcpStateView) => {
     setState((prev) => {
-      const merged = next.token || !next.config.hasToken || !prev?.token ? next : { ...next, token: prev.token }
-      if (next.auditLog !== undefined || prev?.auditLog === undefined) return merged
-      return { ...merged, auditLog: prev.auditLog }
+      let token = next.token
+      let tokenId = next.token ? (next.tokenId ?? 'default') : undefined
+      if (!token && prev?.token && next.config.hasToken) {
+        const ownerId = prev.tokenId ?? 'default'
+        const list = next.config.tokens
+        const owner = list?.find((entry) => entry.id === ownerId)
+        if (list === undefined || (owner && owner.revokedAtMs === undefined)) {
+          token = prev.token
+          tokenId = ownerId
+        }
+      }
+      if (!token && prev?.token) setShowToken(false)
+      const auditLog = next.auditLog ?? prev?.auditLog
+      return {
+        ...next,
+        token,
+        tokenId,
+        ...(auditLog !== undefined ? { auditLog } : {})
+      }
     })
     if (next.issuedToken) setIssuedToken(next.issuedToken)
   }, [])

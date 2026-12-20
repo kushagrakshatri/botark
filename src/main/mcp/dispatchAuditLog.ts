@@ -8,8 +8,12 @@ export const DISPATCH_AUDIT_FILE = 'botark-dispatch-audit.json'
 export const DISPATCH_AUDIT_MAX_ENTRIES = 200
 export const DISPATCH_AUDIT_SUMMARY_MAX_CHARS = 160
 
-const KEY_VALUE_SECRET_RE =
-  /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|password|passwd|secret|token|authorization|cookie|session|otp|passcode|cvv|cvc)\b\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&]+)/gi
+const SECRET_KEY_SOURCE =
+  '(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?(?:token|id|key)|auth(?:[_-]?token|[_-]?key|orization)?|cookie|bearer|private[_-]?key|client[_-]?secret|otp|passcode|passkey|cvv|cvc|card[_-]?number)'
+
+const JSON_DOUBLE_KEY_SECRET_RE = new RegExp(`("${SECRET_KEY_SOURCE}"\\s*:\\s*)("[^"]*"|'[^']*'|[^,\\s}\\]]+)`, 'gi')
+const JSON_SINGLE_KEY_SECRET_RE = new RegExp(`('${SECRET_KEY_SOURCE}'\\s*:\\s*)("[^"]*"|'[^']*'|[^,\\s}\\]]+)`, 'gi')
+const KEY_VALUE_SECRET_RE = new RegExp(`(\\b${SECRET_KEY_SOURCE}\\b\\s*[:=]\\s*)("[^"]*"|'[^']*'|[^\\s,;&}\\]]+)`, 'gi')
 
 const PREFIX_SECRET_PATTERNS: ReadonlyArray<RegExp> = [
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi,
@@ -21,12 +25,20 @@ const STANDALONE_SECRET_PATTERNS: ReadonlyArray<RegExp> = [
   /\b(?:\d[ -]*?){13,19}\b/g
 ]
 
+function redactKeyValue(_match: string, prefix: string, value: string): string {
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) return `${prefix}"[REDACTED]"`
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) return `${prefix}'[REDACTED]'`
+  return `${prefix}[REDACTED]`
+}
+
 export function redactDispatchSummary(raw: string, maxChars = DISPATCH_AUDIT_SUMMARY_MAX_CHARS): string {
   let redacted = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()
   for (const pattern of PREFIX_SECRET_PATTERNS) {
     redacted = redacted.replace(pattern, '[REDACTED]')
   }
-  redacted = redacted.replace(KEY_VALUE_SECRET_RE, '$1[REDACTED]')
+  redacted = redacted.replace(JSON_DOUBLE_KEY_SECRET_RE, redactKeyValue)
+  redacted = redacted.replace(JSON_SINGLE_KEY_SECRET_RE, redactKeyValue)
+  redacted = redacted.replace(KEY_VALUE_SECRET_RE, redactKeyValue)
   for (const pattern of STANDALONE_SECRET_PATTERNS) {
     redacted = redacted.replace(pattern, '[REDACTED]')
   }

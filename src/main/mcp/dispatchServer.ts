@@ -92,6 +92,8 @@ export interface DispatchServerDeps {
   authenticate?: (header: string | string[] | undefined, clientAddress: string) => DispatchAuthResult
   /** Live check used after an async approval resolves so mid-approval revocation takes effect immediately. */
   isCallerActive?: (tokenId: string) => boolean
+  /** Re-resolves the caller's live effective scope (global allowlist ∩ token scope) at execution time. */
+  getCallerScope?: (tokenId: string) => DispatchAgentTarget[] | undefined
   getAllowlist?: () => DispatchAgentTarget[]
   getPolicy?: (category: DispatchOperationCategory) => DispatchPolicyMode
   listAgents: (targets: DispatchAgentTarget[]) => Promise<DispatchGrokAgentOption[]>
@@ -116,6 +118,8 @@ export interface RunningDispatchServer {
   readonly mcpUrl: string
   readonly healthUrl: string
   readonly port: number
+  /** Immediately aborts all in-flight executions started by `tokenId` and marks it revoked for this server lifetime. */
+  abortToken(tokenId: string): void
   close(): Promise<void>
 }
 
@@ -211,7 +215,19 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
   const port = deps.port ?? 0
   const startedAtMs = Date.now()
   const inFlight = new Map<string, AbortController>()
+  const inFlightByToken = new Map<string, Set<AbortController>>()
+  const revocationListeners = new Map<string, Set<() => void>>()
+  const revokedTokenIds = new Set<string>()
   let closed = false
+
+  const isCallerRevoked = (tokenId: string): boolean =>
+    revokedTokenIds.has(tokenId) || deps.isCallerActive?.(tokenId) === false
+
+  const liveScopeFor = (caller: DispatchCallerContext): DispatchAgentTarget[] => {
+    if (deps.getCallerScope) return deps.getCallerScope(caller.tokenId) ?? []
+    if (deps.getAllowlist) return deps.getAllowlist()
+    return caller.allowedTargets
+  }
 
   const resolveAuth = (header: string | string[] | undefined, clientAddress: string): DispatchAuthResult => {
     if (deps.authenticate) return deps.authenticate(header, clientAddress)
@@ -256,14 +272,19 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
     return approved ? 'approved' : 'denied'
   }
 
+  type ApprovalGateResult =
+    | { ok: true; decision: 'approved'; scope: DispatchAgentTarget[] }
+    | { ok: false; response: CallToolResult }
+
   const handleToolCall = async (
     caller: DispatchCallerContext,
     clientAddress: string,
     name: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    onRevokedMidFlight: () => void
   ): Promise<CallToolResult> => {
     const category = classifyDispatchToolCategory(name)
-    const scopeTargets = caller.allowedTargets
+    const initialScope = liveScopeFor(caller)
     const rawAgentId = typeof args['agent_id'] === 'string' ? args['agent_id'].trim() : undefined
     const rawTask = typeof args['task'] === 'string' ? args['task'].trim() : undefined
     const auditBase = {
@@ -294,13 +315,118 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       )
     }
 
+    const gateApproval = async (info: {
+      summary: string
+      target?: string
+      agentName?: string
+      accountLabel?: string
+      legacyConfirm?: () => Promise<'approved' | 'denied'>
+    }): Promise<ApprovalGateResult> => {
+      const auditTarget = info.target ?? auditBase.target
+      const withTarget = {
+        ...auditBase,
+        ...(auditTarget ? { target: auditTarget } : {}),
+        summary: info.summary
+      }
+      if (closed) {
+        return {
+          ok: false,
+          response: jsonResult(
+            { error: 'server_closed', message: 'The BotArk connector was stopped before this request was confirmed.' },
+            true
+          )
+        }
+      }
+      const resolution: DispatchApprovalResolution = deps.requestApproval
+        ? await deps.requestApproval({
+            tokenId: caller.tokenId,
+            tokenLabel: caller.tokenLabel,
+            clientAddress,
+            tool: name,
+            category,
+            ...(info.target ? { target: info.target } : {}),
+            ...(info.agentName ? { agentName: info.agentName } : {}),
+            ...(info.accountLabel ? { accountLabel: info.accountLabel } : {}),
+            summary: info.summary,
+            timeoutMs: confirmTimeoutMs
+          }).catch((): DispatchApprovalResolution => 'denied')
+        : info.legacyConfirm
+          ? await info.legacyConfirm()
+          : 'denied'
+
+      if (closed) {
+        return {
+          ok: false,
+          response: jsonResult(
+            { error: 'server_closed', message: 'The BotArk connector was stopped before this request was confirmed.' },
+            true
+          )
+        }
+      }
+      if (resolution === 'timeout') {
+        emitAudit({ ...withTarget, decision: 'timeout', outcome: 'error', errorCategory: 'timeout' })
+        return {
+          ok: false,
+          response: jsonResult(
+            { error: 'approval_timeout', message: 'The approval request timed out and was automatically denied.' },
+            true
+          )
+        }
+      }
+      if (resolution === 'revoked' || isCallerRevoked(caller.tokenId)) {
+        onRevokedMidFlight()
+        emitAudit({ ...withTarget, decision: 'revoked', outcome: 'error', errorCategory: 'revoked' })
+        return {
+          ok: false,
+          response: jsonResult(
+            { error: 'token_revoked', message: 'This access token was revoked before the request could run.' },
+            true
+          )
+        }
+      }
+      if (resolution !== 'approved') {
+        emitAudit({ ...withTarget, decision: 'denied', outcome: 'error', errorCategory: 'declined' })
+        return {
+          ok: false,
+          response: jsonResult({ error: 'declined', message: 'The user declined this request in BotArk.' }, true)
+        }
+      }
+      if (policyFor(category) === 'deny') {
+        emitAudit({ ...withTarget, decision: 'denied', outcome: 'error', errorCategory: 'policy_denied' })
+        return {
+          ok: false,
+          response: jsonResult(
+            { error: 'policy_denied', message: `The "${category}" category was set to Deny while awaiting approval.` },
+            true
+          )
+        }
+      }
+      return { ok: true, decision: 'approved', scope: liveScopeFor(caller) }
+    }
+
     if (name === 'list_agents') {
+      let decision: 'allow' | 'approved' = 'allow'
+      let scopeTargets = initialScope
+      if (policy === 'ask') {
+        const gate = await gateApproval({
+          agentName: 'Allowed agents',
+          summary: 'List the Grok Bot agents within this token\'s scope.'
+        })
+        if (!gate.ok) return gate.response
+        decision = gate.decision
+        scopeTargets = gate.scope
+      }
       if (scopeTargets.length === 0) {
-        emitAudit({ ...auditBase, decision: policy === 'ask' ? 'approved' : 'allow', outcome: 'ok' })
+        emitAudit({ ...auditBase, decision, outcome: 'ok' })
         return jsonResult({ agents: [] })
       }
       const agents = await deps.listAgents(scopeTargets)
-      emitAudit({ ...auditBase, decision: policy === 'ask' ? 'approved' : 'allow', outcome: 'ok' })
+      if (isCallerRevoked(caller.tokenId)) {
+        onRevokedMidFlight()
+        emitAudit({ ...auditBase, decision: 'revoked', outcome: 'error', errorCategory: 'revoked' })
+        return jsonResult({ error: 'token_revoked', message: 'This access token was revoked.' }, true)
+      }
+      emitAudit({ ...auditBase, decision, outcome: 'ok' })
       return jsonResult({
         agents: agents.map((agent) => ({
           id: agent.id,
@@ -311,7 +437,18 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
     }
 
     if (name === 'get_status') {
-      emitAudit({ ...auditBase, decision: policy === 'ask' ? 'approved' : 'allow', outcome: 'ok' })
+      let decision: 'allow' | 'approved' = 'allow'
+      let scopeTargets = initialScope
+      if (policy === 'ask') {
+        const gate = await gateApproval({
+          agentName: 'Connector status',
+          summary: 'Read connector uptime, in-flight count, and scoped agent count.'
+        })
+        if (!gate.ok) return gate.response
+        decision = gate.decision
+        scopeTargets = gate.scope
+      }
+      emitAudit({ ...auditBase, decision, outcome: 'ok' })
       return jsonResult({
         ok: true,
         service: 'botark-dispatch',
@@ -328,7 +465,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
           true
         )
       }
-      const target = resolveAllowedTarget(args['agent_id'], scopeTargets)
+      const target = resolveAllowedTarget(args['agent_id'], initialScope)
       if (!target) {
         emitAudit({
           ...auditBase,
@@ -351,7 +488,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         emitAudit({
           ...auditBase,
           target: targetId,
-          decision: policy === 'ask' ? 'approved' : 'allow',
+          decision: 'allow',
           outcome: 'error',
           errorCategory: 'invalid_request'
         })
@@ -375,92 +512,15 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         } catch {
           /* fall back to the id for the approval prompt */
         }
-        if (closed) {
-          return jsonResult(
-            { error: 'server_closed', message: 'The BotArk connector was stopped before this task was confirmed.' },
-            true
-          )
-        }
-
-        const resolution = deps.requestApproval
-          ? await deps.requestApproval({
-              tokenId: caller.tokenId,
-              tokenLabel: caller.tokenLabel,
-              clientAddress,
-              tool: name,
-              category,
-              target: targetId,
-              agentName,
-              ...(accountLabel ? { accountLabel } : {}),
-              summary: task,
-              timeoutMs: confirmTimeoutMs
-            }).catch((): DispatchApprovalResolution => 'denied')
-          : await confirmViaLegacyDialog(agentName, task)
-
-        if (closed) {
-          return jsonResult(
-            { error: 'server_closed', message: 'The BotArk connector was stopped before this task was confirmed.' },
-            true
-          )
-        }
-        if (resolution === 'timeout') {
-          emitAudit({
-            ...auditBase,
-            target: targetId,
-            summary: task,
-            decision: 'timeout',
-            outcome: 'error',
-            errorCategory: 'timeout'
-          })
-          return jsonResult(
-            { error: 'approval_timeout', message: 'The approval request timed out and was automatically denied.' },
-            true
-          )
-        }
-        if (resolution === 'revoked' || deps.isCallerActive?.(caller.tokenId) === false) {
-          emitAudit({
-            ...auditBase,
-            target: targetId,
-            summary: task,
-            decision: 'revoked',
-            outcome: 'error',
-            errorCategory: 'revoked'
-          })
-          return jsonResult(
-            { error: 'token_revoked', message: 'This access token was revoked before the task could run.' },
-            true
-          )
-        }
-        if (resolution !== 'approved') {
-          emitAudit({
-            ...auditBase,
-            target: targetId,
-            summary: task,
-            decision: 'denied',
-            outcome: 'error',
-            errorCategory: 'declined'
-          })
-          return jsonResult(
-            { error: 'declined', message: 'The user declined this task in BotArk.' },
-            true
-          )
-        }
-        // Re-validate live policy and scope after the async approval wait.
-        if (policyFor(category) === 'deny') {
-          emitAudit({
-            ...auditBase,
-            target: targetId,
-            summary: task,
-            decision: 'denied',
-            outcome: 'error',
-            errorCategory: 'policy_denied'
-          })
-          return jsonResult(
-            { error: 'policy_denied', message: `The "${category}" category was set to Deny while awaiting approval.` },
-            true
-          )
-        }
-        if (!resolveAllowedTarget(targetId, caller.allowedTargets)) {
+        const gate = await gateApproval({
+          target: targetId,
+          agentName,
+          ...(accountLabel ? { accountLabel } : {}),
+          summary: task,
+          legacyConfirm: () => confirmViaLegacyDialog(agentName, task)
+        })
+        if (!gate.ok) return gate.response
+        if (!resolveAllowedTarget(targetId, gate.scope)) {
           emitAudit({
             ...auditBase,
             target: targetId,
@@ -477,44 +537,108 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
             true
           )
         }
-        decision = 'approved'
+        decision = gate.decision
+      }
+
+      if (isCallerRevoked(caller.tokenId)) {
+        onRevokedMidFlight()
+        emitAudit({
+          ...auditBase,
+          target: targetId,
+          summary: task,
+          decision: 'revoked',
+          outcome: 'error',
+          errorCategory: 'revoked'
+        })
+        return jsonResult(
+          { error: 'token_revoked', message: 'This access token was revoked before the task could run.' },
+          true
+        )
       }
 
       const record = registry.create(target, undefined, caller.tokenId)
       const taskId = record.taskId
       const controller = new AbortController()
       inFlight.set(taskId, controller)
+      let tokenControllers = inFlightByToken.get(caller.tokenId)
+      if (!tokenControllers) {
+        tokenControllers = new Set()
+        inFlightByToken.set(caller.tokenId, tokenControllers)
+      }
+      tokenControllers.add(controller)
+      let notifyRevoked!: () => void
+      const revokedDuringRun = new Promise<void>((resolve) => {
+        notifyRevoked = resolve
+      })
+      let tokenRevListeners = revocationListeners.get(caller.tokenId)
+      if (!tokenRevListeners) {
+        tokenRevListeners = new Set()
+        revocationListeners.set(caller.tokenId, tokenRevListeners)
+      }
+      tokenRevListeners.add(notifyRevoked)
       const timeout = setTimeout(() => controller.abort(), maxWaitMs)
       timeout.unref?.()
 
       const execution = deps
         .runTask(target, task, controller.signal)
         .then((result) => {
+          if (isCallerRevoked(caller.tokenId)) {
+            registry.fail(taskId, 'Access token was revoked before completion.')
+            return
+          }
+          if (controller.signal.aborted || closed) {
+            registry.fail(taskId, 'Task was aborted before completion.')
+            return
+          }
           registry.complete(taskId, result)
         })
         .catch((error: unknown) => {
-          const message = controller.signal.aborted
-            ? 'Timed out waiting for the Grok agent reply.'
-            : error instanceof Error
-              ? error.message
-              : String(error)
+          const message = isCallerRevoked(caller.tokenId)
+            ? 'Access token was revoked.'
+            : controller.signal.aborted
+              ? 'Timed out waiting for the Grok agent reply.'
+              : error instanceof Error
+                ? error.message
+                : String(error)
           registry.fail(taskId, message)
         })
         .finally(() => {
           clearTimeout(timeout)
           inFlight.delete(taskId)
+          tokenControllers.delete(controller)
+          if (tokenControllers.size === 0) inFlightByToken.delete(caller.tokenId)
+          tokenRevListeners.delete(notifyRevoked)
+          if (tokenRevListeners.size === 0) revocationListeners.delete(caller.tokenId)
         })
 
       let timer: ReturnType<typeof setTimeout> | undefined
       await Promise.race([
         execution,
+        revokedDuringRun,
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, defaultWaitMs)
           timer.unref?.()
         })
       ])
       clearTimeout(timer)
+      tokenRevListeners.delete(notifyRevoked)
+      if (tokenRevListeners.size === 0) revocationListeners.delete(caller.tokenId)
       deps.onActivity?.()
+      if (isCallerRevoked(caller.tokenId)) {
+        onRevokedMidFlight()
+        emitAudit({
+          ...auditBase,
+          target: targetId,
+          summary: task,
+          decision: 'revoked',
+          outcome: 'error',
+          errorCategory: 'revoked'
+        })
+        return jsonResult(
+          { error: 'token_revoked', message: 'This access token was revoked while the task was running.' },
+          true
+        )
+      }
       const view = registry.view(taskId) ?? { task_id: taskId, status: 'running' as const }
       emitAudit({
         ...auditBase,
@@ -536,12 +660,15 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         return jsonResult({ error: 'invalid_task_id', message: 'task_id must be a non-empty string.' }, true)
       }
       const taskId = rawId.trim()
-      const record = registry.get(taskId)
-      if (
-        record &&
-        ((record.tokenId && record.tokenId !== caller.tokenId) ||
-          !resolveAllowedTarget(canonicalDispatchAgentId(record.accountId, record.agentId), scopeTargets))
-      ) {
+      const isOutOfScope = (scopeTargets: readonly DispatchAgentTarget[]): boolean => {
+        const record = registry.get(taskId)
+        return Boolean(
+          record &&
+            ((record.tokenId && record.tokenId !== caller.tokenId) ||
+              !resolveAllowedTarget(canonicalDispatchAgentId(record.accountId, record.agentId), scopeTargets))
+        )
+      }
+      if (isOutOfScope(initialScope)) {
         emitAudit({
           ...auditBase,
           target: taskId,
@@ -551,11 +678,38 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         })
         return jsonResult({ task_id: taskId, status: 'not_found', error: 'Task not found or expired.' })
       }
+
+      let decision: 'allow' | 'approved' = 'allow'
+      if (policy === 'ask') {
+        const existing = registry.get(taskId)
+        const gate = await gateApproval({
+          target: taskId,
+          agentName: existing ? canonicalDispatchAgentId(existing.accountId, existing.agentId) : 'Task result',
+          summary: `Read status and result of task ${taskId}.`
+        })
+        if (!gate.ok) return gate.response
+        if (isOutOfScope(gate.scope)) {
+          emitAudit({
+            ...auditBase,
+            target: taskId,
+            decision: 'out_of_scope',
+            outcome: 'error',
+            errorCategory: 'out_of_scope'
+          })
+          return jsonResult({ task_id: taskId, status: 'not_found', error: 'Task not found or expired.' })
+        }
+        decision = gate.decision
+      }
+      if (isCallerRevoked(caller.tokenId)) {
+        onRevokedMidFlight()
+        emitAudit({ ...auditBase, target: taskId, decision: 'revoked', outcome: 'error', errorCategory: 'revoked' })
+        return jsonResult({ error: 'token_revoked', message: 'This access token was revoked.' }, true)
+      }
       const view = registry.view(taskId)
       emitAudit({
         ...auditBase,
         target: taskId,
-        decision: policy === 'ask' ? 'approved' : 'allow',
+        decision,
         outcome: view ? 'ok' : 'error',
         ...(view ? {} : { errorCategory: 'not_found' })
       })
@@ -636,6 +790,38 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         return
       }
 
+      // Upgrade any success response to HTTP 401 if this caller was revoked/rotated mid-request.
+      const revokedBody = Buffer.from(JSON.stringify({ error: 'token_revoked' }), 'utf8')
+      let revokedMidFlight = false
+      const rawWriteHead = res.writeHead as unknown as (this: import('node:http').ServerResponse, ...args: unknown[]) => import('node:http').ServerResponse
+      const rawWrite = res.write as unknown as (this: import('node:http').ServerResponse, ...args: unknown[]) => boolean
+      const rawEnd = res.end as unknown as (this: import('node:http').ServerResponse, ...args: unknown[]) => import('node:http').ServerResponse
+      res.writeHead = function (
+        this: import('node:http').ServerResponse,
+        ...args: unknown[]
+      ): import('node:http').ServerResponse {
+        const statusCode = typeof args[0] === 'number' ? args[0] : 200
+        if (revokedMidFlight && statusCode < 400) {
+          return rawWriteHead.call(this, 401, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': String(revokedBody.byteLength),
+            'Cache-Control': 'no-store',
+            'WWW-Authenticate': 'Bearer'
+          })
+        }
+        return rawWriteHead.apply(this, args)
+      } as typeof res.writeHead
+      res.write = function (this: import('node:http').ServerResponse, ...chunks: unknown[]): boolean {
+        if (revokedMidFlight) return true
+        return rawWrite.apply(this, chunks)
+      } as typeof res.write
+      res.end = function (this: import('node:http').ServerResponse, ...chunks: unknown[]): import('node:http').ServerResponse {
+        if (revokedMidFlight) {
+          return rawEnd.call(this, revokedBody)
+        }
+        return rawEnd.apply(this, chunks)
+      } as typeof res.end
+
       const server = new Server(
         DISPATCH_SERVER_INFO,
         { capabilities: { tools: {} }, jsonSchemaValidator: sharedMcpJsonSchemaValidator() }
@@ -643,17 +829,20 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: DISPATCH_TOOLS }))
       server.setRequestHandler(CallToolRequestSchema, async (call) => {
         try {
-          return await handleToolCall(caller, clientAddress, call.params.name, call.params.arguments ?? {})
+          return await handleToolCall(caller, clientAddress, call.params.name, call.params.arguments ?? {}, () => {
+            revokedMidFlight = true
+          })
         } catch (error) {
+          if (isCallerRevoked(caller.tokenId)) revokedMidFlight = true
           emitAudit({
             tokenId: caller.tokenId,
             tokenLabel: caller.tokenLabel,
             clientAddress,
             tool: call.params.name,
             category: classifyDispatchToolCategory(call.params.name),
-            decision: 'allow',
+            decision: revokedMidFlight ? 'revoked' : 'allow',
             outcome: 'error',
-            errorCategory: 'dispatch_failed'
+            errorCategory: revokedMidFlight ? 'revoked' : 'dispatch_failed'
           })
           return jsonResult(
             { error: 'dispatch_failed', message: error instanceof Error ? error.message : String(error) },
@@ -706,10 +895,24 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
     mcpUrl: `${localUrl}/mcp`,
     healthUrl: `${localUrl}/healthz`,
     port: address.port,
+    abortToken(tokenId: string): void {
+      revokedTokenIds.add(tokenId)
+      const listeners = revocationListeners.get(tokenId)
+      if (listeners) {
+        for (const notify of [...listeners]) notify()
+        revocationListeners.delete(tokenId)
+      }
+      const controllers = inFlightByToken.get(tokenId)
+      if (!controllers) return
+      for (const controller of controllers) controller.abort()
+      inFlightByToken.delete(tokenId)
+    },
     async close(): Promise<void> {
       closed = true
       for (const controller of inFlight.values()) controller.abort()
       inFlight.clear()
+      inFlightByToken.clear()
+      revocationListeners.clear()
       await new Promise<void>((resolve) => {
         http.closeAllConnections?.()
         http.close(() => resolve())

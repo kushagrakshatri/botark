@@ -625,4 +625,189 @@ describe('dispatch MCP IPC controller', () => {
     const cleared = await ipc({ op: 'clearAuditLog' })
     expect(cleared.auditLog).toEqual([])
   })
+
+  it('enforces read=ask via Decision Inbox IPC and records honest denied audit entries', async () => {
+    await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    await ipc({ op: 'setCategoryPolicy', category: 'read', policy: 'ask' })
+    const started = await ipc({ op: 'start' })
+    const mcpUrl = started.runtime.mcpUrl!
+    const token = started.token!
+
+    const listPromise = fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream'
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_agents', arguments: {} } })
+    }).then(async (r) => (await r.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } })
+
+    let cards: DispatchMcpStateView['decisions'] = []
+    await vi.waitFor(async () => {
+      cards = (await ipc({ op: 'listPendingDecisions' })).decisions
+      expect(cards).toHaveLength(1)
+    })
+    expect(cards![0]).toMatchObject({ tool: 'list_agents', category: 'read', status: 'pending' })
+
+    await ipc({ op: 'decideApproval', decisionId: cards![0]!.id, optionId: 'deny' })
+    const denied = await listPromise
+    expect(denied.result.isError).toBe(true)
+    expect(JSON.parse(denied.result.content[0]!.text)['error']).toBe('declined')
+    const audit = (await ipc({ op: 'listAuditLog' })).auditLog ?? []
+    expect(audit.find((e) => e.tool === 'list_agents')).toMatchObject({ decision: 'denied', errorCategory: 'declined' })
+  })
+
+  it('fails closed when global allowlist narrows while a send approval card is pending', async () => {
+    await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    const started = await ipc({ op: 'start' })
+    const mcpUrl = started.runtime.mcpUrl!
+    const token = started.token!
+
+    const pending = fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'delegate_task', arguments: { agent_id: 'acc-1:agent-1', task: 'Run after removal' } }
+      })
+    }).then(async (r) => (await r.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } })
+
+    let cards: DispatchMcpStateView['decisions'] = []
+    await vi.waitFor(async () => {
+      cards = (await ipc({ op: 'listPendingDecisions' })).decisions
+      expect(cards).toHaveLength(1)
+    })
+    mocks.runGrokRpc.mockClear()
+
+    await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-2' }] })
+    await ipc({ op: 'decideApproval', decisionId: cards![0]!.id, optionId: 'allow_once' })
+
+    const res = await pending
+    expect(res.result.isError).toBe(true)
+    expect(JSON.parse(res.result.content[0]!.text)['error']).toBe('agent_not_allowed')
+    expect(mocks.runGrokRpc).not.toHaveBeenCalled()
+    const audit = (await ipc({ op: 'listAuditLog' })).auditLog ?? []
+    expect(audit.find((e) => e.tool === 'delegate_task')).toMatchObject({ decision: 'out_of_scope', errorCategory: 'out_of_scope' })
+  })
+
+  it('aborts in-flight delegate_task and returns HTTP 401 when its token is revoked or rotated mid-run', async () => {
+    await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    await ipc({ op: 'setCategoryPolicy', category: 'send', policy: 'allow' })
+    const issued = await ipc({ op: 'issueToken', label: 'Runner', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    const started = await ipc({ op: 'start' })
+    const mcpUrl = started.runtime.mcpUrl!
+    const scopedToken = issued.issuedToken!.token
+    const defaultToken = started.token!
+
+    const observedSignals: AbortSignal[] = []
+    mocks.runGrokRpc.mockImplementation(async (req: { op: string; method?: string }, signal?: AbortSignal) => {
+      if (req.op === 'listAgents') return { ok: true, data: { agents: [{ agentId: 'agent-1', name: 'Research Bot' }] } }
+      if (req.method === 'StartFreshGrokBotConversation') return { ok: true, data: { sessionId: 'sess_abort' } }
+      if (req.op === 'sendUserMessage') return { ok: true }
+      if (req.op === 'watchUntilReply') {
+        if (signal) observedSignals.push(signal)
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            resolve({ ok: true, data: { messages: [{ text: 'LATE_RESULT_SHOULD_NOT_RETURN' }] } })
+          }, 500)
+          signal?.addEventListener('abort', () => {
+            clearTimeout(timer)
+            resolve({ ok: false, message: 'aborted' })
+          }, { once: true })
+        })
+      }
+      return { ok: true, data: {} }
+    })
+
+    const delegate = (bearer: string) =>
+      fetch(mcpUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bearer}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'delegate_task', arguments: { agent_id: 'acc-1:agent-1', task: 'Long task' } }
+        })
+      })
+
+    // 1. Named token revoked mid-run.
+    const namedPending = delegate(scopedToken)
+    await vi.waitFor(() => expect(observedSignals).toHaveLength(1))
+    await ipc({ op: 'revokeToken', tokenId: issued.issuedToken!.id })
+    expect(observedSignals[0]!.aborted).toBe(true)
+    const namedRes = await namedPending
+    expect(namedRes.status).toBe(401)
+    expect(await namedRes.json()).toMatchObject({ error: 'token_revoked' })
+
+    // 2. Default token rotated mid-run.
+    const defaultPending = delegate(defaultToken)
+    await vi.waitFor(() => expect(observedSignals).toHaveLength(2))
+    const rotated = await ipc({ op: 'rotateToken' })
+    expect(rotated.token).not.toBe(defaultToken)
+    expect(observedSignals[1]!.aborted).toBe(true)
+    const defaultRes = await defaultPending
+    expect(defaultRes.status).toBe(401)
+    expect(await defaultRes.json()).toMatchObject({ error: 'token_revoked' })
+  })
+
+  it('intersects issueToken targets with the current global allowlist so widening it later never widens existing tokens', async () => {
+    await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    const issued = await ipc({
+      op: 'issueToken',
+      label: 'Narrow Token',
+      targets: [
+        { accountId: 'acc-1', agentId: 'agent-1' },
+        { accountId: 'acc-1', agentId: 'agent-2' }
+      ]
+    })
+    const tokenId = issued.issuedToken!.id
+    const scopedToken = issued.issuedToken!.token
+    expect(issued.config.tokens.find((t) => t.id === tokenId)?.allowedTargets).toEqual([
+      { accountId: 'acc-1', agentId: 'agent-1' }
+    ])
+
+    const started = await ipc({ op: 'start' })
+    const mcpUrl = started.runtime.mcpUrl!
+
+    // Widen global allowlist later; existing named token must NOT gain agent-2.
+    await ipc({
+      op: 'setAllowlist',
+      targets: [
+        { accountId: 'acc-1', agentId: 'agent-1' },
+        { accountId: 'acc-1', agentId: 'agent-2' }
+      ]
+    })
+    await ipc({ op: 'setCategoryPolicy', category: 'send', policy: 'allow' })
+
+    const callTool = (name: string, args: Record<string, unknown>) =>
+      fetch(mcpUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${scopedToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+      }).then(async (r) => (await r.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } })
+
+    const listed = await callTool('list_agents', {})
+    expect(JSON.parse(listed.result.content[0]!.text)).toEqual({
+      agents: [{ id: 'acc-1:agent-1', name: 'Research Bot', description: 'Finds sources' }]
+    })
+    const blocked = await callTool('delegate_task', { agent_id: 'acc-1:agent-2', task: 'Escalate scope' })
+    expect(blocked.result.isError).toBe(true)
+    expect(JSON.parse(blocked.result.content[0]!.text)['error']).toBe('agent_not_allowed')
+  })
 })

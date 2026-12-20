@@ -306,12 +306,21 @@ describe('DispatchMcpSettingsPanel session token and persistent runtime state', 
         confirmEachTask: false,
         categoryPolicies: { ...DEFAULT_DISPATCH_CATEGORY_POLICIES, send: 'allow' },
         hasToken: true,
-        tokens: []
+        tokens: [
+          {
+            id: 'default',
+            label: 'Default',
+            kind: 'default',
+            createdAtMs: 1,
+            allowedTargets: allowed ? [{ accountId: 'acc_grok_1', agentId: 'agent_1' }] : [],
+            sessionRevealable: true
+          }
+        ]
       },
       runtime: { running: false }
     })
     const request = vi.fn<DispatchMcpBridge['request']>(async (req) => {
-      if (req.op === 'rotateToken') return { ...baseView(), token: 'session-secret-token' }
+      if (req.op === 'rotateToken') return { ...baseView(), token: 'session-secret-token', tokenId: 'default' }
       if (req.op === 'setAllowlist') {
         allowed = req.targets.length > 0
         return baseView() // main's stateView() omits `token` unless includeToken was requested

@@ -25,6 +25,31 @@ describe('redactDispatchSummary', () => {
     expect(out).toContain('[REDACTED]')
   })
 
+  it('redacts JSON-quoted secret pairs and underscore/hyphen compound keys even for short values', () => {
+    const raw =
+      '{"password":"hunter2","api_key":"shortsecret","session_token":"sess-tok-abc","session_id":"sid-12345"} ' +
+      'session_token=plain-sess-token session_id=sid-999 auth: my-auth-secret private_key=priv-key-value ' +
+      'cookie="session=xyz123" auth-token=tok-xyz'
+    const out = redactDispatchSummary(raw)
+    for (const leaked of [
+      'hunter2',
+      'shortsecret',
+      'sess-tok-abc',
+      'sid-12345',
+      'plain-sess-token',
+      'sid-999',
+      'my-auth-secret',
+      'priv-key-value',
+      'session=xyz123',
+      'tok-xyz'
+    ]) {
+      expect(out, `leaked ${leaked}`).not.toContain(leaked)
+    }
+    expect(out).toContain('"password":"[REDACTED]"')
+    expect(out).toContain('"api_key":"[REDACTED]"')
+    expect(out).toContain('session_token=[REDACTED]')
+  })
+
   it('collapses whitespace/control chars and truncates long private bodies', () => {
     const long = `Line one\nLine two\u0000 ${'x'.repeat(600)}`
     const out = redactDispatchSummary(long, 120)
@@ -66,19 +91,33 @@ describe('DispatchAuditLog', () => {
       })
     }
 
+    log.record({
+      tokenId: 'tok_json',
+      tokenLabel: 'JSON Caller',
+      clientAddress: '127.0.0.1',
+      tool: 'delegate_task',
+      category: 'send',
+      summary: '{"password":"json-secret-pw","session_id":"raw-sid-777"} session_token=raw-session-tok',
+      decision: 'allow',
+      outcome: 'ok'
+    })
+
     const entries = log.list()
-    expect(entries.map((e) => e.tokenId)).toEqual(['tok_5', 'tok_4', 'tok_3'])
+    expect(entries.map((e) => e.tokenId)).toEqual(['tok_json', 'tok_5', 'tok_4'])
     expect(entries.every((e) => !e.summary?.includes('super-secret-raw-token-123456'))).toBe(true)
 
     const info = await stat(filePath)
     if (process.platform !== 'win32') expect(info.mode & 0o777).toBe(0o600)
     const raw = await readFile(filePath, 'utf8')
     expect(raw).not.toContain('super-secret-raw-token-123456')
+    expect(raw).not.toContain('json-secret-pw')
+    expect(raw).not.toContain('raw-sid-777')
+    expect(raw).not.toContain('raw-session-tok')
 
     const reloaded = new DispatchAuditLog({ filePath, maxEntries: 3 })
-    expect(reloaded.list().map((e) => e.tokenId)).toEqual(['tok_5', 'tok_4', 'tok_3'])
+    expect(reloaded.list().map((e) => e.tokenId)).toEqual(['tok_json', 'tok_5', 'tok_4'])
 
-    expect(log.list(2).map((e) => e.tokenId)).toEqual(['tok_5', 'tok_4'])
+    expect(log.list(2).map((e) => e.tokenId)).toEqual(['tok_json', 'tok_5'])
   })
 
   it('clears entries and recovers safely from malformed files', async () => {

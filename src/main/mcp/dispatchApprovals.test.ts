@@ -34,6 +34,24 @@ describe('DispatchApprovalCoordinator (Decision Inbox bridge)', () => {
     expect(cards[0]!.summary).not.toContain('secret-token-value-1234567890')
     expect(onChanged).toHaveBeenCalledTimes(1)
 
+    const jsonPending = coordinator.requestApproval({
+      tokenId: 'tok_json',
+      tokenLabel: 'JSON Caller',
+      clientAddress: '127.0.0.1',
+      tool: 'delegate_task',
+      category: 'send',
+      target: 'acc-1:agent-research',
+      agentName: 'Research Bot',
+      summary: '{"password":"card-pw-leak","api_key":"short-key-leak"} session_token=sess-leak session_id=sid-leak'
+    })
+    const jsonCard = coordinator.list().find((c) => c.tokenId === 'tok_json')!
+    expect(jsonCard.summary).not.toContain('card-pw-leak')
+    expect(jsonCard.summary).not.toContain('short-key-leak')
+    expect(jsonCard.summary).not.toContain('sess-leak')
+    expect(jsonCard.summary).not.toContain('sid-leak')
+    await coordinator.decide(jsonCard.id, 'deny')
+    await expect(jsonPending).resolves.toBe('denied')
+
     const first = await coordinator.decide(cards[0]!.id, 'allow_once')
     expect(first).toEqual({ ok: true, optionId: 'allow_once' })
     await expect(pending).resolves.toBe('approved')

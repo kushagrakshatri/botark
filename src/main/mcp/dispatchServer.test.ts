@@ -684,5 +684,175 @@ describe('dispatch MCP HTTP server', () => {
       expect(after.status).toBe(401)
       expect(await after.json()).toMatchObject({ error: 'token_revoked' })
     })
+
+    it('routes read=ask tools (list_agents, get_status, get_task_result) through approval with honest audit entries and no result leak on cards', async () => {
+      const token = generateDispatchToken()
+      const approvals: Array<{ tool: string; category: string; summary: string }> = []
+      const pendingResolvers: Array<(r: 'approved' | 'denied' | 'timeout') => void> = []
+      const audit: Array<Record<string, unknown>> = []
+
+      server = await startDispatchMcpServer({
+        authenticate: () => ({
+          status: 'ok',
+          caller: {
+            tokenId: 'tok_read',
+            tokenLabel: 'Read Caller',
+            kind: 'named',
+            allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-research' }]
+          }
+        }),
+        getPolicy: (category) => (category === 'read' ? 'ask' : 'allow'),
+        listAgents: async () => ALL_AGENTS.slice(0, 1),
+        runTask: async () => 'PRIVATE_TASK_RESULT_BODY',
+        requestApproval: (req) => {
+          approvals.push({ tool: req.tool, category: req.category, summary: req.summary })
+          return new Promise((resolve) => { pendingResolvers.push(resolve) })
+        },
+        onAudit: (entry) => audit.push(entry as unknown as Record<string, unknown>)
+      })
+
+      const callRaw = (name: string, args: Record<string, unknown>) =>
+        fetch(server!.mcpUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream'
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+        }).then(async (r) => (await r.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } })
+
+      // list_agents denied under read=ask
+      const listPromise = callRaw('list_agents', {})
+      await vi.waitFor(() => expect(pendingResolvers).toHaveLength(1))
+      expect(approvals[0]).toMatchObject({ tool: 'list_agents', category: 'read' })
+      pendingResolvers[0]!('denied')
+      const listDenied = await listPromise
+      expect(listDenied.result.isError).toBe(true)
+      expect(parseToolJson(listDenied.result as never)['error']).toBe('declined')
+      expect(audit.find((e) => e['tool'] === 'list_agents')).toMatchObject({ decision: 'denied', errorCategory: 'declined' })
+
+      // get_status timeout under read=ask
+      const statusPromise = callRaw('get_status', {})
+      await vi.waitFor(() => expect(pendingResolvers).toHaveLength(2))
+      expect(approvals[1]).toMatchObject({ tool: 'get_status', category: 'read' })
+      pendingResolvers[1]!('timeout')
+      const statusTimeout = await statusPromise
+      expect(statusTimeout.result.isError).toBe(true)
+      expect(parseToolJson(statusTimeout.result as never)['error']).toBe('approval_timeout')
+      expect(audit.find((e) => e['tool'] === 'get_status')).toMatchObject({ decision: 'timeout', errorCategory: 'timeout' })
+
+      // Create a completed task (send=allow), then poll get_task_result under read=ask.
+      const started = await callRaw('delegate_task', { agent_id: 'acc-1:agent-research', task: 'Do work' })
+      const taskId = parseToolJson(started.result as never)['task_id'] as string
+      const resultPromise = callRaw('get_task_result', { task_id: taskId })
+      await vi.waitFor(() => expect(pendingResolvers).toHaveLength(3))
+      expect(approvals[2]).toMatchObject({ tool: 'get_task_result', category: 'read' })
+      expect(JSON.stringify(approvals[2])).not.toContain('PRIVATE_TASK_RESULT_BODY')
+      pendingResolvers[2]!('approved')
+      const resultOk = await resultPromise
+      expect(resultOk.result.isError).toBeFalsy()
+      expect(parseToolJson(resultOk.result as never)['result']).toBe('PRIVATE_TASK_RESULT_BODY')
+      expect(audit.find((e) => e['tool'] === 'get_task_result')).toMatchObject({ decision: 'approved', outcome: 'ok' })
+    })
+
+    it('re-resolves live caller scope after approval so narrowing allowlist mid-approval fails closed', async () => {
+      const token = generateDispatchToken()
+      let liveScope = [{ accountId: 'acc-1', agentId: 'agent-research' }]
+      let resolveApproval!: (r: 'approved' | 'denied' | 'timeout') => void
+      const runTask = vi.fn(async () => 'should not run')
+      const audit: Array<Record<string, unknown>> = []
+
+      server = await startDispatchMcpServer({
+        authenticate: () => ({
+          status: 'ok',
+          caller: {
+            tokenId: 'tok_scope',
+            tokenLabel: 'Scoped',
+            kind: 'named',
+            allowedTargets: [...liveScope]
+          }
+        }),
+        getCallerScope: () => liveScope,
+        getPolicy: (category) => (category === 'send' ? 'ask' : 'allow'),
+        listAgents: async (targets) => ALL_AGENTS.filter((a) => targets.some((t) => `${t.accountId}:${t.agentId}` === a.id)),
+        runTask,
+        requestApproval: () => new Promise((resolve) => { resolveApproval = resolve }),
+        onAudit: (entry) => audit.push(entry as unknown as Record<string, unknown>)
+      })
+
+      const client = await connectClient(server.mcpUrl, token)
+      const pending = client.callTool({
+        name: 'delegate_task',
+        arguments: { agent_id: 'acc-1:agent-research', task: 'Run on soon-to-be-removed agent' }
+      })
+      await vi.waitFor(() => expect(resolveApproval).toBeDefined())
+
+      // Global allowlist removes the agent while the approval card is pending.
+      liveScope = []
+      resolveApproval('approved')
+      const res = await pending
+      expect(res.isError).toBe(true)
+      expect(parseToolJson(res)['error']).toBe('agent_not_allowed')
+      expect(runTask).not.toHaveBeenCalled()
+      expect(audit.some((e) => e['decision'] === 'out_of_scope' && e['tool'] === 'delegate_task')).toBe(true)
+    })
+
+    it('aborts in-flight executions on abortToken and returns HTTP 401 instead of a 200 result', async () => {
+      const token = generateDispatchToken()
+      let active = true
+      let observedSignal: AbortSignal | undefined
+      let finishLate!: (v: string) => void
+      const audit: Array<Record<string, unknown>> = []
+
+      server = await startDispatchMcpServer({
+        authenticate: () => ({
+          status: 'ok',
+          caller: {
+            tokenId: 'tok_inflight',
+            tokenLabel: 'In Flight',
+            kind: 'named',
+            allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-research' }]
+          }
+        }),
+        isCallerActive: () => active,
+        getPolicy: () => 'allow',
+        listAgents: async () => ALL_AGENTS.slice(0, 1),
+        runTask: (_target, _task, signal) => {
+          observedSignal = signal
+          return new Promise<string>((resolve) => { finishLate = resolve })
+        },
+        onAudit: (entry) => audit.push(entry as unknown as Record<string, unknown>)
+      })
+
+      const pending = fetch(server.mcpUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'delegate_task', arguments: { agent_id: 'acc-1:agent-research', task: 'Long task' } }
+        })
+      })
+      await vi.waitFor(() => expect(observedSignal).toBeDefined())
+      expect(observedSignal!.aborted).toBe(false)
+
+      active = false
+      server.abortToken('tok_inflight')
+      expect(observedSignal!.aborted).toBe(true)
+      finishLate('LATE_SECRET_RESULT')
+
+      const res = await pending
+      expect(res.status).toBe(401)
+      const body = await res.json() as Record<string, unknown>
+      expect(body['error']).toBe('token_revoked')
+      expect(JSON.stringify(body)).not.toContain('LATE_SECRET_RESULT')
+      expect(audit.some((e) => e['tokenId'] === 'tok_inflight' && e['decision'] === 'revoked')).toBe(true)
+    })
   })
 })

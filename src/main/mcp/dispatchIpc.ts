@@ -283,6 +283,16 @@ function isCallerActive(tokenId: string): boolean {
   return Boolean(token && token.revokedAtMs === undefined)
 }
 
+function resolveCallerEffectiveScope(tokenId: string): DispatchAgentTarget[] | undefined {
+  const cfg = config()
+  if (tokenId === 'env') {
+    return active?.envTokenHash ? [...cfg.allowedTargets] : undefined
+  }
+  const token = cfg.tokens.find((t) => t.id === tokenId)
+  if (!token || token.revokedAtMs !== undefined) return undefined
+  return effectiveDispatchTargets(cfg.allowedTargets, token.allowedTargets)
+}
+
 function touchConnector(): void {
   if (!active) return
   if (active.idleTimer) {
@@ -345,7 +355,7 @@ function stateView(opts: { includeToken?: boolean; error?: string } = {}): Dispa
       ...(active?.expiresAt !== undefined ? { expiresAt: active.expiresAt } : {}),
       ...(error ? { error } : {})
     },
-    ...(opts.includeToken && sessionToken && !envHash && revealable ? { token: sessionToken } : {})
+    ...(opts.includeToken && sessionToken && !envHash && revealable ? { token: sessionToken, tokenId: 'default' } : {})
   }
 }
 
@@ -454,6 +464,7 @@ async function startConnectorInternal(
     server = await startDispatchMcpServer({
       authenticate: authenticateCaller,
       isCallerActive,
+      getCallerScope: resolveCallerEffectiveScope,
       getPolicy: (category) => resolveDispatchCategoryPolicy(config().categoryPolicies, category),
       listAgents: listAllowedAgents,
       runTask: runDelegatedGrokTask,
@@ -628,8 +639,9 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
       case 'issueToken': {
         const label = sanitizeNewTokenLabel(request.label)
         if (!label) throw new Error('Token label is required')
-        const targets = sanitizeDispatchTargets(request.targets)
         const cfg = config()
+        // Store only targets already in the global allowlist so widening it later never widens existing tokens.
+        const targets = effectiveDispatchTargets(cfg.allowedTargets, sanitizeDispatchTargets(request.targets))
         const token = generateDispatchToken()
         const id = `tok_${randomUUID().replace(/-/g, '').slice(0, 16)}`
         const entry: StoredDispatchToken = {
@@ -652,6 +664,7 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         if (tokenId === 'env') {
           if (active?.envTokenHash) {
             active.envTokenHash = undefined
+            active.server.abortToken('env')
             approvals?.cancelForToken('env')
           }
           return stateView()
@@ -660,6 +673,7 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         if (index >= 0 && cfg.tokens[index]!.revokedAtMs === undefined) {
           cfg.tokens[index] = { ...cfg.tokens[index]!, revokedAtMs: Date.now() }
           persist({ ...cfg, tokens: [...cfg.tokens] })
+          active?.server.abortToken(tokenId)
           approvals?.cancelForToken(tokenId)
           if (cfg.tokens[index]!.kind === 'default') sessionToken = undefined
         }
@@ -686,8 +700,10 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         // Explicit UI token rotation supersedes a running headless connector's env token in place.
         if (active?.envTokenHash) {
           active.envTokenHash = undefined
+          active?.server.abortToken('env')
           approvals?.cancelForToken('env')
         }
+        active?.server.abortToken('default')
         approvals?.cancelForToken('default')
         const token = generateDispatchToken()
         const cfg = config()

@@ -393,4 +393,65 @@ describe('DispatchMcpSettingsPanel category policies, scoped tokens & audit log'
     }
     expect(consoleError).not.toHaveBeenCalled()
   })
+
+  it('clears the displayed default bearer token when that token is revoked while a named token stays active', async () => {
+    const defaultEntry: DispatchTokenView = {
+      id: 'default',
+      label: 'Default',
+      kind: 'default',
+      createdAtMs: 1,
+      allowedTargets: [{ accountId: 'acc_grok_1', agentId: 'agent_1' }],
+      sessionRevealable: true
+    }
+    const namedEntry: DispatchTokenView = {
+      id: 'tok_named',
+      label: 'Claude Desktop',
+      kind: 'named',
+      createdAtMs: 2,
+      allowedTargets: [{ accountId: 'acc_grok_1', agentId: 'agent_1' }]
+    }
+    let tokens = [defaultEntry, namedEntry]
+    const requests: DispatchMcpRequest[] = []
+    const request = vi.fn<DispatchMcpBridge['request']>(async (req) => {
+      requests.push(req)
+      if (req.op === 'rotateToken') {
+        return { ...makeState(tokens), token: 'default-session-plaintext-token' }
+      }
+      if (req.op === 'revokeToken') {
+        tokens = tokens.map((t) =>
+          t.id === req.tokenId ? { ...t, revokedAtMs: Date.now(), sessionRevealable: false } : t
+        )
+      }
+      return makeState(tokens)
+    })
+    await mount(request)
+
+    await click(findButton(container, 'Regenerate token')!)
+    const bearerInput = () =>
+      allNodes(container).find(
+        (n) => n.nodeName === 'INPUT' && (n.value.includes('default-session-plaintext-token') || n.value.includes('••••'))
+      )
+    expect(bearerInput()?.value).toBe('default-session-plaintext-token')
+
+    const defaultRow = allNodes(container).find(
+      (n) => n.nodeName === 'LI' && n.textContent.includes('Default token')
+    )!
+    await click(findButton(defaultRow, 'Revoke')!)
+    expect(requests).toContainEqual({ op: 'revokeToken', tokenId: 'default' })
+
+    // Named token is still active (hasToken=true), but the revoked default plaintext must be gone.
+    expect(container.textContent).toContain('Claude Desktop')
+    const remainingInputs = allNodes(container).filter((n) => n.nodeName === 'INPUT')
+    expect(remainingInputs.some((n) => n.value.includes('default-session-plaintext-token'))).toBe(false)
+    expect(bearerInput()?.value).toBe('••••••••••••••••••••••••')
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+
+  it('renders a localized Clear button in Chinese instead of falling back to English', async () => {
+    usePrefsStore.setState({ locale: 'zh' })
+    const request = vi.fn<DispatchMcpBridge['request']>(async () => makeState([], [AUDIT_SAMPLE]))
+    await mount(request)
+    expect(findButton(container, '清空')).toBeDefined()
+    expect(consoleError).not.toHaveBeenCalled()
+  })
 })
