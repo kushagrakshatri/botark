@@ -10,12 +10,13 @@ import {
   stripRoomProtocolLines,
   truncateRoomMessage,
   type RoomMemory,
+  type RoomPromptBudget,
   type TurnPromptOptions
 } from './roomMemory'
 import type { ChatMediaPart } from '@/types'
 
 export { advanceRoomMemory } from './roomMemory'
-export type { RoomMemory, TurnPromptOptions } from './roomMemory'
+export type { RoomMemory, RoomPromptBudget, RoomPromptBudgetPreset, TurnPromptOptions } from './roomMemory'
 
 export interface RoomMember {
   botId: string
@@ -77,6 +78,8 @@ export interface CollabRoom {
   createdAt?: number
   /** Bounded local memory covering earlier turns beyond the raw recent window. */
   memory?: RoomMemory
+  /** Optional per-room per-turn prompt injection budget (defaults to the `default` preset). */
+  promptBudget?: RoomPromptBudget
 }
 
 export function normalizeMentionName(name: string): string {
@@ -402,7 +405,7 @@ export function turnPrompt(
   trigger?: RoomMessage,
   options?: TurnPromptOptions
 ): string {
-  const opts = normalizeTurnPromptOptions(options)
+  const opts = normalizeTurnPromptOptions(options, room.promptBudget)
   const isCoordinator = member.botId === room.coordinatorId
   const plainAssistant = refusesRoomFrame(member.platform) && !isCoordinator
   const canDelegate = isCoordinator || (!room.coordinatorId && room.mode === 'auto')

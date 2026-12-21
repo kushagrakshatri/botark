@@ -30,6 +30,7 @@ import {
 import {
   advanceRoomMemory,
   normalizeRoomMemory,
+  normalizeRoomPromptBudget,
   rebuildRoomMemory,
   setRoomMemoryNotes
 } from './roomMemory'
@@ -40,6 +41,29 @@ import { requestedTool } from './toolRequests'
 export interface RoomTurnProgress {
   turn: number
   limit: number
+}
+
+export interface RoomQueuedTurnRef {
+  botId: string
+  triggerId: string
+  handoffId?: string
+}
+
+export interface RoomRoundLimitPause {
+  limit: number
+  pending: RoomQueuedTurnRef[]
+  pendingTool?: {
+    botId: string
+    name: string
+    args: Record<string, unknown>
+    postId: string
+  }
+}
+
+interface QueuedRoomTurn {
+  member: RoomMember
+  trigger: RoomMessage
+  handoff?: RoomMessage
 }
 
 interface SlackDestination {
@@ -56,6 +80,7 @@ interface RoomState {
   liveReplies: Record<string, RoomMessage | undefined>
   turnProgress: Record<string, RoomTurnProgress | undefined>
   errors: Record<string, string | undefined>
+  roundLimitPauses: Record<string, RoomRoundLimitPause | undefined>
 }
 
 function roomStorageBacking(): Storage | undefined {
@@ -97,6 +122,7 @@ export const useRooms = create<RoomState>()(
       liveReplies: {},
       turnProgress: {},
       errors: {},
+      roundLimitPauses: {},
       slackDestinations: {},
       externalAudiences: {}
     }),
@@ -112,29 +138,34 @@ export const useRooms = create<RoomState>()(
         const safeRooms = Array.isArray(raw.rooms)
           ? raw.rooms
               .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object' && typeof (r as { id?: unknown }).id === 'string'))
-              .map((r) => ({
-                id: String(r.id),
-                title: typeof r.title === 'string' && r.title.trim() ? r.title : '协作讨论',
-                pinned: typeof r.pinned === 'boolean' ? r.pinned : undefined,
-                members: Array.isArray(r.members) ? (r.members as RoomMember[]).map((m) => ({
-                  ...m,
-                  cursor: typeof m.cursor === 'number' && Number.isFinite(m.cursor) ? Math.max(0, Math.floor(m.cursor)) : 0,
-                  ...(typeof m.briefKey === 'string' ? { briefKey: m.briefKey } : {})
-                })) : [],
-                messages: Array.isArray(r.messages) ? (r.messages as RoomMessage[]).map((m) =>
-                  r.finalId && m?.id === r.finalId ? { ...m, final: true } : m
-                ) : [],
-                mode: r.mode === 'manual' ? ('manual' as const) : ('auto' as const),
-                limit: typeof r.limit === 'number' && r.limit > 0 ? r.limit : 6,
-                brief: typeof r.brief === 'string' ? r.brief : '',
-                coordinatorId: typeof r.coordinatorId === 'string' ? r.coordinatorId : undefined,
-                slackParent: typeof r.slackParent === 'string' ? r.slackParent : undefined,
-                slackChannel: typeof r.slackChannel === 'string' ? r.slackChannel : undefined,
-                slackThread: typeof r.slackThread === 'string' ? r.slackThread : undefined,
-                finalId: typeof r.finalId === 'string' ? r.finalId : undefined,
-                createdAt: typeof r.createdAt === 'number' ? r.createdAt : undefined,
-                ...(r.memory !== undefined && normalizeRoomMemory(r.memory) ? { memory: normalizeRoomMemory(r.memory) } : {})
-              }))
+              .map((r) => {
+                const memory = r.memory !== undefined ? normalizeRoomMemory(r.memory) : undefined
+                const promptBudget = r.promptBudget !== undefined ? normalizeRoomPromptBudget(r.promptBudget) : undefined
+                return {
+                  id: String(r.id),
+                  title: typeof r.title === 'string' && r.title.trim() ? r.title : '协作讨论',
+                  pinned: typeof r.pinned === 'boolean' ? r.pinned : undefined,
+                  members: Array.isArray(r.members) ? (r.members as RoomMember[]).map((m) => ({
+                    ...m,
+                    cursor: typeof m.cursor === 'number' && Number.isFinite(m.cursor) ? Math.max(0, Math.floor(m.cursor)) : 0,
+                    ...(typeof m.briefKey === 'string' ? { briefKey: m.briefKey } : {})
+                  })) : [],
+                  messages: Array.isArray(r.messages) ? (r.messages as RoomMessage[]).map((m) =>
+                    r.finalId && m?.id === r.finalId ? { ...m, final: true } : m
+                  ) : [],
+                  mode: r.mode === 'manual' ? ('manual' as const) : ('auto' as const),
+                  limit: typeof r.limit === 'number' && r.limit > 0 ? r.limit : 6,
+                  brief: typeof r.brief === 'string' ? r.brief : '',
+                  coordinatorId: typeof r.coordinatorId === 'string' ? r.coordinatorId : undefined,
+                  slackParent: typeof r.slackParent === 'string' ? r.slackParent : undefined,
+                  slackChannel: typeof r.slackChannel === 'string' ? r.slackChannel : undefined,
+                  slackThread: typeof r.slackThread === 'string' ? r.slackThread : undefined,
+                  finalId: typeof r.finalId === 'string' ? r.finalId : undefined,
+                  createdAt: typeof r.createdAt === 'number' ? r.createdAt : undefined,
+                  ...(memory ? { memory } : {}),
+                  ...(promptBudget ? { promptBudget } : {})
+                }
+              })
           : []
         return { ...current, rooms: safeRooms }
       }
@@ -313,13 +344,21 @@ useBotStore.subscribe((state, prev) => {
   }
 })
 
-const pendingTurns = new Map<string, Promise<unknown>>()
-const runs = new Map<string, {
+interface RoomRunTimeouts {
+  prepMs?: number
+  turnMs?: number
+  predecessorGraceMs?: number
+}
+
+interface RoomRun {
   controller: AbortController
   finished: Promise<void>
   finish: () => void
   slackDestination?: SlackDestination
-}>()
+}
+
+const pendingTurns = new Map<string, Promise<unknown>>()
+const runs = new Map<string, RoomRun>()
 const activeAccounts = new Set<string>()
 const roomById = (id: string) => useRooms.getState().rooms.find((r) => r.id === id)
 
@@ -396,12 +435,17 @@ export function stopRoom(id: string) {
   useRooms.setState((s) => ({
     speakers: { ...s.speakers, [id]: undefined },
     liveReplies: { ...s.liveReplies, [id]: undefined },
-    turnProgress: { ...s.turnProgress, [id]: undefined }
+    turnProgress: { ...s.turnProgress, [id]: undefined },
+    roundLimitPauses: { ...s.roundLimitPauses, [id]: undefined }
   }))
 }
 
 function setError(id: string, error?: string) {
   useRooms.setState((s) => ({ errors: { ...s.errors, [id]: error } }))
+}
+
+function setRoundLimitPause(id: string, pause?: RoomRoundLimitPause) {
+  useRooms.setState((s) => ({ roundLimitPauses: { ...s.roundLimitPauses, [id]: pause } }))
 }
 
 function clearRoomSpeaker(state: RoomState, id: string, memberName: string) {
@@ -420,15 +464,23 @@ export function togglePinRoom(id: string) {
 
 export function updateRoomConfig(
   id: string,
-  patch: Partial<Pick<CollabRoom, 'mode' | 'limit'>>
+  patch: Partial<Pick<CollabRoom, 'mode' | 'limit' | 'promptBudget'>>
 ) {
-  update(id, (r) => ({
-    ...r,
-    ...(patch.mode && !r.coordinatorId ? { mode: patch.mode } : {}),
-    ...(patch.limit !== undefined
-      ? { limit: Math.max(1, Math.min(24, Math.round(patch.limit))) }
-      : {})
-  }))
+  update(id, (r) => {
+    const next: CollabRoom = {
+      ...r,
+      ...(patch.mode && !r.coordinatorId ? { mode: patch.mode } : {}),
+      ...(patch.limit !== undefined
+        ? { limit: Math.max(1, Math.min(24, Math.round(patch.limit))) }
+        : {})
+    }
+    if (patch.promptBudget !== undefined) {
+      const promptBudget = normalizeRoomPromptBudget(patch.promptBudget)
+      if (promptBudget) next.promptBudget = promptBudget
+      else delete next.promptBudget
+    }
+    return next
+  })
 }
 
 export function clearRoomTranscript(id: string) {
@@ -554,7 +606,8 @@ export function removeMember(roomId: string, botId: string): { ok: boolean; erro
     rooms: s.rooms.map((r) =>
       r.id === roomId ? { ...r, members: r.members.filter((m) => m.botId !== botId) } : r
     ),
-    errors: { ...s.errors, [roomId]: undefined }
+    errors: { ...s.errors, [roomId]: undefined },
+    roundLimitPauses: { ...s.roundLimitPauses, [roomId]: undefined }
   }))
   return { ok: true }
 }
@@ -609,7 +662,8 @@ export function addMemberToRoom(roomId: string, botId: string): { ok: boolean; e
   }
   useRooms.setState((s) => ({
     rooms: s.rooms.map((r) => (r.id === roomId ? { ...r, members: [...r.members, member] } : r)),
-    errors: { ...s.errors, [roomId]: undefined }
+    errors: { ...s.errors, [roomId]: undefined },
+    roundLimitPauses: { ...s.roundLimitPauses, [roomId]: undefined }
   }))
   return { ok: true }
 }
@@ -669,6 +723,11 @@ export function moveMemberToRoom(
     }),
     errors: {
       ...s.errors,
+      [sourceRoomId]: undefined,
+      [targetRoomId]: undefined
+    },
+    roundLimitPauses: {
+      ...s.roundLimitPauses,
       [sourceRoomId]: undefined,
       [targetRoomId]: undefined
     }
@@ -1062,69 +1121,125 @@ export function retryRoomBrief(id: string, botId?: string): Promise<void> {
   return submitBrief(id, brief)
 }
 
-export async function submitBrief(
-  id: string,
-  input: string,
-  { author = 'User', messageId = createId('post'), references = [], slackDestination, timeouts }: {
-    author?: string
-    messageId?: string
-    references?: RoomReference[]
-    slackDestination?: SlackDestination
-    timeouts?: { prepMs?: number; turnMs?: number; predecessorGraceMs?: number }
-  } = {}
-) {
-  reconcileRooms(id)
-  const room = roomById(id)
-  const text = input.trim() || (references.length ? '请查看随附资料。' : '')
-  if (!room || !text) return
-  stopRoom(id)
-  setError(id)
+function createRoomRun(id: string, destination?: SlackDestination): RoomRun {
   const controller = new AbortController()
   let finish!: () => void
   const finished = new Promise<void>((resolve) => { finish = resolve })
-  const destination = slackDestination ?? roomSlackDestination(room)
-  const run = { controller, finished, finish, slackDestination: destination }
-  const signal = controller.signal
+  const run: RoomRun = { controller, finished, finish, slackDestination: destination }
   runs.set(id, run)
-  const message: RoomMessage = {
-    id: messageId, author, text, createdAt: Date.now(),
-    ...(references.length ? { references } : {})
-  }
+  return run
+}
+
+function snapshotQueue(queue: readonly QueuedRoomTurn[]): RoomQueuedTurnRef[] {
+  return queue.map(({ member, trigger, handoff }) => ({
+    botId: member.botId,
+    triggerId: trigger.id,
+    ...(handoff ? { handoffId: handoff.id } : {})
+  }))
+}
+
+async function executeWorkspaceTool(
+  id: string,
+  room: CollabRoom,
+  member: RoomMember,
+  toolName: string | undefined,
+  toolArgs: Record<string, unknown>,
+  signal: AbortSignal,
+  destination?: SlackDestination,
+  parseError?: unknown
+): Promise<{ result: RoomMessage; toolFailed: boolean }> {
+  let resultText: string
+  let toolFailed = false
   try {
-    update(id, (r) => advanceRoomMemory({ ...r, brief: text, finalId: undefined, messages: [...r.messages, message] }))
-    const coordinator = room.members.find((m) => m.botId === room.coordinatorId)
-    const initial = coordinator ? [coordinator] : mentions(text, room.members)
-    if (!initial.length && room.mode === 'auto') {
-      const { accounts } = useBotStore.getState()
-      const first = room.members.find((member) => {
-        const status = adapterRegistry.get(member.platform)?.getStatus(member.accountId)
-        return status === 'online' || status === 'attention'
-      }) ?? room.members.find((member) => isConnectedStatus(accounts[member.accountId]?.status))
-        ?? room.members[0]
-      if (first) initial.push(first)
+    signal.throwIfAborted()
+    if (parseError !== undefined) throw parseError
+    if (!toolName) throw new Error('无效的工具请求')
+    const bridge = getBridge()?.workspace
+    if (!bridge) throw new Error('工作区不可用')
+    const recipient = roomRecipient(room, destination ? `Slack ${destination.channel}` : undefined)
+    resultText = await bridge.run(id, toolName, toolArgs, recipient, {
+      botId: member.botId,
+      accountId: member.accountId
+    })
+  } catch (error) {
+    signal.throwIfAborted()
+    const toolError = `工具请求失败：${error instanceof Error ? error.message : String(error)}`
+    resultText = destination && toolName ? '工具请求失败。请使用已有信息继续。' : toolError
+    toolFailed = true
+    setError(id, `@${member.name}：${toolError}`)
+  }
+  signal.throwIfAborted()
+  const result: RoomMessage = {
+    id: createId('post'), author: 'Tool', text: resultText, createdAt: Date.now(),
+    ...(toolFailed ? { localOnly: true } : {}),
+    ...(!toolFailed && toolName ? { references: [{ label: 'Requested tool', text: toolName }] } : {})
+  }
+  update(id, (r) => advanceRoomMemory({
+    ...r,
+    messages: [...r.messages, result]
+  }))
+  return { result, toolFailed }
+}
+
+function enqueueToolResult(
+  executed: { result: RoomMessage; toolFailed: boolean },
+  member: RoomMember,
+  coordinator: RoomMember | undefined,
+  queue: QueuedRoomTurn[],
+  toolRecovery: Set<string>,
+  hasBudget: boolean
+): void {
+  const { result, toolFailed } = executed
+  const isCoordinator = member.botId === coordinator?.botId
+  const isQueued = (botId: string) => queue.some((item) => item.member.botId === botId)
+  if (!toolFailed) {
+    queue.unshift({ member, trigger: result })
+  } else if (coordinator && !isCoordinator) {
+    if (!isQueued(coordinator.botId)) queue.push({ member: coordinator, trigger: result })
+  } else if (!queue.length && hasBudget && !toolRecovery.has(member.botId)) {
+    toolRecovery.add(member.botId)
+    queue.push({ member, trigger: result })
+  }
+}
+
+async function runRoomLoop(
+  id: string,
+  run: RoomRun,
+  queue: QueuedRoomTurn[],
+  options: {
+    limitOverride?: number
+    pendingTool?: RoomRoundLimitPause['pendingTool']
+    timeouts?: RoomRunTimeouts
+  } = {}
+): Promise<void> {
+  const { signal } = run.controller
+  const destination = run.slackDestination
+  const timeouts = options.timeouts
+  const effectiveLimit = (room: CollabRoom) => options.limitOverride ?? room.limit
+  const failed = new Set<string>()
+  const toolRecovery = new Set<string>()
+  const isQueued = (botId: string) => queue.some(({ member }) => member.botId === botId)
+  try {
+    if (options.pendingTool) {
+      const current = roomById(id)
+      const pendingMember = current?.members.find((m) => m.botId === options.pendingTool!.botId)
+      if (current && pendingMember) {
+        const coordinator = current.coordinatorId ? current.members.find((m) => m.botId === current.coordinatorId) : undefined
+        const executed = await executeWorkspaceTool(
+          id, current, pendingMember, options.pendingTool.name, options.pendingTool.args, signal, destination
+        )
+        enqueueToolResult(executed, pendingMember, coordinator, queue, toolRecovery, effectiveLimit(current) > 0)
+      }
     }
-    const queue: Array<{ member: RoomMember; trigger: RoomMessage; handoff?: RoomMessage }> =
-      initial.map((member) => ({ member, trigger: message }))
-    if (room.members.length === 0) {
-      setError(id, '群聊没有可对话的成员')
-      return
-    }
-    if (!queue.length && room.mode === 'manual') {
-      setError(
-        id,
-        `当前为「手动 @」模式，请用 @成员名 指定回复的成员（如 @${room.members[0]?.name ?? '成员'}）`
-      )
-      return
-    }
-    const failed = new Set<string>()
-    const toolRecovery = new Set<string>()
-    const isQueued = (botId: string) => queue.some(({ member }) => member.botId === botId)
     for (let turn = 0; queue.length; turn++) {
       signal.throwIfAborted()
       const current = roomById(id)
       if (!current) break
-      if (turn >= current.limit) {
-        setError(id, `已达 ${current.limit} 轮上限，待回复：${queue.map(({ member }) => '@' + member.name).join('、')}`)
+      const coordinator = current.coordinatorId ? current.members.find((m) => m.botId === current.coordinatorId) : undefined
+      const limit = effectiveLimit(current)
+      if (turn >= limit) {
+        setRoundLimitPause(id, { limit, pending: snapshotQueue(queue) })
+        setError(id, `已达 ${limit} 轮上限，待回复：${queue.map(({ member }) => '@' + member.name).join('、')}`)
         break
       }
       const next = queue.shift()!
@@ -1135,7 +1250,7 @@ export async function submitBrief(
       const pendingKey = JSON.stringify([id, turnLockKey(member)])
       useRooms.setState((s) => ({
         speakers: { ...s.speakers, [id]: member.name },
-        turnProgress: { ...s.turnProgress, [id]: { turn: turn + 1, limit: current.limit } }
+        turnProgress: { ...s.turnProgress, [id]: { turn: turn + 1, limit } }
       }))
       const postId = createId('post')
       let pending: ReturnType<typeof memberReply> | undefined
@@ -1197,6 +1312,7 @@ export async function submitBrief(
       signal.throwIfAborted()
       const latest = roomById(id)
       if (!latest) break
+      const latestLimit = effectiveLimit(latest)
       // Use the roster from the prompt to resolve names, then deliver by current bot ID.
       const classified = classifyRoomReply(reply.finalBubble ?? reply.text, member.botId, current.members, latest, reply.media.length > 0)
       const currentMembers = new Map(latest.members.map((m) => [m.botId, m]))
@@ -1243,50 +1359,37 @@ export async function submitBrief(
       }))
       if (done) break
       if (toolRequest) {
-        let resultText: string
-        let toolFailed = false
-        let requestedToolName: string | undefined
+        let parsedTool: { name: string; args: Record<string, unknown> } | undefined
+        let parseError: unknown
         try {
           signal.throwIfAborted()
-          const tool = requestedTool(post.text)
-          if (!tool) throw new Error('无效的工具请求')
-          requestedToolName = tool.name
-          if (turn + 1 >= latest.limit) {
-            setError(id, `已达 ${latest.limit} 轮上限，工具 ${tool.name} 尚未执行。`)
-            break
-          }
-          const bridge = getBridge()?.workspace
-          if (!bridge) throw new Error('工作区不可用')
-          const recipient = roomRecipient(latest, destination ? `Slack ${destination.channel}` : undefined)
-          resultText = await bridge.run(id, tool.name, tool.args, recipient, {
-            botId: member.botId,
-            accountId: member.accountId
-          })
+          parsedTool = requestedTool(post.text)
+          if (!parsedTool) throw new Error('无效的工具请求')
         } catch (error) {
           signal.throwIfAborted()
-          const toolError = `工具请求失败：${error instanceof Error ? error.message : String(error)}`
-          resultText = destination && requestedToolName ? '工具请求失败。请使用已有信息继续。' : toolError
-          toolFailed = true
-          setError(id, `@${member.name}：${toolError}`)
+          parsedTool = undefined
+          parseError = error
         }
-        signal.throwIfAborted()
-        const result: RoomMessage = {
-          id: createId('post'), author: 'Tool', text: resultText, createdAt: Date.now(),
-          ...(toolFailed ? { localOnly: true } : {}),
-          ...(!toolFailed && requestedToolName ? { references: [{ label: 'Requested tool', text: requestedToolName }] } : {})
+        if (!parsedTool) {
+          const executed = await executeWorkspaceTool(
+            id, latest, member, undefined, {}, signal, destination, parseError ?? new Error('无效的工具请求')
+          )
+          enqueueToolResult(executed, member, coordinator, queue, toolRecovery, turn + 1 < latestLimit)
+          continue
         }
-        update(id, (r) => advanceRoomMemory({
-          ...r,
-          messages: [...r.messages, result]
-        }))
-        if (!toolFailed) {
-          queue.unshift({ member, trigger: result })
-        } else if (coordinator && !isCoordinator) {
-          if (!isQueued(coordinator.botId)) queue.push({ member: coordinator, trigger: result })
-        } else if (!queue.length && turn + 1 < latest.limit && !toolRecovery.has(member.botId)) {
-          toolRecovery.add(member.botId)
-          queue.push({ member, trigger: result })
+        if (turn + 1 >= latestLimit) {
+          setRoundLimitPause(id, {
+            limit: latestLimit,
+            pending: snapshotQueue(queue),
+            pendingTool: { botId: member.botId, name: parsedTool.name, args: parsedTool.args, postId: post.id }
+          })
+          setError(id, `已达 ${latestLimit} 轮上限，工具 ${parsedTool.name} 尚未执行。`)
+          break
         }
+        const executed = await executeWorkspaceTool(
+          id, latest, member, parsedTool.name, parsedTool.args, signal, destination
+        )
+        enqueueToolResult(executed, member, coordinator, queue, toolRecovery, turn + 1 < latestLimit)
         continue
       }
       for (const botId of targets) {
@@ -1312,6 +1415,102 @@ export async function submitBrief(
         turnProgress: { ...s.turnProgress, [id]: undefined }
       }))
     }
-    finish()
+    run.finish()
+  }
+}
+
+/**
+ * Resumes a room paused at its round cap for another `extraRounds` turns
+ * (defaulting to `room.limit`) without appending a new human brief or resetting
+ * member sessions, cursors, or room memory.
+ */
+export async function continueRoom(id: string, extraRounds?: number): Promise<void> {
+  if (runs.has(id)) return
+  const pause = useRooms.getState().roundLimitPauses[id]
+  if (!pause) return
+  reconcileRooms(id)
+  const room = roomById(id)
+  if (!room) return
+  stopRoom(id)
+  setError(id)
+  const run = createRoomRun(id, roomSlackDestination(room))
+  const byId = new Map(room.messages.map((m) => [m.id, m]))
+  const fallbackTrigger = room.messages.at(-1)
+  const queue: QueuedRoomTurn[] = []
+  for (const item of pause.pending) {
+    const member = room.members.find((m) => m.botId === item.botId)
+    const trigger = byId.get(item.triggerId) ?? fallbackTrigger
+    if (!member || !trigger) continue
+    const handoff = item.handoffId ? byId.get(item.handoffId) : undefined
+    queue.push({ member, trigger, ...(handoff ? { handoff } : {}) })
+  }
+  const limitOverride = typeof extraRounds === 'number' && Number.isFinite(extraRounds)
+    ? Math.max(1, Math.min(24, Math.round(extraRounds)))
+    : undefined
+  await runRoomLoop(id, run, queue, { limitOverride, pendingTool: pause.pendingTool })
+}
+
+export async function submitBrief(
+  id: string,
+  input: string,
+  { author = 'User', messageId = createId('post'), references = [], slackDestination, timeouts }: {
+    author?: string
+    messageId?: string
+    references?: RoomReference[]
+    slackDestination?: SlackDestination
+    timeouts?: RoomRunTimeouts
+  } = {}
+) {
+  reconcileRooms(id)
+  const room = roomById(id)
+  const text = input.trim() || (references.length ? '请查看随附资料。' : '')
+  if (!room || !text) return
+  stopRoom(id)
+  setError(id)
+  const destination = slackDestination ?? roomSlackDestination(room)
+  const run = createRoomRun(id, destination)
+  const signal = run.controller.signal
+  const message: RoomMessage = {
+    id: messageId, author, text, createdAt: Date.now(),
+    ...(references.length ? { references } : {})
+  }
+  try {
+    update(id, (r) => advanceRoomMemory({ ...r, brief: text, finalId: undefined, messages: [...r.messages, message] }))
+    const coordinator = room.members.find((m) => m.botId === room.coordinatorId)
+    const initial = coordinator ? [coordinator] : mentions(text, room.members)
+    if (!initial.length && room.mode === 'auto') {
+      const { accounts } = useBotStore.getState()
+      const first = room.members.find((member) => {
+        const status = adapterRegistry.get(member.platform)?.getStatus(member.accountId)
+        return status === 'online' || status === 'attention'
+      }) ?? room.members.find((member) => isConnectedStatus(accounts[member.accountId]?.status))
+        ?? room.members[0]
+      if (first) initial.push(first)
+    }
+    const queue: QueuedRoomTurn[] = initial.map((member) => ({ member, trigger: message }))
+    if (room.members.length === 0) {
+      setError(id, '群聊没有可对话的成员')
+      return
+    }
+    if (!queue.length && room.mode === 'manual') {
+      setError(
+        id,
+        `当前为「手动 @」模式，请用 @成员名 指定回复的成员（如 @${room.members[0]?.name ?? '成员'}）`
+      )
+      return
+    }
+    await runRoomLoop(id, run, queue, { timeouts })
+  } catch (e) {
+    if (!signal.aborted) setError(id, e instanceof Error ? e.message : String(e))
+  } finally {
+    if (runs.get(id) === run) {
+      runs.delete(id)
+      useRooms.setState((s) => ({
+        speakers: { ...s.speakers, [id]: undefined },
+        liveReplies: { ...s.liveReplies, [id]: undefined },
+        turnProgress: { ...s.turnProgress, [id]: undefined }
+      }))
+    }
+    run.finish()
   }
 }

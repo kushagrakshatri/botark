@@ -202,6 +202,10 @@ function findTextarea(root: TestNode, label: string): TestNode | undefined {
   return allNodes(root).find((node) => node.nodeName === 'TEXTAREA' && node.attributes?.['aria-label'] === label)
 }
 
+function findInput(root: TestNode, label: string): TestNode | undefined {
+  return allNodes(root).find((node) => node.nodeName === 'INPUT' && node.attributes?.['aria-label'] === label)
+}
+
 async function fire(node: TestNode, type: string) {
   await act(async () => {
     const EventCtor = globalThis.Event as unknown as new (type: string) => unknown
@@ -309,6 +313,70 @@ describe('RoomMemorySection inspector UI', () => {
     expect(container.textContent).toContain(title)
     expect(findTextarea(container, notesLabel)).toBeDefined()
     expect(findButton(container, resetLabel)).toBeDefined()
+  })
+
+  it('switches per-room prompt budget presets and commits clamped custom overrides', async () => {
+    root = createRoot(container as unknown as Element)
+    const renderCurrent = async () => {
+      await act(async () => {
+        root!.render(createElement(RoomMemorySection, { room: useRooms.getState().rooms[0]! }))
+      })
+    }
+    await renderCurrent()
+    expect(container.textContent).toContain('Prompt budget')
+    expect(container.textContent).toContain('12000 total · 2200 memory · 8 recent')
+
+    await fire(findButton(container, 'Compact')!, 'click')
+    await renderCurrent()
+    expect(useRooms.getState().rooms[0]?.promptBudget).toEqual({ preset: 'compact' })
+    expect(container.textContent).toContain('6000 total · 1200 memory · 6 recent')
+
+    await fire(findButton(container, 'Large')!, 'click')
+    await renderCurrent()
+    expect(useRooms.getState().rooms[0]?.promptBudget).toEqual({ preset: 'large' })
+    expect(container.textContent).toContain('48000 total · 8000 memory · 16 recent')
+
+    await fire(findButton(container, 'Custom')!, 'click')
+    await renderCurrent()
+    const totalInput = findInput(container, 'Total prompt chars')!
+    expect(totalInput).toBeDefined()
+    await fire(totalInput, 'focusin')
+    await typeInto(totalInput, '999999')
+    await fire(totalInput, 'focusout')
+    await renderCurrent()
+    expect(useRooms.getState().rooms[0]?.promptBudget).toMatchObject({ preset: 'custom', maxChars: 64_000 })
+
+    const windowInput = findInput(container, 'Recent window')!
+    await fire(windowInput, 'focusin')
+    await typeInto(windowInput, '12')
+    await fire(windowInput, 'focusout')
+    await renderCurrent()
+    expect(useRooms.getState().rooms[0]?.promptBudget).toMatchObject({ preset: 'custom', maxChars: 64_000, recentWindow: 12 })
+
+    await fire(findButton(container, 'Default')!, 'click')
+    await renderCurrent()
+    expect(useRooms.getState().rooms[0]?.promptBudget).toBeUndefined()
+  })
+
+  it.each([
+    ['zh', '提示词预算', '紧凑', '大容量', '继续 {count} 轮'],
+    ['en', 'Prompt budget', 'Compact', 'Large', 'Continue for {count} more rounds'],
+    ['ja', 'プロンプト予算', 'コンパクト', '大容量', 'あと {count} ラウンド続ける'],
+    ['es', 'Presupuesto de prompt', 'Compacto', 'Amplio', 'Continuar {count} rondas más'],
+    ['ko', '프롬프트 예산', '컴팩트', '대용량', '{count}라운드 더 이어가기'],
+    ['ca', 'Pressupost de prompt', 'Compacte', 'Ampli', 'Continua {count} rondes més']
+  ] as const)('renders localized prompt budget and continuation copy in %s', async (locale, budgetLabel, compactLabel, largeLabel, continueTemplate) => {
+    usePrefsStore.setState({ locale })
+    root = createRoot(container as unknown as Element)
+    await act(async () => {
+      root!.render(createElement(RoomMemorySection, { room: useRooms.getState().rooms[0]! }))
+    })
+    expect(container.textContent).toContain(budgetLabel)
+    expect(findButton(container, compactLabel)).toBeDefined()
+    expect(findButton(container, largeLabel)).toBeDefined()
+    const { translate } = await import('@/lib/i18n')
+    const rendered = translate(locale, 'Continue for {count} more rounds', { count: 6 })
+    expect(rendered).toBe(continueTemplate.replace('{count}', '6'))
   })
 
   it('avoids React #185 update loops across rapid transient and turn-settle store updates', async () => {

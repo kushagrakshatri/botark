@@ -3,12 +3,15 @@ import { RotateCcw } from 'lucide-react'
 import { EmptyLine, Section } from '@/components/info/Section'
 import { Button } from '@/components/ui/Button'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
+import { useT } from '@/lib/i18n'
 import type { CollabRoom } from './model'
-import { DEFAULT_MEMORY_MAX_CHARS, MAX_MEMORY_NOTES_CHARS, roomMemoryBlock } from './roomMemory'
+import { DEFAULT_MEMORY_MAX_CHARS, MAX_MEMORY_NOTES_CHARS, resolveRoomPromptBudget, roomMemoryBlock } from './roomMemory'
 import { resetRoomMemory, updateRoomMemoryNotes } from './roomStore'
+import { RoomPromptBudgetEditor } from './RoomPromptBudgetEditor'
 
 export function RoomMemorySection({ room }: { room: CollabRoom }) {
   useDesktopLocale()
+  const t = useT()
   const memory = room.memory
   const storedNotes = memory?.notes ?? ''
   const [notesDraft, setNotesDraft] = useState(storedNotes)
@@ -24,13 +27,15 @@ export function RoomMemorySection({ room }: { room: CollabRoom }) {
   }, [storedNotes, notesDirty])
 
   const autoPreview = useMemo(
-    () => (memory ? roomMemoryBlock({ ...memory, notes: undefined }, { maxChars: DEFAULT_MEMORY_MAX_CHARS }) : ''),
+    () => (memory ? roomMemoryBlock({ ...memory, notes: undefined }, { maxChars: DEFAULT_MEMORY_MAX_CHARS, includeArchive: true }) : ''),
     [memory]
   )
   const usedChars = autoPreview.length + storedNotes.length
   const folded = memory?.foldedCount ?? 0
   const decisionCount = memory?.decisions.length ?? 0
   const artifactCount = memory?.artifacts.length ?? 0
+  const archivedCount = memory?.archive?.length ?? 0
+  const resolvedBudget = resolveRoomPromptBudget(room.promptBudget)
 
   const commitNotes = () => {
     if (!notesDirty) return
@@ -47,7 +52,10 @@ export function RoomMemorySection({ room }: { room: CollabRoom }) {
             '{0} turns folded · {1} decisions · {2} artifacts',
             [folded, decisionCount, artifactCount]
           )}
+          {archivedCount > 0 ? ` · ${t('Archived decisions: {count}', { count: archivedCount })}` : ''}
         </p>
+
+        <RoomPromptBudgetEditor room={room} />
 
         {autoPreview ? (
           <pre
@@ -89,7 +97,13 @@ export function RoomMemorySection({ room }: { room: CollabRoom }) {
         </div>
 
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[11px] text-ink-muted tabular-nums">
+          <span
+            className="text-[11px] text-ink-muted tabular-nums"
+            title={t('Local storage keeps up to {max} chars; each turn injects at most {injected}.', {
+              max: DEFAULT_MEMORY_MAX_CHARS,
+              injected: resolvedBudget.memoryMaxChars
+            })}
+          >
             {desktopCopy('{0} / {1} 字符', '{0} / {1} chars', [usedChars, DEFAULT_MEMORY_MAX_CHARS])}
           </span>
           <Button

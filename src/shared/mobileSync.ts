@@ -132,8 +132,17 @@ export interface MobileSyncedRoomMemory {
   decisions: string[]
   artifacts: string[]
   digest: string[]
+  archivedDecisions?: string[]
   notes?: string
   updatedAtMs: number
+}
+
+export interface MobileSyncedRoomPromptBudget {
+  preset: 'compact' | 'default' | 'large' | 'custom'
+  maxChars?: number
+  memoryMaxChars?: number
+  recentWindow?: number
+  maxMessageChars?: number
 }
 
 export interface MobileSyncedRoom {
@@ -155,6 +164,7 @@ export interface MobileSyncedRoom {
   messages: MobileSyncedRoomMessage[]
   liveReply?: MobileSyncedRoomMessage
   memory?: MobileSyncedRoomMemory
+  promptBudget?: MobileSyncedRoomPromptBudget
   updatedAtMs: number
 }
 
