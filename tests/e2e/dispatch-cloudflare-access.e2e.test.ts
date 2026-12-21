@@ -19,7 +19,7 @@ vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>()
   return {
     ...actual,
-    existsSync: (p: import('node:fs').PathLike) => String(p).endsWith('cloudflared') || actual.existsSync(p)
+    existsSync: (p: import('node:fs').PathLike) => /cloudflared(?:\.exe)?$/i.test(String(p)) || actual.existsSync(p)
   }
 })
 
