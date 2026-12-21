@@ -8,7 +8,7 @@ vi.mock('electron', async () => {
   return getElectronMockModule()
 })
 
-import type { PlatformAdapter } from '@adapters/types'
+import type { IncomingMessage, PlatformAdapter } from '@adapters/types'
 import { adapterRegistry } from '@adapters/registry'
 import { SCHEDULES_CHANNEL, type SchedulesRequest, type SchedulesStateView } from '@shared/schedules'
 import {
@@ -310,5 +310,140 @@ describe('E2E: local scheduled prompts & room automations', () => {
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(sendMessage).toHaveBeenCalledTimes(1)
     expect(useSchedulesStore.getState().history['sched_catchup']).toHaveLength(1)
+  })
+})
+
+describe('E2E: scheduled room briefs (repeated failure + ACK)', () => {
+  let win: ReturnType<typeof electronHarness.ensurePrimaryWindow>
+  let stopRenderer: (() => void) | undefined
+
+  beforeEach(async () => {
+    const { useRooms } = await import('@/rooms/roomStore')
+    electronHarness.reset({ preserveIpcHandlers: true })
+    win = electronHarness.ensurePrimaryWindow()
+    resetSchedulesForTests()
+    resetNotificationsForTests()
+    registerNotificationsIpc(() => win as unknown as Electron.BrowserWindow)
+    registerSchedulesIpc(() => win as unknown as Electron.BrowserWindow)
+    useBotStore.setState({
+      bots: [bot],
+      accounts: { 'acc-e2e': makeAccount('online') },
+      messages: {},
+      typing: {},
+      activity: {}
+    })
+    useRooms.setState({
+      rooms: [
+        {
+          id: 'room-e2e',
+          title: 'Manual Room',
+          members: [{ botId: bot.id, name: 'E2E Bot', platform: 'hermes', accountId: 'acc-e2e', cursor: 0 }],
+          messages: [],
+          mode: 'manual',
+          limit: 6,
+          brief: ''
+        }
+      ],
+      speakers: {},
+      liveReplies: {},
+      turnProgress: {},
+      errors: {}
+    })
+    useSchedulesStore.setState({ hydrated: false, schedules: [], history: {}, busyIds: {}, error: null })
+    let emitRoomReply!: (msg: IncomingMessage) => void
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({
+      id: 'hermes',
+      getStatus: () => 'online',
+      onMessage: (listener: typeof emitRoomReply) => {
+        emitRoomReply = listener
+        return () => {}
+      },
+      sendMessage: vi.fn(async (m) => {
+        m.onAccepted?.('session-e2e')
+        emitRoomReply({
+          id: `reply_${Date.now()}`,
+          conversationId: m.conversationId,
+          accountId: m.accountId,
+          text: '[FINAL] All good',
+          createdAt: Date.now()
+        } as IncomingMessage)
+        return { messageId: `m_${Date.now()}`, acceptedAt: Date.now(), sessionId: 'session-e2e' }
+      }),
+      subscribe: () => () => {}
+    } as unknown as PlatformAdapter)
+    vi.stubGlobal('window', { electron: electronHarness.buildRendererBridge() })
+    vi.stubGlobal('document', { visibilityState: 'hidden', hasFocus: () => false })
+  })
+
+  afterEach(() => {
+    stopRenderer?.()
+    stopRenderer = undefined
+    stopSchedules()
+    resetSchedulesForTests()
+    resetNotificationsForTests()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it('records error on consecutive identical manual-room failures and never sends a success toast', async () => {
+    startSchedules()
+    stopRenderer = startSchedulesBridge()
+    await waitFor(() => useSchedulesStore.getState().hydrated)
+
+    const created = await request({
+      op: 'create',
+      draft: {
+        name: 'Room status',
+        target: { kind: 'room', id: 'room-e2e' },
+        prompt: 'Daily status',
+        schedule: { kind: 'daily', time: '09:00' },
+        timezone: 'UTC'
+      }
+    })
+    const id = created.schedules[0]!.id
+    await request({ op: 'runNow', id })
+    await waitFor(() => useSchedulesStore.getState().history[id]?.length === 1)
+    await request({ op: 'runNow', id })
+    await waitFor(() => useSchedulesStore.getState().history[id]?.length === 2)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    expect(useSchedulesStore.getState().history[id]!.map((r) => r.status)).toEqual(['error', 'error'])
+    expect(MockNotification.instances.every((n) => n.options.title.startsWith('Schedule failed'))).toBe(true)
+  })
+
+  it('sends ackRun and tags scheduled room briefs with scheduleId when accepted', async () => {
+    const { useRooms } = await import('@/rooms/roomStore')
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) => ({ ...r, mode: 'auto' }))
+    }))
+    const acked: unknown[] = []
+    const origHandler = electronHarness.ipcHandlers.get(SCHEDULES_CHANNEL)!
+    electronHarness.ipcHandlers.set(SCHEDULES_CHANNEL, (event, raw) => {
+      if ((raw as { op?: string })?.op === 'ackRun') acked.push(raw)
+      return origHandler(event, raw)
+    })
+
+    startSchedules()
+    stopRenderer = startSchedulesBridge()
+    await waitFor(() => useSchedulesStore.getState().hydrated)
+    const created = await request({
+      op: 'create',
+      draft: {
+        name: 'Room ok',
+        target: { kind: 'room', id: 'room-e2e' },
+        prompt: 'Daily status',
+        schedule: { kind: 'daily', time: '09:00' },
+        timezone: 'UTC'
+      }
+    })
+    const id = created.schedules[0]!.id
+    await request({ op: 'runNow', id })
+    await waitFor(() => useSchedulesStore.getState().history[id]?.length === 1)
+    await waitFor(() => acked.length === 1)
+
+    const brief = useRooms.getState().rooms[0]!.messages[0]!
+    expect(brief.author).toBe('User')
+    expect(brief.scheduleId).toBe(id)
+    expect(useSchedulesStore.getState().history[id]![0]!.status).toBe('ok')
   })
 })

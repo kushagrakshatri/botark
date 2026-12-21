@@ -149,6 +149,34 @@ describe('computeNextRunAt: daily, weekdays, weekly & cron in IANA zones', () =>
     )
     expect(computeNextRunAt({ kind: 'cron', expression: '0 0 31 2 *' }, 'UTC', ref)).toBeNull()
   })
+
+  it('finds Feb 29 across 8-year century non-leap gaps quickly', () => {
+    const start = performance.now()
+    expect(computeNextRunAt({ kind: 'cron', expression: '0 0 29 2 *' }, 'UTC', Date.parse('2096-02-29T00:00:00Z'))).toBe(
+      '2104-02-29T00:00:00.000Z'
+    )
+    expect(computeNextRunAt({ kind: 'cron', expression: '0 0 29 2 *' }, 'UTC', Date.parse('2097-01-01T00:00:00Z'))).toBe(
+      '2104-02-29T00:00:00.000Z'
+    )
+    expect(performance.now() - start).toBeLessThan(250)
+  })
+
+  it('rejects sloppy ISO strings and rollover calendar dates for once schedules', () => {
+    for (const bad of [
+      '50',
+      '2026-02-30T09:00:00Z',
+      '2026-13-01T09:00:00Z',
+      '2026-06-15T24:00:00Z',
+      '2026-06-15T09:00',
+      '2026-06-15',
+      'June 15, 2026 9am'
+    ]) {
+      expect(validateScheduleSpec({ kind: 'once', at: bad }).ok, bad).toBe(false)
+      expect(computeNextRunAt({ kind: 'once', at: bad }, 'UTC', Date.parse('2026-01-01T00:00:00Z'))).toBeNull()
+    }
+    expect(validateScheduleSpec({ kind: 'once', at: '2028-02-29T09:00:00Z' }).ok).toBe(true)
+    expect(validateScheduleSpec({ kind: 'once', at: '2026-06-15T09:00:00+08:00' }).ok).toBe(true)
+  })
 })
 
 describe('computeNextRunAt: DST spring-forward gaps and fall-back folds', () => {

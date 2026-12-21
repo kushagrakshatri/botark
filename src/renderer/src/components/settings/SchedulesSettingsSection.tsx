@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { CalendarClock, ChevronDown, ChevronUp, History, Pencil, Play, Plus, Trash2 } from 'lucide-react'
-import { computeNextRunAt, validateScheduleSpec } from '@shared/scheduleTime'
+import { computeNextRunAt, isValidTimeZone, validateScheduleSpec } from '@shared/scheduleTime'
 import {
   SCHEDULE_MAX_GRACE_MINUTES,
   SCHEDULE_NAME_MAX,
@@ -27,54 +27,14 @@ import {
   formatRunStatusLabel,
   formatScheduleSpec,
   formatScheduleTimestamp,
+  isoToZonedInput,
   resolveScheduleTargetLabel,
-  systemTimeZone
+  systemTimeZone,
+  zonedInputToIso
 } from '../schedules/scheduleFormat'
 
 const FIELD =
   'mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink outline-none focus:border-accent-600'
-
-function isoToZonedInput(iso: string, timeZone: string): string {
-  try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23'
-    }).formatToParts(Date.parse(iso))
-    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '00'
-    return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}`
-  } catch {
-    return iso.slice(0, 16)
-  }
-}
-
-function zonedInputToIso(input: string, timeZone: string): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(input)
-  if (!match) return input
-  const [, y, m, d, h, min] = match
-  const wallUtc = Date.UTC(Number(y), Number(m) - 1, Number(d), Number(h), Number(min))
-  const offsetAt = (ms: number): number => {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hourCycle: 'h23'
-    }).formatToParts(ms)
-    const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0)
-    return Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second')) - Math.floor(ms / 1000) * 1000
-  }
-  const first = wallUtc - offsetAt(wallUtc)
-  const second = wallUtc - offsetAt(first)
-  return new Date(Number.isFinite(second) ? second : first).toISOString()
-}
 
 interface EditorState {
   id?: string
@@ -121,13 +81,11 @@ function editorStateFrom(item: ScheduleItem | null): EditorState {
   }
 }
 
-function ScheduleEditorDialog({
+export function ScheduleEditorForm({
   initial,
-  open,
   onClose
 }: {
   initial: ScheduleItem | null
-  open: boolean
   onClose: () => void
 }) {
   const tr = useT()
@@ -140,6 +98,7 @@ function ScheduleEditorDialog({
   const fallbackTargetKey = bots[0] ? `bot:${bots[0].id}` : rooms[0] ? `room:${rooms[0].id}` : ''
   const targetKey = form.targetKey || fallbackTargetKey
 
+  const tzValid = isValidTimeZone(form.timezone)
   const spec: ScheduleSpec = useMemo(() => {
     switch (form.kind) {
       case 'once':
@@ -157,14 +116,29 @@ function ScheduleEditorDialog({
     }
   }, [form.kind, form.onceLocal, form.timezone, form.intervalEvery, form.intervalUnit, form.time, form.dayOfWeek, form.cron])
 
-  const specValidation = validateScheduleSpec(spec)
+  const specValidation = tzValid ? validateScheduleSpec(spec) : ({ ok: false, error: tr('Timezone must be a valid IANA zone') } as const)
   const previewNext = specValidation.ok ? computeNextRunAt(specValidation.value, form.timezone, Date.now()) : null
+  const hasTarget = /^(bot|room):.+/.test(targetKey)
+  const graceValid =
+    Number.isInteger(form.graceMinutes) && form.graceMinutes >= 0 && form.graceMinutes <= SCHEDULE_MAX_GRACE_MINUTES
+  const canSave =
+    Boolean(form.name.trim()) &&
+    Boolean(form.prompt.trim()) &&
+    hasTarget &&
+    specValidation.ok &&
+    graceValid
+  const validationError = !tzValid
+    ? tr('Timezone must be a valid IANA zone')
+    : !specValidation.ok && (form.kind === 'once' ? Boolean(form.onceLocal) : true)
+      ? specValidation.error
+      : null
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     setError(null)
-    if (!specValidation.ok) {
-      setError(specValidation.error)
+    if (!canSave) {
+      if (!specValidation.ok) setError(specValidation.error)
+      else if (!hasTarget) setError(tr('Select a bot or room'))
       return
     }
     const colon = targetKey.indexOf(':')
@@ -200,13 +174,6 @@ function ScheduleEditorDialog({
   }
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) onClose()
-      }}
-      title={form.id ? tr('Edit schedule') : tr('New schedule')}
-    >
       <form className="flex flex-col gap-3.5" onSubmit={(e) => void submit(e)}>
         <label className="block text-[12px] font-medium text-ink-secondary">
           {tr('Schedule name')}
@@ -418,6 +385,11 @@ function ScheduleEditorDialog({
           />
         </div>
 
+        {validationError && (
+          <p role="alert" className="text-[12px] text-status-error-ink">
+            {validationError}
+          </p>
+        )}
         {error && (
           <p role="alert" className="text-[12px] text-status-error-ink">
             {desktopNotice(error)}
@@ -427,11 +399,33 @@ function ScheduleEditorDialog({
           <Button type="button" variant="secondary" onClick={onClose}>
             {tr('Cancel')}
           </Button>
-          <Button type="submit" variant="primary" disabled={saving}>
+          <Button type="submit" variant="primary" disabled={saving || !canSave}>
             {tr('Save schedule')}
           </Button>
         </div>
       </form>
+  )
+}
+
+export function ScheduleEditorDialog({
+  initial,
+  open,
+  onClose
+}: {
+  initial: ScheduleItem | null
+  open: boolean
+  onClose: () => void
+}) {
+  const tr = useT()
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onClose()
+      }}
+      title={initial ? tr('Edit schedule') : tr('New schedule')}
+    >
+      <ScheduleEditorForm initial={initial} onClose={onClose} />
     </Dialog>
   )
 }
@@ -522,7 +516,7 @@ export function SchedulesSectionView({
           {schedules.map((item) => {
             const busy = Boolean(busyIds[item.id])
             const expanded = Boolean(expandedIds[item.id])
-            const runs = history[item.id] ?? EMPTY_SCHEDULE_RUNS
+            const runs = Object.hasOwn(history, item.id) ? (history[item.id] ?? EMPTY_SCHEDULE_RUNS) : EMPTY_SCHEDULE_RUNS
             const confirming = confirmDeleteId === item.id
             return (
               <section key={item.id} className="rounded-2xl border border-line bg-surface shadow-soft">

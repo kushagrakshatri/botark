@@ -180,3 +180,33 @@ describe('ScheduleStore', () => {
     expect(() => store.create(draft())).toThrow(/maximum/i)
   })
 })
+
+describe('ScheduleStore: prototype-key schedule IDs', () => {
+  it('handles toString, constructor, and __proto__ IDs safely across create, runs, reload, and delete', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botark-sched-proto-'))
+    try {
+      const filePath = join(dir, 'schedules.json')
+      let now = NOW
+      const store = new ScheduleStore({ filePath, now: () => now })
+      for (const id of ['toString', 'constructor', '__proto__']) {
+        const item = store.create(draft({ name: `Job ${id}` }), id)
+        expect(item.id).toBe(id)
+        now += 1_000
+        const claim = store.claimRun(id, { slot: null, trigger: 'manual' })!
+        expect(store.completeRun(id, claim.runId, { status: 'ok' })).toMatchObject({ status: 'ok' })
+        expect(store.snapshot().history[id]).toHaveLength(1)
+      }
+      expect(({} as Record<string, unknown>)['polluted']).toBeUndefined()
+
+      const reloaded = new ScheduleStore({ filePath, now: () => now })
+      for (const id of ['toString', 'constructor', '__proto__']) {
+        expect(reloaded.get(id)?.id).toBe(id)
+        expect(reloaded.snapshot().history[id]).toHaveLength(1)
+      }
+      expect(reloaded.delete('__proto__')).toBe(true)
+      expect(reloaded.snapshot().history['__proto__']).toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

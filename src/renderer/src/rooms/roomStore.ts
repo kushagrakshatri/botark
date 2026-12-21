@@ -1458,12 +1458,14 @@ export async function continueRoom(id: string, extraRounds?: number): Promise<vo
 export async function submitBrief(
   id: string,
   input: string,
-  { author = 'User', messageId = createId('post'), references = [], slackDestination, timeouts }: {
+  { author = 'User', messageId = createId('post'), references = [], slackDestination, timeouts, scheduleId, onAccepted }: {
     author?: string
     messageId?: string
     references?: RoomReference[]
     slackDestination?: SlackDestination
     timeouts?: RoomRunTimeouts
+    scheduleId?: string
+    onAccepted?: () => void
   } = {}
 ) {
   reconcileRooms(id)
@@ -1477,7 +1479,8 @@ export async function submitBrief(
   const signal = run.controller.signal
   const message: RoomMessage = {
     id: messageId, author, text, createdAt: Date.now(),
-    ...(references.length ? { references } : {})
+    ...(references.length ? { references } : {}),
+    ...(scheduleId ? { scheduleId } : {})
   }
   try {
     update(id, (r) => advanceRoomMemory({ ...r, brief: text, finalId: undefined, messages: [...r.messages, message] }))
@@ -1504,6 +1507,7 @@ export async function submitBrief(
       )
       return
     }
+    onAccepted?.()
     await runRoomLoop(id, run, queue, { timeouts })
   } catch (e) {
     if (!signal.aborted) setError(id, e instanceof Error ? e.message : String(e))

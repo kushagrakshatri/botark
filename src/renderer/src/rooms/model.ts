@@ -58,6 +58,8 @@ export interface RoomMessage {
   localOnly?: boolean
   /** Platform message ID of a forwarded spontaneous bot post, used for per-room dedupe. */
   sourceMessageId?: string
+  /** Local schedule ID when this human brief was sent by a scheduled automation. */
+  scheduleId?: string
   createdAt?: number
 }
 

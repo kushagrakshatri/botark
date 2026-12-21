@@ -4,8 +4,10 @@ import { translate } from '@/lib/i18n'
 import {
   formatScheduleSpec,
   formatRunStatusLabel,
+  isoToZonedInput,
   nextSchedulesPreview,
-  resolveScheduleTargetLabel
+  resolveScheduleTargetLabel,
+  zonedInputToIso
 } from './scheduleFormat'
 
 const tr = (key: string, vars?: Record<string, string | number>) => translate('en', key, vars)
@@ -54,5 +56,33 @@ describe('scheduleFormat', () => {
       2
     )
     expect(upcoming.map((s) => s.id)).toEqual(['soon', 'later'])
+  })
+})
+
+describe('zoned datetime-local editor helpers', () => {
+  it('never throws on partial or invalid timezones and returns empty string for invalid conversions', () => {
+    for (const tz of ['A', 'America/', 'Not/AZone', '', 'UTC\n']) {
+      expect(() => zonedInputToIso('2026-06-15T09:00', tz)).not.toThrow()
+      expect(zonedInputToIso('2026-06-15T09:00', tz)).toBe('')
+      expect(() => isoToZonedInput('2026-06-15T09:00:00.000Z', tz)).not.toThrow()
+    }
+  })
+
+  it('rejects invalid calendar dates and malformed datetime-local input', () => {
+    expect(zonedInputToIso('2026-02-30T09:00', 'UTC')).toBe('')
+    expect(zonedInputToIso('2026-13-01T09:00', 'UTC')).toBe('')
+    expect(zonedInputToIso('2026-06-15T24:00', 'UTC')).toBe('')
+    expect(zonedInputToIso('not-a-date', 'UTC')).toBe('')
+  })
+
+  it('resolves DST spring-forward gaps to the gap-end transition and folds to the first occurrence', () => {
+    expect(zonedInputToIso('2026-03-08T02:30', 'America/New_York')).toBe('2026-03-08T07:00:00.000Z')
+    expect(zonedInputToIso('2026-11-01T01:30', 'America/New_York')).toBe('2026-11-01T05:30:00.000Z')
+    expect(zonedInputToIso('2026-10-04T02:15', 'Australia/Lord_Howe')).toBe('2026-10-03T15:30:00.000Z')
+  })
+
+  it('round-trips valid zoned times', () => {
+    expect(zonedInputToIso('2026-06-15T09:00', 'Asia/Shanghai')).toBe('2026-06-15T01:00:00.000Z')
+    expect(isoToZonedInput('2026-06-15T01:00:00.000Z', 'Asia/Shanghai')).toBe('2026-06-15T09:00')
   })
 })

@@ -1,8 +1,9 @@
 import { chmodSync } from 'node:fs'
 import { createId } from '@shared/id'
-import { computeNextRunAt, validateScheduleSpec } from '@shared/scheduleTime'
+import { computeNextRunAt, isValidScheduleIdentifier, validateScheduleSpec } from '@shared/scheduleTime'
 import {
   SCHEDULE_HISTORY_LIMIT,
+  SCHEDULE_ID_MAX,
   SCHEDULE_MAX_COUNT,
   normalizeSchedulesDocument,
   type ScheduleDraft,
@@ -67,11 +68,13 @@ export class ScheduleStore {
 
   snapshot(): SchedulesStateView {
     if (this.snapshotCache) return this.snapshotCache
+    const history: Record<string, ScheduleRunEntry[]> = Object.create(null) as Record<string, ScheduleRunEntry[]>
+    for (const [id, list] of Object.entries(this.doc.history)) {
+      history[id] = list.map((entry) => ({ ...entry }))
+    }
     this.snapshotCache = {
       schedules: this.doc.schedules.map((item) => ({ ...item, target: { ...item.target } })),
-      history: Object.fromEntries(
-        Object.entries(this.doc.history).map(([id, list]) => [id, list.map((entry) => ({ ...entry }))])
-      )
+      history
     }
     return this.snapshotCache
   }
@@ -84,6 +87,10 @@ export class ScheduleStore {
     return this.doc.schedules.find((item) => item.id === id)
   }
 
+  private historyFor(scheduleId: string): ScheduleRunEntry[] {
+    return Object.hasOwn(this.doc.history, scheduleId) ? (this.doc.history[scheduleId] ?? []) : []
+  }
+
   private nextRunId(scheduleId: string): string {
     this.doc.runSeq += 1
     return `${scheduleId}:${this.doc.runSeq}:${this.now().toString(36)}`
@@ -92,6 +99,9 @@ export class ScheduleStore {
   create(input: ScheduleDraft, id = createId('sched')): ScheduleItem {
     if (this.doc.schedules.length >= SCHEDULE_MAX_COUNT) {
       throw new Error(`Maximum of ${SCHEDULE_MAX_COUNT} schedules reached`)
+    }
+    if (!isValidScheduleIdentifier(id, SCHEDULE_ID_MAX) || this.get(id)) {
+      throw new Error('Invalid or duplicate schedule id')
     }
     const nowMs = this.now()
     const nowIso = new Date(nowMs).toISOString()
@@ -181,7 +191,7 @@ export class ScheduleStore {
     const index = this.doc.schedules.findIndex((item) => item.id === id)
     if (index < 0) return false
     this.doc.schedules.splice(index, 1)
-    delete this.doc.history[id]
+    if (Object.hasOwn(this.doc.history, id)) delete this.doc.history[id]
     for (const [runId, pending] of this.pending) {
       if (pending.scheduleId === id) this.pending.delete(runId)
     }
@@ -260,7 +270,7 @@ export class ScheduleStore {
     runId: string,
     result: ScheduleRunOutcome
   ): ScheduleRunEntry | null {
-    const existing = this.doc.history[scheduleId]?.find((entry) => entry.runId === runId)
+    const existing = this.historyFor(scheduleId).find((entry) => entry.runId === runId)
     if (existing) return existing
     const pending = this.pending.get(runId)
     if (!pending || pending.scheduleId !== scheduleId) return null
@@ -287,7 +297,12 @@ export class ScheduleStore {
   }
 
   private appendHistory(scheduleId: string, entry: ScheduleRunEntry): void {
-    const list = [...(this.doc.history[scheduleId] ?? []), entry]
-    this.doc.history[scheduleId] = list.slice(-SCHEDULE_HISTORY_LIMIT)
+    const list = [...this.historyFor(scheduleId), entry].slice(-SCHEDULE_HISTORY_LIMIT)
+    Object.defineProperty(this.doc.history, scheduleId, {
+      value: list,
+      writable: true,
+      enumerable: true,
+      configurable: true
+    })
   }
 }

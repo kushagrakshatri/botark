@@ -1,6 +1,9 @@
+import { isValidTimeZone, parseStrictIsoTimestamp, resolveLocalCivilMs } from '@shared/scheduleTime'
 import type { ScheduleItem, ScheduleRunEntry, ScheduleSpec, ScheduleTarget } from '@shared/schedules'
 import type { TFn } from '@/lib/i18n'
 import type { Locale } from '@/store/prefsStore'
+
+const DATETIME_LOCAL_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/
 
 const WEEKDAY_KEYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const
 
@@ -105,4 +108,41 @@ export function nextSchedulesPreview(schedules: readonly ScheduleItem[], limit =
     .slice()
     .sort((a, b) => Date.parse(a.nextRunAt!) - Date.parse(b.nextRunAt!))
     .slice(0, Math.max(0, limit))
+}
+
+/** Format an ISO timestamp for `<input type="datetime-local">` in `timeZone`; falls back to UTC if invalid. */
+export function isoToZonedInput(iso: string, timeZone: string): string {
+  const ms = parseStrictIsoTimestamp(iso) ?? Date.parse(iso)
+  if (!Number.isFinite(ms)) return ''
+  const zone = isValidTimeZone(timeZone) ? timeZone : 'UTC'
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: zone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23'
+    }).formatToParts(ms)
+    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '00'
+    const hour = String(Number(get('hour')) % 24).padStart(2, '0')
+    return `${get('year')}-${get('month')}-${get('day')}T${hour}:${get('minute')}`
+  } catch {
+    return new Date(ms).toISOString().slice(0, 16)
+  }
+}
+
+/**
+ * Parse `<input type="datetime-local">` in `timeZone` without ever throwing on
+ * partial/invalid zones. Returns '' when the zone or calendar date is invalid,
+ * and uses gap-end / first-fold DST semantics from `scheduleTime`.
+ */
+export function zonedInputToIso(input: string, timeZone: string): string {
+  if (!isValidTimeZone(timeZone)) return ''
+  const match = DATETIME_LOCAL_RE.exec(input)
+  if (!match) return ''
+  const [, y, mo, d, h, mi] = match
+  const ms = resolveLocalCivilMs(Number(y), Number(mo), Number(d), Number(h), Number(mi), timeZone)
+  return ms === null ? '' : new Date(ms).toISOString()
 }

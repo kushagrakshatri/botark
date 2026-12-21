@@ -78,6 +78,9 @@ export function registerSchedulesIpc(getWindow: () => BrowserWindow | null): voi
       case 'rendererReady':
         current.rendererReady()
         return store.snapshot()
+      case 'ackRun':
+        current.ackRun(request.scheduleId, request.runId)
+        return store.snapshot()
       case 'completeRun':
         current.completeRun(request.result)
         return store.snapshot()

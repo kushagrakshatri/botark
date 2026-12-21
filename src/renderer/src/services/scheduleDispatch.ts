@@ -31,8 +31,19 @@ export type ScheduleGateResult =
 
 export interface ScheduleDispatchDeps {
   snapshot(): ScheduleGateSnapshot
-  sendBot(botId: string, prompt: string, messageId: string): Promise<{ ok: boolean; error?: string }>
-  submitRoom(roomId: string, prompt: string, messageId: string): Promise<{ ok: boolean; error?: string }>
+  sendBot(
+    botId: string,
+    prompt: string,
+    messageId: string,
+    scheduleId?: string
+  ): Promise<{ ok: boolean; error?: string }>
+  submitRoom(
+    roomId: string,
+    prompt: string,
+    messageId: string,
+    scheduleId?: string,
+    onAccepted?: () => void
+  ): Promise<{ ok: boolean; error?: string }>
 }
 
 function isConnected(status: ConnectionStatus | undefined): boolean {
@@ -106,7 +117,8 @@ export function scheduleMessageId(runId: string): string {
 
 export async function executeScheduleDispatch(
   raw: unknown,
-  deps: ScheduleDispatchDeps = defaultScheduleDispatchDeps
+  deps: ScheduleDispatchDeps = defaultScheduleDispatchDeps,
+  options: { onAccepted?: () => void } = {}
 ): Promise<ScheduleRunResult> {
   const request: ScheduleDispatchRequest | null = sanitizeScheduleDispatchRequest(raw)
   if (!request) {
@@ -132,8 +144,14 @@ export async function executeScheduleDispatch(
   try {
     const outcome =
       request.target.kind === 'bot'
-        ? await deps.sendBot(request.target.id, request.prompt, messageId)
-        : await deps.submitRoom(request.target.id, request.prompt, messageId)
+        ? await deps.sendBot(request.target.id, request.prompt, messageId, request.scheduleId)
+        : await deps.submitRoom(
+            request.target.id,
+            request.prompt,
+            messageId,
+            request.scheduleId,
+            options.onAccepted
+          )
     if (!outcome.ok) {
       return {
         scheduleId: request.scheduleId,
@@ -170,17 +188,22 @@ export const defaultScheduleDispatchDeps: ScheduleDispatchDeps = {
       getAdapterStatus: (platformId, accountId) => adapterRegistry.get(platformId)?.getStatus(accountId)
     }
   },
-  async sendBot(botId, prompt, messageId) {
-    return useBotStore.getState().sendScheduledMessage(botId, prompt, messageId)
+  async sendBot(botId, prompt, messageId, scheduleId) {
+    return useBotStore.getState().sendScheduledMessage(botId, prompt, messageId, scheduleId)
   },
-  async submitRoom(roomId, prompt, messageId) {
+  async submitRoom(roomId, prompt, messageId, scheduleId, onAccepted) {
     const existingRoom = useRooms.getState().rooms.find((room) => room.id === roomId)
     if (!existingRoom) return { ok: false, error: 'Target room no longer exists' }
     if (existingRoom.messages.some((message) => message.id === messageId)) return { ok: true }
-    const previousError = useRooms.getState().errors[roomId]
-    await submitBrief(roomId, prompt, { author: 'User', messageId })
-    const nextError = useRooms.getState().errors[roomId]
-    if (nextError && nextError !== previousError) return { ok: false, error: nextError }
+    // Clear any prior error so an identical failure on run 2+ is still attributed to this run.
+    useRooms.setState((s) =>
+      s.errors[roomId] === undefined ? s : { errors: { ...s.errors, [roomId]: undefined } }
+    )
+    const brief = submitBrief(roomId, prompt, { author: 'User', messageId, ...(scheduleId ? { scheduleId } : {}), onAccepted })
+    const immediateError = useRooms.getState().errors[roomId]
+    await brief
+    const error = immediateError ?? useRooms.getState().errors[roomId]
+    if (error) return { ok: false, error }
     return { ok: true }
   }
 }

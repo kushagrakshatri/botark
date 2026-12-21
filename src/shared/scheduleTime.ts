@@ -13,9 +13,58 @@ export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: s
 
 const MINUTE_MS = 60_000
 const HOUR_MS = 3_600_000
-const MAX_SEARCH_DAYS = 366 * 5
+const MAX_SEARCH_DAYS = 366 * 10
 const TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/
 const ZONE_NAME_RE = /^[A-Za-z0-9_+./-]+$/
+const STRICT_ISO_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:Z|([+-])(\d{2}):(\d{2}))$/i
+
+export function daysInMonth(year: number, month: number): number {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) return 0
+  return new Date(Date.UTC(year, month, 0)).getUTCDate()
+}
+
+export function isValidCivilDateTime(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second = 0
+): boolean {
+  return (
+    Number.isInteger(year) &&
+    year >= 1 &&
+    year <= 9999 &&
+    Number.isInteger(month) &&
+    month >= 1 &&
+    month <= 12 &&
+    Number.isInteger(day) &&
+    day >= 1 &&
+    day <= daysInMonth(year, month) &&
+    Number.isInteger(hour) &&
+    hour >= 0 &&
+    hour <= 23 &&
+    Number.isInteger(minute) &&
+    minute >= 0 &&
+    minute <= 59 &&
+    Number.isInteger(second) &&
+    second >= 0 &&
+    second <= 59
+  )
+}
+
+/** Strict ISO 8601 timestamp with explicit timezone; rejects rollovers like Feb 30 or sloppy strings like '50'. */
+export function parseStrictIsoTimestamp(value: unknown): number | null {
+  if (typeof value !== 'string' || value.length > 40) return null
+  const match = STRICT_ISO_RE.exec(value)
+  if (!match) return null
+  const [, y, mo, d, h, mi, s, , , oh, om] = match
+  if (!isValidCivilDateTime(Number(y), Number(mo), Number(d), Number(h), Number(mi), Number(s ?? 0))) return null
+  if (oh !== undefined && (Number(oh) > 23 || Number(om) > 59)) return null
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? ms : null
+}
 
 const MONTH_NAMES: Record<string, number> = {
   jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
@@ -64,7 +113,7 @@ export function isValidScheduleIdentifier(value: unknown, maxLength: number): va
     typeof value === 'string' &&
     value.length > 0 &&
     value.length <= maxLength &&
-    /^[A-Za-z0-9][A-Za-z0-9._:@-]*$/.test(value) &&
+    /^[A-Za-z0-9_][A-Za-z0-9._:@-]*$/.test(value) &&
     !value.includes('..')
   )
 }
@@ -143,6 +192,22 @@ function wallAsUtc(parts: Pick<ZonedParts, 'year' | 'month' | 'day' | 'hour' | '
 
 function sameWallMinute(a: ZonedParts, year: number, month: number, day: number, hour: number, minute: number): boolean {
   return a.year === year && a.month === month && a.day === day && a.hour === hour && a.minute === minute
+}
+
+/**
+ * Shared DST-safe local civil time resolver for both next-run math and UI
+ * datetime-local inputs: first occurrence for folds, gap-end transition for gaps.
+ */
+export function resolveLocalCivilMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string
+): number | null {
+  if (!isValidTimeZone(timeZone) || !isValidCivilDateTime(year, month, day, hour, minute)) return null
+  return resolveLocalSlot(year, month, day, hour, minute, getFormatter(timeZone))
 }
 
 function offsetAt(ms: number, formatter: Intl.DateTimeFormat): number {
@@ -287,11 +352,11 @@ export function validateScheduleSpec(raw: unknown): ValidationResult<ScheduleSpe
   const record = raw as Record<string, unknown>
   switch (record['kind']) {
     case 'once': {
-      const at = record['at']
-      if (typeof at !== 'string' || !at.trim() || !Number.isFinite(Date.parse(at))) {
+      const ms = parseStrictIsoTimestamp(record['at'])
+      if (ms === null) {
         return { ok: false, error: 'One-time schedule requires a valid ISO timestamp' }
       }
-      return { ok: true, value: { kind: 'once', at: new Date(Date.parse(at)).toISOString() } }
+      return { ok: true, value: { kind: 'once', at: new Date(ms).toISOString() } }
     }
     case 'interval': {
       const every = record['every']
@@ -347,23 +412,32 @@ function nextCronMs(cron: ParsedCron, timeZone: string, refMs: number): number |
   const formatter = getFormatter(timeZone)
   const start = zonedParts(refMs, formatter)
   let dayCursor = Date.UTC(start.year, start.month - 1, start.day)
-  for (let i = 0; i < MAX_SEARCH_DAYS; i++, dayCursor += 86_400_000) {
+  const limit = dayCursor + MAX_SEARCH_DAYS * 86_400_000
+  let firstDay = true
+  while (dayCursor <= limit) {
     const date = new Date(dayCursor)
     const year = date.getUTCFullYear()
     const month = date.getUTCMonth() + 1
     const day = date.getUTCDate()
-    const weekday = date.getUTCDay()
-    if (!cronDayMatches(cron, month, day, weekday)) continue
-    const firstMinuteToday = i === 0 ? start.hour * 60 + start.minute : 0
-    for (const minuteOfDay of cron.minutesOfDay) {
-      if (minuteOfDay < firstMinuteToday) continue
-      const hour = Math.floor(minuteOfDay / 60)
-      const minute = minuteOfDay % 60
-      // Same wall minute only qualifies if refMs is before :00 of that minute;
-      // resolveLocalSlot comparison below handles that strictly (`slot > refMs`).
-      const slot = resolveLocalSlot(year, month, day, hour, minute, formatter)
-      if (slot !== null && slot > refMs) return slot
+    // Fast-skip entire non-matching months so 8-year Feb-29 century gaps stay O(months).
+    if (!cron.month.values[month - 1]) {
+      dayCursor = Date.UTC(year, month, 1)
+      firstDay = false
+      continue
     }
+    const weekday = date.getUTCDay()
+    if (cronDayMatches(cron, month, day, weekday)) {
+      const firstMinuteToday = firstDay ? start.hour * 60 + start.minute : 0
+      for (const minuteOfDay of cron.minutesOfDay) {
+        if (minuteOfDay < firstMinuteToday) continue
+        const hour = Math.floor(minuteOfDay / 60)
+        const minute = minuteOfDay % 60
+        const slot = resolveLocalSlot(year, month, day, hour, minute, formatter)
+        if (slot !== null && slot > refMs) return slot
+      }
+    }
+    firstDay = false
+    dayCursor += 86_400_000
   }
   return null
 }

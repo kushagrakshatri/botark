@@ -249,7 +249,8 @@ export interface BotHubState {
   sendScheduledMessage: (
     botId: string,
     text: string,
-    clientMessageId: string
+    clientMessageId: string,
+    scheduleId?: string
   ) => Promise<{ ok: boolean; messageId?: string; error?: string }>
   queueMobileMessage: (command: MobileSendCommand) => MobileSendResult
   retryMessage: (botId: string, messageId: string) => Promise<void>
@@ -1113,7 +1114,13 @@ export const useBotStore = create<BotHubState>()(
     }
   }
 
-  const enqueueUserMessage = (bot: Bot, text: string, attachments?: AttachmentMeta[], clientMessageId?: string) => {
+  const enqueueUserMessage = (
+    bot: Bot,
+    text: string,
+    attachments?: AttachmentMeta[],
+    clientMessageId?: string,
+    scheduleId?: string
+  ) => {
     const botId = bot.id
     const replyTarget = clientMessageId ? undefined : get().replyingTo[botId]
     const message: ChatMessage = {
@@ -1126,7 +1133,8 @@ export const useBotStore = create<BotHubState>()(
       createdAt: Date.now(),
       delivery: 'sending',
       ...(replyTarget ? { replyToId: replyTarget.entryId, replyQuote: replyTarget.quote } : {}),
-      attachments: attachments?.length ? attachments : undefined
+      attachments: attachments?.length ? attachments : undefined,
+      ...(scheduleId ? { scheduleId } : {})
     }
     set((state) => {
       const { [botId]: _clearedReply, ...restReplies } = state.replyingTo
@@ -1613,7 +1621,7 @@ export const useBotStore = create<BotHubState>()(
       await deliver(botId, enqueueUserMessage(bot, trimmed, attachments))
     },
 
-    sendScheduledMessage: async (botId, text, clientMessageId) => {
+    sendScheduledMessage: async (botId, text, clientMessageId, scheduleId) => {
       const bot = get().bots.find((b) => b.id === botId)
       if (!bot) return { ok: false, error: 'Bot no longer exists' }
       const trimmed = text.trim()
@@ -1627,7 +1635,9 @@ export const useBotStore = create<BotHubState>()(
           return { ok: true, messageId: existing.id }
         }
       }
-      const messageId = existing ? existing.id : enqueueUserMessage(bot, trimmed, undefined, clientMessageId)
+      const messageId = existing
+        ? existing.id
+        : enqueueUserMessage(bot, trimmed, undefined, clientMessageId, scheduleId)
       await deliver(botId, messageId, Boolean(existing))
       const after = get().messages[botId]?.find((m) => m.id === messageId)
       if (after?.delivery === 'failed' || after?.delivery === 'no-reply' || after?.delivery === 'superseded') {

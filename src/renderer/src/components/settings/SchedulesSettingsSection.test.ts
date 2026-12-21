@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import type { ScheduleItem } from '@shared/schedules'
 import { translate } from '@/lib/i18n'
-import { SchedulesSectionView } from './SchedulesSettingsSection'
+import { ScheduleEditorForm, SchedulesSectionView } from './SchedulesSettingsSection'
 import { ScheduledPromptsCardView } from '../schedules/ScheduledPromptsCard'
 
 const tr = (key: string, vars?: Record<string, string | number>) => translate('en', key, vars)
@@ -121,5 +121,24 @@ describe('ScheduledPromptsCardView', () => {
     expect(html).toContain('Schedules')
     expect(html).toContain('Morning digest')
     expect(html).toContain('Manage')
+  })
+})
+
+describe('ScheduleEditorForm', () => {
+  it('renders a once schedule with an invalid/partial timezone without crashing and disables Save', () => {
+    for (const timezone of ['America/', 'A', 'Not/AZone']) {
+      const broken: ScheduleItem = {
+        ...sample,
+        schedule: { kind: 'once', at: '2026-06-16T01:00:00.000Z' },
+        timezone
+      }
+      let html = ''
+      expect(() => {
+        html = renderToStaticMarkup(createElement(ScheduleEditorForm, { initial: broken, onClose: vi.fn() }))
+      }).not.toThrow()
+      expect(html).toContain('role="alert"')
+      expect(html).toContain('Timezone must be a valid IANA zone')
+      expect(html).toMatch(/<button[^>]*disabled[^>]*>Save schedule/)
+    }
   })
 })

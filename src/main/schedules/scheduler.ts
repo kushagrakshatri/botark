@@ -11,6 +11,8 @@ import type { ScheduleStore } from './scheduleStore'
 export const SCHEDULE_TICK_MS = 15_000
 export const SCHEDULE_ON_TIME_TOLERANCE_MS = 60_000
 export const SCHEDULE_RUN_TIMEOUT_MS = 5 * 60_000
+/** Once the renderer ACKs that a multi-round room loop started, allow up to 60m before declaring it orphaned. */
+export const SCHEDULE_ACCEPTED_RUN_TIMEOUT_MS = 60 * 60_000
 
 export interface ScheduleSchedulerOptions {
   store: ScheduleStore
@@ -20,6 +22,7 @@ export interface ScheduleSchedulerOptions {
   tickMs?: number
   onTimeToleranceMs?: number
   runTimeoutMs?: number
+  acceptedRunTimeoutMs?: number
 }
 
 export class ScheduleScheduler {
@@ -30,6 +33,7 @@ export class ScheduleScheduler {
   private readonly tickMs: number
   private readonly onTimeToleranceMs: number
   private readonly runTimeoutMs: number
+  private readonly acceptedRunTimeoutMs: number
   private timer: ReturnType<typeof setInterval> | null = null
   private readonly runTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private ready = false
@@ -45,6 +49,7 @@ export class ScheduleScheduler {
     this.tickMs = options.tickMs ?? SCHEDULE_TICK_MS
     this.onTimeToleranceMs = options.onTimeToleranceMs ?? SCHEDULE_ON_TIME_TOLERANCE_MS
     this.runTimeoutMs = options.runTimeoutMs ?? SCHEDULE_RUN_TIMEOUT_MS
+    this.acceptedRunTimeoutMs = options.acceptedRunTimeoutMs ?? SCHEDULE_ACCEPTED_RUN_TIMEOUT_MS
   }
 
   start(): void {
@@ -156,7 +161,19 @@ export class ScheduleScheduler {
     const item = this.store.get(id)
     if (!item) throw new Error('Schedule not found')
     if (this.stopped || this.store.hasPendingRun(id)) return
-    const claimed = this.store.claimRun(id, { slot: null, trigger: 'manual' })
+    const nowMs = this.now()
+    const slotMs = item.nextRunAt ? Date.parse(item.nextRunAt) : NaN
+    // Claim an already-due or imminent slot with this manual run so the next
+    // periodic tick cannot fire (or busy-skip) the same paid prompt twice.
+    const dueSlot =
+      item.enabled &&
+      item.nextRunAt &&
+      Number.isFinite(slotMs) &&
+      slotMs <= nowMs + this.onTimeToleranceMs &&
+      item.lastFiredSlot !== item.nextRunAt
+        ? item.nextRunAt
+        : null
+    const claimed = this.store.claimRun(id, { slot: dueSlot, trigger: 'manual' })
     if (!claimed) return
     this.dispatchClaimed(claimed.schedule, claimed.runId, claimed.firedAt, 'manual')
     this.emitChanged()
@@ -166,6 +183,11 @@ export class ScheduleScheduler {
     this.clearRunTimer(result.runId)
     const entry = this.store.completeRun(result.scheduleId, result.runId, result)
     if (entry) this.emitChanged()
+  }
+
+  ackRun(scheduleId: string, runId: string): void {
+    if (this.stopped || !this.runTimers.has(runId) || !runId.startsWith(`${scheduleId}:`)) return
+    this.armRunTimer(scheduleId, runId, this.acceptedRunTimeoutMs)
   }
 
   private dispatchClaimed(
@@ -199,14 +221,19 @@ export class ScheduleScheduler {
       })
       return
     }
+    this.armRunTimer(schedule.id, runId, this.runTimeoutMs)
+  }
+
+  private armRunTimer(scheduleId: string, runId: string, timeoutMs: number): void {
+    this.clearRunTimer(runId)
     const timer = setTimeout(() => {
       this.runTimers.delete(runId)
-      const entry = this.store.completeRun(schedule.id, runId, {
+      const entry = this.store.completeRun(scheduleId, runId, {
         status: 'error',
         detail: 'Timed out waiting for scheduled run result'
       })
       if (entry) this.emitChanged()
-    }, this.runTimeoutMs)
+    }, timeoutMs)
     timer.unref?.()
     this.runTimers.set(runId, timer)
   }

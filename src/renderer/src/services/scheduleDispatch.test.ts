@@ -3,12 +3,16 @@ import type { ScheduleDispatchRequest } from '@shared/schedules'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 import type { CollabRoom } from '@/rooms/model'
 import {
+  defaultScheduleDispatchDeps,
   evaluateScheduleGate,
   executeScheduleDispatch,
   scheduleMessageId,
   type ScheduleDispatchDeps,
   type ScheduleGateSnapshot
 } from './scheduleDispatch'
+import { useRooms } from '@/rooms/roomStore'
+import { useBotStore } from '@/store/botStore'
+import { adapterRegistry } from '@adapters/registry'
 import { buildScheduleRunNotificationPayload } from '@/workspace/notificationModel'
 import { translate } from '@/lib/i18n'
 
@@ -170,11 +174,11 @@ describe('executeScheduleDispatch', () => {
     const { deps, sendBot, submitRoom } = makeDeps(baseSnapshot())
     const botRes = await executeScheduleDispatch(request({ kind: 'bot', id: 'bot-1' }), deps)
     expect(botRes.status).toBe('ok')
-    expect(sendBot).toHaveBeenCalledWith('bot-1', 'Check in', scheduleMessageId('sched_1:3:abc'))
+    expect(sendBot).toHaveBeenCalledWith('bot-1', 'Check in', scheduleMessageId('sched_1:3:abc'), 'sched_1')
 
     const roomRes = await executeScheduleDispatch(request({ kind: 'room', id: 'room-1' }), deps)
     expect(roomRes.status).toBe('ok')
-    expect(submitRoom).toHaveBeenCalledWith('room-1', 'Check in', scheduleMessageId('sched_1:3:abc'))
+    expect(submitRoom).toHaveBeenCalledWith('room-1', 'Check in', scheduleMessageId('sched_1:3:abc'), 'sched_1', undefined)
   })
 
   it('surfaces send errors and rejects malformed dispatches', async () => {
@@ -220,5 +224,41 @@ describe('buildScheduleRunNotificationPayload', () => {
     expect(roomSkip.category).toBe('rooms')
     expect(roomSkip.roomId).toBe('room-1')
     expect(roomSkip.body).toContain('busy')
+  })
+})
+
+describe('executeScheduleDispatch with real room store', () => {
+  it('records error on BOTH consecutive failing manual-mode room runs with identical error text', async () => {
+    const originalRooms = useRooms.getState()
+    const originalBots = useBotStore.getState().bots
+    const originalAccounts = useBotStore.getState().accounts
+    const spy = vi.spyOn(adapterRegistry, 'get').mockReturnValue({ getStatus: () => 'online' } as never)
+    try {
+      useBotStore.setState({ bots: [bot], accounts: { 'acc-1': account }, typing: {}, activity: {}, messages: {} })
+      useRooms.setState({
+        rooms: [{ ...room, mode: 'manual', messages: [] }],
+        speakers: {},
+        liveReplies: {},
+        turnProgress: {},
+        errors: {}
+      })
+
+      const first = await executeScheduleDispatch(
+        { ...request({ kind: 'room', id: 'room-1' }), runId: 'sched_1:1:aaa', prompt: 'Daily status' },
+        defaultScheduleDispatchDeps
+      )
+      const second = await executeScheduleDispatch(
+        { ...request({ kind: 'room', id: 'room-1' }), runId: 'sched_1:2:bbb', prompt: 'Daily status' },
+        defaultScheduleDispatchDeps
+      )
+
+      expect(first.status).toBe('error')
+      expect(second.status).toBe('error')
+      expect(second.status === 'error' && second.detail).toBeTruthy()
+    } finally {
+      spy.mockRestore()
+      useRooms.setState(originalRooms)
+      useBotStore.setState({ bots: originalBots, accounts: originalAccounts })
+    }
   })
 })

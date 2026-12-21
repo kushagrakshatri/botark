@@ -5,6 +5,7 @@ import {
   isScheduleSkipReason,
   isValidScheduleIdentifier,
   isValidTimeZone,
+  parseStrictIsoTimestamp,
   validateScheduleSpec,
   validateScheduleTarget,
   type ValidationResult
@@ -119,6 +120,7 @@ export type SchedulesRequest =
   | { op: 'runNow'; id: string }
   | { op: 'delete'; id: string }
   | { op: 'rendererReady' }
+  | { op: 'ackRun'; scheduleId: string; runId: string }
   | { op: 'completeRun'; result: ScheduleRunResult }
 
 export interface SchedulesBridge {
@@ -141,9 +143,8 @@ function cleanText(value: string, maxChars: number): string {
 }
 
 function cleanIso(value: unknown): string | null {
-  if (typeof value !== 'string' || !value.trim()) return null
-  const ms = Date.parse(value)
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : null
+  const ms = parseStrictIsoTimestamp(value)
+  return ms === null ? null : new Date(ms).toISOString()
 }
 
 export function validateScheduleDraft(raw: unknown): ValidationResult<ScheduleDraft> {
@@ -248,6 +249,14 @@ export function parseSchedulesRequest(raw: unknown): SchedulesRequest {
       const id = raw['id']
       if (!isValidScheduleIdentifier(id, SCHEDULE_ID_MAX)) throw new TypeError('Invalid schedule id')
       return { op: raw['op'], id }
+    }
+    case 'ackRun': {
+      const scheduleId = raw['scheduleId']
+      const runId = raw['runId']
+      if (!isValidScheduleIdentifier(scheduleId, SCHEDULE_ID_MAX) || !isValidScheduleIdentifier(runId, SCHEDULE_ID_MAX)) {
+        throw new TypeError('Invalid ackRun request')
+      }
+      return { op: 'ackRun', scheduleId, runId }
     }
     case 'completeRun': {
       const result = parseScheduleRunResult(raw['result'])
@@ -408,10 +417,10 @@ export function normalizeSchedulesDocument(
     schedules.push(item)
   }
 
-  const history: Record<string, ScheduleRunEntry[]> = {}
+  const history: Record<string, ScheduleRunEntry[]> = Object.create(null) as Record<string, ScheduleRunEntry[]>
   const rawHistory = isRecord(raw['history']) ? raw['history'] : {}
   for (const id of seen) {
-    const list = rawHistory[id]
+    const list = Object.hasOwn(rawHistory, id) ? rawHistory[id] : undefined
     if (!Array.isArray(list)) continue
     const entries: ScheduleRunEntry[] = []
     const runIds = new Set<string>()

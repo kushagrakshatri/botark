@@ -135,4 +135,4 @@ export const selectSchedulesList = (state: Pick<SchedulesStoreState, 'schedules'
 export const selectScheduleHistory =
   (id: string) =>
   (state: Pick<SchedulesStoreState, 'history'>): readonly ScheduleRunEntry[] =>
-    state.history[id]?.length ? state.history[id]! : EMPTY_SCHEDULE_RUNS
+    Object.hasOwn(state.history, id) && state.history[id]?.length ? state.history[id]! : EMPTY_SCHEDULE_RUNS

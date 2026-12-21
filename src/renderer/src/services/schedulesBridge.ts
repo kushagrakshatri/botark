@@ -44,7 +44,14 @@ export function startSchedulesBridge(): () => void {
 
   const handleDispatch = async (request: ScheduleDispatchRequest): Promise<void> => {
     if (!active || handledRuns.has(request.runId)) return
-    const result = await executeScheduleDispatch(request)
+    const result = await executeScheduleDispatch(request, undefined, {
+      onAccepted: () => {
+        if (!active) return
+        void bridge
+          .request({ op: 'ackRun', scheduleId: request.scheduleId, runId: request.runId })
+          .catch(() => undefined)
+      }
+    })
     if (!active) return
     handledRuns.add(request.runId)
     try {

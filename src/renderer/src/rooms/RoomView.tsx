@@ -5,6 +5,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { getPlatform } from '@adapters/platforms'
 import {
   ArrowUp,
+  CalendarClock,
   Check,
   ChevronDown,
   ChevronRight,
@@ -485,7 +486,7 @@ function ReferenceList({ references, onRemove }: {
   )
 }
 
-const RoomMessageRow = memo(function RoomMessageRow({
+export const RoomMessageRow = memo(function RoomMessageRow({
   members,
   message,
   finalDeliverable,
@@ -499,6 +500,7 @@ const RoomMessageRow = memo(function RoomMessageRow({
   onExport: (messageId: string) => void
 }) {
   useDesktopLocale()
+  const t = useT()
   const member = members.find((m) => message.authorBotId ? m.botId === message.authorBotId : m.name === message.author)
   const authorBotId = message.authorBotId ?? member?.botId
   const bot = useBotStore((s) => authorBotId ? s.bots.find((b) => b.id === authorBotId) : undefined)
@@ -519,6 +521,11 @@ const RoomMessageRow = memo(function RoomMessageRow({
         {fromSlack && (
           <span className="inline-flex items-center gap-1 px-1 text-[11px] text-ink-muted">
             <ArkSlackWeaveSvg className="size-3" /> {message.author.replace(/^Slack\s+/, '')}
+          </span>
+        )}
+        {message.scheduleId && (
+          <span className="inline-flex items-center gap-1 px-1 text-[11px] text-ink-muted" title={message.scheduleId}>
+            <CalendarClock className="size-3" aria-hidden /> {t('Scheduled')}
           </span>
         )}
         <div className="max-w-[76%] rounded-[20px] bg-bubble-user px-4 py-2.5 text-[14px] leading-[22px] whitespace-pre-wrap break-words text-main">
