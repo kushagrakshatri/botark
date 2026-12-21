@@ -1410,6 +1410,18 @@ export function mergeMonotonic(prev: string, next: string): string {
   return next
 }
 
+/** Apply a Muse `delta.text_replace` (ranged `start`/`end` when valid, otherwise full replacement). */
+export function applyMuseTextReplace(previous: string, payload: Record<string, unknown>): string {
+  const chunk = typeof payload['text'] === 'string' ? payload['text'] : ''
+  const start = typeof payload['start'] === 'number' ? payload['start'] : undefined
+  const end = typeof payload['end'] === 'number' ? payload['end'] : undefined
+  if (start !== undefined && end !== undefined && Number.isInteger(start) && Number.isInteger(end) &&
+      start >= 0 && end >= start && end <= previous.length) {
+    return previous.slice(0, start) + chunk + previous.slice(end)
+  }
+  return chunk
+}
+
 export function parseMuseTimestampMs(
   e: Record<string, unknown>,
   p?: Record<string, unknown>

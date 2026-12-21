@@ -641,6 +641,23 @@ export function mergeHydratedMessages(
   let keptLocalOrdered = true
   let prevKeptTs = -Infinity
   const localByHistoryId = new Map<string, ChatMessage>()
+  const historyIdByLocal = new Map<ChatMessage, string>()
+  const precedingRemoteUser = new Map<string, ChatMessage | undefined>()
+  const remoteTurnsWithBot = new Set<string>()
+  let currentRemoteUser: ChatMessage | undefined
+  for (const remote of hydratedById.values()) {
+    if (remote.role === 'user') currentRemoteUser = remote
+    else {
+      precedingRemoteUser.set(remote.id, currentRemoteUser)
+      if (remote.role === 'bot' && currentRemoteUser) remoteTurnsWithBot.add(currentRemoteUser.id)
+    }
+  }
+  const precedingLocalUser = new Map<ChatMessage, ChatMessage | undefined>()
+  let currentLocalUser: ChatMessage | undefined
+  for (const localMsg of normalizedExisting) {
+    if (localMsg.role === 'user') currentLocalUser = localMsg
+    else precedingLocalUser.set(localMsg, currentLocalUser)
+  }
   for (const localMsg of normalizedExisting) {
     if (hydratedById.has(localMsg.id)) continue
     const live = liveIds.has(localMsg.id)
@@ -653,29 +670,41 @@ export function mergeHydratedMessages(
         Math.abs(remote.createdAt - localMsg.createdAt) < 120_000)
       if (match) {
         localByHistoryId.set(match.id, localMsg)
+        historyIdByLocal.set(localMsg, match.id)
         continue
       }
     }
     // A truncated fallback bubble ("11", client-generated muse_stream_/mm_in_ ID) whose fuller
-    // completion ("11点51…") landed under a server message ID must merge into that reply (#255).
+    // completion ("11点51…") landed under a server message ID in the SAME user turn must merge
+    // into that reply, never across an intervening user prompt (#255).
     const localText = localMsg.role === 'bot' && localMsg.delivery !== 'failed' ? localMsg.text.trim() : ''
-    if (
-      localText &&
-      (localMsg.id.startsWith('muse_stream_') || localMsg.id.startsWith('mm_in_'))
-    ) {
+    const localTurnUser = precedingLocalUser.get(localMsg)
+    const isFallbackBot = localMsg.id.startsWith('muse_stream_') || localMsg.id.startsWith('mm_in_')
+    if (localText && localTurnUser && isFallbackBot) {
       const prefixMatches = fallbackBotRows.filter((remote) => {
         if (localByHistoryId.has(remote.id)) return false
+        const remoteTurnUser = precedingRemoteUser.get(remote.id)
+        if (!remoteTurnUser || (remoteTurnUser.id !== localTurnUser.id &&
+            localByHistoryId.get(remoteTurnUser.id) !== localTurnUser)) return false
         if (Math.abs(remote.createdAt - localMsg.createdAt) >= 120_000) return false
         const remoteText = remote.text.trim()
         return remoteText.length > localText.length && remoteText.startsWith(localText)
       })
       if (prefixMatches.length === 1) {
         localByHistoryId.set(prefixMatches[0]!.id, localMsg)
+        historyIdByLocal.set(localMsg, prefixMatches[0]!.id)
         continue
       }
     }
+    const matchedTurnUserId = localTurnUser
+      ? (hydratedById.has(localTurnUser.id) ? localTurnUser.id : historyIdByLocal.get(localTurnUser))
+      : undefined
+    const missingFallbackTurnReply = Boolean(
+      isFallbackBot && localText && matchedTurnUserId && !remoteTurnsWithBot.has(matchedTurnUserId)
+    )
     if (
       live ||
+      missingFallbackTurnReply ||
       localMsg.delivery === 'sending' ||
       localMsg.delivery === 'accepted' ||
       localMsg.delivery === 'failed' ||

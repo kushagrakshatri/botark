@@ -973,6 +973,23 @@ describe('session navigation', () => {
     ])
   })
 
+  it('does not collapse a fallback Muse prefix bubble across different user turns (#255 review)', () => {
+    const now = Date.now()
+    const u1 = chatMessage('msg_1', { text: 'Thanks', createdAt: now, delivery: 'sent' })
+    const b1 = chatMessage('muse_stream_turn1', { role: 'bot', text: 'OK', createdAt: now + 1000 })
+    const u2 = chatMessage('msg_2', { text: 'Give me plan B', createdAt: now + 2000, delivery: 'sent' })
+    const hydrated = museHistory([
+      { id: 'muse_user_u1', role: 'user', text: 'Thanks', createdAt: now },
+      { id: 'muse_user_u2', role: 'user', text: 'Give me plan B', createdAt: now + 2000 },
+      { id: 'muse_native_a2', role: 'bot', text: 'OK, here is plan B', createdAt: now + 3000 }
+    ], bot.id, bot.activeAccountId)
+    const merged = mergeHydratedMessages([u1, b1, u2], hydrated, [u1, b1, u2])
+    expect(merged.filter((m) => m.role === 'bot').map((m) => [m.id, m.text])).toEqual([
+      ['muse_stream_turn1', 'OK'],
+      ['muse_native_a2', 'OK, here is plan B']
+    ])
+  })
+
   it('prefers fuller hydrated Muse text over a truncated live bubble with the same ID (#255)', () => {
     const now = Date.now()
     const userLocal = chatMessage('msg_1', { text: '几点了', createdAt: now, delivery: 'sending' })
@@ -993,6 +1010,50 @@ describe('session navigation', () => {
       id: 'muse_native_a1', conversationId: bot.id, accountId: bot.activeAccountId, text: '11', createdAt: 20
     }, bot, false)
     expect(merged.text).toBe('11点51，爸爸 🥰')
+  })
+
+  it('binds an ACK-allocated Muse sessionId immediately even if the turn later fails or is stopped (#255 review)', async () => {
+    const account = connected('meta-muse')
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: undefined }],
+      accounts: { [account.id]: account }
+    })
+    const sendMessage = vi.fn(async (msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+      msg.onAccepted?.('allocated-at-ack')
+      throw new Error('gateway dropped mid-reply')
+    })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+    await store().sendMessage(bot.id, '几点了')
+    expect(store().bots[0]?.activeSessionId).toBe('allocated-at-ack')
+  })
+
+  it('binds a rotated Muse sessionId on acceptance before stream deltas arrive (#255 review)', async () => {
+    const account = connected('meta-muse')
+    const pending = deferred<SendReceipt>()
+    let sessionAtDelta: string | undefined
+    const sendMessage = vi.fn((msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+      msg.onAccepted?.('fresh_sess')
+      sessionAtDelta = store().bots[0]?.activeSessionId
+      store().receiveMessage({
+        id: 'muse_native_a1', conversationId: bot.id, accountId: account.id,
+        sessionId: 'fresh_sess', text: '11点51，爸爸 🥰', createdAt: Date.now()
+      })
+      return pending.promise
+    })
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: 'stale_sess' }],
+      accounts: { [account.id]: account }
+    })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+    const sending = store().sendMessage(bot.id, '几点了')
+    await vi.waitFor(() => expect(sessionAtDelta).toBeDefined())
+    expect(sessionAtDelta).toBe('fresh_sess')
+    pending.resolve({ messageId: 'mm_out', acceptedAt: 1, sessionId: 'fresh_sess' })
+    await sending
+    expect(store().bots[0]?.activeSessionId).toBe('fresh_sess')
+    expect(store().messages[bot.id]?.some((m) => m.id === 'muse_native_a1' && m.text === '11点51，爸爸 🥰')).toBe(true)
   })
 
   it('clears a pending quote, active typing and busy activity when switching sessions within one bot', async () => {

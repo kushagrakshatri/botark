@@ -17,6 +17,7 @@ import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
+  applyMuseTextReplace,
   assistantMessageId,
   assistantTextFromPayload,
   chatAckIds,
@@ -304,7 +305,10 @@ export async function streamChat(
   const postReplyGraceMs = opts.postReplyGraceMs ?? MUSE_POST_REPLY_GRACE_MS
   const counts: Record<string, number> = {}
   const texts = new Map<string, string>()
-  const liveTexts = new Map<string, { text: string; deltas: Array<{ seq: number; text: string }> }>()
+  const liveTexts = new Map<string, {
+    text: string
+    deltas: Array<{ seq: number; text: string; replace?: boolean; start?: number; end?: number }>
+  }>()
   const historyTexts = new Map<string, { text: string; seq: number }>()
   const seenSequences = new Set<string>()
   const earlyEvents: Array<{ event: MuseChatEvent; scoped: boolean }> = []
@@ -387,6 +391,28 @@ export async function streamChat(
     graceTimer = setTimeout(() => {
       graceTimer = null
       if (canSettleAfterGrace()) settle()
+    }, postReplyGraceMs)
+  }
+
+  const canSalvageUnfinishedIdle = (): boolean =>
+    started && !hasPostReplyBlockers() && isMuseIdleActivity(lastActivity) && hasUnfinishedNonEmptyBubble()
+
+  /**
+   * Muse sometimes goes online after placeholder/presentation media or an
+   * unrecognized `delta.message_done` status without a terminal bubble event.
+   * Reconcile from chat.history immediately and again after the bounded grace
+   * window instead of stalling until the 10-minute hard timeout (#255).
+   */
+  const armUnfinishedIdleGrace = (): void => {
+    clearGrace()
+    if (!canSalvageUnfinishedIdle()) return
+    void recoverHistory().catch(() => undefined)
+    graceTimer = setTimeout(() => {
+      graceTimer = null
+      if (!canSalvageUnfinishedIdle()) return
+      void recoverHistory().catch(() => undefined).finally(() => {
+        if (canSalvageUnfinishedIdle()) settle()
+      })
     }, postReplyGraceMs)
   }
 
@@ -704,15 +730,12 @@ export async function streamChat(
       case 'delta.text_replace': {
         if (!started || !id || doneIds.has(id)) break
         ensureBubble(id)
-        const chunk = p['text']
-        if (typeof chunk === 'string') {
+        if (typeof p['text'] === 'string') {
           const live = liveTexts.get(id) ?? { text: '', deltas: [] }
           const start = typeof p['start'] === 'number' ? p['start'] : undefined
           const end = typeof p['end'] === 'number' ? p['end'] : undefined
-          live.text = start !== undefined && end !== undefined && start >= 0 && end >= start && end <= live.text.length
-            ? live.text.slice(0, start) + chunk + live.text.slice(end)
-            : chunk
-          live.deltas.push({ seq: e.seq, text: chunk })
+          live.text = applyMuseTextReplace(live.text, p)
+          live.deltas.push({ seq: e.seq, text: p['text'], replace: true, start, end })
           liveTexts.set(id, live)
           if (e.seq > 0) historyTexts.set(id, { text: live.text, seq: e.seq })
           texts.set(id, live.text)
@@ -777,10 +800,15 @@ export async function streamChat(
           clearSettle()
           // Busy heartbeats must not extend an armed grace timer, but clearing a
           // blocker (approval resolved / subagents done) while still busy arms it.
-          if (hasPostReplyBlockers()) clearGrace()
+          if (hasPostReplyBlockers() || !allBubblesDone()) clearGrace()
           else if (!graceTimer) armPostReplyGrace()
         } else if (started && (doneIds.size > 0 || order.length > 0)) {
-          armSettleIfIdle(true)
+          if (!allBubblesDone() && hasUnfinishedNonEmptyBubble()) {
+            clearSettle()
+            if (!graceTimer) armUnfinishedIdleGrace()
+          } else {
+            armSettleIfIdle(true)
+          }
         }
         break
       }
@@ -823,7 +851,7 @@ export async function streamChat(
       if (!row.completed && seq && snapshot && live) {
         for (const delta of live.deltas) {
           if (delta.seq <= seq) continue
-          snapshot += delta.text
+          snapshot = delta.replace ? applyMuseTextReplace(snapshot, delta) : snapshot + delta.text
           seq = delta.seq
         }
       }

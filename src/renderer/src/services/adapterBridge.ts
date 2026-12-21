@@ -112,7 +112,8 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
           event.widgets,
           event.tools,
           event.media,
-          event.richWidgets
+          event.richWidgets,
+          event.sessionId
         )
       }
       break

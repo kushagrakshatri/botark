@@ -27,6 +27,7 @@ import {
   MuseGatewayError,
   MuseNativeRegistry,
   museTransportMode,
+  nodeIdFor,
   streamChat,
   createMuseTurnDeadline,
   isMuseStop,
@@ -60,7 +61,7 @@ import { applyProxyToPartition, releaseProxyPoolAccount } from './accountProxy'
 import { abortable } from '../muse-native/lifecycle'
 import type { SubscriptionHandle } from '../muse-native/gateway'
 import { historyAssistantsAfterTurn } from '../muse-native/chat'
-import { assistantMessageId, assistantTextFromPayload, chatParentMessageId, mergeMonotonic } from '../muse-native/chatExtractors'
+import { applyMuseTextReplace, assistantMessageId, assistantTextFromPayload, chatParentMessageId, mergeMonotonic } from '../muse-native/chatExtractors'
 import {
   cleanMuseChromeUserAgent,
   hasNonEmptyHatchSession,
@@ -1015,8 +1016,10 @@ export class MuseSessionManager {
     }
     if (e.name === 'delta.text_append' || e.name === 'delta.text_replace') {
       const chunk = typeof p['text'] === 'string' ? (p['text'] as string) : ''
-      if (!chunk) return
-      const next = e.name === 'delta.text_replace' ? chunk : (session.watchTexts.get(id) ?? '') + chunk
+      if (!chunk && e.name === 'delta.text_append') return
+      const prev = session.watchTexts.get(id) ?? ''
+      const next = e.name === 'delta.text_replace' ? applyMuseTextReplace(prev, p) : prev + chunk
+      if (!next && !prev) return
       session.watchTexts.set(id, next)
       this.emit({
         type: 'stream',
@@ -1462,7 +1465,7 @@ export class MuseSessionManager {
           if (nativeReady) return this.nativeChatStream(client, turn, signal, body)
         }
         const legacy = {
-          node_id: this.native.peek(accountId)?.nodeId ?? accountId,
+          node_id: nodeIdFor(accountId),
           capabilities: MUSE_CHAT_CAPABILITIES,
           ...body
         }

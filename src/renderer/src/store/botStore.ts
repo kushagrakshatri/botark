@@ -10,7 +10,7 @@ import { asObj, trimStr } from '@shared/parse'
 import { createSeed } from '@/data/seed'
 import { t } from '@/lib/i18n'
 import type { AccountDraft, Bot, BotAccount, BotGroup, ChatMessage, ChatReplyTarget, NewBotInput } from '@/types'
-import { getEventBot } from '@/services/sessionEvents'
+import { clearActiveTurnSessions, getEventBot, hasActiveTurnSession, trackActiveTurnSession } from '@/services/sessionEvents'
 import { usePeerSelection } from '@/services/peerSelection'
 import {
   disambiguateDsBotName, disambiguateGrokBotName, dsBotNamesForOtherAccounts, grokNamesForOtherAccounts,
@@ -247,7 +247,7 @@ export interface BotHubState {
   retryMessage: (botId: string, messageId: string) => Promise<void>
   receiveMessage: (message: IncomingMessage) => void
   /** Upsert a streaming assistant bubble (same id updated as deltas arrive). */
-  applyMessageDelta: (messageId: string, conversationId: string, accountId: string, text: string, widgets?: import('@/types').ChatOptionWidget[], tools?: import('@/types').ChatToolCall[], media?: import('@/types').ChatMediaPart[], richWidgets?: import('@/types').ChatRichWidget[]) => void
+  applyMessageDelta: (messageId: string, conversationId: string, accountId: string, text: string, widgets?: import('@/types').ChatOptionWidget[], tools?: import('@/types').ChatToolCall[], media?: import('@/types').ChatMediaPart[], richWidgets?: import('@/types').ChatRichWidget[], sessionId?: string) => void
   setTyping: (botId: string, isTyping: boolean) => void
   finishReply: (botId: string, stalled?: boolean) => void
   setActivity: (accountId: string, activity: import('@/types').BotActivity | null) => void
@@ -474,11 +474,14 @@ export const useBotStore = create<BotHubState>()(
     return { typing, activity, accounts }
   }
 
-  const clearedSession = (state: BotHubState, bot: Bot) => ({
-    ...clearedTurn(state, bot),
-    replyingTo: omitKey(state.replyingTo, bot.id),
-    chatActionErrors: omitKey(state.chatActionErrors, bot.id)
-  })
+  const clearedSession = (state: BotHubState, bot: Bot) => {
+    clearActiveTurnSessions(bot.id)
+    return {
+      ...clearedTurn(state, bot),
+      replyingTo: omitKey(state.replyingTo, bot.id),
+      chatActionErrors: omitKey(state.chatActionErrors, bot.id)
+    }
+  }
 
   const isBotChatVisible = (state: BotHubState, botId: string): boolean => {
     if (state.selectedBotId !== botId) return false
@@ -996,13 +999,18 @@ export const useBotStore = create<BotHubState>()(
     const selection = sessionSelections.get(botId)
     if (retry) updateMessage(botId, messageId, { delivery: 'sending', error: undefined })
 
+    const bindActiveSendSession = (sessionId?: string) => {
+      if (!sessionId || !isCurrent()) return
+      const loading = transcriptTransitions.get(botId)
+      if (isCurrentSession(bot, selection) && (!loading || loading.sessionId !== bot.activeSessionId)) {
+        trackActiveTurnSession(botId, message.accountId, sessionId)
+        if (sessionId !== bot.activeSessionId) patchBot(botId, () => ({ activeSessionId: sessionId }))
+      }
+    }
+
     const applyReceipt = (receipt: SendReceipt) => {
       if (!isCurrent()) return
-      const loading = transcriptTransitions.get(botId)
-      if (receipt.sessionId && receipt.sessionId !== bot.activeSessionId && isCurrentSession(bot, selection) &&
-          (!loading || loading.sessionId !== bot.activeSessionId)) {
-        patchBot(botId, () => ({ activeSessionId: receipt.sessionId }))
-      }
+      bindActiveSendSession(receipt.sessionId)
       const current = get().messages[botId]?.find((m) => m.id === messageId)
       if (current?.delivery !== 'sent') {
         updateMessage(botId, messageId, receipt.noReply
@@ -1015,9 +1023,10 @@ export const useBotStore = create<BotHubState>()(
 
     let accepted = false
     let timedOut = false
-    const onAccepted = () => {
+    const onAccepted = (sessionId?: string) => {
       if (accepted || !isCurrent()) return
       accepted = true
+      bindActiveSendSession(sessionId)
       const current = get().messages[botId]?.find((m) => m.id === messageId)
       if (current?.delivery === 'sending') updateMessage(botId, messageId, { delivery: 'accepted', error: undefined })
       ensureAccountLive(message.accountId, 'online', { onlyFrom: ['offline', 'error'] })
@@ -1661,9 +1670,14 @@ export const useBotStore = create<BotHubState>()(
         const message = mergeIncomingReply(prev, incoming, targetBot, authoritative)
         const liveAccounts = applyAccountLive(state.accounts, incoming.accountId, 'online', ['offline', 'error'])
         const accounts = applySettleAccountBusy(liveAccounts, state.activity, state.typing, state.bots, incoming.accountId, botId)
+        const adoptSession = incoming.sessionId && incoming.sessionId !== targetBot.activeSessionId &&
+          hasActiveTurnSession(botId, incoming.accountId, incoming.sessionId)
+        const bots = adoptSession
+          ? state.bots.map((b) => b.id === botId ? { ...b, activeSessionId: incoming.sessionId } : b)
+          : state.bots
         if (prev && sameChatMessage(prev, message)) {
           finalizedReplies.add(prev)
-          return accounts === state.accounts ? state : { accounts }
+          return accounts === state.accounts && bots === state.bots ? state : { accounts, bots }
         }
         finalizedReplies.add(message)
         let nextList: ChatMessage[]
@@ -1673,29 +1687,35 @@ export const useBotStore = create<BotHubState>()(
         } else {
           nextList = clearNoReplyFlag([...list, message], incoming.accountId)
         }
-        return withIncomingReply(state, targetBot, nextList, existingIdx < 0, accounts)
+        const next = withIncomingReply(state, targetBot, nextList, existingIdx < 0, accounts)
+        return bots === state.bots ? next : { ...next, bots }
       }),
 
-    applyMessageDelta: (messageId, conversationId, accountId, text, widgets, tools, media, richWidgets) =>
+    applyMessageDelta: (messageId, conversationId, accountId, text, widgets, tools, media, richWidgets, sessionId) =>
       set((state) => {
-        const targetBot = getEventBot(state.bots, accountId, conversationId)
+        const targetBot = getEventBot(state.bots, accountId, conversationId, sessionId)
         if (!targetBot) return state
         const botId = targetBot.id
         historyRefreshCoordinator.touchLive(botId)
         const list = state.messages[botId] ?? []
         const existingIdx = findMessageIndex(list, messageId, accountId)
         const liveAccounts = applyAccountLive(state.accounts, accountId, 'busy', ['offline', 'error'])
+        const adoptSession = sessionId && sessionId !== targetBot.activeSessionId &&
+          hasActiveTurnSession(botId, accountId, sessionId)
+        const bots = adoptSession
+          ? state.bots.map((b) => b.id === botId ? { ...b, activeSessionId: sessionId } : b)
+          : state.bots
         if (existingIdx >= 0) {
           const prevMsg = list[existingIdx]!
           const finalized = finalizedReplies.has(prevMsg)
           const message = mergeReplyDelta(prevMsg, { text, widgets, tools, media, richWidgets }, finalized)
           if (message === prevMsg) {
-            return liveAccounts === state.accounts ? state : { accounts: liveAccounts }
+            return liveAccounts === state.accounts && bots === state.bots ? state : { accounts: liveAccounts, bots }
           }
           if (finalized) finalizedReplies.add(message)
           const updated = list.slice()
           updated[existingIdx] = message
-          return { accounts: liveAccounts, messages: { ...state.messages, [botId]: updated } }
+          return { accounts: liveAccounts, bots, messages: { ...state.messages, [botId]: updated } }
         }
         const message: ChatMessage = {
           id: messageId,
@@ -1710,7 +1730,8 @@ export const useBotStore = create<BotHubState>()(
           media: media?.length ? media : undefined,
           richWidgets: richWidgets?.length ? richWidgets : undefined
         }
-        return withIncomingReply(state, targetBot, clearNoReplyFlag([...list, message], accountId), true, liveAccounts)
+        const next = withIncomingReply(state, targetBot, clearNoReplyFlag([...list, message], accountId), true, liveAccounts)
+        return bots === state.bots ? next : { ...next, bots }
       }),
 
     setTyping: (botIdOrAccountId, isTyping) =>

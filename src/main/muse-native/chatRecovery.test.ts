@@ -1038,7 +1038,7 @@ describe('Muse short-reply truncation and session lifecycle (#255)', () => {
     const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
       text: '几点了', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve()
     }, (u) => updates.push({ id: u.messageId, text: u.text, done: u.done }), {
-      settleMs: 20, postReplyGraceMs: 50, timeoutMs: 5_000
+      settleMs: 20, postReplyGraceMs: 200, timeoutMs: 5_000
     }).then((res) => {
       settled = true
       return res
@@ -1050,11 +1050,14 @@ describe('Muse short-reply truncation and session lifecycle (#255)', () => {
       fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'bot_1', text: '11' }, 2)
       fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' }, 3)
 
-      await vi.advanceTimersByTimeAsync(120)
+      await vi.advanceTimersByTimeAsync(80)
       expect(settled).toBe(false)
       expect(updates.some((u) => u.done)).toBe(false)
 
       fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'bot_1', text: '点51，爸爸 🥰' }, 4)
+      await vi.advanceTimersByTimeAsync(80)
+      expect(settled).toBe(false)
+
       fake.pushChatEvent('delta.message_done', {
         session_id: 'sess_1', message_id: 'bot_1', status: 'completed', display_text: '11点51，爸爸 🥰'
       }, 5)
@@ -1063,6 +1066,74 @@ describe('Muse short-reply truncation and session lifecycle (#255)', () => {
 
       await expect(turn).resolves.toMatchObject({ text: '11点51，爸爸 🥰', assistantMessageIds: ['bot_1'] })
       expect(updates.filter((u) => u.done).map((u) => u.text)).toEqual(['11点51，爸爸 🥰'])
+    } finally {
+      channel.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it('salvages a placeholder/presentation bubble on explicit idle via history reconcile and grace (#255 review)', async () => {
+    vi.useFakeTimers()
+    const fake = new FakeGateway()
+    const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+    const accepted = deferred<void>()
+    let settled = false
+    const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+      text: '生成一张图', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve()
+    }, vi.fn(), { settleMs: 20, postReplyGraceMs: 60, timeoutMs: 5_000 }).then((res) => {
+      settled = true
+      return res
+    })
+    turn.catch(() => undefined)
+    try {
+      await accepted.promise
+      fake.pushChatEvent('delta.placeholder', { session_id: 'sess_1', message_id: 'bot_1', text: '公园的照片' }, 1)
+      fake.pushChatEvent('delta.presentation', {
+        session_id: 'sess_1', message_id: 'bot_1', display_text: '公园的照片',
+        attachments: [{ type: 'image', path: 'workspace/generated/park.png', image_id: 'park_1' }]
+      }, 2)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' }, 3)
+
+      await vi.advanceTimersByTimeAsync(30)
+      expect(settled).toBe(false)
+      expect(fake.historyCalls).toBeGreaterThanOrEqual(1)
+
+      await vi.advanceTimersByTimeAsync(60)
+      await expect(turn).resolves.toMatchObject({ text: '公园的照片', assistantMessageIds: ['bot_1'] })
+    } finally {
+      channel.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it('salvages a streamed bubble whose delta.message_done has an unrecognized status after idle grace (#255 review)', async () => {
+    vi.useFakeTimers()
+    const fake = new FakeGateway()
+    const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+    const accepted = deferred<void>()
+    let settled = false
+    const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+      text: '几点了', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve()
+    }, vi.fn(), { settleMs: 20, postReplyGraceMs: 60, timeoutMs: 5_000 }).then((res) => {
+      settled = true
+      return res
+    })
+    turn.catch(() => undefined)
+    try {
+      await accepted.promise
+      fake.pushChatEvent('delta.message_start', { session_id: 'sess_1', message_id: 'bot_1' }, 1)
+      fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'bot_1', text: '11点51，爸爸 🥰' }, 2)
+      fake.pushChatEvent('delta.message_done', {
+        session_id: 'sess_1', message_id: 'bot_1', status: 'incomplete', display_text: '11点51，爸爸 🥰'
+      }, 3)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' }, 4)
+
+      await vi.advanceTimersByTimeAsync(30)
+      expect(settled).toBe(false)
+      expect(fake.historyCalls).toBeGreaterThanOrEqual(1)
+
+      await vi.advanceTimersByTimeAsync(60)
+      await expect(turn).resolves.toMatchObject({ text: '11点51，爸爸 🥰', assistantMessageIds: ['bot_1'] })
     } finally {
       channel.stop()
       vi.useRealTimers()
@@ -1187,6 +1258,55 @@ describe('Muse short-reply truncation and session lifecycle (#255)', () => {
       expect(streamParams[1]).not.toHaveProperty('session_id')
     } finally {
       channel.stop()
+    }
+  })
+
+  it('replays ranged and full delta.text_replace over older history snapshots without duplicating text (#255 review)', async () => {
+    vi.useFakeTimers()
+    const fake = new FakeGateway()
+    const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+    const accepted = deferred<void>()
+    const updates: string[] = []
+    fake.historyPayload = {
+      events: [{
+        event: 'message.assistant', message_id: 'bot_1', occurred_at_ms: Date.now(), seq: 3,
+        display_text: 'Hello world', payload: { status: 'streaming' }
+      }]
+    }
+    const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+      text: 'hello', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve()
+    }, (u) => updates.push(u.text), { settleMs: 10, timeoutMs: 5_000 })
+    try {
+      await accepted.promise
+      fake.pushChatEvent('delta.message_start', { session_id: 'sess_1', message_id: 'bot_1' }, 1)
+      fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'bot_1', text: 'Hello ' }, 2)
+      fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'bot_1', text: 'world' }, 3)
+      fake.endChatSubscribe()
+      await vi.waitFor(() => expect(fake.subscribeCount).toBe(2))
+
+      fake.pushChatEvent('delta.text_replace', {
+        session_id: 'sess_1', message_id: 'bot_1', start: 6, end: 11, text: 'Muse'
+      }, 4)
+      expect(updates.at(-1)).toBe('Hello Muse')
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' }, 5)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fake.historyCalls).toBeGreaterThanOrEqual(1)
+      expect(updates.at(-1)).toBe('Hello Muse')
+
+      fake.pushChatEvent('delta.text_replace', {
+        session_id: 'sess_1', message_id: 'bot_1', text: '11点51，爸爸 🥰'
+      }, 6)
+      expect(updates.at(-1)).toBe('11点51，爸爸 🥰')
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' }, 7)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(updates.at(-1)).toBe('11点51，爸爸 🥰')
+      fake.pushChatEvent('delta.message_done', {
+        session_id: 'sess_1', message_id: 'bot_1', status: 'completed', display_text: '11点51，爸爸 🥰'
+      }, 8)
+      await expect(turn).resolves.toMatchObject({ text: '11点51，爸爸 🥰' })
+    } finally {
+      channel.stop()
+      vi.useRealTimers()
     }
   })
 })
