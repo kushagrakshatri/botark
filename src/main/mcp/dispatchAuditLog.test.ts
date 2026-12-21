@@ -71,6 +71,28 @@ describe('redactDispatchSummary', () => {
     expect(out).not.toContain(tunnelToken)
     expect(out).toContain('[REDACTED]')
   })
+
+  it('redacts compound Cloudflare keys, non-eyJ JWTs, and whitespace-padded headers while preserving public hostnames', () => {
+    const prettyJwt = 'ewogImEiOiAieCJ9.c2hvcnQ.c2ln'
+    const cases: Array<[string, string[]]> = [
+      ['TUNNEL_TOKEN=abcdefghijklmnopqrstuvwx', ['abcdefghijklmnopqrstuvwx']],
+      ['{"TUNNEL_TOKEN":"abcdefghijklmnop"}', ['abcdefghijklmnop']],
+      [`Cf-Access-Jwt-Assertion:   ${prettyJwt}`, [prettyJwt, 'c2hvcnQ', 'c2ln']],
+      [`cf-access-jwt-assertion = ${prettyJwt}`, [prettyJwt, 'c2hvcnQ', 'c2ln']],
+      [`{"cf-access-jwt-assertion":"${prettyJwt}"}`, [prettyJwt, 'c2hvcnQ', 'c2ln']],
+      ['CF-Access-Client-Id: client-123.access CF-Access-Client-Secret=secret-cf-value-99', ['client-123.access', 'secret-cf-value-99']]
+    ]
+    for (const [raw, secrets] of cases) {
+      const out = redactDispatchSummary(raw)
+      for (const secret of secrets) {
+        expect(out, `leaked ${secret} from ${raw}`).not.toContain(secret)
+      }
+      expect(out).toContain('[REDACTED]')
+    }
+    expect(redactDispatchSummary('Visit https://split-chunk-host.trycloudflare.com or mcp.example.com')).toContain(
+      'split-chunk-host.trycloudflare.com'
+    )
+  })
 })
 
 describe('DispatchAuditLog', () => {

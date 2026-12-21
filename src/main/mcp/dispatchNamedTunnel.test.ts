@@ -156,6 +156,10 @@ describe('Dispatch MCP named tunnel & Cloudflare Access IPC (#245)', () => {
         publicUrl: 'https://mcp.example.com',
         tunnelToken: token,
         localUrl: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+$/)
+      }),
+      expect.objectContaining({
+        signal: expect.any(AbortSignal),
+        onSpawn: expect.any(Function)
       })
     )
     expect(JSON.stringify(started)).not.toContain(token)

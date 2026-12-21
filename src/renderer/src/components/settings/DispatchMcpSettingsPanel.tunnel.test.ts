@@ -12,6 +12,7 @@ import {
 import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import type { Bot, BotAccount } from '@/types'
+import { normalizeCloudflareAccessConfig } from '../../../../main/mcp/cloudflareAccess'
 import { DispatchMcpSettingsPanel } from './DispatchMcpSettingsPanel'
 
 vi.hoisted(() => {
@@ -284,6 +285,7 @@ describe('DispatchMcpSettingsPanel named tunnel & Cloudflare Access UI (#245)', 
     let publicUrl = ''
     let hasToken = false
     let access = { enabled: false, teamDomain: '', audience: '' }
+    let runtimeError: string | undefined
     const audit: DispatchAuditEntry[] = [
       {
         id: 'aud_cf',
@@ -310,18 +312,28 @@ describe('DispatchMcpSettingsPanel named tunnel & Cloudflare Access UI (#245)', 
       runtime: {
         running: false,
         tunnelMode: mode,
-        ...(publicUrl ? { configuredMcpUrl: `${publicUrl}/mcp` } : {})
+        ...(publicUrl ? { configuredMcpUrl: `${publicUrl}/mcp` } : {}),
+        ...(runtimeError ? { error: runtimeError } : {})
       }
     })
     const request = vi.fn<DispatchMcpBridge['request']>(async (req) => {
       requests.push(req)
+      runtimeError = undefined
       if (req.op === 'setTunnelMode') mode = req.mode
       if (req.op === 'setNamedTunnelConfig') {
         publicUrl = req.publicUrl.replace(/\/$/, '')
         if (req.tunnelToken) hasToken = true
       }
       if (req.op === 'setCloudflareAccess') {
-        access = { enabled: req.enabled, teamDomain: req.teamDomain, audience: req.audience }
+        try {
+          access = normalizeCloudflareAccessConfig({
+            enabled: req.enabled,
+            teamDomain: req.teamDomain,
+            audience: req.audience
+          })
+        } catch (err) {
+          runtimeError = err instanceof Error ? err.message : String(err)
+        }
       }
       return snapshot()
     })
@@ -353,15 +365,27 @@ describe('DispatchMcpSettingsPanel named tunnel & Cloudflare Access UI (#245)', 
     const readonlyUrl = allNodes(container).find((n) => n.nodeName === 'INPUT' && n.value === 'https://mcp.example.com/mcp')
     expect(readonlyUrl).toBeDefined()
 
+    // Fresh setup: clicking On must reveal the form first without sending empty credentials.
+    expect(allNodes(container).some((n) => n.attributes['data-access-team-input'] === 'true')).toBe(false)
     const accessGroup = allNodes(container).find((n) => n.attributes['role'] === 'tablist' && n.attributes['aria-label'] === 'Cloudflare Access verification')!
     const onTab = allNodes(accessGroup).find((n) => n.nodeName === 'BUTTON' && n.attributes['data-tab'] === 'on')!
     await click(onTab)
-    expect(requests).toContainEqual({ op: 'setCloudflareAccess', enabled: true, teamDomain: '', audience: '' })
+    expect(requests.filter((r) => r.op === 'setCloudflareAccess')).toEqual([])
 
     const teamInput = allNodes(container).find((n) => n.attributes['data-access-team-input'] === 'true')!
     const audInput = allNodes(container).find((n) => n.attributes['data-access-aud-input'] === 'true')!
-    await setInput(teamInput, 'myteam.cloudflareaccess.com')
+    expect(teamInput).toBeDefined()
+    expect(audInput).toBeDefined()
+
+    // Invalid SSRF domain surfaces real validation error and keeps the form open.
+    await setInput(teamInput, 'http://169.254.169.254/latest')
     await setInput(audInput, 'aud-tag-123')
+    await click(findButton(container, 'Save Access settings')!)
+    expect(container.textContent).toContain('HTTPS')
+    expect(access.enabled).toBe(false)
+    expect(allNodes(container).some((n) => n.attributes['data-access-team-input'] === 'true')).toBe(true)
+
+    await setInput(teamInput, 'myteam.cloudflareaccess.com')
     await click(findButton(container, 'Save Access settings')!)
     expect(requests).toContainEqual({
       op: 'setCloudflareAccess',
@@ -369,6 +393,7 @@ describe('DispatchMcpSettingsPanel named tunnel & Cloudflare Access UI (#245)', 
       teamDomain: 'myteam.cloudflareaccess.com',
       audience: 'aud-tag-123'
     })
+    expect(access).toEqual({ enabled: true, teamDomain: 'myteam.cloudflareaccess.com', audience: 'aud-tag-123' })
     expect(consoleError).not.toHaveBeenCalled()
   })
 })

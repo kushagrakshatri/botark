@@ -17,6 +17,7 @@ import { deleteVaultSecret, getVaultSecret, setVaultSecret } from '../securityVa
 import {
   CloudflareAccessVerifier,
   normalizeCloudflareAccessAudience,
+  normalizeCloudflareAccessConfig,
   normalizeCloudflareAccessTeamDomain
 } from './cloudflareAccess'
 import {
@@ -164,8 +165,16 @@ let cachedConfig: StoredDispatchMcpConfig | undefined
 let sessionToken: string | undefined
 /** Last start/autostart failure surfaced in `stateView()` until a successful start or explicit stop. */
 let lastRuntimeError: string | undefined
+interface PendingStart {
+  generation: number
+  promise?: Promise<DispatchMcpStateView>
+  abortController: AbortController
+  server?: RunningDispatchServer
+  tunnel?: ChildProcessByStdio<null, Readable, Readable> | null
+}
+
 let active: ActiveConnector | undefined
-let pendingStart: { generation: number; promise: Promise<DispatchMcpStateView> } | undefined
+let pendingStart: PendingStart | undefined
 let stopGeneration = 0
 let currentOwner: (() => BrowserWindow | null) | null = null
 let tunnelEnabled = true
@@ -499,10 +508,11 @@ async function listAllowedAgents(targets: readonly DispatchAgentTarget[]) {
 
 async function startConnectorInternal(
   owner: BrowserWindow | null,
-  generation: number,
+  pending: PendingStart,
   options: { envConfig?: DispatchServerEnvConfig; headless?: boolean } = {}
 ): Promise<DispatchMcpStateView> {
-  const isCurrent = (): boolean => generation === stopGeneration
+  const { generation } = pending
+  const isCurrent = (): boolean => generation === stopGeneration && !pending.abortController.signal.aborted
   const isHeadless = options.headless === true
   const cfg = config()
   // Apply env overrides strictly for headless autostart; manual UI starts always use explicit desktop defaults.
@@ -619,26 +629,45 @@ async function startConnectorInternal(
     })
   } catch (error) {
     namedTunnelToken = undefined
+    if (!isCurrent()) return stateView()
     return failStart(error instanceof Error ? error.message : String(error))
+  }
+  pending.server = server
+  if (!isCurrent()) {
+    namedTunnelToken = undefined
+    await server.close()
+    return stateView()
   }
 
   let tunnel: ChildProcessByStdio<null, Readable, Readable> | null = null
   let mcpUrl = server.mcpUrl
   if (tunnelMode !== 'off') {
+    const hooks = {
+      signal: pending.abortController.signal,
+      onSpawn: (proc: ChildProcessByStdio<null, Readable, Readable>) => {
+        pending.tunnel = proc
+        if (!isCurrent()) stopCloudflaredTunnel(proc)
+      }
+    }
     try {
       const handle =
         tunnelMode === 'named' && namedTunnelToken
-          ? await startCloudflaredNamedTunnel({
-              localUrl: server.localUrl,
-              publicUrl: cfg.namedTunnel.publicUrl,
-              tunnelToken: namedTunnelToken
-            })
-          : await startCloudflaredQuickTunnel(server.localUrl)
+          ? await startCloudflaredNamedTunnel(
+              {
+                localUrl: server.localUrl,
+                publicUrl: cfg.namedTunnel.publicUrl,
+                tunnelToken: namedTunnelToken
+              },
+              hooks
+            )
+          : await startCloudflaredQuickTunnel(server.localUrl, hooks)
       tunnel = handle.proc
+      pending.tunnel = tunnel
       mcpUrl = `${handle.publicUrl}/mcp`
     } catch (error) {
       namedTunnelToken = undefined
       await server.close()
+      if (!isCurrent()) return stateView()
       return failStart(error instanceof Error ? error.message : String(error))
     }
   }
@@ -669,6 +698,36 @@ async function startConnectorInternal(
   return stateView({ includeToken: !connector.envTokenHash })
 }
 
+function launchConnectorStart(
+  owner: BrowserWindow | null,
+  options: {
+    envConfig?: DispatchServerEnvConfig
+    headless?: boolean
+    onSettled?: (view: DispatchMcpStateView) => DispatchMcpStateView
+    onError?: (message: string) => void
+  } = {}
+): Promise<DispatchMcpStateView> {
+  const pending: PendingStart = {
+    generation: stopGeneration,
+    abortController: new AbortController()
+  }
+  const run = startConnectorInternal(owner, pending, options)
+    .then((view) => (options.onSettled ? options.onSettled(view) : view))
+    .catch((error: unknown) => {
+      if (pending.generation !== stopGeneration || pending.abortController.signal.aborted) return stateView()
+      const msg = error instanceof Error ? error.message : String(error)
+      options.onError?.(msg)
+      lastRuntimeError = msg
+      return stateView({ error: msg })
+    })
+    .finally(() => {
+      if (pendingStart === pending) pendingStart = undefined
+    })
+  pending.promise = run
+  pendingStart = pending
+  return run
+}
+
 /**
  * Start the dispatch MCP server automatically in Linux server / headless deployments
  * when `BOTARK_DISPATCH_AUTOSTART=1` is set. Defaults to loopback-only with no tunnel.
@@ -681,11 +740,12 @@ export async function maybeStartDispatchConnectorFromEnv(
     console.warn(`[dispatch] ${warning}`)
   }
   if (!envCfg.autostart) return null
-  if (pendingStart && pendingStart.generation === stopGeneration) return pendingStart.promise
+  if (pendingStart && pendingStart.generation === stopGeneration && pendingStart.promise) return pendingStart.promise
 
-  const generation = stopGeneration
-  const run = startConnectorInternal(currentOwner?.() ?? null, generation, { envConfig: envCfg, headless: true })
-    .then((view) => {
+  return launchConnectorStart(currentOwner?.() ?? null, {
+    envConfig: envCfg,
+    headless: true,
+    onSettled: (view) => {
       if (view.runtime.running && active) {
         console.info(
           `[dispatch] listening on ${active.mcpUrl} (health: ${active.server.healthUrl}, persistent=${active.persistent})`
@@ -695,34 +755,32 @@ export async function maybeStartDispatchConnectorFromEnv(
         console.warn(`[dispatch] autostart skipped: ${view.runtime.error}`)
       }
       return view
-    })
-    .catch((error: unknown) => {
-      const msg = error instanceof Error ? error.message : String(error)
-      lastRuntimeError = msg
-      console.error(`[dispatch] autostart failed: ${msg}`)
-      return stateView({ error: msg })
-    })
-    .finally(() => {
-      if (pendingStart?.promise === run) pendingStart = undefined
-    })
-  pendingStart = { generation, promise: run }
-  return run
+    },
+    onError: (msg) => console.error(`[dispatch] autostart failed: ${msg}`)
+  })
 }
 
 export async function stopDispatchConnector(opts: { awaitPending?: boolean } = {}): Promise<void> {
   stopGeneration += 1
   lastRuntimeError = undefined
-  const inflightStart = pendingStart?.promise
+  const inflight = pendingStart
   const connector = active
   active = undefined
   approvals?.cancelAll()
+  if (inflight) {
+    inflight.abortController.abort()
+    stopCloudflaredTunnel(inflight.tunnel)
+  }
+  const closes: Promise<void>[] = []
+  if (inflight?.server) closes.push(inflight.server.close())
   if (connector) {
     if (connector.idleTimer) clearTimeout(connector.idleTimer)
     stopCloudflaredTunnel(connector.tunnel)
-    await connector.server.close()
+    if (connector.server !== inflight?.server) closes.push(connector.server.close())
   }
-  if (opts.awaitPending && inflightStart) {
-    await inflightStart.catch(() => undefined)
+  await Promise.allSettled(closes)
+  if (opts.awaitPending && inflight?.promise) {
+    await inflight.promise.catch(() => undefined)
   }
 }
 
@@ -912,7 +970,7 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         if (mode !== 'off' && mode !== 'quick' && mode !== 'named') {
           return stateView({ error: 'Invalid tunnel mode.' })
         }
-        if (active && active.tunnelMode !== mode) {
+        if (pendingStart || (active && active.tunnelMode !== mode)) {
           await stopDispatchConnector()
         }
         persist({ ...config(), tunnelMode: mode })
@@ -949,10 +1007,11 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
           tokenChanged = true
         }
         const persistent = typeof request.persistent === 'boolean' ? request.persistent : prev.namedTunnel.persistent
+        const namedConfigChanged =
+          tokenChanged || publicUrl !== prev.namedTunnel.publicUrl || persistent !== prev.namedTunnel.persistent
         if (
-          active &&
-          active.tunnelMode === 'named' &&
-          (tokenChanged || publicUrl !== prev.namedTunnel.publicUrl || persistent !== prev.namedTunnel.persistent)
+          namedConfigChanged &&
+          ((active && active.tunnelMode === 'named') || (pendingStart && prev.tunnelMode === 'named'))
         ) {
           await stopDispatchConnector()
         }
@@ -963,39 +1022,27 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         return stateView()
       }
       case 'setCloudflareAccess': {
-        if (!request.enabled) {
-          persist({
-            ...config(),
-            cloudflareAccess: { ...config().cloudflareAccess, enabled: false }
-          })
-          return stateView()
-        }
-        let issuer: string
-        let audience: string
+        let nextAccess: StoredDispatchMcpConfig['cloudflareAccess']
         try {
-          issuer = normalizeCloudflareAccessTeamDomain(request.teamDomain)
-          audience = normalizeCloudflareAccessAudience(request.audience)
+          nextAccess = request.enabled
+            ? normalizeCloudflareAccessConfig({
+                enabled: true,
+                teamDomain: request.teamDomain,
+                audience: request.audience
+              })
+            : { ...config().cloudflareAccess, enabled: false }
         } catch (err) {
           return stateView({ error: err instanceof Error ? err.message : String(err) })
         }
         persist({
           ...config(),
-          cloudflareAccess: {
-            enabled: true,
-            teamDomain: issuer.replace(/^https:\/\//, ''),
-            audience
-          }
+          cloudflareAccess: nextAccess
         })
         return stateView()
       }
       case 'start': {
-        if (pendingStart && pendingStart.generation === stopGeneration) return pendingStart.promise
-        const generation = stopGeneration
-        const run = startConnectorInternal(win, generation).finally(() => {
-          if (pendingStart?.promise === run) pendingStart = undefined
-        })
-        pendingStart = { generation, promise: run }
-        return run
+        if (pendingStart && pendingStart.generation === stopGeneration && pendingStart.promise) return pendingStart.promise
+        return launchConnectorStart(win)
       }
       case 'stop': {
         await stopDispatchConnector()
@@ -1026,6 +1073,9 @@ export function setDispatchApprovalTimeoutMs(ms: number): void {
 
 export function resetDispatchMcpForTests(): void {
   stopGeneration += 1
+  pendingStart?.abortController.abort()
+  stopCloudflaredTunnel(pendingStart?.tunnel)
+  void pendingStart?.server?.close().catch(() => undefined)
   pendingStart = undefined
   cachedConfig = undefined
   sessionToken = undefined

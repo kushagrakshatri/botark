@@ -9,7 +9,7 @@ export const DISPATCH_AUDIT_MAX_ENTRIES = 200
 export const DISPATCH_AUDIT_SUMMARY_MAX_CHARS = 160
 
 const SECRET_KEY_SOURCE =
-  '(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?(?:token|id|key)|auth(?:[_-]?token|[_-]?key|orization)?|cookie|bearer|private[_-]?key|client[_-]?secret|otp|passcode|passkey|cvv|cvc|card[_-]?number)'
+  '(?:password|passwd|pwd|secret|token|tunnel[_-]?token|cf[_-]?access[_-]?[a-z0-9_-]*|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?(?:token|id|key)|auth(?:[_-]?token|[_-]?key|orization)?|cookie|bearer|private[_-]?key|client[_-]?secret|otp|passcode|passkey|cvv|cvc|card[_-]?number)'
 
 const JSON_DOUBLE_KEY_SECRET_RE = new RegExp(`("${SECRET_KEY_SOURCE}"\\s*:\\s*)("[^"]*"|'[^']*'|[^,\\s}\\]]+)`, 'gi')
 const JSON_SINGLE_KEY_SECRET_RE = new RegExp(`('${SECRET_KEY_SOURCE}'\\s*:\\s*)("[^"]*"|'[^']*'|[^,\\s}\\]]+)`, 'gi')
@@ -17,6 +17,7 @@ const KEY_VALUE_SECRET_RE = new RegExp(`(\\b${SECRET_KEY_SOURCE}\\b\\s*[:=]\\s*)
 
 const PREFIX_SECRET_PATTERNS: ReadonlyArray<RegExp> = [
   /\beyJ[A-Za-z0-9+/=_-]{6,}(?:\.[A-Za-z0-9_-]+){0,2}\b/g,
+  /\b(?=[A-Za-z0-9._-]*[A-Z0-9_])[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,}\b/g,
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi,
   /\b(?:sk|pk|rk|ak|xox[baprs]|ghp|gho|ghu|ghs|ghr|github_pat|glpat|hf|AIza)[-_][A-Za-z0-9_-]{8,}\b/g
 ]

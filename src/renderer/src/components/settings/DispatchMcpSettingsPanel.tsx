@@ -107,6 +107,7 @@ export function DispatchMcpSettingsPanel() {
   const [tunnelTokenDraft, setTunnelTokenDraft] = useState('')
   const [teamDomainDraft, setTeamDomainDraft] = useState('')
   const [audienceDraft, setAudienceDraft] = useState('')
+  const [accessDraftOpen, setAccessDraftOpen] = useState(false)
   const mounted = useRef(false)
   const tunnelConfigHydrated = useRef(false)
 
@@ -310,15 +311,37 @@ export function DispatchMcpSettingsPanel() {
       })
       if (!mounted.current) return
       applyState(next)
-      if (next.runtime.error) setError(next.runtime.error)
-      else if (next.config.cloudflareAccess) {
+      if (next.runtime.error) {
+        setError(next.runtime.error)
+        if (enabled) setAccessDraftOpen(true)
+      } else if (next.config.cloudflareAccess) {
         setTeamDomainDraft(next.config.cloudflareAccess.teamDomain)
         setAudienceDraft(next.config.cloudflareAccess.audience)
+        if (!enabled) setAccessDraftOpen(false)
       }
     } catch (err) {
-      if (mounted.current) setError(err instanceof Error ? err.message : String(err))
+      if (mounted.current) {
+        setError(err instanceof Error ? err.message : String(err))
+        if (enabled) setAccessDraftOpen(true)
+      }
     } finally {
       if (mounted.current) setBusy(false)
+    }
+  }
+
+  const accessEnabled = Boolean(state?.config.cloudflareAccess?.enabled)
+  const accessFormOpen = accessEnabled || accessDraftOpen
+
+  const handleAccessModeChange = (next: 'off' | 'on') => {
+    if (busy) return
+    if (next === 'off') {
+      setAccessDraftOpen(false)
+      if (accessEnabled) void saveAccessSettings(false)
+      return
+    }
+    setAccessDraftOpen(true)
+    if (!accessEnabled && teamDomainDraft.trim() && audienceDraft.trim()) {
+      void saveAccessSettings(true)
     }
   }
 
@@ -355,7 +378,6 @@ export function DispatchMcpSettingsPanel() {
   const running = Boolean(state?.runtime.running)
   const tunnelMode = state?.config.tunnelMode ?? 'quick'
   const namedTunnel = state?.config.namedTunnel
-  const access = state?.config.cloudflareAccess
   const mcpUrl = state?.runtime.mcpUrl
   const displayMcpUrl = mcpUrl ?? (tunnelMode === 'named' ? state?.runtime.configuredMcpUrl : undefined)
   const token = state?.token
@@ -613,18 +635,16 @@ export function DispatchMcpSettingsPanel() {
               <SegmentedControl<'off' | 'on'>
                 size="xs"
                 aria-label={tr('Cloudflare Access verification')}
-                value={access?.enabled ? 'on' : 'off'}
+                value={accessFormOpen ? 'on' : 'off'}
                 options={[
                   { value: 'off', label: tr('Off') },
                   { value: 'on', label: tr('On') }
                 ]}
-                onValueChange={(v) => {
-                  if (!busy) void saveAccessSettings(v === 'on')
-                }}
+                onValueChange={handleAccessModeChange}
               />
             </div>
 
-            {access?.enabled && (
+            {accessFormOpen && (
               <div className="mt-3 flex flex-col gap-2.5 rounded-xl bg-main p-3.5 ring-1 ring-line/60">
                 <div className="grid gap-2.5 sm:grid-cols-2">
                   <div>

@@ -31,7 +31,13 @@ function fakeProcess() {
   const proc = Object.assign(new EventEmitter(), {
     stdout: new PassThrough(),
     stderr: new PassThrough(),
-    kill: vi.fn(() => true)
+    killed: false,
+    exitCode: null as number | null,
+    signalCode: null as string | null,
+    kill: vi.fn(function (this: { killed: boolean }, _sig?: string) {
+      this.killed = true
+      return true
+    })
   })
   state.spawn.mockReturnValue(proc)
   return proc
@@ -171,5 +177,66 @@ describe('named Cloudflare Tunnel validation & lifecycle (#245)', () => {
       expect(String(err)).not.toContain(token)
     })
     expect(proc.kill).toHaveBeenCalled()
+  })
+})
+
+describe('cloudflared startup cancellation & SIGKILL escalation (#247 review)', () => {
+  it('aborts an in-flight quick tunnel immediately, kills the child, and escalates to SIGKILL if it ignores SIGTERM', async () => {
+    vi.useFakeTimers()
+    try {
+      const proc = fakeProcess()
+      proc.kill.mockImplementation((sig?: string) => {
+        proc.killed = true
+        if (sig === 'SIGKILL') proc.exitCode = 137
+        return true
+      })
+      const controller = new AbortController()
+      const pending = startCloudflaredQuickTunnel('http://127.0.0.1:8797', { signal: controller.signal })
+      proc.stderr.write('2026-12-21T00:00:00Z INF Starting quick tunnel\n')
+      controller.abort()
+      await expect(pending).rejects.toThrow()
+      expect(proc.kill).toHaveBeenCalledWith()
+      vi.advanceTimersByTime(2_100)
+      expect(proc.kill).toHaveBeenCalledWith('SIGKILL')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('aborts an in-flight named tunnel immediately without waiting for the 30s startup timeout', async () => {
+    const proc = fakeProcess()
+    const controller = new AbortController()
+    const pending = startCloudflaredNamedTunnel(
+      {
+        localUrl: 'http://127.0.0.1:8797',
+        publicUrl: 'https://mcp.example.com',
+        tunnelToken: makeTunnelToken()
+      },
+      { signal: controller.signal }
+    )
+    controller.abort()
+    await expect(pending).rejects.toThrow()
+    expect(proc.kill).toHaveBeenCalledTimes(1)
+  })
+
+  it('escalates quick-tunnel startup failure cleanup via stopCloudflaredTunnel', async () => {
+    vi.useFakeTimers()
+    try {
+      const proc = fakeProcess()
+      proc.kill.mockImplementation((sig?: string) => {
+        proc.killed = true
+        if (sig === 'SIGKILL') proc.exitCode = 137
+        return true
+      })
+      const pending = startCloudflaredQuickTunnel('http://127.0.0.1:8797')
+      const assertion = expect(pending).rejects.toThrow()
+      proc.emit('exit', 1, null)
+      await assertion
+      expect(proc.kill).toHaveBeenCalledTimes(1)
+      vi.advanceTimersByTime(2_100)
+      expect(proc.kill).toHaveBeenCalledWith('SIGKILL')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

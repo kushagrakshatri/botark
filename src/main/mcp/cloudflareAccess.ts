@@ -12,6 +12,8 @@ export const CLOUDFLARE_ACCESS_MAX_JWKS_BYTES = 64 * 1024
 export const CLOUDFLARE_ACCESS_JWKS_TIMEOUT_MS = 5_000
 export const CLOUDFLARE_ACCESS_DEFAULT_TTL_MS = 5 * 60_000
 export const CLOUDFLARE_ACCESS_SKEW_SEC = 30
+/** Cloudflare Access session lifetime upper bound (31 days); rejects forged ancient `iat` with future `exp`. */
+export const CLOUDFLARE_ACCESS_MAX_TOKEN_AGE_SEC = 31 * 24 * 3600
 const JWKS_FAILURE_BASE_COOLDOWN_MS = 5_000
 const JWKS_FAILURE_MAX_COOLDOWN_MS = 60_000
 const MAX_JWKS_KEYS = 20
@@ -68,6 +70,26 @@ export function normalizeCloudflareAccessAudience(raw: string): string {
     throw new Error('Cloudflare Access Application AUD tag must be a non-empty string (up to 256 characters).')
   }
   return trimmed
+}
+
+export function normalizeCloudflareAccessConfig(input: {
+  enabled: boolean
+  teamDomain: string
+  audience: string
+}): { enabled: boolean; teamDomain: string; audience: string } {
+  if (!input.enabled) {
+    return {
+      enabled: false,
+      teamDomain: tryNormalizeCloudflareAccessTeamDomain(input.teamDomain)?.replace(/^https:\/\//, '') ?? '',
+      audience: typeof input.audience === 'string' && !CONTROL_CHARS_RE.test(input.audience) ? input.audience.trim().slice(0, MAX_AUDIENCE_CHARS) : ''
+    }
+  }
+  const issuer = normalizeCloudflareAccessTeamDomain(input.teamDomain)
+  return {
+    enabled: true,
+    teamDomain: issuer.replace(/^https:\/\//, ''),
+    audience: normalizeCloudflareAccessAudience(input.audience)
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -200,9 +222,10 @@ export class CloudflareAccessVerifier {
     const payload = decodeBase64UrlJson(parts[1])
     if (!payload) return { ok: false, reason: 'access_malformed' }
 
-    let key = await this.lookupKey(kid)
-    let jwksFailed = false
-    if (!key && !this.unknownKidRefreshed) {
+    const lookup = await this.lookupKey(kid)
+    let key = lookup.key
+    let jwksFailed = lookup.jwksFailed
+    if (!key && !jwksFailed && !this.unknownKidRefreshed) {
       const refreshed = await this.refreshJwks(true)
       if (!refreshed) jwksFailed = true
       key = this.keys.get(kid)
@@ -239,7 +262,14 @@ export class CloudflareAccessVerifier {
       return { ok: false, reason: 'access_nbf' }
     }
     const iat = payload['iat']
-    if (typeof iat !== 'number' || !Number.isFinite(iat) || nowSec + this.skewSec < iat) {
+    if (
+      typeof iat !== 'number' ||
+      !Number.isFinite(iat) ||
+      iat < 1 ||
+      nowSec + this.skewSec < iat ||
+      exp - iat > CLOUDFLARE_ACCESS_MAX_TOKEN_AGE_SEC + this.skewSec ||
+      nowSec - iat > CLOUDFLARE_ACCESS_MAX_TOKEN_AGE_SEC + this.skewSec
+    ) {
       return { ok: false, reason: 'access_iat' }
     }
 
@@ -252,12 +282,14 @@ export class CloudflareAccessVerifier {
     return { ok: true, identity }
   }
 
-  private async lookupKey(kid: string): Promise<KeyObject | undefined> {
+  private async lookupKey(kid: string): Promise<{ key: KeyObject | undefined; jwksFailed: boolean }> {
+    let jwksFailed = false
     if (this.now() >= this.cacheExpiresAtMs) {
       this.unknownKidRefreshed = false
-      await this.refreshJwks(false)
+      const ok = await this.refreshJwks(false)
+      if (!ok) jwksFailed = true
     }
-    return this.keys.get(kid)
+    return { key: this.keys.get(kid), jwksFailed }
   }
 
   private async refreshJwks(forUnknownKid: boolean): Promise<boolean> {

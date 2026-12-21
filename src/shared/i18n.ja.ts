@@ -2778,4 +2778,5 @@ export const JA: Record<string, string> = {
   "cloudflared was not found; cannot start the named tunnel.": "cloudflared が見つからないため、名前付きトンネルを開始できません。",
   "The named cloudflared tunnel failed to start: {0}": "cloudflared 名前付きトンネルの開始に失敗しました：{0}",
   "The named cloudflared tunnel failed to start or timed out.": "cloudflared 名前付きトンネルの開始に失敗したか、タイムアウトしました。",
+  "Named cloudflared tunnel startup was canceled.": "cloudflared 名前付きトンネルの開始はキャンセルされました。",
 }

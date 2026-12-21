@@ -2780,4 +2780,5 @@ export const KO: Record<string, string> = {
   "cloudflared was not found; cannot start the named tunnel.": "cloudflared를 찾을 수 없어 네임드 터널을 시작할 수 없어요.",
   "The named cloudflared tunnel failed to start: {0}": "cloudflared 네임드 터널 시작에 실패했어요: {0}",
   "The named cloudflared tunnel failed to start or timed out.": "cloudflared 네임드 터널 시작에 실패했거나 시간이 초과됐어요.",
+  "Named cloudflared tunnel startup was canceled.": "cloudflared 네임드 터널 시작이 취소됐어요.",
 }

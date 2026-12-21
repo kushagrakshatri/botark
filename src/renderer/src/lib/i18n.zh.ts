@@ -1160,4 +1160,5 @@ export const ZH: Record<string, string> = {
   "cloudflared was not found; cannot start the named tunnel.": "未找到 cloudflared，无法启动命名域名隧道。",
   "The named cloudflared tunnel failed to start: {0}": "cloudflared 命名隧道启动失败：{0}",
   "The named cloudflared tunnel failed to start or timed out.": "cloudflared 命名隧道启动超时或失败。",
+  "Named cloudflared tunnel startup was canceled.": "cloudflared 命名隧道启动已取消。",
 }

@@ -40,6 +40,15 @@ export interface NamedCloudflaredTunnelOptions {
   tunnelToken: string
 }
 
+export interface CloudflaredStartHooks {
+  /** Cancels startup immediately and kills the spawned child when aborted. */
+  signal?: AbortSignal
+  /** Invoked synchronously right after spawn so callers can track/kill in-flight children. */
+  onSpawn?: (proc: ChildProcessByStdio<null, Readable, Readable>) => void
+}
+
+const stoppingTunnels = new WeakSet<object>()
+
 export function normalizeNamedTunnelPublicUrl(raw: string): string {
   if (typeof raw !== 'string') throw new Error('Public tunnel hostname is required.')
   const trimmed = raw.trim()
@@ -139,7 +148,8 @@ export function stopCloudflaredTunnel(proc: ChildProcessByStdio<null, Readable, 
   } catch {
     return
   }
-  if (typeof proc.once !== 'function') return
+  if (typeof proc.once !== 'function' || stoppingTunnels.has(proc)) return
+  stoppingTunnels.add(proc)
   const forceTimer = setTimeout(() => {
     if (typeof proc.exitCode !== 'number' && !proc.signalCode) {
       try {
@@ -173,25 +183,35 @@ export function cloudflaredBinary(): string | null {
   return null
 }
 
-export async function startCloudflaredQuickTunnel(localUrl: string): Promise<CloudflaredTunnelHandle> {
+export async function startCloudflaredQuickTunnel(
+  localUrl: string,
+  hooks: CloudflaredStartHooks = {}
+): Promise<CloudflaredTunnelHandle> {
   const binary = cloudflaredBinary()
   if (!binary) throw new Error('未找到 cloudflared，无法发布临时公网门户')
+  if (hooks.signal?.aborted) throw new Error('cloudflared 隧道启动已取消')
   const proc = spawn(binary, ['tunnel', '--url', localUrl, '--no-autoupdate'], {
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
     env: sanitizedCloudflaredEnv()
   })
+  hooks.onSpawn?.(proc)
   const found = await new Promise<string | undefined>((resolve) => {
     let settled = false
     const finish = (value: string | undefined): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      hooks.signal?.removeEventListener('abort', onAbort)
       proc.stdout?.off('data', onData)
       proc.stderr?.off('data', onData)
       proc.off('exit', onExit)
       proc.off('error', onError)
       resolve(value)
+    }
+    const onAbort = (): void => {
+      stopCloudflaredTunnel(proc)
+      finish(undefined)
     }
     const timer = setTimeout(() => finish(undefined), TUNNEL_START_TIMEOUT_MS)
     let buffered = ''
@@ -209,13 +229,11 @@ export async function startCloudflaredQuickTunnel(localUrl: string): Promise<Clo
     proc.stderr?.on('data', onData)
     proc.on('exit', onExit)
     proc.on('error', onError)
+    if (hooks.signal?.aborted) onAbort()
+    else hooks.signal?.addEventListener('abort', onAbort, { once: true })
   })
-  if (!found) {
-    try {
-      proc.kill()
-    } catch {
-      /* ignore */
-    }
+  if (!found || hooks.signal?.aborted) {
+    stopCloudflaredTunnel(proc)
     throw new Error('cloudflared 隧道启动超时或失败')
   }
   return { publicUrl: found, proc }
@@ -226,7 +244,10 @@ export async function startCloudflaredQuickTunnel(localUrl: string): Promise<Clo
  * the tunnel token passed exclusively via `TUNNEL_TOKEN` in a minimal environment so
  * neither process listings (`ps`) nor child env inheritance expose BotArk secrets.
  */
-export async function startCloudflaredNamedTunnel(options: NamedCloudflaredTunnelOptions): Promise<CloudflaredTunnelHandle> {
+export async function startCloudflaredNamedTunnel(
+  options: NamedCloudflaredTunnelOptions,
+  hooks: CloudflaredStartHooks = {}
+): Promise<CloudflaredTunnelHandle> {
   const publicUrl = normalizeNamedTunnelPublicUrl(options.publicUrl)
   const token = normalizeCloudflaredTunnelToken(options.tunnelToken)
   const binary = cloudflaredBinary()
@@ -235,23 +256,34 @@ export async function startCloudflaredNamedTunnel(options: NamedCloudflaredTunne
       nativeDisplayCopy('未找到 cloudflared，无法启动命名域名隧道', 'cloudflared was not found; cannot start the named tunnel.')
     )
   }
+  if (hooks.signal?.aborted) {
+    throw new Error(
+      nativeDisplayCopy('cloudflared 命名隧道启动已取消', 'Named cloudflared tunnel startup was canceled.')
+    )
+  }
   const proc = spawn(binary, ['tunnel', '--no-autoupdate', '--url', options.localUrl, 'run'], {
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
     env: sanitizedCloudflaredEnv({ TUNNEL_TOKEN: token })
   })
-  const result = await new Promise<{ ok: boolean; detail?: string }>((resolve) => {
+  hooks.onSpawn?.(proc)
+  const result = await new Promise<{ ok: boolean; detail?: string; canceled?: boolean }>((resolve) => {
     let settled = false
     let buffered = ''
-    const finish = (value: { ok: boolean; detail?: string }): void => {
+    const finish = (value: { ok: boolean; detail?: string; canceled?: boolean }): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      hooks.signal?.removeEventListener('abort', onAbort)
       proc.stdout?.off('data', onData)
       proc.stderr?.off('data', onData)
       proc.off('exit', onExit)
       proc.off('error', onError)
       resolve(value)
+    }
+    const onAbort = (): void => {
+      stopCloudflaredTunnel(proc)
+      finish({ ok: false, canceled: true })
     }
     const timer = setTimeout(() => finish({ ok: false }), TUNNEL_START_TIMEOUT_MS)
     const onData = (chunk: Buffer | string): void => {
@@ -267,9 +299,14 @@ export async function startCloudflaredNamedTunnel(options: NamedCloudflaredTunne
     proc.stderr?.on('data', onData)
     proc.on('exit', onExit)
     proc.on('error', onError)
+    if (hooks.signal?.aborted) onAbort()
+    else hooks.signal?.addEventListener('abort', onAbort, { once: true })
   })
-  if (!result.ok) {
+  if (!result.ok || hooks.signal?.aborted) {
     stopCloudflaredTunnel(proc)
+    if (result.canceled || hooks.signal?.aborted) {
+      throw new Error(nativeDisplayCopy('cloudflared 命名隧道启动已取消', 'Named cloudflared tunnel startup was canceled.'))
+    }
     const detail = result.detail ? sanitizeTunnelError(result.detail, token) : ''
     throw new Error(
       detail

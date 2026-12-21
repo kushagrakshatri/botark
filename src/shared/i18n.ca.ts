@@ -2779,4 +2779,5 @@ export const CA: Record<string, string> = {
   "cloudflared was not found; cannot start the named tunnel.": "No s’ha trobat cloudflared; no es pot iniciar el túnel amb nom.",
   "The named cloudflared tunnel failed to start: {0}": "No s’ha pogut iniciar el túnel amb nom de cloudflared: {0}",
   "The named cloudflared tunnel failed to start or timed out.": "El túnel amb nom de cloudflared no s’ha pogut iniciar o ha esgotat el temps d’espera.",
+  "Named cloudflared tunnel startup was canceled.": "S’ha cancel·lat l’inici del túnel amb nom de cloudflared.",
 }

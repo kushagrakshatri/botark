@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   CloudflareAccessVerifier,
   normalizeCloudflareAccessAudience,
+  normalizeCloudflareAccessConfig,
   normalizeCloudflareAccessTeamDomain
 } from './cloudflareAccess'
 
@@ -244,5 +245,62 @@ describe('CloudflareAccessVerifier RS256 JWKS verification', () => {
 
     const withHeader = await verifier.verifyRequestHeaders({ 'cf-access-jwt-assertion': jwt })
     expect(withHeader).toEqual({ ok: true, identity: 'alice@example.com' })
+  })
+})
+
+describe('CloudflareAccessVerifier review regressions (#247)', () => {
+  it('reports access_jwks (not access_kid) when refreshing an expired cache fails', async () => {
+    const key = rsaFixture()
+    let nowMs = 1_800_000_000_000
+    let shouldFail = false
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      if (shouldFail) throw new TypeError('network down')
+      return jwksResponse(key.jwk)
+    })
+    const verifier = new CloudflareAccessVerifier({
+      teamDomain: TEAM,
+      audience: AUD,
+      fetchImpl,
+      now: () => nowMs,
+      cacheTtlMs: 1_000
+    })
+    const jwt = makeJwt(key.privateKey, validClaims(nowMs / 1000))
+    await expect(verifier.verifyAssertion(jwt)).resolves.toEqual({ ok: true, identity: 'alice@example.com' })
+
+    nowMs += 2_000
+    shouldFail = true
+    // Cached kid still verifies during a transient outage; an unknown rotated kid reports access_jwks.
+    const cachedJwt = makeJwt(key.privateKey, validClaims(nowMs / 1000))
+    await expect(verifier.verifyAssertion(cachedJwt)).resolves.toEqual({ ok: true, identity: 'alice@example.com' })
+    const rotatedJwt = makeJwt(key.privateKey, validClaims(nowMs / 1000), { alg: 'RS256', kid: 'kid-2' })
+    await expect(verifier.verifyAssertion(rotatedJwt)).resolves.toEqual({ ok: false, reason: 'access_jwks' })
+  })
+
+  it('rejects absurdly old iat even when exp is still in the future', async () => {
+    const key = rsaFixture()
+    const nowSec = 1_800_000_000
+    const verifier = new CloudflareAccessVerifier({
+      teamDomain: TEAM,
+      audience: AUD,
+      fetchImpl: async () => jwksResponse(key.jwk),
+      now: () => nowSec * 1000
+    })
+    const ancient = makeJwt(key.privateKey, validClaims(nowSec, { iat: 0, nbf: 0, exp: nowSec + 600 }))
+    await expect(verifier.verifyAssertion(ancient)).resolves.toEqual({ ok: false, reason: 'access_iat' })
+  })
+
+  it('exposes strict real config validation helper for Settings and IPC', () => {
+    expect(normalizeCloudflareAccessConfig({ enabled: true, teamDomain: TEAM, audience: AUD })).toEqual({
+      enabled: true,
+      teamDomain: TEAM,
+      audience: AUD
+    })
+    expect(() => normalizeCloudflareAccessConfig({ enabled: true, teamDomain: '', audience: '' })).toThrow()
+    expect(() => normalizeCloudflareAccessConfig({ enabled: true, teamDomain: TEAM, audience: '' })).toThrow()
+    expect(normalizeCloudflareAccessConfig({ enabled: false, teamDomain: '', audience: '' })).toEqual({
+      enabled: false,
+      teamDomain: '',
+      audience: ''
+    })
   })
 })
