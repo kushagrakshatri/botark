@@ -50,7 +50,7 @@ import {
   type RemoteCardType
 } from './chatExtractors'
 import { isSameMediaPart } from '@shared/mediaIdentity'
-import { MuseGatewayError, type MuseNativeGateway, type SubscriptionHandle } from './gateway'
+import { isMuseSessionLifecycleError, MuseGatewayError, type MuseNativeGateway, type SubscriptionHandle } from './gateway'
 import { abortable } from './lifecycle'
 
 export {
@@ -320,6 +320,7 @@ export async function streamChat(
   const order: string[] = []
   const doneIds = new Set<string>()
   const finalTextIds = new Set<string>()
+  const finalSequences = new Map<string, number>()
   const richWidgetSequences = new Map<string, number>()
   let sessionId = input.sessionId ?? ''
   let ackUserMessageId = ''
@@ -371,6 +372,12 @@ export async function streamChat(
   const allBubblesDone = (): boolean =>
     started && doneIds.size > 0 && order.every((id) => doneIds.has(id))
 
+  const hasUnfinishedNonEmptyBubble = (): boolean =>
+    order.some((id) => !doneIds.has(id) && Boolean(
+      texts.get(id) || widgets.get(id)?.length || richWidgets.get(id)?.length ||
+      tools.get(id)?.length || media.get(id)?.length
+    ))
+
   const canSettleAfterGrace = (): boolean =>
     allBubblesDone() && !hasPostReplyBlockers()
 
@@ -388,21 +395,23 @@ export async function streamChat(
    * Active subagents, pending approvals, and running tools block both timers;
    * busy activity caps inactivity once every known bubble is done and unblocked.
    * An explicit idle/online `agent.status` (with no subagents or pending approvals)
-   * still fast-settles even if a tool/task completion frame was missed.
+   * still fast-settles once bubbles are done (or only empty stubs remain), never
+   * mid-text while a partially streamed bubble is still generating (#255).
    */
   const armSettleIfIdle = (explicitIdle = false): void => {
     clearSettle()
     clearGrace()
     if (!started) return
     if (order.length === 0 && doneIds.size === 0) return
-    if (!explicitIdle && hasPostReplyBlockers()) return
+    if (hasPostReplyBlockers()) return
+    if (!allBubblesDone() && (!explicitIdle || hasUnfinishedNonEmptyBubble())) return
     if (lastActivity && !isMuseIdleActivity(lastActivity)) {
       armPostReplyGrace()
       return
     }
     settleTimer = setTimeout(() => {
       settleTimer = null
-      settle()
+      if (!hasPostReplyBlockers() && (allBubblesDone() || !hasUnfinishedNonEmptyBubble())) settle()
     }, settleMs)
   }
 
@@ -560,6 +569,7 @@ export async function streamChat(
       if (nextText) {
         texts.set(id, nextText)
         finalTextIds.add(id)
+        if (seq > 0) finalSequences.set(id, Math.max(seq, finalSequences.get(id) ?? 0))
       }
       if (addedMedia || nextText || changedWidgets) pushUpdate(id, true)
       return
@@ -579,6 +589,7 @@ export async function streamChat(
     if (final) {
       texts.set(id, final)
       finalTextIds.add(id)
+      if (seq > 0) finalSequences.set(id, Math.max(seq, finalSequences.get(id) ?? 0))
     }
     doneIds.add(id)
     applyWidgets(id, p, undefined, seq)
@@ -685,6 +696,27 @@ export async function streamChat(
         ensureBubble(id)
         const chunk = p['text']
         appendLiveText(id, typeof chunk === 'string' ? chunk : '', e.seq)
+        clearSettle()
+        clearGrace()
+        pushUpdate(id, false)
+        break
+      }
+      case 'delta.text_replace': {
+        if (!started || !id || doneIds.has(id)) break
+        ensureBubble(id)
+        const chunk = p['text']
+        if (typeof chunk === 'string') {
+          const live = liveTexts.get(id) ?? { text: '', deltas: [] }
+          const start = typeof p['start'] === 'number' ? p['start'] : undefined
+          const end = typeof p['end'] === 'number' ? p['end'] : undefined
+          live.text = start !== undefined && end !== undefined && start >= 0 && end >= start && end <= live.text.length
+            ? live.text.slice(0, start) + chunk + live.text.slice(end)
+            : chunk
+          live.deltas.push({ seq: e.seq, text: chunk })
+          liveTexts.set(id, live)
+          if (e.seq > 0) historyTexts.set(id, { text: live.text, seq: e.seq })
+          texts.set(id, live.text)
+        }
         clearSettle()
         clearGrace()
         pushUpdate(id, false)
@@ -799,10 +831,15 @@ export async function streamChat(
         historyTexts.set(row.id, { text: mergeMonotonic(prior?.text ?? '', snapshot), seq })
       }
       const history = historyTexts.get(row.id)?.text ?? ''
-      const authoritative = row.completed && row.text && (!prior?.seq || !row.seq || row.seq >= prior.seq)
+      const liveFinalSeq = finalSequences.get(row.id)
+      const supersededByLive = liveFinalSeq !== undefined && (!row.seq || row.seq <= liveFinalSeq)
+      const authoritative = !supersededByLive && Boolean(row.completed && row.text && (!prior?.seq || !row.seq || row.seq >= prior.seq))
       const merged = authoritative ? row.text
-        : doneIds.has(row.id) ? previous : mergeMonotonic(live?.text ?? previous, history)
-      if (authoritative) finalTextIds.add(row.id)
+        : finalTextIds.has(row.id) || doneIds.has(row.id) ? previous : mergeMonotonic(live?.text ?? previous, history)
+      if (authoritative) {
+        finalTextIds.add(row.id)
+        if (row.seq) finalSequences.set(row.id, Math.max(row.seq, finalSequences.get(row.id) ?? 0))
+      }
       let changed = false
       if (merged !== texts.get(row.id)) {
         texts.set(row.id, merged)
@@ -891,7 +928,7 @@ export async function streamChat(
     }
   }
   let sendHandle: SubscriptionHandle | undefined
-  let sendHandleReleased = false
+  const releasedHandles = new WeakSet<SubscriptionHandle>()
   const cancelUpstream = (id: string): void => {
     if (!id || input.canCancel?.() === false) return
     void gw.request('chat.cancel', { session_id: id }, 5_000).catch(() => undefined)
@@ -917,16 +954,40 @@ export async function streamChat(
     if (input.sessionId) params['session_id'] = input.sessionId
     if (input.messageOrigin) params['message_origin'] = input.messageOrigin
     sending = true
-    const h = await abortable(signal, async () => {
-      const handle = await gw.subscribe('chat.stream', params, (raw) => {
-        const event = chatEvent(raw)
-        if (event) onEvent(event, true)
-      }, signal, () => { dispatched = true })
-      sendHandle = handle
-      if (signal.aborted) releaseSendHandle(handle)
-      return handle
-    })
-    ack = await abortable(signal, () => h.ack)
+    const openSend = async (sendParams: Record<string, unknown>): Promise<{ handle: SubscriptionHandle; value: Record<string, unknown> }> => {
+      const handle = await abortable(signal, async () => {
+        const h = await gw.subscribe('chat.stream', sendParams, (raw) => {
+          const event = chatEvent(raw)
+          if (event) onEvent(event, true)
+        }, signal, () => { dispatched = true })
+        sendHandle = h
+        if (signal.aborted) releaseSendHandle(h)
+        return h
+      })
+      try {
+        const value = await abortable(signal, () => handle.ack)
+        return { handle, value }
+      } catch (error) {
+        releaseSendHandle(handle)
+        if (sendHandle === handle) sendHandle = undefined
+        throw error
+      }
+    }
+    let sent: { handle: SubscriptionHandle; value: Record<string, unknown> }
+    try {
+      sent = await openSend(params)
+    } catch (error) {
+      if (!input.sessionId || !isMuseSessionLifecycleError(error) || signal.aborted) throw error
+      // Rejected before ACK, so the user turn was not accepted: safe to retry
+      // once as a fresh draft and adopt the newly allocated session_id (#255).
+      earlyEvents.length = 0
+      seenSequences.clear()
+      sessionId = ''
+      delete params['session_id']
+      sent = await openSend(params)
+    }
+    const h = sent.handle
+    ack = sent.value
     const { sessionId: ackSession, userMessageId } = chatAckIds(ack)
     ackUserMessageId = userMessageId
     if (ack['ok'] === false || (!ackUserMessageId && !ackSession)) throw new Error('Muse did not acknowledge this send')
@@ -959,8 +1020,8 @@ export async function streamChat(
   }
 
   function releaseSendHandle(handle: SubscriptionHandle): void {
-    if (sendHandleReleased) return
-    sendHandleReleased = true
+    if (releasedHandles.has(handle)) return
+    releasedHandles.add(handle)
     if (isMuseStop(signal) && !sessionId) {
       // A new session has no safe cancel target until this send's ACK arrives.
       const lateAck = AbortSignal.timeout(30_000)

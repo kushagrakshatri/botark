@@ -1922,17 +1922,18 @@ export const useBotStore = create<BotHubState>()(
       const selection = markSessionSelection(botId)
       const bridge = electronBridge()
       setChatActionError(botId)
+      let sessionId: string | undefined
       try {
-        if (!bridge?.muse?.startSession) throw new Error(t('Muse connection unavailable'))
-        const res = await bridge.muse.startSession(bot.activeAccountId)
+        const res = await bridge?.muse?.startSession?.(bot.activeAccountId)
         const id = res?.sessionId
-        if (typeof id !== 'string' || !id.trim()) throw new Error(t('Muse returned no session ID'))
-        if (isCurrentSession(bot, selection)) setFreshSession(bot, id.trim())
+        if (typeof id === 'string' && id.trim()) sessionId = id.trim()
       } catch (error) {
-        if (isCurrentSession(bot, selection)) {
-          setChatActionError(botId, t('Could not start a new conversation. {reason}', { reason: errorMessage(error) }))
-        }
+        if (!isCurrentSession(bot, selection)) return
+        // Like the web client and rooms, a new chat can start as a local draft and
+        // let chat.stream allocate the session_id on the first send (#255).
+        console.warn('[muse] session.start failed; starting a local draft session', error)
       }
+      if (isCurrentSession(bot, selection)) setFreshSession(bot, sessionId)
     },
 
     startNewGrokSession: async (botId) => {

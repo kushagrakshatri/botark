@@ -934,17 +934,65 @@ describe('session navigation', () => {
   })
 
   it.each([
-    () => Promise.reject(new Error('Muse request failed')),
+    () => Promise.reject(new Error("Error invoking remote method 'bothub:muse:sessions:start': Error: invalid session origin or lifecycle")),
     () => Promise.resolve({ sessionId: null }),
     () => Promise.resolve({ sessionId: '   ' })
-  ])('keeps the current Muse transcript on a rejected or invalid session creation', async (startSession) => {
+  ])('falls back to a fresh local Muse draft when session.start fails or returns no ID (#255)', async (startSession) => {
+    const account = connected('meta-muse')
     const previous = [chatMessage('kept')]
-    useBotStore.setState({ bots: [{ ...bot, platformId: 'meta-muse' }], messages: { [bot.id]: previous } })
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse' }],
+      accounts: { [account.id]: account },
+      messages: { [bot.id]: previous }
+    })
+    const sendMessage = vi.fn(async () => ({ messageId: 'mm_out', acceptedAt: 1, sessionId: 'allocated-by-stream' }))
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
     vi.stubGlobal('window', { electron: { muse: { startSession } } })
+
     await store().startNewMuseSession(bot.id)
-    expect(store().bots[0]?.activeSessionId).toBe('initial')
-    expect(store().messages[bot.id]).toBe(previous)
-    expect(store().chatActionErrors[bot.id]).toMatch(/Muse (request failed|returned no session ID)/)
+    expect(store().bots[0]?.activeSessionId).toBeUndefined()
+    expect(store().messages[bot.id]).toEqual([])
+    expect(store().chatActionErrors[bot.id]).toBeUndefined()
+
+    await store().sendMessage(bot.id, '几点了')
+    expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ sessionId: undefined }))
+    expect(store().bots[0]?.activeSessionId).toBe('allocated-by-stream')
+  })
+
+  it('collapses a truncated local Muse reply into the fuller hydrated reply from the same turn (#255)', () => {
+    const now = Date.now()
+    const userLocal = chatMessage('msg_1', { text: '几点了', createdAt: now, delivery: 'sent' })
+    const partialLocal = chatMessage('muse_stream_local', { role: 'bot', text: '11', createdAt: now + 3000 })
+    const hydrated = museHistory([
+      { id: 'muse_user_u1', role: 'user', text: '几点了', createdAt: now },
+      { id: 'muse_native_a1', role: 'bot', text: '11点51，爸爸 🥰', createdAt: now + 1000 }
+    ], bot.id, bot.activeAccountId)
+    const merged = mergeHydratedMessages([userLocal, partialLocal], hydrated, [userLocal, partialLocal])
+    expect(merged.filter((m) => m.role === 'bot').map((m) => [m.id, m.text])).toEqual([
+      ['muse_native_a1', '11点51，爸爸 🥰']
+    ])
+  })
+
+  it('prefers fuller hydrated Muse text over a truncated live bubble with the same ID (#255)', () => {
+    const now = Date.now()
+    const userLocal = chatMessage('msg_1', { text: '几点了', createdAt: now, delivery: 'sending' })
+    const truncatedLive = chatMessage('muse_native_a1', { role: 'bot', text: '11', createdAt: now + 2000 })
+    const hydrated = museHistory([
+      { id: 'muse_user_u1', role: 'user', text: '几点了', createdAt: now },
+      { id: 'muse_native_a1', role: 'bot', text: '11点51，爸爸 🥰', createdAt: now + 1000 }
+    ], bot.id, bot.activeAccountId)
+    const merged = mergeHydratedMessages([userLocal, truncatedLive], hydrated, [userLocal])
+    expect(merged.filter((m) => m.role === 'bot').map((m) => [m.id, m.text])).toEqual([
+      ['muse_native_a1', '11点51，爸爸 🥰']
+    ])
+  })
+
+  it('does not shrink a completed Muse reply when a stale partial prefix arrives (#255)', () => {
+    const previous = chatMessage('muse_native_a1', { role: 'bot', text: '11点51，爸爸 🥰', createdAt: 10 })
+    const merged = mergeIncomingReply(previous, {
+      id: 'muse_native_a1', conversationId: bot.id, accountId: bot.activeAccountId, text: '11', createdAt: 20
+    }, bot, false)
+    expect(merged.text).toBe('11点51，爸爸 🥰')
   })
 
   it('clears a pending quote, active typing and busy activity when switching sessions within one bot', async () => {

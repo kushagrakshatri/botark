@@ -31,6 +31,7 @@ import {
   createMuseTurnDeadline,
   isMuseStop,
   museEventSessionId,
+  MUSE_CHAT_CAPABILITIES,
   MUSE_STREAM_STOPPED,
   MUSE_STREAM_SUPERSEDED,
   selectOptionWidget,
@@ -39,7 +40,6 @@ import {
   parseRichWidgets,
   parseMediaParts,
   parseHistoryTranscript,
-  transcriptText,
   unwrapMuseResult,
   type MuseChatEvent,
   type MuseNativeClient,
@@ -60,7 +60,7 @@ import { applyProxyToPartition, releaseProxyPoolAccount } from './accountProxy'
 import { abortable } from '../muse-native/lifecycle'
 import type { SubscriptionHandle } from '../muse-native/gateway'
 import { historyAssistantsAfterTurn } from '../muse-native/chat'
-import { chatParentMessageId } from '../muse-native/chatExtractors'
+import { assistantMessageId, assistantTextFromPayload, chatParentMessageId, mergeMonotonic } from '../muse-native/chatExtractors'
 import {
   cleanMuseChromeUserAgent,
   hasNonEmptyHatchSession,
@@ -958,12 +958,13 @@ export class MuseSessionManager {
       }
       return
     }
-    const id = typeof p['message_id'] === 'string' ? (p['message_id'] as string) : ''
+    const id = assistantMessageId(p)
     if (!id) return
     const watched =
       e.name === 'message.assistant' ||
       e.name === 'delta.message_start' ||
       e.name === 'delta.text_append' ||
+      e.name === 'delta.text_replace' ||
       e.name === 'delta.message_done' ||
       e.name === 'delta.presentation' ||
       e.name === 'delta.placeholder' ||
@@ -975,11 +976,7 @@ export class MuseSessionManager {
     const widgets = parseOptionWidgets(p)
     const richWidgets = parseRichWidgets(p)
     const media = parseMediaParts(p)
-    const display =
-      transcriptText(p) ||
-      (typeof p['display_text'] === 'string' && p['display_text']) ||
-      (typeof p['content'] === 'string' && p['content']) ||
-      ''
+    const display = assistantTextFromPayload(p)
     if (e.name === 'delta.tool_done' || e.name === 'tool_call.completed') {
       if (!media.length && !widgets.length && !richWidgets.length) return
       const body = session.watchTexts.get(id) || ''
@@ -1016,10 +1013,10 @@ export class MuseSessionManager {
       })
       return
     }
-    if (e.name === 'delta.text_append') {
+    if (e.name === 'delta.text_append' || e.name === 'delta.text_replace') {
       const chunk = typeof p['text'] === 'string' ? (p['text'] as string) : ''
       if (!chunk) return
-      const next = (session.watchTexts.get(id) ?? '') + chunk
+      const next = e.name === 'delta.text_replace' ? chunk : (session.watchTexts.get(id) ?? '') + chunk
       session.watchTexts.set(id, next)
       this.emit({
         type: 'stream',
@@ -1037,7 +1034,7 @@ export class MuseSessionManager {
       return
     }
     if (e.name === 'delta.presentation' || e.name === 'message.assistant' || e.name === 'delta.message_done') {
-      const body = display || session.watchTexts.get(id) || ''
+      const body = mergeMonotonic(session.watchTexts.get(id) ?? '', display)
       const isDone = e.name === 'message.assistant' || e.name === 'delta.message_done'
       if (isDone) session.watchTexts.delete(id)
       if (!body && !widgets.length && !richWidgets.length && !media.length) return
@@ -1464,7 +1461,11 @@ export class MuseSessionManager {
           }
           if (nativeReady) return this.nativeChatStream(client, turn, signal, body)
         }
-        const legacy = { node_id: accountId, capabilities: {}, ...body }
+        const legacy = {
+          node_id: this.native.peek(accountId)?.nodeId ?? accountId,
+          capabilities: MUSE_CHAT_CAPABILITIES,
+          ...body
+        }
         return this.chatStreamAndCollect(accountId, legacy, turn, signal)
       })
     }
