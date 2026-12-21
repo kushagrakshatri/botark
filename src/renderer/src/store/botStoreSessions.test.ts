@@ -7,6 +7,7 @@ import type { PlatformAdapter, PlatformId, SendReceipt } from '@adapters/types'
 import type { Bot, BotAccount, ChatMediaPart, ChatMessage } from '@/types'
 import { collectNeedsYou } from '@/workspace/canvasModel'
 import { collectLiveRuns } from '@/workspace/liveRunsModel'
+import { getEventBot } from '@/services/sessionEvents'
 import { disambiguateGrokBotName, grokNamesForOtherAccounts, materializeAccounts, newCueBotName, syncedCueBotName, uniqueGroupName } from './botNaming'
 import { groupChatSidebarBots, workspaceSidebarBots } from '@/lib/sidebarSections'
 import { usePrefsStore } from './prefsStore'
@@ -1054,6 +1055,137 @@ describe('session navigation', () => {
     await sending
     expect(store().bots[0]?.activeSessionId).toBe('fresh_sess')
     expect(store().messages[bot.id]?.some((m) => m.id === 'muse_native_a1' && m.text === '11点51，爸爸 🥰')).toBe(true)
+  })
+
+  it.each([undefined, 'stale_sess'])(
+    'binds only the newest send session on rapid double-send ACKs (initial: %s) (#255 review)',
+    async (initialSessionId) => {
+      const account = connected('meta-muse')
+      const calls: Array<{ msg: Parameters<PlatformAdapter['sendMessage']>[0]; done: ReturnType<typeof deferred<SendReceipt>> }> = []
+      const sendMessage = vi.fn((msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+        const done = deferred<SendReceipt>()
+        calls.push({ msg, done })
+        return done.promise
+      })
+      useBotStore.setState({
+        bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: initialSessionId }],
+        accounts: { [account.id]: account }
+      })
+      vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+      const first = store().sendMessage(bot.id, 'first')
+      const second = store().sendMessage(bot.id, 'second')
+      await vi.waitFor(() => expect(calls).toHaveLength(2))
+
+      calls[0]!.msg.onAccepted?.('sess_1')
+      expect(store().bots[0]?.activeSessionId).toBe(initialSessionId)
+
+      calls[1]!.msg.onAccepted?.('sess_2')
+      expect(store().bots[0]?.activeSessionId).toBe('sess_2')
+      expect(getEventBot(store().bots, account.id, bot.id, 'sess_1')).toBeUndefined()
+      store().receiveMessage({
+        id: 'muse_native_a2', conversationId: bot.id, accountId: account.id,
+        sessionId: 'sess_2', text: 'Second reply', createdAt: Date.now()
+      })
+      calls[0]!.done.reject(new Error('Muse turn superseded'))
+      calls[1]!.done.resolve({ messageId: 'mm_2', acceptedAt: 2, sessionId: 'sess_2' })
+      await Promise.all([first, second])
+      expect(store().bots[0]?.activeSessionId).toBe('sess_2')
+      expect(store().messages[bot.id]?.some((m) => m.id === 'muse_native_a2')).toBe(true)
+    }
+  )
+
+  it('ignores an older send ACK arriving after the newer send ACK (#255 review)', async () => {
+    const account = connected('meta-muse')
+    const calls: Array<{ msg: Parameters<PlatformAdapter['sendMessage']>[0]; done: ReturnType<typeof deferred<SendReceipt>> }> = []
+    const sendMessage = vi.fn((msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+      const done = deferred<SendReceipt>()
+      calls.push({ msg, done })
+      return done.promise
+    })
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: undefined }],
+      accounts: { [account.id]: account }
+    })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+    const first = store().sendMessage(bot.id, 'first')
+    const second = store().sendMessage(bot.id, 'second')
+    await vi.waitFor(() => expect(calls).toHaveLength(2))
+
+    calls[1]!.msg.onAccepted?.('sess_2')
+    expect(store().bots[0]?.activeSessionId).toBe('sess_2')
+    calls[0]!.msg.onAccepted?.('sess_1')
+    expect(store().bots[0]?.activeSessionId).toBe('sess_2')
+    expect(getEventBot(store().bots, account.id, bot.id, 'sess_1')).toBeUndefined()
+
+    calls[0]!.done.reject(new Error('Muse turn superseded'))
+    calls[1]!.done.resolve({ messageId: 'mm_2', acceptedAt: 2, sessionId: 'sess_2' })
+    await Promise.all([first, second])
+    expect(store().bots[0]?.activeSessionId).toBe('sess_2')
+  })
+
+  it('rejects a stopped draft send late ACK and binds the immediate resend session (#255 review)', async () => {
+    const account = connected('meta-muse')
+    const calls: Array<{ msg: Parameters<PlatformAdapter['sendMessage']>[0]; done: ReturnType<typeof deferred<SendReceipt>> }> = []
+    const sendMessage = vi.fn((msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+      const done = deferred<SendReceipt>()
+      calls.push({ msg, done })
+      return done.promise
+    })
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: undefined }],
+      accounts: { [account.id]: account }
+    })
+    vi.stubGlobal('window', { electron: { muse: { cancelChat: vi.fn().mockResolvedValue({ ok: true }) } } })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+    const first = store().sendMessage(bot.id, 'first')
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
+    await store().cancelGeneration(bot.id)
+    const second = store().sendMessage(bot.id, 'resend')
+    await vi.waitFor(() => expect(calls).toHaveLength(2))
+
+    calls[0]!.msg.onAccepted?.('sess_stopped')
+    expect(store().bots[0]?.activeSessionId).toBeUndefined()
+
+    calls[1]!.msg.onAccepted?.('sess_resend')
+    expect(store().bots[0]?.activeSessionId).toBe('sess_resend')
+    calls[0]!.done.reject(new Error('Muse turn superseded'))
+    calls[1]!.done.resolve({ messageId: 'mm_2', acceptedAt: 2, sessionId: 'sess_resend' })
+    await Promise.all([first, second])
+    expect(store().bots[0]?.activeSessionId).toBe('sess_resend')
+  })
+
+  it('lets parallel sends to two different bots bind their sessions independently (#255 review)', async () => {
+    const accountA = connected('meta-muse', 'acc_a')
+    const accountB = connected('meta-muse', 'acc_b')
+    const botA: Bot = { ...bot, id: 'bot_a', platformId: 'meta-muse', accountIds: ['acc_a'], activeAccountId: 'acc_a', activeSessionId: undefined }
+    const botB: Bot = { ...bot, id: 'bot_b', platformId: 'meta-muse', accountIds: ['acc_b'], activeAccountId: 'acc_b', activeSessionId: undefined }
+    const calls = new Map<string, { msg: Parameters<PlatformAdapter['sendMessage']>[0]; done: ReturnType<typeof deferred<SendReceipt>> }>()
+    const sendMessage = vi.fn((msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+      const done = deferred<SendReceipt>()
+      calls.set(msg.conversationId, { msg, done })
+      return done.promise
+    })
+    useBotStore.setState({
+      bots: [botA, botB],
+      accounts: { acc_a: accountA, acc_b: accountB }
+    })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+    const sendA = store().sendMessage('bot_a', 'hello A')
+    const sendB = store().sendMessage('bot_b', 'hello B')
+    await vi.waitFor(() => expect(calls.size).toBe(2))
+
+    calls.get('bot_a')!.msg.onAccepted?.('sess_a')
+    calls.get('bot_b')!.msg.onAccepted?.('sess_b')
+    expect(store().bots.find((b) => b.id === 'bot_a')?.activeSessionId).toBe('sess_a')
+    expect(store().bots.find((b) => b.id === 'bot_b')?.activeSessionId).toBe('sess_b')
+
+    calls.get('bot_a')!.done.resolve({ messageId: 'mm_a', acceptedAt: 1, sessionId: 'sess_a' })
+    calls.get('bot_b')!.done.resolve({ messageId: 'mm_b', acceptedAt: 1, sessionId: 'sess_b' })
+    await Promise.all([sendA, sendB])
   })
 
   it('clears a pending quote, active typing and busy activity when switching sessions within one bot', async () => {

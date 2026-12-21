@@ -406,6 +406,8 @@ export const useBotStore = create<BotHubState>()(
   // Keep the previous transcript visible during a manual history load. The
   // baseline identifies which messages are from that transcript at commit.
   const transcriptTransitions = new Map<string, { sessionId: string; previous: ChatMessage[] }>()
+  let deliveryBindingOrder = 0
+  const latestSessionBindingByBot = new Map<string, { selection: symbol | undefined; order: number }>()
   const finalizedReplies = new WeakSet<ChatMessage>()
   const accountGenerations = new Map<string, symbol>()
   const cueRosterGenerations = new Map<string, symbol>()
@@ -476,6 +478,7 @@ export const useBotStore = create<BotHubState>()(
 
   const clearedSession = (state: BotHubState, bot: Bot) => {
     clearActiveTurnSessions(bot.id)
+    latestSessionBindingByBot.delete(bot.id)
     return {
       ...clearedTurn(state, bot),
       replyingTo: omitKey(state.replyingTo, bot.id),
@@ -997,10 +1000,14 @@ export const useBotStore = create<BotHubState>()(
     const isCurrent = () => attempts.isCurrent(key, attempt) && accountIsCurrent() &&
       get().messages[botId]?.some((m) => m.id === messageId && m.accountId === message.accountId)
     const selection = sessionSelections.get(botId)
+    const bindingOrder = ++deliveryBindingOrder
+    latestSessionBindingByBot.set(botId, { selection, order: bindingOrder })
     if (retry) updateMessage(botId, messageId, { delivery: 'sending', error: undefined })
 
     const bindActiveSendSession = (sessionId?: string) => {
       if (!sessionId || !isCurrent()) return
+      const latest = latestSessionBindingByBot.get(botId)
+      if (!latest || latest.selection !== selection || latest.order !== bindingOrder) return
       const loading = transcriptTransitions.get(botId)
       if (isCurrentSession(bot, selection) && (!loading || loading.sessionId !== bot.activeSessionId)) {
         trackActiveTurnSession(botId, message.accountId, sessionId)
@@ -1908,6 +1915,8 @@ export const useBotStore = create<BotHubState>()(
       const bot = get().bots.find((b) => b.id === botId)
       if (!bot) return
       const selection = sessionSelections.get(botId)
+      latestSessionBindingByBot.delete(botId)
+      clearActiveTurnSessions(botId)
       get().finishReply(botId)
       setChatActionError(botId)
       if (bot.platformId === 'orca' || bot.platformId === 'today') {
