@@ -359,6 +359,11 @@ interface RoomRun {
 
 const pendingTurns = new Map<string, Promise<unknown>>()
 const runs = new Map<string, RoomRun>()
+
+/** True while a room loop is active (used by scheduled prompts to avoid interrupting a turn). */
+export function isRoomRunning(id: string): boolean {
+  return runs.has(id) || Boolean(useRooms.getState().speakers[id])
+}
 const activeAccounts = new Set<string>()
 const roomById = (id: string) => useRooms.getState().rooms.find((r) => r.id === id)
 

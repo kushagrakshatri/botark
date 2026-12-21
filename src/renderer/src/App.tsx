@@ -19,6 +19,7 @@ import { applySlackConnection } from '@/rooms/slackRooms'
 import { startAdapterBridge } from '@/services/adapterBridge'
 import { startDesktopNotifications } from '@/services/desktopNotifications'
 import { startMobileSyncBridge } from '@/services/mobileSyncBridge'
+import { startSchedulesBridge } from '@/services/schedulesBridge'
 import { useBotStore } from '@/store/botStore'
 import { startPrefsSync, usePrefsStore } from '@/store/prefsStore'
 import { usePromptStore } from '@/store/promptStore'
@@ -78,6 +79,7 @@ export default function App() {
     const stop = startAdapterBridge()
     const stopNotifications = startDesktopNotifications()
     const stopMobileSync = startMobileSyncBridge()
+    const stopSchedules = startSchedulesBridge()
     // After reload the zustand status may still say online, but adapters have
     // no live session — reconnect Muse/Grok/Hark so send does not fail.
     const { accounts, connectAccount, addBot, removeAccountFromBot } = useBotStore.getState()
@@ -181,6 +183,7 @@ export default function App() {
         .catch(() => undefined)
     }
     return () => {
+      stopSchedules()
       stopMobileSync()
       stopNotifications()
       stop()

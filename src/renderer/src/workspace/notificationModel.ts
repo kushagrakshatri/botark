@@ -1,4 +1,5 @@
 import { redactNotificationText, type DesktopNotificationPayload } from '@shared/notifications'
+import type { ScheduleRunStatus, ScheduleSkipReason, ScheduleTarget } from '@shared/schedules'
 import type { TFn } from '@/lib/i18n'
 import { stripMarkdownForPreview } from './canvasModel'
 
@@ -135,5 +136,48 @@ export function buildApprovalNotificationPayload(input: {
     ...(input.decisionId ? { decisionId: input.decisionId } : {}),
     ...(input.botId ? { botId: input.botId } : {}),
     ...(input.roomId ? { roomId: input.roomId } : {})
+  }
+}
+
+export function buildScheduleRunNotificationPayload(input: {
+  scheduleId: string
+  scheduleName: string
+  runId: string
+  status: ScheduleRunStatus
+  reason?: ScheduleSkipReason | 'missed' | string
+  detail?: string
+  target: ScheduleTarget
+  tr: TFn
+}): DesktopNotificationPayload {
+  const name = notificationPreview(input.scheduleName, 80) || input.tr('Scheduled prompt')
+  const title =
+    input.status === 'ok'
+      ? input.tr('Schedule ran: {name}', { name })
+      : input.status === 'skipped'
+        ? input.tr('Schedule skipped: {name}', { name })
+        : input.tr('Schedule failed: {name}', { name })
+  const reasonText =
+    input.status === 'skipped'
+      ? input.reason === 'busy'
+        ? input.tr('Target is busy with an active turn.')
+        : input.reason === 'offline'
+          ? input.tr('Target account is offline.')
+          : input.reason === 'missing-target'
+            ? input.tr('Target bot or room no longer exists.')
+            : input.reason === 'missed'
+              ? input.tr('Scheduled time passed while BotArk was away.')
+              : ''
+      : ''
+  const detail = notificationPreview(input.detail ?? '')
+  const body =
+    (input.status === 'skipped' ? [reasonText, detail].filter(Boolean).join(' ') : detail) ||
+    (input.status === 'ok' ? input.tr('Prompt sent.') : reasonText || input.tr('Open schedule history for details.'))
+  return {
+    key: `schedule:${input.scheduleId}:${input.runId}:${input.status}`,
+    category: input.target.kind === 'room' ? 'rooms' : 'replies',
+    kind: 'schedule',
+    title,
+    body,
+    ...(input.target.kind === 'room' ? { roomId: input.target.id } : { botId: input.target.id })
   }
 }

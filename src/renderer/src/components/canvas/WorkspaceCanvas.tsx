@@ -13,6 +13,7 @@ import { ArtifactsGallery } from './ArtifactsGallery'
 import { NeedsYouCard } from './NeedsYouCard'
 import { WorkingNowCard } from './WorkingNowCard'
 import { useWorkspaceApprovals } from './useWorkspaceApprovals'
+import { ScheduledPromptsCard } from '@/components/schedules/ScheduledPromptsCard'
 import { LiveRunsPanel } from '@/components/workspace/LiveRunsPanel'
 import { QuotaOverviewStrip } from '@/components/workspace/QuotaOverviewStrip'
 import { collectWorkspaceDecisionItems, WorkspaceDecisionInbox } from '@/components/workspace/DecisionInbox'
@@ -412,6 +413,8 @@ export function WorkspaceCanvas() {
 
               <div className="flex min-w-0 flex-col gap-5">
                 <LiveRunsPanel approvals={approvals} quotas={quotaByAccount} />
+
+                <ScheduledPromptsCard />
 
                 <section className="flex min-w-0 flex-col gap-2.5">
                   <div className="flex items-center gap-2 px-0.5">

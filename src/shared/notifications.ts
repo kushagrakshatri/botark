@@ -5,7 +5,7 @@ export const NOTIFICATIONS_STATE_CHANGED_CHANNEL = 'botark:notifications:state-c
 export const NOTIFICATION_CATEGORIES = ['approvals', 'replies', 'rooms'] as const
 
 export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number]
-export type NotificationKind = 'approval' | 'reply' | 'room-final' | 'room-error' | 'test'
+export type NotificationKind = 'approval' | 'reply' | 'room-final' | 'room-error' | 'schedule' | 'test'
 
 export type NotificationSendReason =
   | 'disabled'
@@ -102,6 +102,7 @@ export function isNotificationKind(value: unknown): value is NotificationKind {
     value === 'reply' ||
     value === 'room-final' ||
     value === 'room-error' ||
+    value === 'schedule' ||
     value === 'test'
   )
 }

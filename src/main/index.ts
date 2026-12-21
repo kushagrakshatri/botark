@@ -35,6 +35,12 @@ import { autoStartMobileSyncServer, registerMobileSyncIpc, stopMobileSyncServer 
 import { registerPeerSyncIpc, stopPeerSync } from './peersync/ipc'
 import { registerTodayIpc } from './today/todayIpc'
 import { clearNotificationBadge, registerNotificationsIpc } from './notifications/notificationsIpc'
+import {
+  notifySchedulesRendererUnavailable,
+  registerSchedulesIpc,
+  startSchedules,
+  stopSchedules
+} from './schedules/schedulesIpc'
 import { todayCancelLogin } from './today/todayClient'
 import { applyAllStoredProxies } from './muse/accountProxy'
 import { closeAllLocalProxyBridges } from './localProxyBridge'
@@ -187,7 +193,10 @@ function createMainWindow(): BrowserWindow {
 
   settingsRequests.rendererUnavailable()
   win.webContents.on('did-start-loading', () => {
-    if (win.webContents.isLoadingMainFrame()) settingsRequests.rendererUnavailable()
+    if (win.webContents.isLoadingMainFrame()) {
+      settingsRequests.rendererUnavailable()
+      notifySchedulesRendererUnavailable()
+    }
   })
 
   // Embedded platform web sessions (hidden until the renderer attaches one).
@@ -272,6 +281,7 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (shutdownStarted) return
   shutdownStarted = true
+  stopSchedules()
   disposeCredentialBroker()
   stopGrokAccountWatch('*')
   closeCelsiusWatcher('*')
@@ -342,6 +352,8 @@ app.whenReady().then(async () => {
     }
   }
   registerNotificationsIpc(() => mainWindow)
+  registerSchedulesIpc(() => mainWindow)
+  startSchedules()
   mainWindow = createMainWindow()
   readyForDeepLinks = true
   const initialCueCallback = findCueCallbackArg(process.argv)

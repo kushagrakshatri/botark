@@ -14,6 +14,14 @@ import {
   type NotificationState,
   type NotificationsRequest
 } from '@shared/notifications'
+import {
+  SCHEDULES_CHANNEL,
+  SCHEDULES_CHANGED_CHANNEL,
+  SCHEDULES_DISPATCH_CHANNEL,
+  type ScheduleDispatchRequest,
+  type SchedulesRequest,
+  type SchedulesStateView
+} from '@shared/schedules'
 import type { GeminiEvent } from '@shared/gemini'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
@@ -387,6 +395,19 @@ const bridge: BotHubBridge = {
       const handler = (_event: unknown, state: NotificationState) => listener(state)
       ipcRenderer.on(NOTIFICATIONS_STATE_CHANGED_CHANNEL, handler)
       return () => { ipcRenderer.removeListener(NOTIFICATIONS_STATE_CHANGED_CHANNEL, handler) }
+    }
+  },
+  schedules: {
+    request: (request: SchedulesRequest) => ipcRenderer.invoke(SCHEDULES_CHANNEL, request),
+    onChanged: (listener) => {
+      const handler = (_event: unknown, state: SchedulesStateView) => listener(state)
+      ipcRenderer.on(SCHEDULES_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(SCHEDULES_CHANGED_CHANNEL, handler) }
+    },
+    onDispatch: (listener) => {
+      const handler = (_event: unknown, payload: ScheduleDispatchRequest) => listener(payload)
+      ipcRenderer.on(SCHEDULES_DISPATCH_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(SCHEDULES_DISPATCH_CHANNEL, handler) }
     }
   },
   mobileSync: {

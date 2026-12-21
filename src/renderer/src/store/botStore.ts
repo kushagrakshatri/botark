@@ -162,6 +162,7 @@ export interface BotHubState {
     | 'mobile-sync'
     | 'peer-sync'
     | 'proxy-pool'
+    | 'schedules'
   /** Active document/article opened in the right-side Split-Pane Document Canvas. */
   activeDocument: import('@/components/chat/NativeDocumentDialog').NativeDocumentTarget | null
   /** Per-bot pending quote-reply target shown in Composer. */
@@ -225,6 +226,7 @@ export interface BotHubState {
       | 'mobile-sync'
       | 'peer-sync'
       | 'proxy-pool'
+      | 'schedules'
   ) => void
   openPalette: (query?: string) => void
   closePalette: () => void
@@ -243,6 +245,12 @@ export interface BotHubState {
 
   // Conversation
   sendMessage: (botId: string, text: string, attachments?: AttachmentMeta[]) => Promise<void>
+  /** Idempotent scheduled-prompt send through the standard deliver() pipeline. */
+  sendScheduledMessage: (
+    botId: string,
+    text: string,
+    clientMessageId: string
+  ) => Promise<{ ok: boolean; messageId?: string; error?: string }>
   queueMobileMessage: (command: MobileSendCommand) => MobileSendResult
   retryMessage: (botId: string, messageId: string) => Promise<void>
   receiveMessage: (message: IncomingMessage) => void
@@ -1603,6 +1611,29 @@ export const useBotStore = create<BotHubState>()(
       const trimmed = text.trim()
       if (!bot || (!trimmed && !attachments?.length)) return
       await deliver(botId, enqueueUserMessage(bot, trimmed, attachments))
+    },
+
+    sendScheduledMessage: async (botId, text, clientMessageId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      if (!bot) return { ok: false, error: 'Bot no longer exists' }
+      const trimmed = text.trim()
+      if (!trimmed) return { ok: false, error: 'Message text is required' }
+      const existing = get().messages[botId]?.find((m) => m.id === clientMessageId)
+      if (existing) {
+        if (existing.role !== 'user' || existing.text !== trimmed) {
+          return { ok: false, error: 'Message ID is already in use' }
+        }
+        if (existing.delivery === 'sent' || existing.delivery === 'accepted' || existing.delivery === 'sending') {
+          return { ok: true, messageId: existing.id }
+        }
+      }
+      const messageId = existing ? existing.id : enqueueUserMessage(bot, trimmed, undefined, clientMessageId)
+      await deliver(botId, messageId, Boolean(existing))
+      const after = get().messages[botId]?.find((m) => m.id === messageId)
+      if (after?.delivery === 'failed' || after?.delivery === 'no-reply' || after?.delivery === 'superseded') {
+        return { ok: false, messageId, error: after.error || 'Scheduled message failed to send' }
+      }
+      return { ok: true, messageId }
     },
 
     queueMobileMessage: ({ botId, text, clientMessageId, attachments }) => {
