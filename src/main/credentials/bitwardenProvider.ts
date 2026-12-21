@@ -565,6 +565,8 @@ export class BitwardenVaultProvider {
     let stretchedEnc: Buffer | undefined
     let stretchedMac: Buffer | undefined
     let userKey: Buffer | undefined
+    const entries: DecryptedCredentialEntry[] = []
+    let skippedCount = 0
     try {
       masterKey = await deriveBitwardenMasterKeyWithKdf(masterPassword, profileEmail, {
         kdfType,
@@ -586,15 +588,7 @@ export class BitwardenVaultProvider {
       if (userKey.length !== 64) {
         throw new CredentialVaultError('bitwarden_sync_failed', 'Unsupported Bitwarden symmetric key length.')
       }
-    } finally {
-      masterKey?.fill(0)
-      stretchedEnc?.fill(0)
-      stretchedMac?.fill(0)
-    }
 
-    const entries: DecryptedCredentialEntry[] = []
-    let skippedCount = 0
-    try {
       const userEnc = userKey.subarray(0, 32)
       const userMac = userKey.subarray(32, 64)
       const ciphersRaw = syncRaw['ciphers'] ?? syncRaw['Ciphers']
@@ -618,7 +612,10 @@ export class BitwardenVaultProvider {
       zeroizeEntries(entries)
       throw error
     } finally {
-      userKey.fill(0)
+      masterKey?.fill(0)
+      stretchedEnc?.fill(0)
+      stretchedMac?.fill(0)
+      userKey?.fill(0)
     }
   }
 }

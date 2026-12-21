@@ -449,25 +449,28 @@ export class CredentialBroker {
 
   async configureKdbx(input: { databasePath: string; keyFilePath?: string }): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
+      const existing = this.kdbxProvider.getConfigForMainProcess()
+      const databasePath = typeof input.databasePath === 'string' ? input.databasePath.trim() : ''
+      const sameDatabase = existing !== undefined && existing.databasePath === databasePath
+      if (!sameDatabase && this.session?.provider === 'kdbx') this.lock('provider_switch')
       await this.kdbxProvider.configure(input)
+      if (
+        !sameDatabase &&
+        (this.policies.kdbxEntryCount > 0 || Object.keys(this.policies.kdbxScopes).length > 0)
+      ) {
+        this.policies = { ...this.policies, kdbxScopes: {}, kdbxEntryCount: 0 }
+        this.savePolicies()
+      }
       this.audit.record({ action: 'provider_configure', provider: 'kdbx', decision: 'ok' })
     })
   }
 
   async selectKdbxDatabase(databasePath: string): Promise<CredentialOperationResult> {
-    return this.withOperation(async () => {
-      const existing = this.kdbxProvider.getConfigForMainProcess()
-      const sameDatabase = existing?.databasePath === databasePath
-      if (!sameDatabase && this.session?.provider === 'kdbx') this.lock('provider_switch')
-      await this.kdbxProvider.configure({
-        databasePath,
-        ...(sameDatabase && existing?.keyFilePath ? { keyFilePath: existing.keyFilePath } : {})
-      })
-      if (!sameDatabase && this.policies.kdbxEntryCount > 0) {
-        this.policies = { ...this.policies, kdbxScopes: {}, kdbxEntryCount: 0 }
-        this.savePolicies()
-      }
-      this.audit.record({ action: 'provider_configure', provider: 'kdbx', decision: 'ok' })
+    const existing = this.kdbxProvider.getConfigForMainProcess()
+    const sameDatabase = existing !== undefined && existing.databasePath === databasePath?.trim()
+    return this.configureKdbx({
+      databasePath,
+      ...(sameDatabase && existing?.keyFilePath ? { keyFilePath: existing.keyFilePath } : {})
     })
   }
 

@@ -493,6 +493,68 @@ describe('CredentialBroker with KeePass KDBX4 provider', () => {
     expect(JSON.stringify(audit)).not.toContain(kdbxSecret)
   })
 
+  it('locks and clears stale KDBX scope overlays when direct configureKdbx switches the database path', async () => {
+    const entryUuid = '22222222-3333-4444-8555-666666666666'
+    const entryId = `kdbx:${entryUuid}`
+    const otherDbPath = join(dir, 'Other.kdbx')
+    const { bytes: otherBytes } = buildKdbx4Fixture({
+      kdf: 'argon2id',
+      cipher: 'chacha20',
+      password: 'kdbx-master',
+      entries: [
+        {
+          uuid: entryUuid,
+          title: 'Other Portal',
+          username: 'other@other.test',
+          password: 'Other-Secret!456',
+          url: 'https://portal.other.test/login'
+        }
+      ]
+    })
+    writeFileSync(otherDbPath, otherBytes)
+
+    expect((await broker.configureKdbx({ databasePath: dbPath })).ok).toBe(true)
+    expect((await broker.unlockKdbx({ masterPassword: 'kdbx-master' })).ok).toBe(true)
+    expect(
+      (
+        await broker.updateEntryScope({
+          entryId,
+          provider: 'kdbx',
+          scope: { botIds: ['bot-1'], accountIds: ['acc-1'], roomIds: [] },
+          domains: ['example.com'],
+          matchMode: 'etld1'
+        })
+      ).ok
+    ).toBe(true)
+
+    const sameDb = await broker.configureKdbx({ databasePath: dbPath })
+    expect(sameDb).toEqual({ ok: true })
+    expect((await broker.getStateView()).lockState).toBe('unlocked')
+
+    const liveBuffer = broker.debugFirstEntryBufferForTest()!
+    expect(liveBuffer.toString('utf8')).toBe(kdbxSecret)
+
+    expect((await broker.configureKdbx({ databasePath: otherDbPath })).ok).toBe(true)
+    expect(liveBuffer.every((b) => b === 0)).toBe(true)
+
+    const switched = await broker.getStateView()
+    expect(switched.lockState).toBe('locked')
+    expect(switched.entries).toEqual([])
+    expect(switched.kdbxEntryCount).toBe(0)
+    expect(switched.kdbx.fileName).toBe('Other.kdbx')
+    expect(readFileSync(join(dir, 'botark-credential-policies.json'), 'utf8')).not.toContain('kdbx:22222222')
+
+    expect((await broker.unlockKdbx({ masterPassword: 'kdbx-master' })).ok).toBe(true)
+    const reloaded = await broker.getStateView()
+    expect(reloaded.entries).toHaveLength(1)
+    expect(reloaded.entries[0]).toMatchObject({
+      id: entryId,
+      domains: ['portal.other.test'],
+      matchMode: 'exact',
+      scope: { botIds: [], accountIds: [], roomIds: [] }
+    })
+  })
+
   it('zeroizes KeePass plaintext on idle timeout and purge removes config while preserving the .kdbx file', async () => {
     await broker.selectKdbxDatabase(dbPath)
     await broker.setIdleTimeout(1)

@@ -31,7 +31,7 @@ function specStretchBlock(prk: Buffer, info: string): Buffer {
   return createHmac('sha256', prk).update(Buffer.from(info, 'utf8')).update(Buffer.from([0x01])).digest()
 }
 
-function buildFixture(opts: { kdfType?: number; tamperCipherMac?: boolean } = {}) {
+function buildFixture(opts: { kdfType?: number; tamperCipherMac?: boolean; userKeyBytes?: number } = {}) {
   const kdfType = opts.kdfType ?? 0
   const masterKey =
     kdfType === 1
@@ -46,7 +46,7 @@ function buildFixture(opts: { kdfType?: number; tamperCipherMac?: boolean } = {}
       : pbkdf2Sync(MASTER_PASSWORD, EMAIL.toLowerCase(), ITERATIONS, 32, 'sha256')
   const stretchedEnc = specStretchBlock(masterKey, 'enc')
   const stretchedMac = specStretchBlock(masterKey, 'mac')
-  const userKey = randomBytes(64)
+  const userKey = randomBytes(opts.userKeyBytes ?? 64)
   const userEnc = userKey.subarray(0, 32)
   const userMac = userKey.subarray(32, 64)
   const encStr = (value: string) => encryptCipherString(Buffer.from(value, 'utf8'), userEnc, userMac)
@@ -288,6 +288,43 @@ describe('BitwardenVaultProvider', () => {
       expect(seen32ByteZeroizations.length).toBeGreaterThanOrEqual(3)
     } finally {
       fillSpy.mockRestore()
+    }
+  })
+
+  it('zeroizes the decrypted userKey when a validly-MACed wrapped key has a non-64-byte length', async () => {
+    syncResponse = buildFixture({ userKeyBytes: 32 })
+    const provider = makeProvider()
+    await provider.configure({ serverUrl, email: EMAIL, clientId: 'user.1234', clientSecret: 'secret' })
+
+    let decryptedUserKey: Buffer | undefined
+    const originalConcat = Buffer.concat
+    const concatSpy = vi.spyOn(Buffer, 'concat').mockImplementation((list, totalLength) => {
+      const out = originalConcat(list, totalLength)
+      if (out.length === 32) decryptedUserKey = out
+      return out
+    })
+    let fillCalled = false
+    const originalFill = Buffer.prototype.fill
+    const fillSpy = vi.spyOn(Buffer.prototype, 'fill').mockImplementation(function (
+      this: Buffer,
+      ...args: unknown[]
+    ) {
+      if (decryptedUserKey && this === decryptedUserKey && args[0] === 0) {
+        fillCalled = true
+      }
+      return (originalFill as (...rest: unknown[]) => Buffer).apply(this, args)
+    })
+
+    try {
+      await expect(provider.unlockAndSync(MASTER_PASSWORD)).rejects.toMatchObject({
+        code: 'bitwarden_sync_failed'
+      })
+      expect(decryptedUserKey).toBeDefined()
+      expect(fillCalled).toBe(true)
+      expect(decryptedUserKey!.every((b) => b === 0)).toBe(true)
+    } finally {
+      fillSpy.mockRestore()
+      concatSpy.mockRestore()
     }
   })
 
