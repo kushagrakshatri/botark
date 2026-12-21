@@ -1,10 +1,11 @@
-import { createDecipheriv, createHmac, pbkdf2, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createDecipheriv, createHash, createHmac, pbkdf2, pbkdf2Sync, randomUUID, timingSafeEqual } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { app } from 'electron'
 import type { BitwardenConnectionView } from '@shared/credentialVault'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
+import { deriveArgon2Key, type Argon2Backend } from './argon2Kdf'
 import { domainFromLoginUrl } from './domainPolicy'
 import { CredentialVaultError } from './errors'
 import {
@@ -103,6 +104,69 @@ export async function deriveBitwardenMasterKey(
   } finally {
     passwordBuf.fill(0)
     saltBuf.fill(0)
+  }
+}
+
+export interface BitwardenKdfConfig {
+  /** 0 = PBKDF2-SHA256, 1 = Argon2id v1.3. */
+  kdfType: number
+  iterations: number
+  /** Argon2id memory cost in MiB (`kdfMemory` in `/api/sync`). */
+  memoryMiB?: number
+  parallelism?: number
+}
+
+/**
+ * Derives Bitwarden's 32-byte master key for both PBKDF2 (`kdf=0`) and Argon2id (`kdf=1`).
+ * Matches `bitwarden/sdk-internal` `KdfDerivedKeyMaterial::derive_kdf_key`: for Argon2id,
+ * the salt is `SHA-256(lowercase(trim(email)))` and memory is converted from MiB to KiB.
+ */
+export async function deriveBitwardenMasterKeyWithKdf(
+  masterPassword: string,
+  email: string,
+  kdf: BitwardenKdfConfig,
+  opts: { backend?: Argon2Backend } = {}
+): Promise<Buffer> {
+  if (kdf.kdfType === 0) {
+    if (!Number.isInteger(kdf.iterations) || kdf.iterations < 5_000 || kdf.iterations > 10_000_000) {
+      throw new CredentialVaultError('kdf_out_of_range', 'Bitwarden KDF iteration count is out of range.')
+    }
+    return deriveBitwardenMasterKey(masterPassword, email, kdf.iterations)
+  }
+  if (kdf.kdfType !== 1) {
+    throw new CredentialVaultError('bitwarden_sync_failed', `Unsupported Bitwarden KDF type (${String(kdf.kdfType)}).`)
+  }
+  const passwordBuf = Buffer.from(masterPassword, 'utf8')
+  const emailBuf = Buffer.from(email.trim().toLowerCase(), 'utf8')
+  const saltSha = createHash('sha256').update(emailBuf).digest()
+  try {
+    return await deriveArgon2Key({
+      variant: 'argon2id',
+      password: passwordBuf,
+      salt: saltSha,
+      iterations: kdf.iterations,
+      memoryKiB: typeof kdf.memoryMiB === 'number' && Number.isInteger(kdf.memoryMiB) ? kdf.memoryMiB * 1024 : NaN,
+      parallelism: kdf.parallelism ?? NaN,
+      tagLength: 32,
+      ...(opts.backend ? { backend: opts.backend } : {})
+    })
+  } finally {
+    passwordBuf.fill(0)
+    emailBuf.fill(0)
+    saltSha.fill(0)
+  }
+}
+
+/** Bitwarden `MasterKey::derive_master_key_hash(ServerAuthorization)`: base64(PBKDF2-SHA256(masterKey, password, 1, 32)). */
+export function deriveBitwardenMasterPasswordHash(masterKey: Buffer, masterPassword: string): string {
+  const passwordBuf = Buffer.from(masterPassword, 'utf8')
+  let hash: Buffer | undefined
+  try {
+    hash = pbkdf2Sync(masterKey, passwordBuf, 1, 32, 'sha256')
+    return hash.toString('base64')
+  } finally {
+    passwordBuf.fill(0)
+    hash?.fill(0)
   }
 }
 
@@ -482,17 +546,15 @@ export class BitwardenVaultProvider {
     if (!isRecord(profileRaw)) {
       throw new CredentialVaultError('bitwarden_sync_failed', 'Bitwarden profile is missing from sync response.')
     }
-    const kdfType = pickNumber(profileRaw, 'kdfType', 'kdf', 'Kdf', 'KdfType') ?? 0
-    if (kdfType !== 0) {
-      throw new CredentialVaultError(
-        'argon2id_unsupported',
-        'Phase 1 supports Bitwarden accounts using PBKDF2-SHA256. Argon2id KDF accounts will be supported in Phase 2.'
-      )
-    }
-    const iterations = Math.floor(pickNumber(profileRaw, 'kdfIterations', 'KdfIterations') ?? 600_000)
-    if (iterations < 5_000 || iterations > 10_000_000) {
+    const rawKdfType = pickNumber(profileRaw, 'kdfType', 'kdf', 'Kdf', 'KdfType') ?? 0
+    const kdfType = Number.isInteger(rawKdfType) ? rawKdfType : -1
+    const rawIterations = pickNumber(profileRaw, 'kdfIterations', 'KdfIterations') ?? (kdfType === 1 ? NaN : 600_000)
+    const iterations = Number.isInteger(rawIterations) ? rawIterations : NaN
+    if (kdfType === 0 && (iterations < 5_000 || iterations > 10_000_000)) {
       throw new CredentialVaultError('bitwarden_sync_failed', 'Bitwarden KDF iteration count is out of range.')
     }
+    const memoryMiB = pickNumber(profileRaw, 'kdfMemory', 'KdfMemory')
+    const parallelism = pickNumber(profileRaw, 'kdfParallelism', 'KdfParallelism')
     const encryptedUserKey = pickString(profileRaw, 'key', 'Key')
     const profileEmail = (pickString(profileRaw, 'email', 'Email') ?? cfg.email).trim().toLowerCase()
     if (!encryptedUserKey) {
@@ -504,7 +566,12 @@ export class BitwardenVaultProvider {
     let stretchedMac: Buffer | undefined
     let userKey: Buffer | undefined
     try {
-      masterKey = await deriveBitwardenMasterKey(masterPassword, profileEmail, iterations)
+      masterKey = await deriveBitwardenMasterKeyWithKdf(masterPassword, profileEmail, {
+        kdfType,
+        iterations,
+        ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+        ...(parallelism !== undefined ? { parallelism } : {})
+      })
       const stretched = stretchBitwardenMasterKey(masterKey)
       stretchedEnc = stretched.encKey
       stretchedMac = stretched.macKey

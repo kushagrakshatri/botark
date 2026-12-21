@@ -28,6 +28,7 @@ import { CredentialApprovalCoordinator } from './credentialApprovals'
 import { CredentialAuditLog } from './credentialAuditLog'
 import { isDomainAllowed, normalizeDomainList, parseCredentialTargetUrl } from './domainPolicy'
 import { CredentialVaultError, toCredentialError } from './errors'
+import { KdbxVaultProvider } from './kdbxProvider'
 import {
   defaultKeychainAdapter,
   LocalVaultProvider,
@@ -47,7 +48,7 @@ export type TargetWebContentsResolver = (req: {
   url: string
 }) => Promise<AutofillWebContentsLike | undefined>
 
-interface BitwardenScopeOverlay {
+interface ReadOnlyScopeOverlay {
   scope: CredentialEntryScope
   domains?: string[]
   matchMode?: CredentialDomainMatchMode
@@ -56,8 +57,34 @@ interface BitwardenScopeOverlay {
 interface StoredCredentialPolicies {
   version: 1
   idleTimeoutMs: number
-  bitwardenScopes: Record<string, BitwardenScopeOverlay>
+  bitwardenScopes: Record<string, ReadOnlyScopeOverlay>
   bitwardenEntryCount: number
+  kdbxScopes: Record<string, ReadOnlyScopeOverlay>
+  kdbxEntryCount: number
+}
+
+function parseScopeOverlayMap(raw: unknown, idPrefix: string): Record<string, ReadOnlyScopeOverlay> {
+  const out: Record<string, ReadOnlyScopeOverlay> = {}
+  if (!isRecord(raw)) return out
+  for (const [entryId, value] of Object.entries(raw)) {
+    if (!entryId.startsWith(idPrefix) || entryId.length > 100 || !isRecord(value)) continue
+    let domains: string[] | undefined
+    if (Array.isArray(value['domains'])) {
+      try {
+        domains = normalizeDomainList(value['domains'] as string[])
+      } catch {
+        domains = undefined
+      }
+    }
+    out[entryId] = {
+      scope: sanitizeScope(value['scope']),
+      ...(domains ? { domains } : {}),
+      ...(value['matchMode'] === 'etld1' || value['matchMode'] === 'exact'
+        ? { matchMode: value['matchMode'] }
+        : {})
+    }
+  }
+  return out
 }
 
 interface UnlockedSession {
@@ -144,6 +171,7 @@ export class CredentialBroker {
   private readonly keychain: KeychainSecretAdapter
   private readonly localProvider: LocalVaultProvider
   private readonly bitwardenProvider: BitwardenVaultProvider
+  private readonly kdbxProvider: KdbxVaultProvider
   private readonly audit: CredentialAuditLog
   private readonly approvals: CredentialApprovalCoordinator
   private readonly now: () => number
@@ -169,6 +197,9 @@ export class CredentialBroker {
       keychain: this.keychain,
       ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {})
     })
+    this.kdbxProvider = new KdbxVaultProvider({
+      filePath: join(this.userDataDir, 'botark-credential-kdbx.json')
+    })
     this.audit = new CredentialAuditLog({
       filePath: join(this.userDataDir, 'botark-credential-audit.json'),
       now: this.now
@@ -189,7 +220,9 @@ export class CredentialBroker {
       version: 1,
       idleTimeoutMs: CREDENTIAL_VAULT_DEFAULT_IDLE_TIMEOUT_MS,
       bitwardenScopes: {},
-      bitwardenEntryCount: 0
+      bitwardenEntryCount: 0,
+      kdbxScopes: {},
+      kdbxEntryCount: 0
     }
     if (!existsSync(this.policiesPath)) return fallback
     const raw = readJsonFile<unknown>(this.policiesPath, null, (v) => v === null || isRecord(v))
@@ -201,35 +234,18 @@ export class CredentialBroker {
       raw['idleTimeoutMs'] <= CREDENTIAL_VAULT_MAX_IDLE_TIMEOUT_MINUTES * 60_000
         ? raw['idleTimeoutMs']
         : CREDENTIAL_VAULT_DEFAULT_IDLE_TIMEOUT_MS
-    const bitwardenScopes: Record<string, BitwardenScopeOverlay> = {}
-    const rawScopes = raw['bitwardenScopes']
-    if (isRecord(rawScopes)) {
-      for (const [entryId, value] of Object.entries(rawScopes)) {
-        if (!entryId.startsWith('bitwarden:') || entryId.length > 100 || !isRecord(value)) continue
-        let domains: string[] | undefined
-        if (Array.isArray(value['domains'])) {
-          try {
-            domains = normalizeDomainList(value['domains'] as string[])
-          } catch {
-            domains = undefined
-          }
-        }
-        bitwardenScopes[entryId] = {
-          scope: sanitizeScope(value['scope']),
-          ...(domains ? { domains } : {}),
-          ...(value['matchMode'] === 'etld1' || value['matchMode'] === 'exact'
-            ? { matchMode: value['matchMode'] }
-            : {})
-        }
-      }
-    }
     return {
       version: 1,
       idleTimeoutMs,
-      bitwardenScopes,
+      bitwardenScopes: parseScopeOverlayMap(raw['bitwardenScopes'], 'bitwarden:'),
       bitwardenEntryCount:
         typeof raw['bitwardenEntryCount'] === 'number' && raw['bitwardenEntryCount'] >= 0
           ? Math.floor(raw['bitwardenEntryCount'])
+          : 0,
+      kdbxScopes: parseScopeOverlayMap(raw['kdbxScopes'], 'kdbx:'),
+      kdbxEntryCount:
+        typeof raw['kdbxEntryCount'] === 'number' && raw['kdbxEntryCount'] >= 0
+          ? Math.floor(raw['kdbxEntryCount'])
           : 0
     }
   }
@@ -279,8 +295,9 @@ export class CredentialBroker {
     if (this.session) this.clearSessionSecrets(this.session)
     const map = new Map<string, DecryptedCredentialEntry>()
     for (const entry of entries) {
-      if (provider === 'bitwarden') {
-        const overlay = this.policies.bitwardenScopes[entry.id]
+      if (provider === 'bitwarden' || provider === 'kdbx') {
+        const overlays = provider === 'bitwarden' ? this.policies.bitwardenScopes : this.policies.kdbxScopes
+        const overlay = overlays[entry.id]
         if (overlay) {
           entry.scope = sanitizeScope(overlay.scope)
           if (overlay.domains?.length) entry.domains = [...overlay.domains]
@@ -337,8 +354,9 @@ export class CredentialBroker {
     const session = this.session
     const entries = session ? [...session.entries.values()].map(toEntryView) : []
     const bitwarden = this.bitwardenProvider.getConnectionView(hasBwSecret)
+    const kdbx = this.kdbxProvider.getConnectionView()
     return {
-      lockState: session ? 'unlocked' : localConfigured || hasBwSecret ? 'locked' : 'unconfigured',
+      lockState: session ? 'unlocked' : localConfigured || hasBwSecret || kdbx.configured ? 'locked' : 'unconfigured',
       ...(session ? { activeProvider: session.provider } : {}),
       keychainAvailable,
       keychainUnlockEnabled,
@@ -348,9 +366,11 @@ export class CredentialBroker {
       localConfigured,
       localEntryCount: session?.provider === 'local' ? session.entries.size : this.localProvider.entryCount(),
       bitwarden,
+      kdbx,
       entries,
       bitwardenEntryCount:
-        session?.provider === 'bitwarden' ? session.entries.size : this.policies.bitwardenEntryCount
+        session?.provider === 'bitwarden' ? session.entries.size : this.policies.bitwardenEntryCount,
+      kdbxEntryCount: session?.provider === 'kdbx' ? session.entries.size : this.policies.kdbxEntryCount
     }
   }
 
@@ -427,6 +447,65 @@ export class CredentialBroker {
     })
   }
 
+  async configureKdbx(input: { databasePath: string; keyFilePath?: string }): Promise<CredentialOperationResult> {
+    return this.withOperation(async () => {
+      await this.kdbxProvider.configure(input)
+      this.audit.record({ action: 'provider_configure', provider: 'kdbx', decision: 'ok' })
+    })
+  }
+
+  async selectKdbxDatabase(databasePath: string): Promise<CredentialOperationResult> {
+    return this.withOperation(async () => {
+      const existing = this.kdbxProvider.getConfigForMainProcess()
+      const sameDatabase = existing?.databasePath === databasePath
+      if (!sameDatabase && this.session?.provider === 'kdbx') this.lock('provider_switch')
+      await this.kdbxProvider.configure({
+        databasePath,
+        ...(sameDatabase && existing?.keyFilePath ? { keyFilePath: existing.keyFilePath } : {})
+      })
+      if (!sameDatabase && this.policies.kdbxEntryCount > 0) {
+        this.policies = { ...this.policies, kdbxScopes: {}, kdbxEntryCount: 0 }
+        this.savePolicies()
+      }
+      this.audit.record({ action: 'provider_configure', provider: 'kdbx', decision: 'ok' })
+    })
+  }
+
+  async attachKdbxKeyFile(keyFilePath: string): Promise<CredentialOperationResult> {
+    return this.withOperation(async () => {
+      const existing = this.kdbxProvider.getConfigForMainProcess()
+      if (!existing) {
+        throw new CredentialVaultError('kdbx_not_configured', 'Choose a KeePass .kdbx database first.')
+      }
+      await this.kdbxProvider.configure({ databasePath: existing.databasePath, keyFilePath })
+      this.audit.record({ action: 'provider_configure', provider: 'kdbx', decision: 'ok' })
+    })
+  }
+
+  async clearKdbx(): Promise<CredentialOperationResult> {
+    return this.withOperation(async () => {
+      if (this.session?.provider === 'kdbx') this.lock('provider_switch')
+      await this.kdbxProvider.clear()
+      this.policies = { ...this.policies, kdbxScopes: {}, kdbxEntryCount: 0 }
+      this.savePolicies()
+      this.audit.record({ action: 'provider_configure', provider: 'kdbx', decision: 'ok' })
+    })
+  }
+
+  async unlockKdbx(input: { masterPassword?: string }): Promise<CredentialOperationResult> {
+    return this.withOperation(async () => {
+      const entries = await this.kdbxProvider.unlock(
+        input.masterPassword !== undefined ? { masterPassword: input.masterPassword } : {},
+        this.now()
+      )
+      if (this.session) this.lock('provider_switch')
+      this.policies = { ...this.policies, kdbxEntryCount: entries.length }
+      this.savePolicies()
+      this.activateSession('kdbx', entries)
+      this.audit.record({ action: 'unlock', provider: 'kdbx', decision: 'ok' })
+    })
+  }
+
   async setIdleTimeout(idleTimeoutMinutes: number): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
       const idleTimeoutMs = idleTimeoutMinutesToMs(idleTimeoutMinutes)
@@ -487,13 +566,14 @@ export class CredentialBroker {
   async updateEntryScope(update: CredentialScopeUpdateInput): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
       const scope = sanitizeScope(update.scope)
-      if (update.provider === 'bitwarden') {
+      if (update.provider === 'bitwarden' || update.provider === 'kdbx') {
         const domains = update.domains?.length ? normalizeDomainList(update.domains) : undefined
         const matchMode = sanitizeMatchMode(update.matchMode)
+        const key = update.provider === 'bitwarden' ? 'bitwardenScopes' : 'kdbxScopes'
         this.policies = {
           ...this.policies,
-          bitwardenScopes: {
-            ...this.policies.bitwardenScopes,
+          [key]: {
+            ...this.policies[key],
             [update.entryId]: {
               scope,
               ...(domains ? { domains } : {}),
@@ -502,7 +582,7 @@ export class CredentialBroker {
           }
         }
         this.savePolicies()
-        const live = this.session?.provider === 'bitwarden' ? this.session.entries.get(update.entryId) : undefined
+        const live = this.session?.provider === update.provider ? this.session.entries.get(update.entryId) : undefined
         if (live) {
           live.scope = scope
           if (domains) live.domains = domains
@@ -511,7 +591,7 @@ export class CredentialBroker {
         }
         this.audit.record({
           action: 'scope_update',
-          provider: 'bitwarden',
+          provider: update.provider,
           entryId: update.entryId,
           decision: 'ok'
         })
@@ -549,7 +629,11 @@ export class CredentialBroker {
 
   hasConfiguredEntries(): boolean {
     if (this.session && this.session.entries.size > 0) return true
-    return this.localProvider.entryCount() > 0 || this.policies.bitwardenEntryCount > 0
+    return (
+      this.localProvider.entryCount() > 0 ||
+      this.policies.bitwardenEntryCount > 0 ||
+      this.policies.kdbxEntryCount > 0
+    )
   }
 
   listPendingDecisions(): CredentialApprovalDecisionView[] {
@@ -592,18 +676,21 @@ export class CredentialBroker {
   /**
    * Destructive factory-reset / credential cleanup: locks and zeroizes all in-memory
    * secrets, cancels pending approvals, deletes local vault + Bitwarden keychain
-   * secrets and config files, and resets policies and the audit log.
+   * secrets, removes Bitwarden/KeePass config files (never the user's `.kdbx` file),
+   * and resets policies and the audit log.
    */
   async purge(): Promise<CredentialOperationResult> {
     this.lock('quit')
     this.approvals.cancelAll()
     try {
-      await Promise.all([this.localProvider.clearAll(), this.bitwardenProvider.clear()])
+      await Promise.all([this.localProvider.clearAll(), this.bitwardenProvider.clear(), this.kdbxProvider.clear()])
       this.policies = {
         version: 1,
         idleTimeoutMs: CREDENTIAL_VAULT_DEFAULT_IDLE_TIMEOUT_MS,
         bitwardenScopes: {},
-        bitwardenEntryCount: 0
+        bitwardenEntryCount: 0,
+        kdbxScopes: {},
+        kdbxEntryCount: 0
       }
       this.savePolicies()
       this.audit.clear()
