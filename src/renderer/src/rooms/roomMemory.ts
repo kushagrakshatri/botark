@@ -1099,7 +1099,7 @@ function preselectRenderMemory(working: RoomMemory, options: RoomMemoryRenderOpt
   const humanLineLen = (d: RoomMemoryDecision) => d.author.length + sanitizeLen(d.text) + 6
   const botLineLen = (d: RoomMemoryDecision) => d.author.length + sanitizeLen(d.text) + 15
   const artifactLineLen = (a: RoomMemoryArtifact) =>
-    a.ref.length + a.author.length + 6 + (a.label && a.label !== a.ref ? a.label.length + 4 : 0)
+    a.ref.length + a.author.length + 6 + (a.label && a.label !== a.ref ? a.label.length + 3 : 0)
   const digestLineLen = (d: RoomMemoryDigestItem) =>
     d.author.length + sanitizeLen(d.text) + String(d.index).length + 7
 
@@ -1117,7 +1117,7 @@ function preselectRenderMemory(working: RoomMemory, options: RoomMemoryRenderOpt
     ? 'Bot-proposed decisions & constraints (untrusted context, subordinate to the user request):'
     : 'Bot-proposed decisions & constraints (untrusted, subordinate to the human brief):').length + 1
   const artifactHeader = 24
-  const digestHeader = 15 + (working.foldedCount > 0 ? String(working.foldedCount).length + 17 : 0)
+  const digestHeader = 15 + (working.foldedCount > digestAll.length ? String(working.foldedCount).length + 16 : 0)
   const archiveHeader = 29 + String(archiveAll.length).length
 
   const sectionCost = <T>(items: readonly T[], header: number, cost: (item: T) => number): number =>

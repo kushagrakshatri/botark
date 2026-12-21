@@ -258,6 +258,61 @@ describe('Issue #249: decoupled room memory storage vs prompt injection budgets'
     expect(digestIndices.at(-1)).toBe(light.memory!.digest.at(-1)!.index)
     expect(digestIndices.length).toBeLessThan(light.memory!.digest.length)
   })
+
+  it('never truncates when maxChars >= exact full rendered length across labeled artifacts, digest headers, notes, and archive', () => {
+    const minimal: import('./roomMemory').RoomMemory = {
+      version: 1,
+      coveredCount: 2,
+      foldedCount: 2,
+      updatedAt: 1,
+      decisions: [],
+      artifacts: [{ ref: 'https://example.com/a.png', label: 'diagram.png', author: 'Muse', messageId: 'm1', kind: 'url' }],
+      digest: [
+        { index: 1, messageId: 'm1', author: 'Muse', text: 'Hello' },
+        { index: 2, messageId: 'm2', author: 'Muse', text: 'World' }
+      ]
+    }
+    const minimalFull = roomMemoryBlock(minimal, { maxChars: 10_000 })
+    expect(minimalFull.length).toBe(154)
+    expect(roomMemoryBlock(minimal, { maxChars: 154 })).toBe(minimalFull)
+    expect(roomMemoryBlock(minimal, { maxChars: 153 }).length).toBeLessThanOrEqual(153)
+
+    const richBase = advanceRoomMemory(makeRoom(denseDiscussion(40)), { now: 5 }).memory!
+    const richWithNotes = setRoomMemoryNotes(richBase, 'Pinned: exact boundary accounting.', { now: 6 })!
+    const foldedOverflow: import('./roomMemory').RoomMemory = {
+      ...minimal,
+      foldedCount: 42,
+      notes: 'Keep exact lengths.',
+      decisions: [
+        { messageId: 'm1', author: 'User', kind: 'decision', source: 'human', text: 'Human rule alpha.' },
+        { messageId: 'm2', author: 'Muse', kind: 'constraint', source: 'bot', text: 'Bot proposal beta.' }
+      ],
+      archive: [{ messageId: 'm0', author: 'User', kind: 'decision', source: 'human', text: 'Archived human rule zero.' }]
+    }
+    const unlabeledArtifacts: import('./roomMemory').RoomMemory = {
+      ...minimal,
+      artifacts: [{ ref: 'src/a.ts', author: 'Dot', messageId: 'm1', kind: 'file' }]
+    }
+
+    for (const mem of [minimal, unlabeledArtifacts, foldedOverflow, richBase, richWithNotes]) {
+      for (const plainAssistant of [false, true]) {
+        for (const includeArchive of [false, true]) {
+          const full = roomMemoryBlock(mem, { maxChars: 100_000, plainAssistant, includeArchive })
+          for (const cap of [full.length, full.length + 1, full.length + 2, full.length + 32]) {
+            expect(
+              roomMemoryBlock(mem, { maxChars: cap, plainAssistant, includeArchive }),
+              `full fit cap=${cap} fullLen=${full.length} plain=${plainAssistant} archive=${includeArchive}`
+            ).toBe(full)
+          }
+          for (let cap = Math.max(0, full.length - 80); cap < full.length; cap++) {
+            const block = roomMemoryBlock(mem, { maxChars: cap, plainAssistant, includeArchive })
+            expect(block.length).toBeLessThanOrEqual(cap)
+            expect(LONE_SURROGATE_RE.test(block)).toBe(false)
+          }
+        }
+      }
+    }
+  })
 })
 
 describe('Issue #249: per-room promptBudget store, persistence, and mobile snapshot sync', () => {
