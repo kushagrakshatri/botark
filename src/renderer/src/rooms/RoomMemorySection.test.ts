@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { usePrefsStore, type Locale } from '@/store/prefsStore'
 import { turnPrompt, type CollabRoom, type RoomMember } from './model'
 import { advanceRoomMemory } from './roomMemory'
-import { flushRoomPersistence, stopRoom, useRooms } from './roomStore'
+import { flushRoomPersistence, stopRoom, updateRoomConfig, updateRoomMemoryNotes, useRooms } from './roomStore'
 import { RoomMemorySection } from './RoomMemorySection'
 
 vi.hoisted(() => {
@@ -377,6 +377,58 @@ describe('RoomMemorySection inspector UI', () => {
     const { translate } = await import('@/lib/i18n')
     const rendered = translate(locale, 'Continue for {count} more rounds', { count: 6 })
     expect(rendered).toBe(continueTemplate.replace('{count}', '6'))
+  })
+
+  it('displays the effective 40% memory injection cap and preserves persisted maxMessageChars overrides', async () => {
+    updateRoomConfig('room-ui', {
+      promptBudget: { preset: 'custom', maxChars: 1_200, memoryMaxChars: 24_000, recentWindow: 8, maxMessageChars: 2_400 }
+    })
+    root = createRoot(container as unknown as Element)
+    const renderCurrent = async () => {
+      await act(async () => {
+        root!.render(createElement(RoomMemorySection, { room: useRooms.getState().rooms[0]! }))
+      })
+    }
+    await renderCurrent()
+    // 40% of 1,200 total = 480 effective injected memory chars, never 24,000.
+    expect(container.textContent).toContain('1200 total · 480 memory · 8 recent')
+    expect(container.textContent).not.toContain('24000 memory')
+
+    const windowInput = findInput(container, 'Recent window')!
+    await fire(windowInput, 'focusin')
+    await typeInto(windowInput, '10')
+    await fire(windowInput, 'focusout')
+    await renderCurrent()
+    expect(useRooms.getState().rooms[0]?.promptBudget).toMatchObject({
+      preset: 'custom',
+      maxChars: 1_200,
+      recentWindow: 10,
+      maxMessageChars: 2_400
+    })
+  })
+
+  it('keeps the stored memory usage meter within the 32,000-char cap when notes and archive are present', async () => {
+    const manyDecisions = Array.from({ length: 220 }, (_, i) => ({
+      id: `hd_${i}`,
+      author: 'User',
+      text: `[DECISION] Human rule ${i}: preserve deterministic ordering and backward compatibility across shard flushes ${'x'.repeat(80)}.\nSee \`src/rooms/rule-${i}.ts\`.`
+    }))
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) => advanceRoomMemory({ ...r, messages: [...r.messages, ...manyDecisions] }))
+    }))
+    updateRoomMemoryNotes('room-ui', 'Pinned constraint: keep all six locales localized. '.repeat(20))
+
+    root = createRoot(container as unknown as Element)
+    await act(async () => {
+      root!.render(createElement(RoomMemorySection, { room: useRooms.getState().rooms[0]! }))
+    })
+    expect(useRooms.getState().rooms[0]?.memory?.archive?.length).toBeGreaterThan(0)
+    expect(useRooms.getState().rooms[0]?.memory?.notes?.length).toBeGreaterThan(0)
+    const match = /(\d[\d,]*)\s*\/\s*32,?000 chars/.exec(container.textContent)
+    expect(match).not.toBeNull()
+    const used = Number(match![1]!.replace(/,/g, ''))
+    expect(used).toBeGreaterThan(0)
+    expect(used).toBeLessThanOrEqual(32_000)
   })
 
   it('avoids React #185 update loops across rapid transient and turn-settle store updates', async () => {

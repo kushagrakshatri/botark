@@ -126,8 +126,8 @@ function maintainMemory(room: CollabRoom): { room: CollabRoom; elapsedMs: number
   return { room: current, elapsedMs: performance.now() - start }
 }
 
-it('bench: measures turnPrompt size, token estimate, and build latency across 20/50/100/200-turn rooms', () => {
-  const sizes = [20, 50, 100, 200]
+it('bench: measures turnPrompt size, token estimate, and build latency across 20/50/100/200/1000-turn rooms', () => {
+  const sizes = [20, 50, 100, 200, 1_000]
   const workloads = [
     { name: 'standard', heavy: false },
     { name: 'heavy', heavy: true }

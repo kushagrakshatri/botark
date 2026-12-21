@@ -172,6 +172,11 @@ export function resolveRoomPromptBudget(budget?: RoomPromptBudget): NormalizedTu
   }
 }
 
+/** Effective per-turn memory injection cap (also bounded to 40% of the total prompt budget). */
+export function effectiveMemoryPromptChars(options: Pick<NormalizedTurnPromptOptions, 'maxChars' | 'memoryMaxChars'>): number {
+  return Math.max(0, Math.min(options.memoryMaxChars, Math.floor(options.maxChars * 0.4)))
+}
+
 /**
  * Sanitizes a persisted or UI-supplied room prompt budget. Returns `undefined`
  * for the unmodified default preset so default rooms keep byte-clean metadata.
@@ -522,31 +527,91 @@ function summarizeMessage(message: RoomMessage, index: number): RoomMemoryDigest
 const trustedMemory = new WeakSet<RoomMemory>()
 const trustedMemoryCap = new WeakMap<RoomMemory, number>()
 const memoryCapCache = new WeakMap<RoomMemory, Map<number, RoomMemory>>()
+const trustedDecisionLists = new WeakSet<readonly RoomMemoryDecision[]>()
+const trustedArtifactLists = new WeakSet<readonly RoomMemoryArtifact[]>()
+const trustedDigestLists = new WeakSet<readonly RoomMemoryDigestItem[]>()
+const decisionKeyCache = new WeakMap<RoomMemoryDecision, string>()
+
+function markTrustedMemoryLists(memory: RoomMemory): void {
+  trustedDecisionLists.add(memory.decisions)
+  trustedArtifactLists.add(memory.artifacts)
+  trustedDigestLists.add(memory.digest)
+  if (memory.archive) trustedDecisionLists.add(memory.archive)
+}
+
+function decisionDedupeKey(item: RoomMemoryDecision): string {
+  let key = decisionKeyCache.get(item)
+  if (key === undefined) {
+    key = `${item.source}|${item.kind}|${item.text.replace(/\s+/gu, ' ').trim().toLowerCase()}`
+    decisionKeyCache.set(item, key)
+  }
+  return key
+}
 
 export function createEmptyRoomMemory(now = Date.now()): RoomMemory {
   const memory: RoomMemory = { version: 1, coveredCount: 0, foldedCount: 0, digest: [], decisions: [], artifacts: [], updatedAt: now }
   trustedMemory.add(memory)
   trustedMemoryCap.set(memory, MAX_MEMORY_MAX_CHARS)
+  markTrustedMemoryLists(memory)
   return memory
 }
 
 function mergeDecisions(existing: readonly RoomMemoryDecision[], incoming: readonly RoomMemoryDecision[]): RoomMemoryDecision[] {
+  if (incoming.length === 0 && trustedDecisionLists.has(existing)) return existing as RoomMemoryDecision[]
   const map = new Map<string, RoomMemoryDecision>()
-  for (const item of [...existing, ...incoming]) {
-    const key = `${item.source}|${item.kind}|${item.text.replace(/\s+/gu, ' ').trim().toLowerCase()}`
+  const existingTrusted = trustedDecisionLists.has(existing)
+  for (const item of existing) {
+    const key = decisionDedupeKey(item)
+    if (!existingTrusted) map.delete(key)
+    map.set(key, item)
+  }
+  for (const item of incoming) {
+    const key = decisionDedupeKey(item)
     map.delete(key)
     map.set(key, item)
   }
-  return [...map.values()]
+  const merged = [...map.values()]
+  trustedDecisionLists.add(merged)
+  return merged
 }
 
 function mergeArtifacts(existing: readonly RoomMemoryArtifact[], incoming: readonly RoomMemoryArtifact[]): RoomMemoryArtifact[] {
+  if (incoming.length === 0 && trustedArtifactLists.has(existing)) return existing as RoomMemoryArtifact[]
   const map = new Map<string, RoomMemoryArtifact>()
-  for (const item of [...existing, ...incoming]) {
+  const existingTrusted = trustedArtifactLists.has(existing)
+  for (const item of existing) {
+    if (!existingTrusted) map.delete(item.ref)
+    map.set(item.ref, item)
+  }
+  for (const item of incoming) {
     map.delete(item.ref)
     map.set(item.ref, item)
   }
-  return [...map.values()]
+  const merged = [...map.values()]
+  trustedArtifactLists.add(merged)
+  return merged
+}
+
+function sanitizeDecisionEntries(items: readonly RoomMemoryDecision[], humanOnly: boolean): RoomMemoryDecision[] {
+  const out: RoomMemoryDecision[] = []
+  for (const d of items) {
+    if (humanOnly && d.source !== 'human') continue
+    out.push({
+      ...d,
+      source: d.source === 'human' ? 'human' : 'bot',
+      text: clipText(scrubLocalPathsInText(d.text), MAX_DECISION_ENTRY_CHARS)
+    })
+  }
+  return out
+}
+
+function sanitizeArtifactEntries(items: readonly RoomMemoryArtifact[]): RoomMemoryArtifact[] {
+  const out: RoomMemoryArtifact[] = []
+  for (const a of items) {
+    const ref = sanitizeArtifactRef(a.ref, a.kind)
+    if (ref) out.push(ref === a.ref ? a : { ...a, ref })
+  }
+  return out
 }
 
 function takeNewestWithinBudget<T>(items: readonly T[], maxItems: number, budget: number, cost: (item: T) => number): T[] {
@@ -699,7 +764,7 @@ function fitMemorySections(
   return candidate
 }
 
-export function compactRoomMemory(memory: RoomMemory, maxChars = DEFAULT_MEMORY_MAX_CHARS): RoomMemory {
+export function compactRoomMemory(memory: RoomMemory, maxChars = DEFAULT_MEMORY_MAX_CHARS, trustedBase?: RoomMemory): RoomMemory {
   const cap = clampInt(maxChars, 0, MAX_MEMORY_MAX_CHARS, DEFAULT_MEMORY_MAX_CHARS)
   const cachedByCap = memoryCapCache.get(memory)
   const cached = cachedByCap?.get(cap)
@@ -718,51 +783,79 @@ export function compactRoomMemory(memory: RoomMemory, maxChars = DEFAULT_MEMORY_
     }
     trustedMemory.add(empty)
     trustedMemoryCap.set(empty, 0)
+    markTrustedMemoryLists(empty)
     if (!cachedByCap) memoryCapCache.set(memory, new Map([[0, empty]]))
     else cachedByCap.set(0, empty)
     return empty
   }
 
   const notesBudget = Math.min(MAX_MEMORY_NOTES_CHARS, Math.floor(cap * 0.35))
-  const clippedNotes = memory.notes ? clipMultiline(scrubLocalPathsInText(memory.notes), notesBudget) : undefined
+  const notesAlreadyClean = (trustedMemory.has(memory) && trustedMemoryCap.get(memory) === cap) ||
+    Boolean(trustedBase && trustedMemory.has(trustedBase) && trustedMemoryCap.get(trustedBase) === cap && trustedBase.notes === memory.notes)
+  const clippedNotes = memory.notes
+    ? (notesAlreadyClean ? memory.notes : clipMultiline(scrubLocalPathsInText(memory.notes), notesBudget))
+    : undefined
   const notes = clippedNotes || undefined
   const afterHeader = Math.max(0, cap - 96 - (notes ? notes.length + 16 : 0))
 
-  const normalizedDecisions = mergeDecisions([], memory.decisions).map((d) => ({
-    ...d,
-    source: d.source === 'human' ? 'human' as const : 'bot' as const,
-    text: clipText(scrubLocalPathsInText(d.text), MAX_DECISION_ENTRY_CHARS)
-  }))
-  const normalizedArchive = mergeDecisions([], memory.archive ?? [])
-    .filter((d) => d.source === 'human')
-    .map((d) => ({
-      ...d,
-      source: 'human' as const,
-      text: clipText(scrubLocalPathsInText(d.text), MAX_DECISION_ENTRY_CHARS)
-    }))
-  const humanDecisions = mergeDecisions(normalizedArchive, normalizedDecisions.filter((d) => d.source === 'human'))
-  const botDecisions = normalizedDecisions.filter((d) => d.source !== 'human')
+  const sameBaseCap = Boolean(trustedBase && trustedMemory.has(trustedBase) && trustedMemoryCap.get(trustedBase) === cap)
+  const reuseDecisions = sameBaseCap && trustedBase!.decisions === memory.decisions && trustedBase!.notes === memory.notes
+  let decisions: RoomMemoryDecision[]
+  let overflowHuman: readonly RoomMemoryDecision[]
+  if (reuseDecisions) {
+    decisions = trustedBase!.decisions
+    overflowHuman = trustedBase!.archive ?? []
+  } else {
+    const normalizedDecisions = trustedDecisionLists.has(memory.decisions)
+      ? memory.decisions
+      : sanitizeDecisionEntries(mergeDecisions([], memory.decisions), false)
+    const normalizedArchive = !memory.archive?.length
+      ? []
+      : trustedDecisionLists.has(memory.archive)
+        ? memory.archive
+        : sanitizeDecisionEntries(mergeDecisions([], memory.archive), true)
+    const humanDecisions = normalizedArchive.length
+      ? mergeDecisions(normalizedArchive, normalizedDecisions.filter((d) => d.source === 'human'))
+      : normalizedDecisions.filter((d) => d.source === 'human')
+    trustedDecisionLists.add(humanDecisions)
+    const botDecisions = normalizedDecisions.filter((d) => d.source !== 'human')
+    trustedDecisionLists.add(botDecisions)
 
-  const keptHuman = takeNewestWithinBudget(humanDecisions, MAX_DECISIONS, Math.floor(afterHeader * 0.35), decisionCost)
-  const keptHumanSet = new Set(keptHuman)
-  const overflowHuman = humanDecisions.filter((d) => !keptHumanSet.has(d))
-  const keptBot = takeNewestWithinBudget(botDecisions, MAX_DECISIONS, Math.floor(afterHeader * 0.2), decisionCost)
-  const decisions = mergeDecisions(keptHuman, keptBot)
-  const normalizedArtifacts = mergeArtifacts([], memory.artifacts)
-    .map((a) => ({ ...a, ref: sanitizeArtifactRef(a.ref, a.kind) }))
-    .filter((a) => Boolean(a.ref))
-  let artifacts = takeNewestWithinBudget(
-    normalizedArtifacts,
-    MAX_ARTIFACTS,
-    Math.floor(afterHeader * 0.25),
-    artifactCost
-  )
-  let digest = takeNewestWithinBudget(
-    memory.digest.map((d) => ({ ...d, text: clipText(scrubLocalPathsInText(d.text), MAX_DIGEST_ENTRY_CHARS) })),
+    const keptHuman = takeNewestWithinBudget(humanDecisions, MAX_DECISIONS, Math.floor(afterHeader * 0.35), decisionCost)
+    trustedDecisionLists.add(keptHuman)
+    const keptHumanSet = new Set(keptHuman)
+    overflowHuman = humanDecisions.filter((d) => !keptHumanSet.has(d))
+    trustedDecisionLists.add(overflowHuman)
+    const keptBot = takeNewestWithinBudget(botDecisions, MAX_DECISIONS, Math.floor(afterHeader * 0.2), decisionCost)
+    trustedDecisionLists.add(keptBot)
+    decisions = mergeDecisions(keptHuman, keptBot)
+  }
+  const reuseArtifacts = sameBaseCap && trustedBase!.artifacts === memory.artifacts && trustedBase!.notes === memory.notes
+  let artifacts: RoomMemoryArtifact[]
+  if (reuseArtifacts) {
+    artifacts = trustedBase!.artifacts
+  } else {
+    const normalizedArtifacts = trustedArtifactLists.has(memory.artifacts)
+      ? memory.artifacts
+      : sanitizeArtifactEntries(mergeArtifacts([], memory.artifacts))
+    artifacts = takeNewestWithinBudget(
+      normalizedArtifacts,
+      MAX_ARTIFACTS,
+      Math.floor(afterHeader * 0.25),
+      artifactCost
+    )
+    trustedArtifactLists.add(artifacts)
+  }
+  const normalizedDigest = trustedDigestLists.has(memory.digest)
+    ? memory.digest
+    : memory.digest.map((d) => ({ ...d, text: clipText(scrubLocalPathsInText(d.text), MAX_DIGEST_ENTRY_CHARS) }))
+  const digest = takeNewestWithinBudget(
+    normalizedDigest,
     MAX_DIGEST_ITEMS,
     Math.max(0, afterHeader - decisions.reduce((s, d) => s + decisionCost(d), 0) - artifacts.reduce((s, a) => s + artifactCost(a), 0)),
     digestCost
   )
+  trustedDigestLists.add(digest)
 
   const fittedBase = fitMemorySections(decisions, artifacts, digest, notes, {
     version: 1,
@@ -775,12 +868,15 @@ export function compactRoomMemory(memory: RoomMemory, maxChars = DEFAULT_MEMORY_
   }, cap)
   const keptAfterFit = new Set(fittedBase.decisions)
   const fitEvictedHuman = decisions.filter((d) => d.source === 'human' && !keptAfterFit.has(d))
-  const archive = takeOldestWithinBudget(
-    mergeDecisions(overflowHuman, fitEvictedHuman),
-    MAX_ARCHIVED_DECISIONS,
-    MAX_ARCHIVED_DECISIONS_CHARS,
-    decisionCost
-  )
+  const archiveBudget = Math.min(MAX_ARCHIVED_DECISIONS_CHARS, Math.floor(cap * 0.25))
+  const archive = archiveBudget > 0
+    ? takeOldestWithinBudget(
+        mergeDecisions(overflowHuman, fitEvictedHuman),
+        MAX_ARCHIVED_DECISIONS,
+        archiveBudget,
+        decisionCost
+      )
+    : []
   const fitted: RoomMemory = archive.length ? { ...fittedBase, archive } : fittedBase
 
   if (
@@ -796,6 +892,7 @@ export function compactRoomMemory(memory: RoomMemory, maxChars = DEFAULT_MEMORY_
   }
   trustedMemory.add(fitted)
   trustedMemoryCap.set(fitted, cap)
+  markTrustedMemoryLists(fitted)
   if (!cachedByCap) memoryCapCache.set(memory, new Map([[cap, fitted]]))
   else cachedByCap.set(cap, fitted)
   return fitted
@@ -916,8 +1013,8 @@ export function advanceRoomMemory(room: CollabRoom, options?: RoomMemoryOptions)
     ? new Set([...base.digest, ...base.decisions, ...(base.archive ?? []), ...base.artifacts].map((item) => item.messageId))
     : undefined
   const digest = [...base.digest]
-  const decisions = [...base.decisions]
-  const artifacts = [...base.artifacts]
+  const newDecisions: RoomMemoryDecision[] = []
+  const newArtifacts: RoomMemoryArtifact[] = []
   let foldedCount = Math.max(base.foldedCount, base.digest.length)
   let foldedNew = 0
 
@@ -929,8 +1026,8 @@ export function advanceRoomMemory(room: CollabRoom, options?: RoomMemoryOptions)
     foldedNew++
     const summary = summarizeMessage(message, foldedCount)
     if (summary) appendDigestItem(digest, summary, isTrivialStatusMessage(message))
-    decisions.push(...extractMessageDecisions(message))
-    artifacts.push(...extractMessageArtifacts(message))
+    newDecisions.push(...extractMessageDecisions(message))
+    newArtifacts.push(...extractMessageArtifacts(message))
   }
 
   if (foldedNew === 0 && existing) {
@@ -942,10 +1039,10 @@ export function advanceRoomMemory(room: CollabRoom, options?: RoomMemoryOptions)
     coveredCount: messages.length,
     foldedCount,
     digest,
-    decisions: mergeDecisions([], decisions),
-    artifacts: mergeArtifacts([], artifacts),
+    decisions: newDecisions.length ? mergeDecisions(base.decisions, newDecisions) : base.decisions,
+    artifacts: newArtifacts.length ? mergeArtifacts(base.artifacts, newArtifacts) : base.artifacts,
     updatedAt: options?.now ?? Date.now()
-  }, maxChars)
+  }, maxChars, trustedMemory.has(base) ? base : undefined)
   return { ...room, memory: compacted }
 }
 
@@ -992,6 +1089,88 @@ export interface RoomMemoryRenderOptions {
 }
 
 /**
+ * Pre-selects newest-first sections within `maxChars` using exact rendered line
+ * lengths (integer arithmetic only) so a 2.2k turn injection never joins the
+ * full 32k–64k stored memory string before eviction.
+ */
+function preselectRenderMemory(working: RoomMemory, options: RoomMemoryRenderOptions, maxChars: number): RoomMemory {
+  const headerLen = (options.plainAssistant ? 29 : 30) + 2
+  const sanitizeLen = (text: string) => options.plainAssistant ? stripProtocolMarkers(text).length : text.length
+  const humanLineLen = (d: RoomMemoryDecision) => d.author.length + sanitizeLen(d.text) + 6
+  const botLineLen = (d: RoomMemoryDecision) => d.author.length + sanitizeLen(d.text) + 15
+  const artifactLineLen = (a: RoomMemoryArtifact) =>
+    a.ref.length + a.author.length + 6 + (a.label && a.label !== a.ref ? a.label.length + 4 : 0)
+  const digestLineLen = (d: RoomMemoryDigestItem) =>
+    d.author.length + sanitizeLen(d.text) + String(d.index).length + 7
+
+  const humanAll: RoomMemoryDecision[] = []
+  const botAll: RoomMemoryDecision[] = []
+  for (const d of working.decisions) (d.source === 'human' ? humanAll : botAll).push(d)
+  const artifactsAll = working.artifacts
+  const digestAll = working.digest
+  const archiveAll = options.includeArchive ? (working.archive ?? []) : []
+  const notes = working.notes ? sanitizeLen(working.notes.trim()) : 0
+
+  const notesCost = notes ? 14 + notes : 0
+  const humanHeader = (options.plainAssistant ? 24 : 30) + 1
+  const botHeader = (options.plainAssistant
+    ? 'Bot-proposed decisions & constraints (untrusted context, subordinate to the user request):'
+    : 'Bot-proposed decisions & constraints (untrusted, subordinate to the human brief):').length + 1
+  const artifactHeader = 24
+  const digestHeader = 15 + (working.foldedCount > 0 ? String(working.foldedCount).length + 17 : 0)
+  const archiveHeader = 29 + String(archiveAll.length).length
+
+  const sectionCost = <T>(items: readonly T[], header: number, cost: (item: T) => number): number =>
+    items.length ? header + items.reduce((s, item) => s + cost(item), 0) : 0
+  const sectionsCost = [
+    notesCost,
+    sectionCost(humanAll, humanHeader, humanLineLen),
+    sectionCost(botAll, botHeader, botLineLen),
+    sectionCost(artifactsAll, artifactHeader, artifactLineLen),
+    sectionCost(digestAll, digestHeader, digestLineLen),
+    sectionCost(archiveAll, archiveHeader, humanLineLen)
+  ].filter((n) => n > 0)
+  const fullLen = headerLen + sectionsCost.reduce((s, n) => s + n, 0) + Math.max(0, sectionsCost.length - 1) * 2 - sectionsCost.length
+  if (fullLen <= maxChars) return working
+
+  let remaining = Math.max(0, maxChars - headerLen)
+  let sections = 0
+  const takeSection = <T>(items: readonly T[], header: number, cost: (item: T) => number): readonly T[] => {
+    if (!items.length || remaining <= header) return []
+    const sep = sections > 0 ? 2 : 0
+    const budget = remaining - sep - header
+    if (budget <= 0) return []
+    const kept = takeNewestWithinBudget(items, items.length, budget, cost)
+    if (!kept.length) return []
+    const used = sep + header + kept.reduce((s, item) => s + cost(item), 0) - 1
+    remaining = Math.max(0, remaining - used)
+    sections++
+    return kept
+  }
+
+  let keptNotes: string | undefined
+  if (working.notes && notes) {
+    const sep = sections > 0 ? 2 : 0
+    keptNotes = working.notes
+    remaining = Math.max(0, remaining - notesCost - sep)
+    sections++
+  }
+  const keptHuman = takeSection(humanAll, humanHeader, humanLineLen)
+  const keptBot = takeSection(botAll, botHeader, botLineLen)
+  const keptArtifacts = takeSection(artifactsAll, artifactHeader, artifactLineLen)
+  const keptDigest = takeSection(digestAll, digestHeader, digestLineLen)
+  const keptArchive = takeSection(archiveAll, archiveHeader, humanLineLen)
+  return {
+    ...working,
+    decisions: mergeDecisions(keptHuman, keptBot),
+    artifacts: keptArtifacts as RoomMemoryArtifact[],
+    digest: keptDigest as RoomMemoryDigestItem[],
+    notes: keptNotes,
+    ...(keptArchive.length ? { archive: keptArchive as RoomMemoryDecision[] } : { archive: undefined })
+  }
+}
+
+/**
  * Formats the bounded room memory block in a single non-recursive pass. Always
  * returns at most `maxChars` UTF-16 code units with no lone surrogates.
  */
@@ -1013,7 +1192,8 @@ export function roomMemoryBlock(memory: RoomMemory | undefined, options: RoomMem
   const digest = exclude ? scoped.digest.filter((d) => !exclude.has(d.messageId)) : scoped.digest
   const working: RoomMemory = digest.length === scoped.digest.length ? scoped : { ...scoped, digest }
 
-  let block = measureMemoryText(working, options)
+  let candidate = maxChars >= 64 ? preselectRenderMemory(working, options, maxChars) : working
+  let block = measureMemoryText(candidate, options)
   if (!block) return ''
   if (block.length <= maxChars) return block
 
@@ -1024,12 +1204,11 @@ export function roomMemoryBlock(memory: RoomMemory | undefined, options: RoomMem
   // Iterative eviction against the exact scoped/rendered cap (never recurses).
   // Drops oldest items in bulk using exact rendered line costs so a large local
   // store (32k–64k chars) renders a 2.2k injection block in O(1) string passes.
-  let decisions: readonly RoomMemoryDecision[] = working.decisions
-  let artifacts: readonly RoomMemoryArtifact[] = working.artifacts
-  let digestLines: readonly RoomMemoryDigestItem[] = working.digest
-  let archive: readonly RoomMemoryDecision[] = options.includeArchive ? (working.archive ?? []) : []
-  let notes = working.notes
-  let candidate = working
+  let decisions: readonly RoomMemoryDecision[] = candidate.decisions
+  let artifacts: readonly RoomMemoryArtifact[] = candidate.artifacts
+  let digestLines: readonly RoomMemoryDigestItem[] = candidate.digest
+  let archive: readonly RoomMemoryDecision[] = options.includeArchive ? (candidate.archive ?? []) : []
+  let notes = candidate.notes
 
   while (true) {
     block = measureMemoryText(candidate, options)

@@ -380,6 +380,18 @@ describe('Issue #249 E2E: configurable room prompt budgets & round-limit continu
         const syncedFinal = phoneSnapshot?.rooms?.find((r) => r.id === roomId)
         expect(syncedFinal?.isFinal).toBe(true)
         expect(syncedFinal?.memory?.decisions).toContain('[Grok] Mobile turn 1 settled.')
+
+        // Blocker 1 E2E: idle-room promptBudget changes and reset-to-default must sync via incremental patches.
+        updateRoomConfig(roomId, { promptBudget: { preset: 'compact' } })
+        await waitFor(
+          () => phoneSnapshot?.rooms?.find((r) => r.id === roomId)?.promptBudget?.preset === 'compact',
+          'idle-room compact preset patch'
+        )
+        updateRoomConfig(roomId, { promptBudget: { preset: 'default' } })
+        await waitFor(() => {
+          const synced = phoneSnapshot?.rooms?.find((r) => r.id === roomId)
+          return Boolean(synced && synced.isFinal && !('promptBudget' in synced))
+        }, 'idle-room reset-to-default patch')
       } finally {
         ws.terminate()
       }

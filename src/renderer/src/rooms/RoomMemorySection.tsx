@@ -5,9 +5,11 @@ import { Button } from '@/components/ui/Button'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { useT } from '@/lib/i18n'
 import type { CollabRoom } from './model'
-import { DEFAULT_MEMORY_MAX_CHARS, MAX_MEMORY_NOTES_CHARS, resolveRoomPromptBudget, roomMemoryBlock } from './roomMemory'
+import { DEFAULT_MEMORY_MAX_CHARS, MAX_MEMORY_NOTES_CHARS, effectiveMemoryPromptChars, resolveRoomPromptBudget, roomMemoryBlock } from './roomMemory'
 import { resetRoomMemory, updateRoomMemoryNotes } from './roomStore'
 import { RoomPromptBudgetEditor } from './RoomPromptBudgetEditor'
+
+const PREVIEW_MAX_CHARS = 12_000
 
 export function RoomMemorySection({ room }: { room: CollabRoom }) {
   useDesktopLocale()
@@ -26,16 +28,19 @@ export function RoomMemorySection({ room }: { room: CollabRoom }) {
     if (!notesDirty) setNotesDraft(storedNotes)
   }, [storedNotes, notesDirty])
 
-  const autoPreview = useMemo(
-    () => (memory ? roomMemoryBlock({ ...memory, notes: undefined }, { maxChars: DEFAULT_MEMORY_MAX_CHARS, includeArchive: true }) : ''),
-    [memory]
-  )
-  const usedChars = autoPreview.length + storedNotes.length
+  const { autoPreview, usedChars } = useMemo(() => {
+    if (!memory) return { autoPreview: '', usedChars: 0 }
+    return {
+      autoPreview: roomMemoryBlock({ ...memory, notes: undefined }, { maxChars: PREVIEW_MAX_CHARS, includeArchive: true }),
+      usedChars: roomMemoryBlock(memory, { maxChars: DEFAULT_MEMORY_MAX_CHARS }).length
+    }
+  }, [memory])
   const folded = memory?.foldedCount ?? 0
   const decisionCount = memory?.decisions.length ?? 0
   const artifactCount = memory?.artifacts.length ?? 0
   const archivedCount = memory?.archive?.length ?? 0
   const resolvedBudget = resolveRoomPromptBudget(room.promptBudget)
+  const effectiveInjected = effectiveMemoryPromptChars(resolvedBudget)
 
   const commitNotes = () => {
     if (!notesDirty) return
@@ -101,7 +106,7 @@ export function RoomMemorySection({ room }: { room: CollabRoom }) {
             className="text-[11px] text-ink-muted tabular-nums"
             title={t('Local storage keeps up to {max} chars; each turn injects at most {injected}.', {
               max: DEFAULT_MEMORY_MAX_CHARS,
-              injected: resolvedBudget.memoryMaxChars
+              injected: effectiveInjected
             })}
           >
             {desktopCopy('{0} / {1} 字符', '{0} / {1} chars', [usedChars, DEFAULT_MEMORY_MAX_CHARS])}

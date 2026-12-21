@@ -498,7 +498,7 @@ export function stripDecisionsFromMobileSnapshotPatch(
   }
 }
 
-const OPTIONAL_ROOM_KEYS = ['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory'] as const
+const OPTIONAL_ROOM_KEYS = ['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory', 'promptBudget'] as const
 const ROOM_PATCH_KEYS = [
   'title',
   'pinned',
@@ -517,6 +517,7 @@ const ROOM_PATCH_KEYS = [
   'messages',
   'liveReply',
   'memory',
+  'promptBudget',
   'updatedAtMs'
 ] as const
 

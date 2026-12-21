@@ -7,6 +7,7 @@ import {
   MAX_PROMPT_MAX_CHARS,
   MAX_RECENT_WINDOW,
   MIN_PROMPT_MAX_CHARS,
+  effectiveMemoryPromptChars,
   resolveRoomPromptBudget
 } from './roomMemory'
 import { updateRoomConfig } from './roomStore'
@@ -80,6 +81,8 @@ export function RoomPromptBudgetEditor({ room }: { room: CollabRoom }) {
   )
   const activePreset: RoomPromptBudgetPreset = hasOverrides || rawPreset === 'custom' ? 'custom' : rawPreset
   const resolved = resolveRoomPromptBudget(budget)
+  const effectiveMemory = effectiveMemoryPromptChars(resolved)
+  const customMemoryMax = Math.min(MAX_MEMORY_PROMPT_CHARS, Math.floor(resolved.maxChars * 0.4))
 
   const selectPreset = (preset: RoomPromptBudgetPreset) => {
     if (preset === activePreset) return
@@ -89,7 +92,8 @@ export function RoomPromptBudgetEditor({ room }: { room: CollabRoom }) {
           preset: 'custom',
           maxChars: resolved.maxChars,
           memoryMaxChars: resolved.memoryMaxChars,
-          recentWindow: resolved.recentWindow
+          recentWindow: resolved.recentWindow,
+          ...(budget?.maxMessageChars !== undefined ? { maxMessageChars: budget.maxMessageChars } : {})
         }
       })
       return
@@ -103,7 +107,8 @@ export function RoomPromptBudgetEditor({ room }: { room: CollabRoom }) {
         preset: 'custom',
         maxChars: patch.maxChars ?? resolved.maxChars,
         memoryMaxChars: patch.memoryMaxChars ?? resolved.memoryMaxChars,
-        recentWindow: patch.recentWindow ?? resolved.recentWindow
+        recentWindow: patch.recentWindow ?? resolved.recentWindow,
+        ...(budget?.maxMessageChars !== undefined ? { maxMessageChars: budget.maxMessageChars } : {})
       }
     })
   }
@@ -115,7 +120,7 @@ export function RoomPromptBudgetEditor({ room }: { room: CollabRoom }) {
         <span className="text-[10.5px] text-ink-muted tabular-nums">
           {t('{total} total · {memory} memory · {window} recent', {
             total: resolved.maxChars,
-            memory: resolved.memoryMaxChars,
+            memory: effectiveMemory,
             window: resolved.recentWindow
           })}
         </span>
@@ -145,9 +150,9 @@ export function RoomPromptBudgetEditor({ room }: { room: CollabRoom }) {
           />
           <BudgetNumberField
             label={t('Injected memory chars')}
-            value={resolved.memoryMaxChars}
+            value={effectiveMemory}
             min={0}
-            max={MAX_MEMORY_PROMPT_CHARS}
+            max={customMemoryMax}
             step={200}
             onCommit={(memoryMaxChars) => commitOverride({ memoryMaxChars })}
           />

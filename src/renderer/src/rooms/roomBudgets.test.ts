@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { adapterRegistry } from '@adapters/registry'
 import type { IncomingMessage, OutgoingMessage, PlatformAdapter, SendReceipt } from '@adapters/types'
 import { MobileSnapshotJsonEncoder } from '../../../main/mobileSync/snapshotJson'
+import { applyMobileSnapshotPatch, diffMobileSnapshots } from '@shared/mobileSync'
 import { useBotStore } from '@/store/botStore'
 import { createMobileSnapshotBuilder } from '@/services/mobileSnapshotBuilder'
 import type { Bot } from '@/types'
@@ -223,6 +224,40 @@ describe('Issue #249: decoupled room memory storage vs prompt injection budgets'
     expect(JSON.stringify(normalized)).not.toContain('/Users/alice')
     expect(compactRoomMemory(normalized, 4_000)).toBe(normalized)
   })
+
+  it('preserves trusted entry identity across steady-state folds and renders newest-first memory within 2.2k', () => {
+    let room = advanceRoomMemory(makeRoom(denseDiscussion(120)), { now: 10 })
+    const beforeMemory = room.memory!
+    expect(roomMemoryBlock(beforeMemory, { maxChars: DEFAULT_MEMORY_MAX_CHARS }).length).toBeGreaterThan(16_000)
+    const survivingDecision = beforeMemory.decisions.at(-1)!
+    const survivingArtifact = beforeMemory.artifacts.at(-1)!
+
+    const next = advanceRoomMemory({
+      ...room,
+      messages: [...room.messages, { id: 'steady_1', author: 'Muse', authorBotId: 'muse', text: 'Quick status ack' }]
+    }, { now: 20 })
+    expect(next.memory!.decisions.find((d) => d.messageId === survivingDecision.messageId && d.text === survivingDecision.text)).toBe(survivingDecision)
+    expect(next.memory!.artifacts.find((a) => a.ref === survivingArtifact.ref)).toBe(survivingArtifact)
+
+    const light = advanceRoomMemory(makeRoom([
+      { id: 'u', author: 'User', text: '[DECISION] Keep newest digest lines within the 2.2k budget.' },
+      ...Array.from({ length: 60 }, (_, i) => ({
+        id: `p_${i}`,
+        author: 'Muse',
+        authorBotId: 'muse',
+        text: `Progress update ${i} on the rollout checklist and verification results.`
+      }))
+    ]), { now: 30 })
+    const block = roomMemoryBlock(light.memory, { maxChars: 2_200 })
+    expect(block.length).toBeLessThanOrEqual(2_200)
+    expect(block).toContain('Room memory (earlier context):')
+    expect(block).toContain('Keep newest digest lines within the 2.2k budget.')
+    const digestIndices = [...block.matchAll(/- #(\d+) /g)].map((m) => Number(m[1]))
+    expect(digestIndices.length).toBeGreaterThan(0)
+    // Newest folded turn is retained over oldest digest lines.
+    expect(digestIndices.at(-1)).toBe(light.memory!.digest.at(-1)!.index)
+    expect(digestIndices.length).toBeLessThan(light.memory!.digest.length)
+  })
 })
 
 describe('Issue #249: per-room promptBudget store, persistence, and mobile snapshot sync', () => {
@@ -295,6 +330,50 @@ describe('Issue #249: per-room promptBudget store, persistence, and mobile snaps
 
     updateRoomConfig('room_budget', { promptBudget: { preset: 'default' } })
     expect(useRooms.getState().rooms[0]?.promptBudget).toBeUndefined()
+  })
+
+  it('syncs idle-room promptBudget add, change, and reset to default over incremental patches', () => {
+    const build = createMobileSnapshotBuilder()
+    const encoder = new MobileSnapshotJsonEncoder()
+    let phone = build(undefined, {})
+    expect(phone.rooms?.[0]?.promptBudget).toBeUndefined()
+
+    const applyStep = (revision: number) => {
+      const next = build(undefined, {})
+      const patch = diffMobileSnapshots(phone, next, 'epoch-249', revision - 1, revision)
+      expect(patch?.rooms?.upsert.length).toBe(1)
+      phone = applyMobileSnapshotPatch(phone, patch!)
+      expect(phone).toEqual(next)
+      expect(encoder.encodeSnapshotEvent(phone, revision, ['room-create-v1'])).toBe(
+        JSON.stringify({ type: 'snapshot', snapshot: phone, snapshotRevision: revision, capabilities: ['room-create-v1'] })
+      )
+    }
+
+    // Add on an idle room (no speaker or message changes).
+    updateRoomConfig('room_budget', { promptBudget: { preset: 'large' } })
+    applyStep(2)
+    expect(phone.rooms?.[0]?.promptBudget).toEqual({ preset: 'large' })
+
+    // Speaker-only streaming updates must reuse the mapped promptBudget reference (no patch churn).
+    const largeBudgetRef = phone.rooms?.[0]?.promptBudget
+    useRooms.setState((s) => ({ speakers: { ...s.speakers, room_budget: 'Muse' } }))
+    const streamed = build(undefined, {})
+    const streamPatch = diffMobileSnapshots(phone, streamed, 'epoch-249', 2, 3)
+    expect(streamPatch?.rooms?.upsert[0]).not.toHaveProperty('promptBudget')
+    phone = applyMobileSnapshotPatch(phone, streamPatch!)
+    expect(phone.rooms?.[0]?.promptBudget).toBe(largeBudgetRef)
+    useRooms.setState((s) => ({ speakers: { ...s.speakers, room_budget: undefined } }))
+    phone = applyMobileSnapshotPatch(phone, diffMobileSnapshots(phone, build(undefined, {}), 'epoch-249', 3, 4)!)
+
+    // Change preset on an idle room.
+    updateRoomConfig('room_budget', { promptBudget: { preset: 'compact' } })
+    applyStep(5)
+    expect(phone.rooms?.[0]?.promptBudget).toEqual({ preset: 'compact' })
+
+    // Reset to default removes promptBudget via a full-room upsert so phone state clears too.
+    updateRoomConfig('room_budget', { promptBudget: { preset: 'default' } })
+    applyStep(6)
+    expect(phone.rooms?.[0]?.promptBudget).toBeUndefined()
   })
 })
 

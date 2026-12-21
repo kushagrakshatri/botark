@@ -259,6 +259,7 @@ interface CachedMobileRoom {
   memoryRef: CollabRoom['memory']
   memoryOut: MobileSyncedRoomMemory | undefined
   promptBudget: CollabRoom['promptBudget']
+  promptBudgetOut: MobileSyncedRoom['promptBudget']
   mapped: MobileSyncedRoom
 }
 
@@ -650,6 +651,12 @@ export function createMobileSnapshotBuilder(): (
               updatedAtMs: room.memory.updatedAt
             }
 
+      const promptBudgetOut: MobileSyncedRoom['promptBudget'] = !room.promptBudget
+        ? undefined
+        : cached?.promptBudget === room.promptBudget
+          ? cached.promptBudgetOut
+          : { ...room.promptBudget, preset: room.promptBudget.preset ?? 'default' }
+
       const sameRoomOutput = Boolean(
         cached &&
         sameTaskSnapshot &&
@@ -657,7 +664,7 @@ export function createMobileSnapshotBuilder(): (
         cached.liveReplyOut === liveReplyOut &&
         cached.messagesOut === messagesForRoom &&
         cached.memoryOut === memoryOut &&
-        cached.promptBudget === room.promptBudget
+        cached.promptBudgetOut === promptBudgetOut
       )
       const mapped: MobileSyncedRoom = sameRoomOutput && cached
         ? cached.mapped
@@ -680,7 +687,7 @@ export function createMobileSnapshotBuilder(): (
             messages: messagesForRoom,
             ...(liveReplyOut ? { liveReply: liveReplyOut } : {}),
             ...(memoryOut ? { memory: memoryOut } : {}),
-            ...(room.promptBudget ? { promptBudget: { ...room.promptBudget, preset: room.promptBudget.preset ?? 'default' } } : {}),
+            ...(promptBudgetOut ? { promptBudget: promptBudgetOut } : {}),
             updatedAtMs: lastMessage?.createdAt ?? room.createdAt ?? 0
           }
       const cacheEntry: CachedMobileRoom = {
@@ -712,6 +719,7 @@ export function createMobileSnapshotBuilder(): (
         memoryRef: room.memory,
         memoryOut,
         promptBudget: room.promptBudget,
+        promptBudgetOut,
         mapped
       }
       roomCache.set(room, cacheEntry)

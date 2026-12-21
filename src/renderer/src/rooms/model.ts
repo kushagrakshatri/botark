@@ -3,6 +3,7 @@ import { createId } from '@shared/id'
 import { isToolRequest } from './toolRequests'
 import {
   DEFAULT_MEMORY_MAX_CHARS,
+  effectiveMemoryPromptChars,
   normalizeTurnPromptOptions,
   resolveTurnMemory,
   roomMemoryBlock,
@@ -482,7 +483,7 @@ export function turnPrompt(
       : ''
 
   const windowStart = Math.max(cursor, room.messages.length - opts.recentWindow)
-  const memoryCap = Math.min(opts.memoryMaxChars, Math.floor(opts.maxChars * 0.4))
+  const memoryCap = effectiveMemoryPromptChars(opts)
   const wantsMemory = (start: number) =>
     memoryCap > 0 && (cursor === 0 || cursorOutOfRange || start > cursor || Boolean(room.memory?.notes))
 
