@@ -319,6 +319,67 @@ describe('CredentialBroker async unlock / state-change races', () => {
     }
   })
 
+  it('lock() while keychain-based unlockLocal is awaiting keychain read zeroizes the unwrapped DEK', async () => {
+    const broker = makeBroker()
+    expect((await broker.setupLocal('correct-horse-battery', { enableKeychainUnlock: true })).ok).toBe(true)
+    broker.lock('manual')
+
+    const getStarted = createDeferred()
+    const releaseGet = createDeferred()
+    const originalGet = keychain.adapter.get
+    let capturedDek: Buffer | undefined
+    const originalKeychainUnlock = LocalVaultProvider.prototype.unlockWithKeychain
+    vi.spyOn(keychain.adapter, 'get').mockImplementation(async (key) => {
+      getStarted.resolve()
+      await releaseGet.promise
+      return originalGet(key)
+    })
+    vi.spyOn(LocalVaultProvider.prototype, 'unlockWithKeychain').mockImplementation(async function (
+      this: LocalVaultProvider
+    ) {
+      const unlocked = await originalKeychainUnlock.call(this)
+      capturedDek = unlocked.dek
+      return unlocked
+    })
+
+    const pending = broker.unlockLocal({ useKeychain: true })
+    await getStarted.promise
+    broker.lock('manual')
+    releaseGet.resolve()
+
+    const result = await pending
+    expect(result.ok).toBe(false)
+    expect(result.code).toBe('operation_superseded')
+    expect((await broker.getStateView()).lockState).toBe('locked')
+    expect(capturedDek).toBeDefined()
+    expect(capturedDek!.every((b) => b === 0)).toBe(true)
+  })
+
+  it('dispose() during an in-flight unlockKdbx prevents late session activation', async () => {
+    const dbPath = join(dir, 'Vendor.kdbx')
+    writeKdbx(dbPath, 'kdbx-master', 'Kdbx-Race-Secret!111')
+    const broker = makeBroker()
+    expect((await broker.selectKdbxDatabase(dbPath)).ok).toBe(true)
+
+    const kdfEntered = createDeferred()
+    const releaseKdf = createDeferred()
+    argon2Control.onDerive = async () => {
+      kdfEntered.resolve()
+      await releaseKdf.promise
+    }
+
+    const pending = broker.unlockKdbx({ masterPassword: 'kdbx-master' })
+    await kdfEntered.promise
+    broker.dispose()
+    releaseKdf.resolve()
+
+    const result = await pending
+    expect(result.ok).toBe(false)
+    expect(result.code).toBe('operation_superseded')
+    expect((await broker.getStateView()).lockState).toBe('locked')
+    expect(broker.debugFirstEntryBufferForTest()).toBeUndefined()
+  })
+
   it('lock() while unlockBitwarden is awaiting network sync does not activate the vault', async () => {
     const syncRequested = createDeferred()
     const releaseSync = createDeferred()
@@ -475,16 +536,13 @@ describe('CredentialBroker async unlock / state-change races', () => {
     }
   })
 
-  it('provider switch during an in-flight unlock discards the stale provider result even when it resolves last', async () => {
-    const syncRequested = createDeferred()
-    const releaseSync = createDeferred()
-    const payload = buildBwSyncPayload(0)
-    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
-      if (String(input).endsWith('/identity/connect/token')) return Response.json({ access_token: 'tok' })
-      syncRequested.resolve()
-      await releaseSync.promise
-      return Response.json(payload)
-    })
+  it('provider switch during an in-flight Bitwarden Argon2id unlock discards the stale result and zeroizes the derived master key', async () => {
+    const payload = buildBwSyncPayload(1)
+    const fetchImpl = vi.fn<typeof fetch>(async (input) =>
+      String(input).endsWith('/identity/connect/token')
+        ? Response.json({ access_token: 'tok' })
+        : Response.json(payload)
+    )
     const broker = makeBroker({ fetchImpl })
     const localSecret = 'Local-Race-Secret!222'
     await seedLocalVault(broker, localSecret)
@@ -495,46 +553,48 @@ describe('CredentialBroker async unlock / state-change races', () => {
       clientSecret: 'bw-api-secret'
     })
 
-    const observer = observeSecretZeroization([BW_SECRET])
-    try {
-      const staleBw = broker.unlockBitwarden(BW_MASTER)
-      await syncRequested.promise
-
-      // User switches to Local vault and unlocks it before the slow Bitwarden sync finishes.
-      const localResult = await broker.unlockLocal({ masterPassword: 'correct-horse-battery' })
-      expect(localResult).toEqual({ ok: true })
-      const localBuffer = broker.debugFirstEntryBufferForTest()!
-      expect(localBuffer.toString('utf8')).toBe(localSecret)
-
-      releaseSync.resolve()
-      const bwResult = await staleBw
-      expect(bwResult.ok).toBe(false)
-      expect(bwResult.code).toBe('operation_superseded')
-
-      const state = await broker.getStateView()
-      expect(state.lockState).toBe('unlocked')
-      expect(state.activeProvider).toBe('local')
-      expect(state.entries).toHaveLength(1)
-      expect(state.entries[0]!.provider).toBe('local')
-      expect(state.bitwardenEntryCount).toBe(0)
-      // Stale Bitwarden completion must not have locked or wiped the active Local session.
-      expect(localBuffer.toString('utf8')).toBe(localSecret)
-      expectWiped(observer, BW_SECRET)
-    } finally {
-      observer.restore()
+    const kdfEntered = createDeferred()
+    const releaseKdf = createDeferred()
+    const derivedKeys: Buffer[] = []
+    argon2Control.onDerive = async (derived) => {
+      derivedKeys.push(derived)
+      kdfEntered.resolve()
+      await releaseKdf.promise
     }
+
+    const staleBw = broker.unlockBitwarden(BW_MASTER)
+    await kdfEntered.promise
+
+    // User switches to Local vault and unlocks it before the slow Bitwarden KDF finishes.
+    const localResult = await broker.unlockLocal({ masterPassword: 'correct-horse-battery' })
+    expect(localResult).toEqual({ ok: true })
+    const localBuffer = broker.debugFirstEntryBufferForTest()!
+    expect(localBuffer.toString('utf8')).toBe(localSecret)
+
+    releaseKdf.resolve()
+    const bwResult = await staleBw
+    expect(bwResult.ok).toBe(false)
+    expect(bwResult.code).toBe('operation_superseded')
+
+    const state = await broker.getStateView()
+    expect(state.lockState).toBe('unlocked')
+    expect(state.activeProvider).toBe('local')
+    expect(state.entries).toHaveLength(1)
+    expect(state.entries[0]!.provider).toBe('local')
+    expect(state.bitwardenEntryCount).toBe(0)
+    // Stale Bitwarden completion must not have locked or wiped the active Local session.
+    expect(localBuffer.toString('utf8')).toBe(localSecret)
+    expect(derivedKeys).toHaveLength(1)
+    expect(derivedKeys[0]!.every((b) => b === 0)).toBe(true)
   })
 
-  it('purge() during an in-flight Bitwarden sync leaves vault purged with no rewritten config, policies, keychain, or audit entries', async () => {
-    const syncRequested = createDeferred()
-    const releaseSync = createDeferred()
-    const payload = buildBwSyncPayload(0)
-    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
-      if (String(input).endsWith('/identity/connect/token')) return Response.json({ access_token: 'tok' })
-      syncRequested.resolve()
-      await releaseSync.promise
-      return Response.json(payload)
-    })
+  it('purge() during an in-flight Bitwarden sync/KDF leaves vault purged with no rewritten config, policies, keychain, or audit entries', async () => {
+    const payload = buildBwSyncPayload(1)
+    const fetchImpl = vi.fn<typeof fetch>(async (input) =>
+      String(input).endsWith('/identity/connect/token')
+        ? Response.json({ access_token: 'tok' })
+        : Response.json(payload)
+    )
     const broker = makeBroker({ fetchImpl })
     await broker.configureBitwarden({
       serverUrl: 'https://vault.example.com',
@@ -543,33 +603,38 @@ describe('CredentialBroker async unlock / state-change races', () => {
       clientSecret: 'bw-api-secret'
     })
 
-    const observer = observeSecretZeroization([BW_SECRET])
-    try {
-      const pendingUnlock = broker.unlockBitwarden(BW_MASTER)
-      await syncRequested.promise
-
-      const purged = await broker.purge()
-      expect(purged).toEqual({ ok: true })
-      releaseSync.resolve()
-
-      const unlockResult = await pendingUnlock
-      expect(unlockResult.ok).toBe(false)
-      expect(unlockResult.code).toBe('operation_superseded')
-
-      const state = await broker.getStateView()
-      expect(state.lockState).toBe('unconfigured')
-      expect(state.entries).toEqual([])
-      expect(state.bitwarden.configured).toBe(false)
-      expect(state.bitwardenEntryCount).toBe(0)
-      expect(existsSync(join(dir, 'botark-credential-bitwarden.json'))).toBe(false)
-      expect([...keychain.store.keys()].filter((k) => k.startsWith('internal.credentials.'))).toEqual([])
-      expect(broker.listAuditLog()).toEqual([])
-      const policies = JSON.parse(readFileSync(join(dir, 'botark-credential-policies.json'), 'utf8'))
-      expect(policies.bitwardenEntryCount).toBe(0)
-      expectWiped(observer, BW_SECRET)
-    } finally {
-      observer.restore()
+    const kdfEntered = createDeferred()
+    const releaseKdf = createDeferred()
+    const derivedKeys: Buffer[] = []
+    argon2Control.onDerive = async (derived) => {
+      derivedKeys.push(derived)
+      kdfEntered.resolve()
+      await releaseKdf.promise
     }
+
+    const pendingUnlock = broker.unlockBitwarden(BW_MASTER)
+    await kdfEntered.promise
+
+    const purged = await broker.purge()
+    expect(purged).toEqual({ ok: true })
+    releaseKdf.resolve()
+
+    const unlockResult = await pendingUnlock
+    expect(unlockResult.ok).toBe(false)
+    expect(unlockResult.code).toBe('operation_superseded')
+
+    const state = await broker.getStateView()
+    expect(state.lockState).toBe('unconfigured')
+    expect(state.entries).toEqual([])
+    expect(state.bitwarden.configured).toBe(false)
+    expect(state.bitwardenEntryCount).toBe(0)
+    expect(existsSync(join(dir, 'botark-credential-bitwarden.json'))).toBe(false)
+    expect([...keychain.store.keys()].filter((k) => k.startsWith('internal.credentials.'))).toEqual([])
+    expect(broker.listAuditLog()).toEqual([])
+    const policies = JSON.parse(readFileSync(join(dir, 'botark-credential-policies.json'), 'utf8'))
+    expect(policies.bitwardenEntryCount).toBe(0)
+    expect(derivedKeys).toHaveLength(1)
+    expect(derivedKeys[0]!.every((b) => b === 0)).toBe(true)
   })
 
   it('purge() during an in-flight KDBX Argon2id unlock leaves vault purged without recreating KDBX config', async () => {

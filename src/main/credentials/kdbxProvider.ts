@@ -323,7 +323,8 @@ function isEntryExpired(entryEl: KdbxXmlElement): boolean {
 export async function parseKdbx4Database(
   fileBytes: Buffer,
   credentials: { masterPassword?: string; keyFileBytes?: Buffer },
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  guard?: () => void
 ): Promise<DecryptedCredentialEntry[]> {
   if (fileBytes.length < 12) corrupt('File is too small to be a KeePass database.')
   if (fileBytes.readUInt32LE(0) !== KDBX_SIGNATURE_1 || fileBytes.readUInt32LE(4) !== KDBX_SIGNATURE_2) {
@@ -404,6 +405,7 @@ export async function parseKdbx4Database(
     keyFileKey = undefined
 
     transformedKey = await transformKdbxCompositeKey(compositeKey, kdfDict)
+    guard?.()
     compositeKey.fill(0)
     compositeKey = undefined
 
@@ -745,7 +747,11 @@ export class KdbxVaultProvider {
     })
   }
 
-  async unlock(input: { masterPassword?: string }, nowMs = Date.now()): Promise<DecryptedCredentialEntry[]> {
+  async unlock(
+    input: { masterPassword?: string },
+    nowMs = Date.now(),
+    guard?: () => void
+  ): Promise<DecryptedCredentialEntry[]> {
     const cfg = this.readConfig()
     if (!cfg) {
       throw new CredentialVaultError('kdbx_not_configured', 'Choose a KeePass .kdbx database first.')
@@ -754,17 +760,23 @@ export class KdbxVaultProvider {
     const keyFileBytes = cfg.keyFilePath
       ? readBoundedFile(cfg.keyFilePath, MAX_KDBX_KEY_FILE_BYTES, 'KeePass key file')
       : undefined
+    let entries: DecryptedCredentialEntry[] | undefined
     try {
-      const entries = await parseKdbx4Database(
+      entries = await parseKdbx4Database(
         fileBytes,
         {
           ...(input.masterPassword !== undefined ? { masterPassword: input.masterPassword } : {}),
           ...(keyFileBytes ? { keyFileBytes } : {})
         },
-        nowMs
+        nowMs,
+        guard
       )
+      guard?.()
       this.writeConfig({ ...cfg, lastUnlockedAtMs: nowMs })
       return entries
+    } catch (error) {
+      zeroizeEntries(entries ?? [])
+      throw error
     } finally {
       fileBytes.fill(0)
       keyFileBytes?.fill(0)

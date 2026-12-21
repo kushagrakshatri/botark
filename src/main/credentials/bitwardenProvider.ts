@@ -420,12 +420,15 @@ export class BitwardenVaultProvider {
     }
   }
 
-  async configure(input: {
-    serverUrl: string
-    email: string
-    clientId: string
-    clientSecret: string
-  }): Promise<void> {
+  async configure(
+    input: {
+      serverUrl: string
+      email: string
+      clientId: string
+      clientSecret: string
+    },
+    guard?: () => void
+  ): Promise<void> {
     const serverUrl = normalizeBitwardenServerUrl(input.serverUrl)
     const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : ''
     const clientId = typeof input.clientId === 'string' ? input.clientId.trim() : ''
@@ -441,6 +444,7 @@ export class BitwardenVaultProvider {
     const deviceIdentifier =
       previous?.deviceIdentifier && UUID_RE.test(previous.deviceIdentifier) ? previous.deviceIdentifier : randomUUID()
     await this.keychain.set(BITWARDEN_CLIENT_SECRET_KEY, clientSecret)
+    guard?.()
     this.writeConfig({
       version: 1,
       serverUrl,
@@ -488,7 +492,7 @@ export class BitwardenVaultProvider {
     }
   }
 
-  async unlockAndSync(masterPassword: string): Promise<BitwardenUnlockResult> {
+  async unlockAndSync(masterPassword: string, guard?: () => void): Promise<BitwardenUnlockResult> {
     const loaded = this.readConfig()
     if (!loaded?.clientId || !loaded.email) {
       throw new CredentialVaultError('bitwarden_not_configured', 'Connect a Bitwarden or Vaultwarden account first.')
@@ -504,6 +508,7 @@ export class BitwardenVaultProvider {
       throw new CredentialVaultError('invalid_master_password', 'Bitwarden master password is required.')
     }
     const clientSecret = await this.keychain.get(BITWARDEN_CLIENT_SECRET_KEY)
+    guard?.()
     if (!clientSecret) {
       throw new CredentialVaultError('bitwarden_not_configured', 'Saved Bitwarden API secret is unavailable.')
     }
@@ -517,25 +522,27 @@ export class BitwardenVaultProvider {
       device_type: process.platform === 'darwin' ? '8' : process.platform === 'win32' ? '7' : '9',
       device_name: 'BotArk'
     })
-    const tokenRaw = await this.requestJson(`${cfg.serverUrl}/identity/connect/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-      body: form.toString()
-    })
-    if (!isRecord(tokenRaw)) {
-      throw new CredentialVaultError('bitwarden_auth_failed', 'Unexpected Bitwarden token response.')
-    }
-    const accessToken = pickString(tokenRaw, 'access_token', 'accessToken')
-    if (!accessToken) {
-      throw new CredentialVaultError('bitwarden_auth_failed', 'Bitwarden did not return an access token.')
-    }
-
     let syncRaw: unknown
     try {
+      const tokenRaw = await this.requestJson(`${cfg.serverUrl}/identity/connect/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: form.toString()
+      })
+      guard?.()
+      if (!isRecord(tokenRaw)) {
+        throw new CredentialVaultError('bitwarden_auth_failed', 'Unexpected Bitwarden token response.')
+      }
+      const accessToken = pickString(tokenRaw, 'access_token', 'accessToken')
+      if (!accessToken) {
+        throw new CredentialVaultError('bitwarden_auth_failed', 'Bitwarden did not return an access token.')
+      }
+
       syncRaw = await this.requestJson(`${cfg.serverUrl}/api/sync`, {
         method: 'GET',
         headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' }
       })
+      guard?.()
     } finally {
       form.set('client_secret', '0')
     }
@@ -574,6 +581,7 @@ export class BitwardenVaultProvider {
         ...(memoryMiB !== undefined ? { memoryMiB } : {}),
         ...(parallelism !== undefined ? { parallelism } : {})
       })
+      guard?.()
       const stretched = stretchBitwardenMasterKey(masterKey)
       stretchedEnc = stretched.encKey
       stretchedMac = stretched.macKey
@@ -606,6 +614,7 @@ export class BitwardenVaultProvider {
           skippedCount += 1
         }
       }
+      guard?.()
       this.writeConfig({ ...cfg, lastSyncedAtMs: Date.now() })
       return { entries, skippedCount }
     } catch (error) {

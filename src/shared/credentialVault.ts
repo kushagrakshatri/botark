@@ -124,6 +124,7 @@ export type CredentialVaultErrorCode =
   | 'kdbx_not_configured'
   | 'kdbx_unsupported'
   | 'kdbx_corrupt'
+  | 'operation_superseded'
 
 export interface CredentialOperationResult {
   ok: boolean

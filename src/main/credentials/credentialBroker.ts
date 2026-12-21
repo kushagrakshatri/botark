@@ -37,7 +37,8 @@ import {
   zeroizeEntries,
   zeroizeEntry,
   type DecryptedCredentialEntry,
-  type KeychainSecretAdapter
+  type KeychainSecretAdapter,
+  type UnlockedLocalVault
 } from './localVaultProvider'
 
 export const CREDENTIAL_POLICIES_FILE = 'botark-credential-policies.json'
@@ -181,6 +182,8 @@ export class CredentialBroker {
   private policies: StoredCredentialPolicies
   private session?: UnlockedSession
   private disposed = false
+  private operationEpoch = 0
+  private activePurges = 0
 
   constructor(opts: CredentialBrokerOptions = {}) {
     this.userDataDir = opts.userDataDir ?? app.getPath('userData')
@@ -254,6 +257,27 @@ export class CredentialBroker {
     writeJsonAtomic(this.policiesPath, this.policies, 0o600)
   }
 
+  private requireMutable(): void {
+    if (this.disposed || this.activePurges > 0) {
+      throw new CredentialVaultError('operation_superseded', 'Credential vault is disposed or purging secrets.')
+    }
+  }
+
+  private advanceEpoch(): number {
+    this.requireMutable()
+    this.operationEpoch += 1
+    return this.operationEpoch
+  }
+
+  private requireEpoch(epoch: number): void {
+    if (this.disposed || this.activePurges > 0 || this.operationEpoch !== epoch) {
+      throw new CredentialVaultError(
+        'operation_superseded',
+        'Credential operation was canceled because the vault was locked, reset, or reconfigured.'
+      )
+    }
+  }
+
   private clearSessionSecrets(session: UnlockedSession): void {
     if (session.idleTimer) clearTimeout(session.idleTimer)
     session.dek?.fill(0)
@@ -316,6 +340,7 @@ export class CredentialBroker {
   }
 
   lock(reason: 'manual' | 'idle_timeout' | 'provider_switch' | 'quit' = 'manual'): void {
+    this.operationEpoch += 1
     const previous = this.session
     if (previous) {
       this.clearSessionSecrets(previous)
@@ -390,27 +415,52 @@ export class CredentialBroker {
     opts: { idleTimeoutMinutes?: number; enableKeychainUnlock?: boolean } = {}
   ): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
+      const epoch = this.advanceEpoch()
       const idleTimeoutMs =
         opts.idleTimeoutMinutes !== undefined ? idleTimeoutMinutesToMs(opts.idleTimeoutMinutes) : this.policies.idleTimeoutMs
-      const { dek, entries } = await this.localProvider.setup(masterPassword, {
-        enableKeychainUnlock: opts.enableKeychainUnlock
-      })
-      if (this.session) this.lock('provider_switch')
-      this.policies = { ...this.policies, idleTimeoutMs }
-      this.savePolicies()
-      this.activateSession('local', entries, dek)
-      this.audit.record({ action: 'unlock', provider: 'local', decision: 'ok' })
+      let unlocked: UnlockedLocalVault | undefined
+      let committed = false
+      try {
+        unlocked = await this.localProvider.setup(masterPassword, {
+          enableKeychainUnlock: opts.enableKeychainUnlock,
+          guard: () => this.requireEpoch(epoch)
+        })
+        this.requireEpoch(epoch)
+        if (this.session) this.lock('provider_switch')
+        this.policies = { ...this.policies, idleTimeoutMs }
+        this.savePolicies()
+        this.activateSession('local', unlocked.entries, unlocked.dek)
+        committed = true
+        this.audit.record({ action: 'unlock', provider: 'local', decision: 'ok' })
+      } finally {
+        if (!committed && unlocked) {
+          unlocked.dek.fill(0)
+          zeroizeEntries(unlocked.entries)
+        }
+      }
     })
   }
 
   async unlockLocal(input: { masterPassword?: string; useKeychain?: boolean }): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
-      const unlocked = input.useKeychain
-        ? await this.localProvider.unlockWithKeychain()
-        : await this.localProvider.unlockWithPassword(input.masterPassword ?? '')
-      if (this.session) this.lock('provider_switch')
-      this.activateSession('local', unlocked.entries, unlocked.dek)
-      this.audit.record({ action: 'unlock', provider: 'local', decision: 'ok' })
+      const epoch = this.advanceEpoch()
+      let unlocked: UnlockedLocalVault | undefined
+      let committed = false
+      try {
+        unlocked = input.useKeychain
+          ? await this.localProvider.unlockWithKeychain()
+          : await this.localProvider.unlockWithPassword(input.masterPassword ?? '')
+        this.requireEpoch(epoch)
+        if (this.session) this.lock('provider_switch')
+        this.activateSession('local', unlocked.entries, unlocked.dek)
+        committed = true
+        this.audit.record({ action: 'unlock', provider: 'local', decision: 'ok' })
+      } finally {
+        if (!committed && unlocked) {
+          unlocked.dek.fill(0)
+          zeroizeEntries(unlocked.entries)
+        }
+      }
     })
   }
 
@@ -421,15 +471,20 @@ export class CredentialBroker {
     clientSecret: string
   }): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
-      await this.bitwardenProvider.configure(input)
+      const epoch = this.advanceEpoch()
+      await this.bitwardenProvider.configure(input, () => this.requireEpoch(epoch))
+      this.requireEpoch(epoch)
       this.audit.record({ action: 'provider_configure', provider: 'bitwarden', decision: 'ok' })
     })
   }
 
   async clearBitwarden(): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
+      this.requireMutable()
       if (this.session?.provider === 'bitwarden') this.lock('provider_switch')
+      const epoch = this.advanceEpoch()
       await this.bitwardenProvider.clear()
+      this.requireEpoch(epoch)
       this.policies = { ...this.policies, bitwardenScopes: {}, bitwardenEntryCount: 0 }
       this.savePolicies()
       this.audit.record({ action: 'provider_configure', provider: 'bitwarden', decision: 'ok' })
@@ -438,22 +493,38 @@ export class CredentialBroker {
 
   async unlockBitwarden(masterPassword: string): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
-      const { entries } = await this.bitwardenProvider.unlockAndSync(masterPassword)
-      if (this.session) this.lock('provider_switch')
-      this.policies = { ...this.policies, bitwardenEntryCount: entries.length }
-      this.savePolicies()
-      this.activateSession('bitwarden', entries)
-      this.audit.record({ action: 'unlock', provider: 'bitwarden', decision: 'ok' })
+      const epoch = this.advanceEpoch()
+      let entries: DecryptedCredentialEntry[] | undefined
+      let committed = false
+      try {
+        const result = await this.bitwardenProvider.unlockAndSync(masterPassword, () => this.requireEpoch(epoch))
+        entries = result.entries
+        this.requireEpoch(epoch)
+        if (this.session) this.lock('provider_switch')
+        this.policies = { ...this.policies, bitwardenEntryCount: entries.length }
+        this.savePolicies()
+        this.activateSession('bitwarden', entries)
+        committed = true
+        this.audit.record({ action: 'unlock', provider: 'bitwarden', decision: 'ok' })
+      } finally {
+        if (!committed) zeroizeEntries(entries ?? [])
+      }
     })
   }
 
   async configureKdbx(input: { databasePath: string; keyFilePath?: string }): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
+      this.requireMutable()
       const existing = this.kdbxProvider.getConfigForMainProcess()
       const databasePath = typeof input.databasePath === 'string' ? input.databasePath.trim() : ''
+      const keyFilePath =
+        typeof input.keyFilePath === 'string' && input.keyFilePath.trim() ? input.keyFilePath.trim() : undefined
       const sameDatabase = existing !== undefined && existing.databasePath === databasePath
+      const sameKeyFile = existing?.keyFilePath === keyFilePath
       if (!sameDatabase && this.session?.provider === 'kdbx') this.lock('provider_switch')
+      const epoch = sameDatabase && sameKeyFile ? this.operationEpoch : this.advanceEpoch()
       await this.kdbxProvider.configure(input)
+      this.requireEpoch(epoch)
       if (
         !sameDatabase &&
         (this.policies.kdbxEntryCount > 0 || Object.keys(this.policies.kdbxScopes).length > 0)
@@ -476,19 +547,24 @@ export class CredentialBroker {
 
   async attachKdbxKeyFile(keyFilePath: string): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
+      const epoch = this.advanceEpoch()
       const existing = this.kdbxProvider.getConfigForMainProcess()
       if (!existing) {
         throw new CredentialVaultError('kdbx_not_configured', 'Choose a KeePass .kdbx database first.')
       }
       await this.kdbxProvider.configure({ databasePath: existing.databasePath, keyFilePath })
+      this.requireEpoch(epoch)
       this.audit.record({ action: 'provider_configure', provider: 'kdbx', decision: 'ok' })
     })
   }
 
   async clearKdbx(): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
+      this.requireMutable()
       if (this.session?.provider === 'kdbx') this.lock('provider_switch')
+      const epoch = this.advanceEpoch()
       await this.kdbxProvider.clear()
+      this.requireEpoch(epoch)
       this.policies = { ...this.policies, kdbxScopes: {}, kdbxEntryCount: 0 }
       this.savePolicies()
       this.audit.record({ action: 'provider_configure', provider: 'kdbx', decision: 'ok' })
@@ -497,20 +573,31 @@ export class CredentialBroker {
 
   async unlockKdbx(input: { masterPassword?: string }): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
-      const entries = await this.kdbxProvider.unlock(
-        input.masterPassword !== undefined ? { masterPassword: input.masterPassword } : {},
-        this.now()
-      )
-      if (this.session) this.lock('provider_switch')
-      this.policies = { ...this.policies, kdbxEntryCount: entries.length }
-      this.savePolicies()
-      this.activateSession('kdbx', entries)
-      this.audit.record({ action: 'unlock', provider: 'kdbx', decision: 'ok' })
+      const epoch = this.advanceEpoch()
+      let entries: DecryptedCredentialEntry[] | undefined
+      let committed = false
+      try {
+        entries = await this.kdbxProvider.unlock(
+          input.masterPassword !== undefined ? { masterPassword: input.masterPassword } : {},
+          this.now(),
+          () => this.requireEpoch(epoch)
+        )
+        this.requireEpoch(epoch)
+        if (this.session) this.lock('provider_switch')
+        this.policies = { ...this.policies, kdbxEntryCount: entries.length }
+        this.savePolicies()
+        this.activateSession('kdbx', entries)
+        committed = true
+        this.audit.record({ action: 'unlock', provider: 'kdbx', decision: 'ok' })
+      } finally {
+        if (!committed) zeroizeEntries(entries ?? [])
+      }
     })
   }
 
   async setIdleTimeout(idleTimeoutMinutes: number): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
+      this.requireMutable()
       const idleTimeoutMs = idleTimeoutMinutesToMs(idleTimeoutMinutes)
       this.policies = { ...this.policies, idleTimeoutMs }
       this.savePolicies()
@@ -520,19 +607,30 @@ export class CredentialBroker {
 
   async setKeychainUnlock(enabled: boolean): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
+      this.requireMutable()
       const session = this.requireSession('local')
       if (!session.dek) throw new CredentialVaultError('vault_locked', 'Unlock the local vault first.')
-      await this.localProvider.setKeychainUnlock(enabled, session.dek)
+      const epoch = this.operationEpoch
+      await this.localProvider.setKeychainUnlock(enabled, session.dek, () => this.requireEpoch(epoch))
+      this.requireEpoch(epoch)
       this.touchIdleTimer()
     })
   }
 
   async upsertLocalEntry(input: CredentialEntryInput): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
+      this.requireMutable()
       const session = this.requireSession('local')
       if (!session.dek) throw new CredentialVaultError('vault_locked', 'Unlock the local vault first.')
+      const epoch = this.operationEpoch
       const existing = [...session.entries.values()]
       const { entry, entries } = await this.localProvider.upsertEntry(session.dek, input, existing)
+      try {
+        this.requireEpoch(epoch)
+      } catch (error) {
+        zeroizeEntry(entry)
+        throw error
+      }
       const replaced = session.entries.get(entry.id)
       session.entries = new Map(entries.map((item) => [item.id, item]))
       if (replaced && replaced !== entry) zeroizeEntry(replaced)
@@ -549,9 +647,12 @@ export class CredentialBroker {
 
   async deleteLocalEntry(entryId: string): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
+      this.requireMutable()
       const session = this.requireSession('local')
       if (!session.dek) throw new CredentialVaultError('vault_locked', 'Unlock the local vault first.')
+      const epoch = this.operationEpoch
       await this.localProvider.deleteEntry(session.dek, entryId, [...session.entries.values()])
+      this.requireEpoch(epoch)
       const removed = session.entries.get(entryId)
       session.entries.delete(entryId)
       zeroizeEntry(removed)
@@ -568,6 +669,7 @@ export class CredentialBroker {
 
   async updateEntryScope(update: CredentialScopeUpdateInput): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
+      this.requireMutable()
       const scope = sanitizeScope(update.scope)
       if (update.provider === 'bitwarden' || update.provider === 'kdbx') {
         const domains = update.domains?.length ? normalizeDomainList(update.domains) : undefined
@@ -604,6 +706,7 @@ export class CredentialBroker {
       if (!session.dek) throw new CredentialVaultError('vault_locked', 'Unlock the local vault first.')
       const existing = session.entries.get(update.entryId)
       if (!existing) throw new CredentialVaultError('entry_not_found', 'Credential entry not found.')
+      const epoch = this.operationEpoch
       const { entry, entries } = await this.localProvider.upsertEntry(
         session.dek,
         {
@@ -617,6 +720,12 @@ export class CredentialBroker {
         },
         [...session.entries.values()]
       )
+      try {
+        this.requireEpoch(epoch)
+      } catch (error) {
+        zeroizeEntry(entry)
+        throw error
+      }
       session.entries = new Map(entries.map((item) => [item.id, item]))
       zeroizeEntry(existing)
       this.touchIdleTimer()
@@ -683,9 +792,10 @@ export class CredentialBroker {
    * and resets policies and the audit log.
    */
   async purge(): Promise<CredentialOperationResult> {
-    this.lock('quit')
-    this.approvals.cancelAll()
+    this.activePurges += 1
     try {
+      this.lock('quit')
+      this.approvals.cancelAll()
       await Promise.all([this.localProvider.clearAll(), this.bitwardenProvider.clear(), this.kdbxProvider.clear()])
       this.policies = {
         version: 1,
@@ -703,6 +813,8 @@ export class CredentialBroker {
       const safe = toCredentialError(error)
       this.onStateChanged?.()
       return { ok: false, code: safe.code, message: safe.message }
+    } finally {
+      this.activePurges -= 1
     }
   }
 
