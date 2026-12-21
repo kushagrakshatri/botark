@@ -182,4 +182,56 @@ describe('room memory store & sharded persistence integration', () => {
     expect(useRooms.getState().rooms[0]?.memory).toBeUndefined()
     expect(storage.getItem(KEY)).toBeTruthy()
   })
+
+  it('resets cursor and sends full framing, brief, and memory after an adapter rotates the upstream sessionId', async () => {
+    const prompts: OutgoingMessage[] = []
+    let emit!: (msg: IncomingMessage) => void
+    let rotate = false
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({
+      getStatus: () => 'online',
+      onMessage: (listener: typeof emit) => { emit = listener; return () => {} },
+      sendMessage: async (msg: OutgoingMessage): Promise<SendReceipt> => {
+        prompts.push(msg)
+        const n = prompts.length
+        const text = n === 1
+          ? '[DECISION] Keep rotated sessions seeded from room memory.\nArtifact: `docs/rotation.md`\n\n@Dot noted.'
+          : msg.accountId === 'acc_muse' ? '[FINAL]\nRotation verified.' : 'Ack.'
+        emit({ id: `rot_${n}`, conversationId: msg.conversationId, accountId: msg.accountId, text, createdAt: n })
+        const rotatedSession = msg.accountId === 'acc_muse' && rotate ? 'muse-sess-rotated' : msg.sessionId
+        return { messageId: `rcpt_${n}`, acceptedAt: n, sessionId: rotatedSession }
+      }
+    } as unknown as PlatformAdapter)
+
+    // Seed Muse with an established upstream session and early history.
+    useRooms.setState((s) => ({
+      rooms: [{
+        ...s.rooms[0]!,
+        members: s.rooms[0]!.members.map((m) => m.botId === 'muse' ? { ...m, sessionId: 'muse-sess-original' } : m)
+      }]
+    }))
+    await submitBrief('room-int', '@Muse establish the decision')
+    expect(prompts[0]?.sessionId).toBe('muse-sess-original')
+    expect(useRooms.getState().rooms[0]?.members[0]?.cursor).toBeGreaterThan(0)
+
+    rotate = true
+    const secondBrief = 'Follow-up brief with critical middle requirement: '.concat('must preserve routing markers. '.repeat(12))
+    await submitBrief('room-int', `@Muse ${secondBrief}`)
+
+    const musePrompts = prompts.filter((p) => p.accountId === 'acc_muse')
+    const rotationTurn = musePrompts[1]!
+    expect(rotationTurn.sessionId).toBe('muse-sess-original')
+    const afterRotation = useRooms.getState().rooms[0]!.members[0]!
+    expect(afterRotation.sessionId).toBe('muse-sess-rotated')
+    expect(afterRotation.cursor).toBe(0)
+
+    // Next turn on the rotated empty session must receive full framing, full brief, and room memory.
+    rotate = false
+    await submitBrief('room-int', '@Muse confirm the plan on the new session')
+    const nextTurn = prompts.filter((p) => p.accountId === 'acc_muse').at(-1)!
+    expect(nextTurn.sessionId).toBe('muse-sess-rotated')
+    expect(nextTurn.text).toContain('To ask a teammate to speak next')
+    expect(nextTurn.text).not.toContain('(full brief earlier in session)')
+    expect(nextTurn.text).toContain('Keep rotated sessions seeded from room memory.')
+    expect(nextTurn.text).toContain('docs/rotation.md')
+  })
 })

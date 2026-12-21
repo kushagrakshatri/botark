@@ -15,6 +15,7 @@ import {
   mentions,
   normalizeMentionName,
   refusesRoomFrame,
+  roomBriefKey,
   roomFailureNotice,
   roomNoticeMember,
   roomRecipient,
@@ -115,7 +116,11 @@ export const useRooms = create<RoomState>()(
                 id: String(r.id),
                 title: typeof r.title === 'string' && r.title.trim() ? r.title : '协作讨论',
                 pinned: typeof r.pinned === 'boolean' ? r.pinned : undefined,
-                members: Array.isArray(r.members) ? (r.members as RoomMember[]) : [],
+                members: Array.isArray(r.members) ? (r.members as RoomMember[]).map((m) => ({
+                  ...m,
+                  cursor: typeof m.cursor === 'number' && Number.isFinite(m.cursor) ? Math.max(0, Math.floor(m.cursor)) : 0,
+                  ...(typeof m.briefKey === 'string' ? { briefKey: m.briefKey } : {})
+                })) : [],
                 messages: Array.isArray(r.messages) ? (r.messages as RoomMessage[]).map((m) =>
                   r.finalId && m?.id === r.finalId ? { ...m, final: true } : m
                 ) : [],
@@ -363,11 +368,24 @@ function update(id: string, fn: (room: CollabRoom) => CollabRoom) {
 }
 
 function recordHandoff(roomId: string, post: RoomMessage, botId: string) {
-  update(roomId, (room) => ({ ...room, messages: room.messages.map((message) =>
-    message.id === post.id && !message.handoffBotIds?.includes(botId)
-      ? { ...message, handoffBotIds: [...(message.handoffBotIds ?? []), botId] }
-      : message
-  ) }))
+  update(roomId, (room) => {
+    const target = room.messages.find((message) => message.id === post.id)
+    if (!target || target.handoffBotIds?.includes(botId)) return room
+    const handoffBotIds = [...(target.handoffBotIds ?? []), botId]
+    const messages = room.messages.map((message) =>
+      message.id === post.id ? { ...message, handoffBotIds } : message
+    )
+    let memory = room.memory
+    const digestIndex = memory?.digest.findIndex((item) => item.messageId === post.id) ?? -1
+    if (memory && digestIndex >= 0 && !/→ \d+ handoff/.test(memory.digest[digestIndex]!.text)) {
+      const item = memory.digest[digestIndex]!
+      const suffix = ` → ${handoffBotIds.length} handoff${handoffBotIds.length > 1 ? 's' : ''}`
+      const digest = [...memory.digest]
+      digest[digestIndex] = { ...item, text: `${item.text.slice(0, Math.max(0, 150 - suffix.length))}${suffix}` }
+      memory = { ...memory, digest }
+    }
+    return { ...room, messages, ...(memory !== room.memory ? { memory } : {}) }
+  })
 }
 
 export function stopRoom(id: string) {
@@ -853,15 +871,21 @@ async function memberReply(
     }
     publishLiveReply()
   }) : undefined
+  let requestedSessionId: string | undefined
   const buildReply = (resolvedSessionId?: string) => {
     const incoming = [...replies.values()]
-    const reply = collectRoomReply(incoming, member, resolvedSessionId)
+    const rotatedIncoming = requestedSessionId
+      ? incoming.findLast((m) => m.sessionId && m.sessionId !== requestedSessionId)?.sessionId
+      : undefined
+    const finalSessionId = rotatedIncoming || resolvedSessionId || sessionId
+    const reply = collectRoomReply(incoming, member, finalSessionId)
     if (!reply.text && !reply.media.length) return undefined
     // Interpret a final marker from its own bubble while retaining earlier replies.
     const tail = incoming.findLast((message) => message.text.trim())?.text
     const finalBubble = (member.platform === 'grok' || member.platform === 'meta-muse') &&
       tail && isFinal(tail) && !isFinal(reply.text) ? tail : undefined
-    return { ...reply, finalBubble, sessionId: resolvedSessionId, hermesSessionKey }
+    const sessionRotated = Boolean(requestedSessionId && finalSessionId && finalSessionId !== requestedSessionId)
+    return { ...reply, finalBubble, sessionId: finalSessionId, hermesSessionKey, sessionRotated }
   }
   const hermesSessionKey = member.platform === 'hermes'
     ? member.hermesSessionKey || `${room.id}-${member.botId}` : undefined
@@ -913,7 +937,7 @@ async function memberReply(
         ...r,
         members: r.members.map((m) => (m.botId === member.botId ? { ...m, sessionId } : m))
       }))
-    const contextMember = member.sessionId || hermesSessionKey ? member : { ...member, cursor: 0 }
+    const contextMember = member.sessionId || hermesSessionKey ? member : { ...member, cursor: 0, briefKey: undefined }
     let prompt = turnPrompt(room, contextMember, trigger)
     if (refusesRoomFrame(member.platform)) {
       const portal = await boundedRoomStep(
@@ -949,6 +973,7 @@ async function memberReply(
     signal.throwIfAborted()
     signal.addEventListener('abort', cancel, { once: true })
     dispatched = true
+    requestedSessionId = sessionId
     const receipt = await withTimeout(new Promise<SendReceipt>((resolve, reject) => {
       if (signal.aborted) {
         reject(signal.reason ?? new Error('Aborted'))
@@ -1194,12 +1219,16 @@ export async function submitBrief(
         createdAt: Date.now()
       }
       const appendPost = Boolean(post.text || post.media?.length || targets.length)
-      const cursor = reply.sessionId || reply.hermesSessionKey ? latest.messages.length + Number(appendPost) : 0
+      const hasSession = Boolean(reply.sessionId || reply.hermesSessionKey)
+      // A rotated/recreated upstream session starts empty: reset cursor so the next turn
+      // re-seeds full framing, brief, and room memory instead of delta-only context.
+      const cursor = reply.sessionRotated ? 0 : hasSession ? latest.messages.length + Number(appendPost) : 0
+      const briefKey = hasSession && !reply.sessionRotated ? roomBriefKey(latest) : undefined
       const storedMember = currentMembers.get(member.botId)
       const members = storedMember && (storedMember.cursor !== cursor || storedMember.sessionId !== reply.sessionId ||
-        storedMember.hermesSessionKey !== reply.hermesSessionKey)
+        storedMember.hermesSessionKey !== reply.hermesSessionKey || storedMember.briefKey !== briefKey)
         ? latest.members.map((m) => m === storedMember ? {
-          ...m, cursor, sessionId: reply.sessionId, hermesSessionKey: reply.hermesSessionKey
+          ...m, cursor, briefKey, sessionId: reply.sessionId, hermesSessionKey: reply.hermesSessionKey
         } : m)
         : latest.members
       useRooms.setState((s) => ({
@@ -1208,12 +1237,8 @@ export async function submitBrief(
           finalId: done ? post.id : undefined,
           messages: appendPost ? [...r.messages, post] : r.messages,
           members
-<<<<<<< HEAD
-        } : r),
-        speakers: clearRoomSpeaker(s, id, member.name),
-=======
         }) : r),
->>>>>>> e1fe407 (feat(rooms): bounded per-room local memory and budgeted turn prompts (#238))
+        speakers: clearRoomSpeaker(s, id, member.name),
         liveReplies: { ...s.liveReplies, [id]: undefined }
       }))
       if (done) break

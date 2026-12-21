@@ -449,13 +449,22 @@ describe('createMobileSnapshotBuilder', () => {
     expect(streamed.rooms?.[0]?.memory).toBe(syncedMemory)
     expect(streamed.rooms?.[1]).toBe(withMemory.rooms?.[1])
 
+    // Memory-only notes edits reuse derived tasks, members, and message tails instead of re-running deriveRoomTasks.
+    const beforeNotes = streamed.rooms?.[0]
+    updateRoomMemoryNotes('room_0', 'Updated pinned note only')
+    const afterNotes = build(undefined, {})
+    expect(afterNotes.rooms?.[0]?.members).toBe(beforeNotes?.members)
+    expect(afterNotes.rooms?.[0]?.tasks).toBe(beforeNotes?.tasks)
+    expect(afterNotes.rooms?.[0]?.messages).toBe(beforeNotes?.messages)
+    expect(afterNotes.rooms?.[0]?.memory?.notes).toBe('Updated pinned note only')
+
     // Clearing the transcript removes memory; patch falls back to a full room upsert so phone state clears too.
     clearRoomTranscript('room_0')
     const cleared = build(undefined, {})
     expect(cleared.rooms?.[0]?.memory).toBeUndefined()
     expect(cleared).toEqual(buildReferenceSnapshot({}))
-    const patch2 = diffMobileSnapshots(streamed, cleared, 'epoch', 3, 4)
+    const patch2 = diffMobileSnapshots(afterNotes, cleared, 'epoch', 3, 4)
     expect(patch2?.rooms?.upsert[0]).toMatchObject({ id: 'room_0', title: 'Room 0' })
-    expect(applyMobileSnapshotPatch(streamed, patch2!)).toEqual(cleared)
+    expect(applyMobileSnapshotPatch(afterNotes, patch2!)).toEqual(cleared)
   })
 })

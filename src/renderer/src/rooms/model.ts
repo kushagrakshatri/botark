@@ -6,6 +6,8 @@ import {
   normalizeTurnPromptOptions,
   resolveTurnMemory,
   roomMemoryBlock,
+  sliceSafe,
+  stripRoomProtocolLines,
   truncateRoomMessage,
   type RoomMemory,
   type TurnPromptOptions
@@ -24,11 +26,13 @@ export interface RoomMember {
   sessionId?: string
   hermesSessionKey?: string
   cursor: number
+  /** Revision key of the last human brief already delivered to this member's upstream session. */
+  briefKey?: string
 }
 
 export function freshRoomSession(platform: PlatformId) {
   return {
-    cursor: 0, sessionId: undefined,
+    cursor: 0, sessionId: undefined, briefKey: undefined,
     hermesSessionKey: platform === 'hermes' ? createId('hermes') : undefined
   }
 }
@@ -379,6 +383,19 @@ export function supportsCollabRooms(platform: PlatformId): boolean {
   return platform !== 'orca' && platform !== 'today'
 }
 
+/** Deterministic revision key for the room's current human brief. */
+export function roomBriefKey(room: CollabRoom): string {
+  const briefIndex = room.messages.findLastIndex(isHumanRoomMessage)
+  const briefId = briefIndex >= 0 ? room.messages[briefIndex]!.id : ''
+  const text = room.brief ?? ''
+  let hash = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return `${briefId}:${text.length}:${(hash >>> 0).toString(36)}`
+}
+
 export function turnPrompt(
   room: CollabRoom,
   member: RoomMember,
@@ -389,11 +406,18 @@ export function turnPrompt(
   const isCoordinator = member.botId === room.coordinatorId
   const plainAssistant = refusesRoomFrame(member.platform) && !isCoordinator
   const canDelegate = isCoordinator || (!room.coordinatorId && room.mode === 'auto')
-  const compactFrame = opts.compactFrame ?? member.cursor > 0
+
+  // Repair un-rebased cursors (e.g. after legacy front-trimming): replay the retained
+  // window with full framing and memory instead of silently dropping unseen messages.
+  const rawCursor = Number.isFinite(member.cursor) ? Math.max(0, Math.floor(member.cursor)) : 0
+  const cursorOutOfRange = rawCursor > room.messages.length
+  const cursor = cursorOutOfRange ? Math.max(0, room.messages.length - opts.recentWindow) : rawCursor
+  const compactFrame = opts.compactFrame ?? (rawCursor > 0 && !cursorOutOfRange)
 
   const rawPostText = (message: RoomMessage): string => {
-    const text = plainAssistant && (message.authorBotId || message.final) && isFinal(message.text)
-      ? stripFinalPrefix(message.text) : message.text
+    const text = plainAssistant && (message.authorBotId || message.final)
+      ? stripRoomProtocolLines(message.text)
+      : message.text
     return messageWithReferences(message, text)
   }
   const formatPost = (message: RoomMessage, cap = opts.maxMessageChars): string => {
@@ -427,44 +451,61 @@ export function turnPrompt(
       ].filter(Boolean).join('\n\n')
 
   const briefIndex = room.messages.findLastIndex(isHumanRoomMessage)
-  const formatBrief = (missedBrief: RoomMessage | undefined): string => {
+  const currentBriefKey = roomBriefKey(room)
+  const briefCap = Math.min(3_600, Math.max(480, Math.floor(opts.maxChars * 0.35)))
+  const briefLabel = plainAssistant ? 'User request:\n' : 'Human brief: '
+  const buildBriefSection = (missedBrief: RoomMessage | undefined): string => {
     if (missedBrief) {
       const raw = messageWithReferences(missedBrief)
-      const cap = Math.min(2_400, Math.max(320, Math.floor(opts.maxChars * 0.3)))
-      return raw.length <= cap ? raw : truncateRoomMessage(raw, cap, room.members)
+      const text = raw.length <= briefCap ? raw : truncateRoomMessage(raw, briefCap, room.members)
+      return `${briefLabel}${text}`
     }
-    if (compactFrame && room.brief.length > 240) {
+    const hasSeenBrief = compactFrame && (
+      member.briefKey !== undefined
+        ? member.briefKey === currentBriefKey
+        : briefIndex >= 0 && cursor > briefIndex && (!room.brief || room.messages[briefIndex]?.text === room.brief)
+    )
+    if (hasSeenBrief && room.brief.length > 240) {
       const head = room.brief.replace(/\s+/gu, ' ').trim()
-      const preview = head.length > 200 ? `${head.slice(0, 197).trimEnd()}…` : head
-      return `${preview} (full brief earlier in session)`
+      const preview = head.length > 200 ? `${sliceSafe(head, 0, 197).trimEnd()}…` : head
+      return `${briefLabel}${preview} (full brief earlier in session)`
     }
-    const cap = Math.min(2_400, Math.max(320, Math.floor(opts.maxChars * 0.3)))
-    return room.brief.length <= cap ? room.brief : truncateRoomMessage(room.brief, cap, room.members)
+    const text = room.brief.length <= briefCap ? room.brief : truncateRoomMessage(room.brief, briefCap, room.members)
+    return `${briefLabel}${text}`
   }
+  const buildTriggerSection = (missedTrigger: RoomMessage | undefined): string =>
+    missedTrigger
+      ? `${plainAssistant ? 'Earlier message relevant to this request' : 'Message that assigned this turn'}:\n${formatPost(missedTrigger)}`
+      : ''
 
-  // Newest-first selection under the remaining character budget; any messages
-  // skipped ahead of the window are covered by the bounded room memory block.
-  let windowStart = Math.max(member.cursor, room.messages.length - opts.recentWindow)
+  const windowStart = Math.max(cursor, room.messages.length - opts.recentWindow)
+  const memoryCap = Math.min(opts.memoryMaxChars, Math.floor(opts.maxChars * 0.4))
+  const wantsMemory = (start: number) =>
+    memoryCap > 0 && (cursor === 0 || cursorOutOfRange || start > cursor || Boolean(room.memory?.notes))
+
+  // Reserve actual frame + brief + trigger + memory budgets BEFORE choosing recent
+  // messages, so heavy windows shrink instead of evicting folded room memory.
+  const provisionalBrief = briefIndex >= cursor && briefIndex < windowStart ? room.messages[briefIndex] : undefined
+  const provisionalTrigger = trigger && trigger.id !== provisionalBrief?.id &&
+    !room.messages.slice(windowStart).some((m) => m.id === trigger.id && isContextMessage(m))
+    ? trigger : undefined
+  let briefSection = buildBriefSection(provisionalBrief)
+  let triggerSection = buildTriggerSection(provisionalTrigger)
+  const reservedMemory = wantsMemory(windowStart) ? memoryCap + 2 : 0
+  const reservedFixed = frame.length + briefSection.length + triggerSection.length + reservedMemory + 16
+
   let chosen: Array<{ index: number; message: RoomMessage; formatted: string }> = []
-  let effectiveStart = windowStart
-  let memorySection = ''
-  let briefSection = ''
-  let triggerSection = ''
-  let includedIds = new Set<string>()
-  let missedBrief: RoomMessage | undefined
-  let missedTrigger: RoomMessage | undefined
-
-  const buildSections = (allowMemory: boolean, recentBudget: number) => {
+  const selectRecent = (budget: number, startIndex = windowStart) => {
     chosen = []
     let used = 0
-    for (let i = room.messages.length - 1; i >= windowStart; i--) {
+    for (let i = room.messages.length - 1; i >= startIndex; i--) {
       const message = room.messages[i]!
       if (!isContextMessage(message)) continue
       const formatted = formatPost(message)
       const cost = formatted.length + (chosen.length ? 1 : 0)
-      if (chosen.length > 0 && used + cost > recentBudget) break
-      if (chosen.length === 0 && cost > recentBudget) {
-        const tight = formatPost(message, Math.max(120, recentBudget))
+      if (chosen.length > 0 && used + cost > budget) break
+      if (chosen.length === 0 && cost > budget) {
+        const tight = formatPost(message, Math.max(120, budget))
         chosen.push({ index: i, message, formatted: tight })
         used += tight.length
       } else {
@@ -473,69 +514,81 @@ export function turnPrompt(
       }
     }
     chosen.reverse()
+  }
+
+  let effectiveStart = windowStart
+  let memorySource: RoomMemory | undefined
+  let memoryRenderCap = memoryCap
+  let memoryOptions: { excludeMessageIds: Set<string>; onlyMessageIds?: Set<string>; plainAssistant: boolean } | undefined
+  let memorySection = ''
+
+  const refreshDerivedSections = () => {
     effectiveStart = chosen.length ? chosen[0]!.index : room.messages.length
-    includedIds = new Set(chosen.map((c) => c.message.id))
-
-    missedBrief = briefIndex >= member.cursor && briefIndex < effectiveStart ? room.messages[briefIndex] : undefined
+    const includedIds = new Set(chosen.map((c) => c.message.id))
+    const missedBrief = briefIndex >= cursor && briefIndex < effectiveStart ? room.messages[briefIndex] : undefined
     if (missedBrief) includedIds.add(missedBrief.id)
-    missedTrigger = trigger && trigger.id !== missedBrief?.id && !includedIds.has(trigger.id) ? trigger : undefined
+    const missedTrigger = trigger && trigger.id !== missedBrief?.id && !includedIds.has(trigger.id) ? trigger : undefined
     if (missedTrigger) includedIds.add(missedTrigger.id)
+    briefSection = buildBriefSection(missedBrief)
+    triggerSection = buildTriggerSection(missedTrigger)
 
-    const briefText = formatBrief(missedBrief)
-    briefSection = plainAssistant ? `User request:\n${briefText}` : `Human brief: ${briefText}`
-    triggerSection = missedTrigger
-      ? `${plainAssistant ? 'Earlier message relevant to this request' : 'Message that assigned this turn'}:\n${formatPost(missedTrigger)}`
-      : ''
-
-    const needsMissedSlice = member.cursor > 0 && effectiveStart > member.cursor
-    const onlyMessageIds = member.cursor > 0
-      ? new Set(room.messages.slice(member.cursor, effectiveStart).map((m) => m.id))
+    if (!wantsMemory(effectiveStart)) {
+      memorySource = undefined
+      memorySection = ''
+      return
+    }
+    memorySource = resolveTurnMemory(room, effectiveStart, DEFAULT_MEMORY_MAX_CHARS)
+    const onlyMessageIds = cursor > 0 && !cursorOutOfRange
+      ? new Set(room.messages.slice(cursor, effectiveStart).map((m) => m.id))
       : undefined
-    const memory = allowMemory && (member.cursor === 0 || needsMissedSlice || room.memory?.notes) && opts.memoryMaxChars > 0
-      ? resolveTurnMemory(room, effectiveStart, DEFAULT_MEMORY_MAX_CHARS)
-      : undefined
-    const memoryBody = memory
-      ? roomMemoryBlock(memory, {
-          maxChars: Math.min(opts.memoryMaxChars, Math.floor(opts.maxChars * 0.4)),
-          excludeMessageIds: includedIds,
-          onlyMessageIds,
-          plainAssistant
-        })
+    memoryOptions = { excludeMessageIds: includedIds, onlyMessageIds, plainAssistant }
+    memorySection = memorySource
+      ? roomMemoryBlock(memorySource, { maxChars: memoryRenderCap, ...memoryOptions })
       : ''
-    memorySection = memoryBody
   }
 
-  const contextFromChosen = (list = chosen): string => {
-    const joined = list.map((c) => c.formatted).join('\n')
-    if (!joined) return ''
-    return plainAssistant ? `Recent discussion:\n${joined}` : joined
+  const assemble = (): string => {
+    const joined = chosen.map((c) => c.formatted).join('\n')
+    const context = joined ? (plainAssistant ? `Recent discussion:\n${joined}` : joined) : ''
+    return [frame, briefSection, triggerSection, memorySection, context].filter(Boolean).join('\n\n')
   }
 
-  const assemble = (list = chosen): string =>
-    [frame, briefSection, triggerSection, memorySection, contextFromChosen(list)].filter(Boolean).join('\n\n')
-
-  const fixedOverhead = () =>
-    frame.length + briefSection.length + triggerSection.length + memorySection.length +
-    2 * [frame, briefSection, triggerSection, memorySection].filter(Boolean).length + 20
-
-  buildSections(true, Math.max(160, opts.maxChars - fixedOverhead()))
+  selectRecent(Math.max(120, opts.maxChars - reservedFixed))
+  refreshDerivedSections()
   let result = assemble()
-  if (result.length > opts.maxChars && memorySection) {
-    buildSections(false, Math.max(160, opts.maxChars - frame.length - briefSection.length - triggerSection.length - 40))
+
+  // If sections grew after resolving missed brief/trigger/memory, shrink the raw window first.
+  while (result.length > opts.maxChars && chosen.length > 1) {
+    const nextStart = chosen[1]!.index
+    memoryRenderCap = memoryCap
+    selectRecent(Math.max(120, opts.maxChars - (result.length - chosen[0]!.formatted.length - 1)), nextStart)
+    refreshDerivedSections()
+    const next = assemble()
+    if (next.length >= result.length) {
+      chosen = chosen.slice(1)
+      refreshDerivedSections()
+      result = assemble()
+    } else {
+      result = next
+    }
+  }
+  if (result.length > opts.maxChars && chosen.length === 1) {
+    const only = chosen[0]!
+    const overflow = result.length - opts.maxChars
+    chosen = [{ ...only, formatted: formatPost(only.message, Math.max(160, only.formatted.length - overflow - 16)) }]
     result = assemble()
   }
-  while (result.length > opts.maxChars && chosen.length > 1) {
-    chosen = chosen.slice(1)
+  if (result.length > opts.maxChars && memorySource && memoryOptions && memorySection.length > 64) {
+    memoryRenderCap = Math.max(64, memorySection.length - (result.length - opts.maxChars) - 8)
+    memorySection = roomMemoryBlock(memorySource, { maxChars: memoryRenderCap, ...memoryOptions })
     result = assemble()
   }
   if (result.length > opts.maxChars && briefSection.length > 120) {
-    // Preserve assigning-trigger and routing lines under extreme custom budgets by shrinking the brief first.
-    const label = plainAssistant ? 'User request:\n' : 'Human brief: '
-    briefSection = `${label}${briefSection.slice(label.length, label.length + 80).trimEnd()}…`
+    briefSection = `${briefLabel}${sliceSafe(briefSection, briefLabel.length, briefLabel.length + 80).trimEnd()}…`
     result = assemble()
   }
   if (result.length > opts.maxChars) {
-    result = result.slice(0, opts.maxChars)
+    result = sliceSafe(result, 0, opts.maxChars)
   }
   return result
 }
