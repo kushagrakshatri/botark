@@ -16,6 +16,7 @@ const JSON_SINGLE_KEY_SECRET_RE = new RegExp(`('${SECRET_KEY_SOURCE}'\\s*:\\s*)(
 const KEY_VALUE_SECRET_RE = new RegExp(`(\\b${SECRET_KEY_SOURCE}\\b\\s*[:=]\\s*)("[^"]*"|'[^']*'|[^\\s,;&}\\]]+)`, 'gi')
 
 const PREFIX_SECRET_PATTERNS: ReadonlyArray<RegExp> = [
+  /\beyJ[A-Za-z0-9+/=_-]{6,}(?:\.[A-Za-z0-9_-]+){0,2}\b/g,
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi,
   /\b(?:sk|pk|rk|ak|xox[baprs]|ghp|gho|ghu|ghs|ghr|github_pat|glpat|hf|AIza)[-_][A-Za-z0-9_-]{8,}\b/g
 ]
@@ -75,6 +76,9 @@ function sanitizeStoredEntry(raw: unknown): DispatchAuditEntry | undefined {
     timestampMs: raw['timestampMs'],
     tokenId: raw['tokenId'].slice(0, 80),
     tokenLabel: typeof raw['tokenLabel'] === 'string' ? redactDispatchSummary(raw['tokenLabel'], 80) : '',
+    ...(typeof raw['accessIdentity'] === 'string' && raw['accessIdentity']
+      ? { accessIdentity: redactDispatchSummary(raw['accessIdentity'], 160) }
+      : {}),
     clientAddress: typeof raw['clientAddress'] === 'string' ? raw['clientAddress'].slice(0, 80) : '',
     tool: raw['tool'].slice(0, 80),
     category,
@@ -134,6 +138,7 @@ export class DispatchAuditLog {
       timestampMs: this.now(),
       tokenId: input.tokenId.slice(0, 80),
       tokenLabel: redactDispatchSummary(input.tokenLabel, 80),
+      ...(input.accessIdentity ? { accessIdentity: redactDispatchSummary(input.accessIdentity, 160) } : {}),
       clientAddress: input.clientAddress.slice(0, 80),
       tool: input.tool.slice(0, 80),
       category: input.category,

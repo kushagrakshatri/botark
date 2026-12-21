@@ -59,6 +59,18 @@ describe('redactDispatchSummary', () => {
     expect(out.startsWith('Line one Line two')).toBe(true)
     expect(out.endsWith('…')).toBe(true)
   })
+
+  it('redacts Cloudflare Access JWTs and cloudflared tunnel tokens even with short signature segments', () => {
+    const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1In0.ab12'
+    const tunnelToken = Buffer.from(
+      JSON.stringify({ a: 'acc1234567890', t: '11111111-2222-4333-8444-555555555555', s: 'secret-bytes' })
+    ).toString('base64')
+    const out = redactDispatchSummary(`Cf-Access-Jwt-Assertion: ${jwt} cloudflared --token ${tunnelToken}`)
+    expect(out).not.toContain(jwt)
+    expect(out).not.toContain('ab12')
+    expect(out).not.toContain(tunnelToken)
+    expect(out).toContain('[REDACTED]')
+  })
 })
 
 describe('DispatchAuditLog', () => {
