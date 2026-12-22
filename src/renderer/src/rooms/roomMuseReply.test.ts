@@ -419,4 +419,63 @@ describe('Collaboration room Muse completion and live preview (#237)', () => {
     })
     expect(posts[0]!.text).not.toContain('<event-ref')
   })
+
+  it('cleans 300 live-preview stream deltas of a growing 35 KB markdown reply within a tight budget', async () => {
+    const parts: string[] = []
+    for (let i = 0; i < 80; i++) {
+      parts.push(
+        `## Section ${i}: Architecture & Protocol Review`,
+        '',
+        `This paragraph reviews **adapter ${i}** with \`inlineCode(${i})\`, a [reference](https://example.com/doc/${i}), and ~~deprecated~~ notes.`,
+        '',
+        `- [x] Verify envelope framing for session ${i}`,
+        `- [ ] Check reconnect backoff and timeout handling`,
+        '',
+        '```ts',
+        `export function checkSession${i}(id: string): boolean {`,
+        `  return id.length > 0 && id.startsWith('sess_${i}')`,
+        `}`,
+        '```',
+        ''
+      )
+    }
+    const full = parts.join('\n').trim()
+    const pending = deferred<SendReceipt>()
+    let request: OutgoingMessage | undefined
+    const { room, emitMuseStream } = setupMuseRoom({
+      museSend: async (msg) => {
+        request = msg
+        msg.onAccepted?.()
+        return pending.promise
+      }
+    })
+
+    const run = submitBrief(room.id, '@Muse review this')
+    await vi.waitFor(() => expect(request).toBeDefined())
+    const send = request!
+
+    for (let i = 1; i <= 20; i++) {
+      emitMuseStream({
+        type: 'stream', accountId: send.accountId, conversationId: send.conversationId,
+        sessionId: 'sess_muse', messageId: 'muse_native_live', text: full.slice(0, i * 200), done: false
+      })
+    }
+
+    const frames = 300
+    const start = performance.now()
+    for (let i = 1; i <= frames; i++) {
+      emitMuseStream({
+        type: 'stream', accountId: send.accountId, conversationId: send.conversationId,
+        sessionId: 'sess_muse', messageId: 'muse_native_live', text: full.slice(0, Math.ceil((full.length * i) / frames)), done: false
+      })
+    }
+    const elapsed = performance.now() - start
+    expect(useRooms.getState().liveReplies[room.id]?.text).toBe(full)
+    // Before the fast path this rebuilt ~5.2 MB of prose one char at a time (~35–45 ms).
+    expect(elapsed).toBeLessThan(15)
+
+    stopRoom(room.id)
+    pending.resolve({ messageId: 'out_1', acceptedAt: Date.now(), sessionId: 'sess_muse' })
+    await run
+  })
 })

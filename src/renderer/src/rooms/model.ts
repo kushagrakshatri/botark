@@ -608,6 +608,8 @@ export function stripFinalPrefix(text: string): string {
 }
 
 const PROTOCOL_TAG_NAMES = new Set(['event-ref', 'elicitation', 'elicitationsgroup'])
+const PROTOCOL_TAG_CANDIDATE_RE = /<\/?(?:event-ref|elicitationsgroup|elicitation)(?=[\s/>]|$)/i
+const PROSE_STOP_RE = /[<`~\r\n]/g
 const ELICITATIONS_CLOSE_TAG = '</elicitationsgroup'
 
 function isTagNameChar(ch: string): boolean {
@@ -641,8 +643,18 @@ function indexOfAsciiCI(text: string, needle: string, from: number): number {
  * trigger the quadratic backtracking the previous regex implementation
  * suffered from (it re-ran over the full accumulated buffer on every stream
  * delta and froze the renderer on large unclosed tags).
+ *
+ * publishLiveReply calls this on the full accumulated buffer on every stream
+ * delta, so text with no protocol-tag candidate, no CR, and no 3+ newline run
+ * returns raw.trim() directly instead of rebuilding every character.
  */
 export function cleanRoomReplyText(raw: string): string {
+  if (
+    raw.length === 0 ||
+    (!PROTOCOL_TAG_CANDIDATE_RE.test(raw) && !raw.includes('\r') && !raw.includes('\n\n\n'))
+  ) {
+    return raw.trim()
+  }
   const n = raw.length
   let out = ''
   let pendingNewlines = 0
@@ -662,19 +674,68 @@ export function cleanRoomReplyText(raw: string): string {
   // (without it, CRLF blank lines never collapse).
   let lastWasCR = false
   const emitProse = (s: string) => {
+    let runStart = 0
     for (let k = 0; k < s.length; k++) {
-      const ch = s[k]!
-      if (ch === '\r') {
-        pendingNewlines++
-        lastWasCR = true
-      } else if (ch === '\n') {
-        if (!lastWasCR) pendingNewlines++
-        lastWasCR = false
-      } else {
+      const code = s.charCodeAt(k)
+      if (code !== 10 && code !== 13) continue
+      if (k > runStart) {
         lastWasCR = false
         flushNewlines()
-        out += ch
+        out += s.slice(runStart, k)
       }
+      if (code === 13) {
+        pendingNewlines++
+        lastWasCR = true
+      } else {
+        if (!lastWasCR) pendingNewlines++
+        lastWasCR = false
+      }
+      runStart = k + 1
+    }
+    if (runStart < s.length) {
+      lastWasCR = false
+      flushNewlines()
+      out += runStart === 0 ? s : s.slice(runStart)
+    }
+  }
+  // Single SIMD-assisted pass over plain prose (no intermediate slice per span):
+  // copies non-newline runs in bulk and folds CR/LF runs up to the next '<', '`', or '~'.
+  const emitPlainProse = (start: number): number => {
+    let runStart = start
+    PROSE_STOP_RE.lastIndex = raw[start] === '~' ? start + 1 : start
+    for (;;) {
+      const match = PROSE_STOP_RE.exec(raw)
+      if (!match) {
+        if (runStart < n) {
+          lastWasCR = false
+          flushNewlines()
+          out += runStart === 0 ? raw : raw.slice(runStart)
+        }
+        return n
+      }
+      const idx = match.index
+      const code = match[0].charCodeAt(0)
+      if (code !== 10 && code !== 13) {
+        if (runStart < idx) {
+          lastWasCR = false
+          flushNewlines()
+          out += raw.slice(runStart, idx)
+        }
+        return idx
+      }
+      if (idx > runStart) {
+        lastWasCR = false
+        flushNewlines()
+        out += raw.slice(runStart, idx)
+      }
+      if (code === 13) {
+        pendingNewlines++
+        lastWasCR = true
+      } else {
+        if (!lastWasCR) pendingNewlines++
+        lastWasCR = false
+      }
+      runStart = idx + 1
     }
   }
   const emitCode = (s: string) => {
@@ -882,11 +943,7 @@ export function cleanRoomReplyText(raw: string): string {
       continue
     }
 
-    // Plain prose: copy up to the next special character.
-    let j = i + 1
-    while (j < n && raw[j] !== '<' && raw[j] !== '`' && raw[j] !== '~') j++
-    emitProse(raw.slice(i, j))
-    i = j
+    i = emitPlainProse(i)
   }
   flushNewlines()
   return out.trim()

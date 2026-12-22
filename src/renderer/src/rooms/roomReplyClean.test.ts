@@ -119,4 +119,37 @@ describe('cleanRoomReplyText', () => {
     expect(cleanRoomReplyText('a\r\n\r\n\r\nb')).toBe('a\n\nb')
     expect(cleanRoomReplyText('a\r\nb')).toBe('a\nb')
   })
+
+  it('preserves clean markdown with non-protocol tags, inline code, and fences verbatim', () => {
+    const input = [
+      '## Summary',
+      '',
+      'Compare a < b && c > d with <br>, <event-refs>, and <elicitations>.',
+      'Inline `<event-ref id="1" />` and ~~deprecated~~ notes stay intact.',
+      '',
+      '```xml',
+      '<event-ref id="2" />',
+      '',
+      'keep single blank line',
+      '```',
+      '',
+      '~~~same-line~~~'
+    ].join('\n')
+    expect(cleanRoomReplyText(input)).toBe(input)
+  })
+
+  it('trims outer whitespace on clean prose without altering interior blank lines', () => {
+    expect(cleanRoomReplyText('  \n\nFirst paragraph\n\nSecond paragraph\n  ')).toBe('First paragraph\n\nSecond paragraph')
+    expect(cleanRoomReplyText('a\n \nb')).toBe('a\n \nb')
+  })
+
+  it('collapses CRLF even when split across stripped protocol tags', () => {
+    expect(cleanRoomReplyText('a\r<event-ref id="1" />\nb')).toBe('a\nb')
+    expect(cleanRoomReplyText('a\r\n\r<event-ref id="1" />\n\r\nb')).toBe('a\n\nb')
+  })
+
+  it('handles leading tildes and CRLF runs in plain prose without eating fence markers', () => {
+    expect(cleanRoomReplyText('~alpha\r\n~~beta<event-ref id="1" />\n\n\n~gamma')).toBe('~alpha\n~~beta\n\n~gamma')
+    expect(cleanRoomReplyText('~\r<event-ref id="1" />\n~')).toBe('~\n~')
+  })
 })
