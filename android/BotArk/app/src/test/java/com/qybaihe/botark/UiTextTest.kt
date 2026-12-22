@@ -2,6 +2,7 @@ package com.qybaihe.botark
 
 import com.qybaihe.botark.model.CreateRoomRequest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UiTextTest {
