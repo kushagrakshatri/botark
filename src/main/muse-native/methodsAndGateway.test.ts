@@ -243,6 +243,36 @@ describe('Muse session.* method registry & path/body self-healing', () => {
       body: { method: '/api/session/rename', params: { session_id: 's1', title: 'Renamed' } }
     })
   })
+
+  it('sends peers.update as PATCH /peers/{muse_id} with { trust_preset } and surfaces endpoint-ACL 403 without retrying (#277)', async () => {
+    expect(MUSE_METHODS['peers.update']).toEqual({
+      httpMethod: 'PATCH',
+      path: '/peers/{muse_id}',
+      service: 'daemon',
+      noiseOnly: true
+    })
+
+    const allowed = makeGatewayWithResponder(() => ({ status: 200, body: { ok: true, result: { muse_id: 'muse_1', trust_preset: 'trusted' } } }))
+    const okRes = await allowed.gw.request('peers.update', { muse_id: 'muse_1', trust_preset: 'trusted' })
+    expect(okRes).toEqual({ ok: true, result: { muse_id: 'muse_1', trust_preset: 'trusted' } })
+    expect(allowed.calls).toEqual([
+      { verb: 'PATCH', path: '/peers/muse_1', body: { trust_preset: 'trusted' } }
+    ])
+
+    const denied = makeGatewayWithResponder(() => ({
+      status: 403,
+      body: { ok: false, error: { code: 'forbidden', message: 'matched route missing from endpoint ACL' } }
+    }))
+    await expect(denied.gw.request('peers.update', { muse_id: 'muse_1', trust_preset: 'trusted' })).rejects.toMatchObject({
+      name: 'MuseGatewayError',
+      code: 'http',
+      status: 403,
+      message: expect.stringContaining('matched route missing from endpoint ACL')
+    })
+    expect(denied.calls).toEqual([
+      { verb: 'PATCH', path: '/peers/muse_1', body: { trust_preset: 'trusted' } }
+    ])
+  })
 })
 
 function wireGateway(gw: MuseNativeGateway) {

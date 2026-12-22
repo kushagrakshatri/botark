@@ -6,267 +6,31 @@ import { Button } from '@/components/ui/Button'
 import { TextInput } from '@/components/ui/Field'
 import { Select } from '@/components/ui/Select'
 import { RefreshButton } from '@/components/muse/RefreshButton'
+import {
+  can,
+  canPeerChangeTrust,
+  DEFAULT_TRUST_PRESETS,
+  describePeerActionError,
+  isTrustPresetAclError,
+  parseActivities,
+  parseContacts,
+  parseGrants,
+  parseInbox,
+  parseInvites,
+  parseRequests,
+  parseRules,
+  parseStatus,
+  trustChangeUnavailableHint,
+  trustPresetLabel,
+  type PeerContact,
+  type PeerInbox,
+  type PeerInvite,
+  type PeerRule
+} from '@/components/muse/peersModel'
 import { getBridge } from '@/lib/bridge'
 import { cleanSidebarError, isIncompatibleApiError, isOnlineAccountStatus } from '@/lib/sidebarCompat'
 import { useBotStore } from '@/store/botStore'
 import { t } from '@/lib/i18n'
-
-type PeerContact = {
-  museId: string
-  displayName: string
-  trustPreset?: string
-  relationshipGenerationId?: string
-  relationshipRevision?: number
-  relationshipStartedAtMs?: number
-  requestExpiresAtMs?: number
-}
-
-type PeerInvite = {
-  inviteId: string
-  fragment?: string
-  expiresAtMs?: number
-  inviteB64?: string
-}
-
-type PeerInbox = {
-  deliveryId: string
-  senderDisplayName?: string
-  inviteB64?: string
-}
-
-type PeerRequest = {
-  relationshipGenerationId: string
-  direction?: string
-  status?: string
-  displayName?: string
-}
-
-type PeerActivityItem = {
-  id: string
-  text: string
-  createdAtMs?: number
-}
-
-type PeerRule = {
-  id: string
-  ruleText: string
-  mode?: string
-}
-
-type PeerGrant = {
-  id: string
-  label: string
-}
-
-type PeersStatus = {
-  supported?: boolean
-  availability?: string
-  chatPairing?: boolean
-  allowedOperations: string[]
-  trustPresets: string[]
-  raw: Record<string, unknown>
-}
-
-function parseStatus(raw: unknown): PeersStatus {
-  const root = asObj(raw) || {}
-  const nested = asObj(root['status']) || asObj(root['result']) || root
-  const availability = str(nested['availability'])
-  const opsRaw = nested['allowed_operations'] ?? nested['allowedOperations']
-  const allowedOperations = Array.isArray(opsRaw) ? opsRaw.map((x) => str(x)).filter(Boolean) : []
-  const presetsRaw = nested['trust_presets'] ?? nested['trustPresets']
-  const trustPresets = Array.isArray(presetsRaw)
-    ? presetsRaw.map((x) => (typeof x === 'string' ? x : str(asObj(x)?.['id'] ?? asObj(x)?.['name']))).filter(Boolean)
-    : ['restricted', 'collaborator', 'trusted']
-  return {
-    supported: typeof nested['supported'] === 'boolean' ? nested['supported'] :
-      !/disabled|unavailable|unsupported/i.test(availability) && Object.keys(nested).length > 0,
-    availability: availability || undefined,
-    chatPairing: Boolean(nested['chat_pairing'] ?? nested['chatPairing']),
-    allowedOperations,
-    trustPresets: trustPresets.length ? trustPresets : ['restricted', 'collaborator', 'trusted'],
-    raw: nested
-  }
-}
-
-function parseContacts(raw: unknown): PeerContact[] {
-  const root = asObj(raw) || {}
-  const list =
-    (Array.isArray(root['peers']) && root['peers']) ||
-    (Array.isArray(root['contacts']) && root['contacts']) ||
-    (Array.isArray(root['items']) && root['items']) ||
-    (Array.isArray(raw) ? raw : [])
-  const out: PeerContact[] = []
-  for (const row of list) {
-    const o = asObj(row)
-    if (!o) continue
-    const museId = str(o['muse_id'] || o['museId'] || o['id'])
-    if (!museId) continue
-    out.push({
-      museId,
-      displayName: str(o['display_name'] || o['displayName'] || o['name'] || museId),
-      trustPreset: str(o['trust_preset'] || o['trustPreset']) || undefined,
-      relationshipGenerationId: str(o['relationship_generation_id'] || o['relationshipGenerationId']) || undefined,
-      relationshipRevision:
-        typeof o['relationship_revision'] === 'number'
-          ? o['relationship_revision']
-          : typeof o['relationshipRevision'] === 'number'
-            ? (o['relationshipRevision'] as number)
-            : undefined,
-      relationshipStartedAtMs:
-        typeof o['relationship_started_at_ms'] === 'number'
-          ? (o['relationship_started_at_ms'] as number)
-          : typeof o['relationshipStartedAtMs'] === 'number'
-            ? (o['relationshipStartedAtMs'] as number)
-            : undefined,
-      requestExpiresAtMs:
-        typeof o['request_expires_at_ms'] === 'number'
-          ? (o['request_expires_at_ms'] as number)
-          : typeof o['requestExpiresAtMs'] === 'number'
-            ? (o['requestExpiresAtMs'] as number)
-            : undefined
-    })
-  }
-  return out
-}
-
-function parseInvites(raw: unknown): PeerInvite[] {
-  const root = asObj(raw) || {}
-  const list =
-    (Array.isArray(root['invites']) && root['invites']) ||
-    (Array.isArray(root['items']) && root['items']) ||
-    (Array.isArray(raw) ? raw : [])
-  const out: PeerInvite[] = []
-  for (const row of list) {
-    const o = asObj(row)
-    if (!o) continue
-    const inviteId = str(o['invite_id_b64'] || o['invite_id'] || o['inviteId'] || o['id'])
-    if (!inviteId) continue
-    out.push({
-      inviteId,
-      fragment: str(o['fragment']) || undefined,
-      inviteB64: str(o['invite_b64'] || o['inviteB64']) || undefined,
-      expiresAtMs:
-        typeof o['expires_at_ms'] === 'number'
-          ? (o['expires_at_ms'] as number)
-          : typeof o['expiresAtMs'] === 'number'
-            ? (o['expiresAtMs'] as number)
-            : undefined
-    })
-  }
-  return out
-}
-
-function parseInbox(raw: unknown): PeerInbox[] {
-  const root = asObj(raw) || {}
-  const list =
-    (Array.isArray(root['deliveries']) && root['deliveries']) ||
-    (Array.isArray(root['inbox']) && root['inbox']) ||
-    (Array.isArray(root['items']) && root['items']) ||
-    (Array.isArray(raw) ? raw : [])
-  const out: PeerInbox[] = []
-  for (const row of list) {
-    const o = asObj(row)
-    if (!o) continue
-    const deliveryId = str(o['delivery_id'] || o['deliveryId'] || o['id'])
-    if (!deliveryId) continue
-    out.push({
-      deliveryId,
-      senderDisplayName: str(o['sender_display_name'] || o['senderDisplayName'] || o['from']) || undefined,
-      inviteB64: str(o['invite_b64'] || o['inviteB64']) || undefined
-    })
-  }
-  return out
-}
-
-function parseRequests(raw: unknown): PeerRequest[] {
-  const root = asObj(raw) || {}
-  const list =
-    (Array.isArray(root['requests']) && root['requests']) ||
-    (Array.isArray(root['items']) && root['items']) ||
-    (Array.isArray(raw) ? raw : [])
-  const out: PeerRequest[] = []
-  for (const row of list) {
-    const o = asObj(row)
-    if (!o) continue
-    const relationshipGenerationId = str(
-      o['relationship_generation_id'] || o['relationshipGenerationId'] || o['id']
-    )
-    if (!relationshipGenerationId) continue
-    out.push({
-      relationshipGenerationId,
-      direction: str(o['direction']) || undefined,
-      status: str(o['status']) || undefined,
-      displayName: str(o['display_name'] || o['displayName'] || o['name']) || undefined
-    })
-  }
-  return out
-}
-
-function parseActivities(raw: unknown): PeerActivityItem[] {
-  const root = asObj(raw) || {}
-  const list =
-    (Array.isArray(root['activities']) && root['activities']) ||
-    (Array.isArray(root['items']) && root['items']) ||
-    (Array.isArray(raw) ? raw : [])
-  const out: PeerActivityItem[] = []
-  for (const row of list.slice(0, 20)) {
-    const o = asObj(row)
-    if (!o) continue
-    const id = str(o['activity_id'] || o['id'] || out.length)
-    const text = str(o['summary'] || o['title'] || o['description'] || o['text'] || id)
-    out.push({ id, text })
-  }
-  return out
-}
-
-function parseGrants(raw: unknown): PeerGrant[] {
-  const root = asObj(raw) || {}
-  const list =
-    (Array.isArray(root['grants']) && root['grants']) ||
-    (Array.isArray(root['items']) && root['items']) ||
-    (Array.isArray(raw) ? raw : [])
-  const out: PeerGrant[] = []
-  for (const row of list.slice(0, 20)) {
-    const o = asObj(row)
-    if (!o) continue
-    const id = str(o['grant_id'] || o['id'] || out.length)
-    const label = str(o['title'] || o['scope'] || o['peer_muse_id'] || o['muse_id'] || id)
-    out.push({ id, label })
-  }
-  return out
-}
-
-function parseRules(raw: unknown): PeerRule[] {
-  const root = asObj(raw) || {}
-  const list =
-    (Array.isArray(root['rules']) && root['rules']) ||
-    (Array.isArray(root['items']) && root['items']) ||
-    (Array.isArray(raw) ? raw : [])
-  const out: PeerRule[] = []
-  for (const row of list.slice(0, 25)) {
-    const o = asObj(row)
-    if (!o) continue
-    const id = str(o['rule_id'] || o['id'] || out.length)
-    const ruleText = str(o['instruction'] || o['rule'] || o['text'] || o['description'] || id)
-    out.push({ id, ruleText, mode: str(o['mode'] || o['effect']) || undefined })
-  }
-  return out
-}
-
-function can(ops: string[], name: string): boolean {
-  if (!ops.length) return true
-  const known = [
-    'list_contacts',
-    'list_invitations',
-    'list_requests',
-    'create_invitation',
-    'accept_invitation',
-    'revoke_invitation',
-    'disconnect'
-  ]
-  if (!ops.some((op) => known.includes(op))) return true
-  return ops.includes(name)
-}
 
 async function readPeers(accountId: string) {
   const muse = getBridge()?.muse
@@ -275,7 +39,7 @@ async function readPeers(accountId: string) {
   if (!st.supported) return null
   const ops = st.allowedOperations
   const [contacts, invites, inbox, requests, activities, grants] = await Promise.all([
-    can(ops, 'list_contacts') ? muse.rpc({ accountId, method: 'peers.list', params: {} }).then(parseContacts).catch(() => []) : [],
+    can(ops, 'list_contacts') ? muse.rpc({ accountId, method: 'peers.list', params: {} }).then((res) => parseContacts(res, ops)).catch(() => []) : [],
     can(ops, 'list_invitations') ? muse.rpc({ accountId, method: 'peers.invites.list', params: {} }).then(parseInvites).catch(() => []) : [],
     can(ops, 'list_invitations') || can(ops, 'accept_invitation')
       ? muse.rpc({ accountId, method: 'peers.inbox.list', params: {} }).then(parseInbox).catch(() => []) : [],
@@ -320,6 +84,7 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
   const [busy, setBusy] = useState<string>()
   const [sasCode, setSasCode] = useState<string>()
   const [confirmDisconnect, setConfirmDisconnect] = useState<string>()
+  const [trustDenied, setTrustDenied] = useState(false)
 
   const otherMuseAccounts = Object.values(allAccounts).filter(
     (a) => a.platformId === 'meta-muse' && a.id !== accountId && a.status !== 'offline'
@@ -341,6 +106,7 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
     const current = () => mounted.current && version === request.current
     setLoading(true)
     setError(undefined)
+    setTrustDenied(false)
     try {
       const result = await loadPeers(accountId, fresh)
       if (!current()) return
@@ -373,7 +139,9 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
       await fn()
       if (mounted.current) await refresh(true)
     } catch (err) {
-      if (mounted.current) setError(err instanceof Error ? err.message : String(err))
+      if (!mounted.current) return
+      if (key.startsWith('trust:') && isTrustPresetAclError(err)) setTrustDenied(true)
+      setError(describePeerActionError(err))
     } finally {
       if (mounted.current) setBusy(undefined)
     }
@@ -494,7 +262,8 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
       setHint(t('Safety code confirmed'))
     })
 
-  const updateTrustPreset = (peer: PeerContact, preset: string) =>
+  const updateTrustPreset = (peer: PeerContact, preset: string) => {
+    if (!canUpdatePeerTrust(peer) || preset === peer.trustPreset) return
     void run(`trust:${peer.museId}`, async () => {
       const muse = getBridge()?.muse
       if (!muse?.rpc) return
@@ -505,6 +274,7 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
       })
       setHint(t('Trust preset updated'))
     })
+  }
 
   const resetPeerConversation = (peer: PeerContact) =>
     void run(`reset-conv:${peer.museId}`, async () => {
@@ -593,7 +363,11 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
   }
 
   const ops = peersStatus?.allowedOperations || []
-  const presets = peersStatus?.trustPresets || ['restricted', 'collaborator', 'trusted']
+  const presets = peersStatus?.trustPresets || DEFAULT_TRUST_PRESETS
+  const canChangeTrust = !trustDenied && can(ops, 'change_trust_preset')
+  const canUpdatePeerTrust = (peer: PeerContact) => !trustDenied && canPeerChangeTrust(peer, ops)
+  const showTrustUnavailableHint =
+    !canChangeTrust || contacts.some((peer) => !canUpdatePeerTrust(peer))
 
   return (
     <Section
@@ -614,6 +388,9 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
             <p className="mb-1.5 text-[11px] font-semibold tracking-wide text-ink-muted uppercase">
               {t('Contacts')}
             </p>
+            {showTrustUnavailableHint && (
+              <p className="mb-1.5 text-[11px] text-ink-muted">{trustChangeUnavailableHint()}</p>
+            )}
             {contacts.length === 0 ? (
               <EmptyLine>{t('No Trusted Network contacts')}</EmptyLine>
             ) : (
@@ -625,20 +402,21 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
                         <span className="block truncate text-[13px] font-medium text-ink">{p.displayName}</span>
                         <span className="block truncate text-[11px] text-ink-muted">
                           {p.museId}
-                          {p.trustPreset ? ` · ${p.trustPreset}` : ''}
+                          {p.trustPreset ? ` · ${trustPresetLabel(p.trustPreset)}` : ''}
                         </span>
                       </span>
                       <Select
                         size="xs"
                         variant="pill"
                         aria-label="Trust preset"
+                        disabled={!canUpdatePeerTrust(p) || busy === `trust:${p.museId}`}
                         value={p.trustPreset ?? ''}
-                        placeholder={p.trustPreset || 'trust…'}
+                        placeholder={p.trustPreset ? trustPresetLabel(p.trustPreset) : desktopCopy('信任…', 'trust…')}
                         onValueChange={(next) => {
-                          if (next) updateTrustPreset(p, next)
+                          if (next && next !== p.trustPreset) updateTrustPreset(p, next)
                         }}
                         className="w-28 shrink-0"
-                        options={presets.map((pr) => ({ value: pr, label: pr }))}
+                        options={presets.map((pr) => ({ value: pr, label: trustPresetLabel(pr) }))}
                       />
                     </div>
                     <div className="mt-1.5 flex flex-wrap gap-1">
@@ -654,7 +432,7 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
                       <Button
                         size="sm"
                         variant="ghost"
-                        disabled={busy?.startsWith('disc:')}
+                        disabled={busy?.startsWith('disc:') || !can(ops, 'disconnect')}
                         onClick={() => disconnect(p)}
                       >
                         {confirmDisconnect === p.museId ? t('Confirm remove') : t('Remove')}
@@ -829,14 +607,14 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
                       <Button
                         size="sm"
                         variant="secondary"
-                        disabled={Boolean(busy)}
+                        disabled={Boolean(busy) || !can(ops, 'read_safety_code')}
                         onClick={() => readSas(req.relationshipGenerationId)}
                       >
                         {t('Show SAS')}
                       </Button>
                       <Button
                         size="sm"
-                        disabled={Boolean(busy)}
+                        disabled={Boolean(busy) || !can(ops, 'confirm_safety_code')}
                         onClick={() => confirmSas(req.relationshipGenerationId)}
                       >
                         {t('Confirm SAS')}
