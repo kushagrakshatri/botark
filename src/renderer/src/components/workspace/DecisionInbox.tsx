@@ -18,7 +18,9 @@ import { Button } from '@/components/ui/Button'
 import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { decisionCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { t } from '@/lib/i18n'
 import { useBotStore } from '@/store/botStore'
+import { useDsBotSecretsStore } from '@/store/dsBotSecretsStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import { useRooms } from '@/rooms/roomStore'
 import {
@@ -42,10 +44,14 @@ import {
   credentialDecisionSourceName
 } from '@/workspace/credentialDecisionSource'
 import { dispatchDecisionSource, dispatchDecisionSourceName } from '@/workspace/dispatchDecisionSource'
+import { dsBotSecretDecisionSource } from '@/workspace/dsBotSecretDecisionSource'
+import type { DsBotSecretRequestView, DsBotSecretScopeChoice } from '@shared/ipc'
+import { DsBotSecretCard } from '@/components/dsbot/DsBotSecretCard'
 
 export interface DecisionInboxProps {
   items: readonly DecisionItem[]
   onDecide: (item: DecisionItem, optionId: string) => Promise<DecisionDecideOutcome>
+  onSubmitInput?: (item: DecisionItem, value: string, scope?: DsBotSecretScopeChoice) => Promise<DecisionDecideOutcome>
   onOpen?: (item: DecisionItem) => void
   sourceName?: (item: DecisionItem) => string | undefined
   /** Hide the section header when embedding inside an existing "Needs you" column. */
@@ -104,6 +110,10 @@ function localizeOptionLabel(item: DecisionItem, option: DecisionOption): string
       return decisionCopy('decisions.option.denyAlways')
     case 'confirm':
       return decisionCopy('decisions.option.confirm')
+    case 'allow':
+      return t('Allow')
+    case 'fill':
+      return t('Save')
     case 'cancel':
       return decisionCopy('decisions.option.cancel')
     default:
@@ -112,6 +122,11 @@ function localizeOptionLabel(item: DecisionItem, option: DecisionOption): string
 }
 
 function localizeDecisionTitle(item: DecisionItem): string {
+  if (item.secretInput) {
+    return item.secretInput.kind === 'allow'
+      ? t('Let {bot} use {name}?', { bot: item.secretInput.botName, name: item.secretInput.name })
+      : t('{bot} needs {name}', { bot: item.secretInput.botName, name: item.secretInput.name })
+  }
   const match = /^Allow Muse to share information with (.+)\?$/.exec(item.title)
   if (item.source === 'muse-sentinel' && match?.[1]) {
     return decisionCopy('decisions.museShareTitle {0}', [match[1]])
@@ -127,6 +142,8 @@ function sourceBadgeLabel(source: DecisionSourceKind): string {
       return decisionCopy('decisions.badge.museSentinel')
     case 'internal':
       return decisionCopy('decisions.badge.internal')
+    case 'ds-bot-secret':
+      return t('DS Bot')
   }
 }
 
@@ -212,17 +229,116 @@ export function DecisionOptionButtons({
   )
 }
 
-export const DecisionCard = memo(function DecisionCard({
+function DsBotDecisionCard({
   row,
   now,
   sourceLabel,
   onChoose,
+  onSubmitInput,
   onOpen
 }: {
   row: ReturnType<typeof buildDecisionInboxRows>[number]
   now: number
   sourceLabel?: string
   onChoose: (item: DecisionItem, optionId: string) => void
+  onSubmitInput?: (item: DecisionItem, value: string, scope: DsBotSecretScopeChoice) => Promise<{ ok: boolean; message?: string }>
+  onOpen?: (item: DecisionItem) => void
+}) {
+  useDesktopLocale()
+  const locale = usePrefsStore((s) => s.locale)
+  const { item, effectiveStatus, pendingOptionId, feedback } = row
+  const meta = item.secretInput!
+  const view = useDsBotSecretsStore((s) => s.byAccount[item.accountId])
+  const storeBusy = useDsBotSecretsStore((s) => s.inFlightByRequest[meta.requestId])
+  const storeError = useDsBotSecretsStore((s) => s.errorByRequest[meta.requestId])
+  const fillReference = useDsBotSecretsStore((s) => s.fillReference)
+  const elapsed = formatRelativeTime(item.createdAt, now, locale)
+  const title = localizeDecisionTitle(item)
+  const canJump = Boolean(onOpen && item.botId)
+
+  const status: DsBotSecretRequestView['status'] =
+    effectiveStatus === 'expired'
+      ? 'expired'
+      : effectiveStatus === 'resolved'
+        ? (feedback?.optionId ?? item.resolvedOptionId) === 'cancel'
+          ? 'canceled'
+          : meta.kind === 'allow' && (feedback?.optionId ?? item.resolvedOptionId) !== 'fill'
+            ? 'allowed'
+            : 'saved'
+        : 'pending'
+  const request: DsBotSecretRequestView = {
+    id: meta.requestId,
+    accountId: item.accountId,
+    botId: item.botId ?? '',
+    agentId: item.botId ? `bot:${item.botId}` : '',
+    botName: meta.botName,
+    name: meta.name,
+    ...(meta.purpose ? { purpose: meta.purpose } : {}),
+    kind: meta.kind,
+    delivery: meta.delivery,
+    status,
+    askedAt: item.createdAt
+  }
+
+  return (
+    <div className="flex flex-col gap-2" data-decision-id={item.id} data-decision-status={effectiveStatus}>
+      <div className="flex flex-wrap items-center gap-1.5 px-1">
+        <span className="inline-flex items-center rounded-full bg-status-attention/12 px-2 py-0.5 text-[11px] font-medium text-status-attention-ink">
+          {sourceBadgeLabel(item.source)}
+        </span>
+        {sourceLabel && <span className="min-w-0 truncate text-[11.5px] text-ink-muted">{sourceLabel}</span>}
+        {canJump && (
+          <button
+            type="button"
+            onClick={() => onOpen?.(item)}
+            className="inline-flex items-center gap-1 text-[11.5px] font-medium text-accent-600 hover:underline"
+            aria-label={`${decisionCopy('decisions.jump')}: ${title}`}
+          >
+            {decisionCopy('decisions.jump')}
+            <ArrowRight className="size-3" aria-hidden />
+          </button>
+        )}
+        {elapsed && (
+          <span className="ml-auto shrink-0 text-[11px] text-ink-faint tabular-nums" data-decision-elapsed>
+            {elapsed}
+          </span>
+        )}
+      </div>
+      <DsBotSecretCard
+        request={request}
+        savedSecret={view?.secrets.find((entry) => entry.name === meta.name)}
+        secretShellMode={meta.secretShellMode ?? view?.secretShellMode ?? 'env'}
+        locked={meta.locked ?? view?.locked ?? false}
+        readOnly={meta.readOnly ?? view?.readOnly ?? false}
+        busyOp={storeBusy ?? (effectiveStatus === 'submitting' ? pendingOptionId : undefined)}
+        errorMessage={storeError?.message ?? (feedback?.kind === 'error' ? feedback.message : undefined)}
+        compact
+        onFill={async (val, scope) =>
+          onSubmitInput
+            ? onSubmitInput(item, val, scope)
+            : { ok: false, message: 'Secret input unavailable' }
+        }
+        onFillReference={async (ref, scope) => fillReference(item.accountId, meta.requestId, ref, scope)}
+        onAllow={async () => onChoose(item, 'allow')}
+        onCancel={async () => onChoose(item, 'cancel')}
+      />
+    </div>
+  )
+}
+
+export const DecisionCard = memo(function DecisionCard({
+  row,
+  now,
+  sourceLabel,
+  onChoose,
+  onSubmitInput,
+  onOpen
+}: {
+  row: ReturnType<typeof buildDecisionInboxRows>[number]
+  now: number
+  sourceLabel?: string
+  onChoose: (item: DecisionItem, optionId: string) => void
+  onSubmitInput?: (item: DecisionItem, value: string, scope: DsBotSecretScopeChoice) => Promise<{ ok: boolean; message?: string }>
   onOpen?: (item: DecisionItem) => void
 }) {
   useDesktopLocale()
@@ -239,6 +355,19 @@ export const DecisionCard = memo(function DecisionCard({
     (feedback?.optionId
       ? item.options.find((opt) => opt.id === feedback.optionId)?.label ?? feedback.optionId
       : undefined)
+
+  if (item.secretInput) {
+    return (
+      <DsBotDecisionCard
+        row={row}
+        now={now}
+        sourceLabel={sourceLabel}
+        onChoose={onChoose}
+        onSubmitInput={onSubmitInput}
+        onOpen={onOpen}
+      />
+    )
+  }
 
   return (
     <article
@@ -358,6 +487,7 @@ export const DecisionCard = memo(function DecisionCard({
 export function DecisionInbox({
   items,
   onDecide,
+  onSubmitInput,
   onOpen,
   sourceName,
   showHeader = true,
@@ -422,6 +552,36 @@ export function DecisionInbox({
     [onDecide]
   )
 
+  const handleSubmitInput = useCallback(
+    async (item: DecisionItem, value: string, scope: DsBotSecretScopeChoice): Promise<DecisionDecideOutcome> => {
+      const at = Date.now()
+      if (!onSubmitInput) return { ok: false, code: 'unavailable', message: 'Secret input unavailable' }
+      if (!canBeginDecision(stateRef.current, item, at)) {
+        return { ok: false, code: 'already_resolved', message: 'This decision is already being resolved' }
+      }
+      const optionId = 'fill'
+      const next = reduceDecisionInboxState(stateRef.current, { type: 'begin', id: item.id, optionId, at })
+      if (next === stateRef.current) {
+        return { ok: false, code: 'already_resolved', message: 'This decision is already being resolved' }
+      }
+      stateRef.current = next
+      dispatch({ type: 'begin', id: item.id, optionId, at })
+
+      const outcome = await Promise.resolve()
+        .then(() => onSubmitInput(item, value, scope))
+        .catch((error: unknown): DecisionDecideOutcome => ({
+          ok: false,
+          code: 'failed',
+          message: error instanceof Error ? error.message : String(error)
+        }))
+      if (mountedRef.current) {
+        dispatch({ type: 'settle', id: item.id, item, outcome, at: Date.now() })
+      }
+      return outcome
+    },
+    [onSubmitInput]
+  )
+
   if (hideWhenEmpty && rows.length === 0) return null
 
   return (
@@ -458,6 +618,7 @@ export function DecisionInbox({
               now={currentNow}
               sourceLabel={sourceName?.(row.item)}
               onChoose={handleChoose}
+              onSubmitInput={onSubmitInput ? handleSubmitInput : undefined}
               onOpen={onOpen}
             />
           ))}
@@ -475,6 +636,7 @@ export interface WorkspaceDecisionInboxProps {
   approvals?: readonly WorkspaceApprovalEntry[]
   decisions?: readonly DecisionItem[]
   onDecide?: (item: DecisionItem, optionId: string) => Promise<DecisionDecideOutcome>
+  onSubmitInput?: (item: DecisionItem, value: string, scope?: DsBotSecretScopeChoice) => Promise<DecisionDecideOutcome>
   onOpen?: (item: DecisionItem) => void
   extraSources?: readonly DecisionSource[]
   onExternalItemsChange?: (items: readonly DecisionItem[]) => void
@@ -483,7 +645,11 @@ export interface WorkspaceDecisionInboxProps {
 }
 
 const defaultDecisionTimestampTracker = createDecisionTimestampTracker()
-const DEFAULT_EXTRA_DECISION_SOURCES: readonly DecisionSource[] = [dispatchDecisionSource, credentialDecisionSource]
+const DEFAULT_EXTRA_DECISION_SOURCES: readonly DecisionSource[] = [
+  dispatchDecisionSource,
+  credentialDecisionSource,
+  dsBotSecretDecisionSource
+]
 
 export function collectWorkspaceDecisionItems(
   approvals: readonly WorkspaceApprovalEntry[],
@@ -530,6 +696,7 @@ export function WorkspaceDecisionInbox({
   approvals: approvalsProp,
   decisions: decisionsProp,
   onDecide: onDecideProp,
+  onSubmitInput: onSubmitInputProp,
   onOpen: onOpenProp,
   extraSources = DEFAULT_EXTRA_DECISION_SOURCES,
   onExternalItemsChange,
@@ -561,7 +728,14 @@ export function WorkspaceDecisionInbox({
           prev.length === items.length &&
           prev.every((item, index) => {
             const next = items[index]
-            return next && item.id === next.id && item.status === next.status && item.expiresAt === next.expiresAt
+            return (
+              next &&
+              item.id === next.id &&
+              item.status === next.status &&
+              item.expiresAt === next.expiresAt &&
+              item.secretInput?.locked === next.secretInput?.locked &&
+              item.secretInput?.readOnly === next.secretInput?.readOnly
+            )
           })
         return same ? prev : items
       })
@@ -586,11 +760,15 @@ export function WorkspaceDecisionInbox({
     const bridge = getBridge()
     const unsubscribeDispatch = bridge?.dispatchMcp?.onDecisionsChanged?.(pull)
     const unsubscribeVault = bridge?.credentialVault?.onDecisionsChanged?.(pull)
+    const unsubscribeSecrets = useDsBotSecretsStore.subscribe((state, prev) => {
+      if (state.byAccount !== prev.byAccount) pull()
+    })
     return () => {
       cancelled = true
       clearInterval(timer)
       unsubscribeDispatch?.()
       unsubscribeVault?.()
+      unsubscribeSecrets()
     }
   }, [registry, shouldPullExternal, applyExternalItems])
 
@@ -606,7 +784,19 @@ export function WorkspaceDecisionInbox({
   const defaultDecide = useCallback(
     async (item: DecisionItem, optionId: string) => {
       const outcome = await registry.decide(item, optionId)
-      if (outcome.ok && item.source === 'internal' && shouldPullExternal) {
+      if (outcome.ok && (item.source === 'internal' || item.source === 'ds-bot-secret') && shouldPullExternal) {
+        const remaining = await registry.list()
+        applyExternalItems(remaining)
+      }
+      return outcome
+    },
+    [registry, shouldPullExternal, applyExternalItems]
+  )
+
+  const defaultSubmitInput = useCallback(
+    async (item: DecisionItem, value: string, scope?: DsBotSecretScopeChoice) => {
+      const outcome = await registry.submitInput(item, value, scope)
+      if (shouldPullExternal && (outcome.ok || outcome.code === 'already_resolved')) {
         const remaining = await registry.list()
         applyExternalItems(remaining)
       }
@@ -636,6 +826,7 @@ export function WorkspaceDecisionInbox({
     <DecisionInbox
       items={items}
       onDecide={onDecideProp ?? defaultDecide}
+      onSubmitInput={onSubmitInputProp ?? defaultSubmitInput}
       onOpen={onOpenProp ?? defaultOpen}
       sourceName={resolveSourceName}
       hideWhenEmpty={hideWhenEmpty}

@@ -93,6 +93,7 @@ extension PlatformId {
         case .antigravity: return Color(red: 0.25, green: 0.52, blue: 0.96)
         case .cue: return Color(red: 0.26, green: 0.62, blue: 0.98)
         case .orca: return Color(red: 0.13, green: 0.13, blue: 0.14)
+        case .dsBot: return Color(red: 0.30, green: 0.42, blue: 0.95)
         }
     }
 }

@@ -86,6 +86,8 @@ import type {
   DsBotMainEvent,
   DsBotRpcRequest,
   DsBotRpcResponse,
+  DsBotSecretWriteRequest,
+  DsBotSecretWriteResponse,
   GeminiWebAuthStatus,
   GeminiWebImportCredentialsRequest,
   GeminiWebMainEvent,
@@ -328,6 +330,7 @@ export interface DsBotBridge {
   listAccounts(): Promise<DsBotAuthStatus[]>
   clearAuth(accountId: string): Promise<DsBotAuthStatus>
   rpc(request: DsBotRpcRequest): Promise<DsBotRpcResponse>
+  secretWrite?(request: DsBotSecretWriteRequest): Promise<DsBotSecretWriteResponse>
   onEvent(listener: (event: DsBotMainEvent) => void): () => void
 }
 

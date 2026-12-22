@@ -44,11 +44,17 @@ import {
 } from '@/workspace/decisionsModel'
 import { credentialDecisionSource } from '@/workspace/credentialDecisionSource'
 import { dispatchDecisionSource } from '@/workspace/dispatchDecisionSource'
+import { dsBotSecretDecisionSource } from '@/workspace/dsBotSecretDecisionSource'
+import { useDsBotSecretsStore } from '@/store/dsBotSecretsStore'
 
 const SNAPSHOT_DEBOUNCE_MS = 750
 const SNAPSHOT_MAX_WAIT_MS = 3_000
 const MAX_RECENT_ROOM_CREATES = 256
-const DEFAULT_MOBILE_DECISION_SOURCES: readonly DecisionSource[] = [dispatchDecisionSource, credentialDecisionSource]
+const DEFAULT_MOBILE_DECISION_SOURCES: readonly DecisionSource[] = [
+  dispatchDecisionSource,
+  credentialDecisionSource,
+  dsBotSecretDecisionSource
+]
 
 let latestApprovals: Record<string, MobileSyncedApproval[]> = {}
 let latestExternalDecisions: DecisionItem[] = []
@@ -107,6 +113,7 @@ function recomputeDecisions(extra: readonly DecisionItem[] = []): MobileSyncedDe
         prev.expiresAt === item.expiresAt &&
         prev.botId === item.botId &&
         prev.roomId === item.roomId &&
+        JSON.stringify(prev.secretInput) === JSON.stringify(item.secretInput) &&
         prev.options.length === item.options.length &&
         prev.options.every((opt, i) => {
           const p = item.options[i]
@@ -394,10 +401,13 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     if (!item) {
       return { ok: false, status: 404, code: 'unknown_decision', message: 'Decision not found on the desktop' }
     }
-    const outcome = await decisionRegistry.decide(item, command.optionId)
-    if ((outcome.ok || outcome.code === 'already_resolved') && item.approvalId) {
+    const outcome =
+      command.secretValue !== undefined
+        ? await decisionRegistry.submitInput(item, command.secretValue, command.secretScope)
+        : await decisionRegistry.decide(item, command.optionId)
+    if ((outcome.ok || outcome.code === 'already_resolved') && item.approvalId && item.source !== 'ds-bot-secret') {
       await refreshAccountApprovals(item.accountId, item.platformId, item.approvalId)
-    } else if (outcome.ok) {
+    } else if (outcome.ok || (outcome.code === 'already_resolved' && item.source === 'ds-bot-secret')) {
       await refreshExternalDecisions()
       const syncedDecisions = recomputeDecisions()
       if (hasClients()) mobileSync.pushEvent({ type: 'decisions', decisions: syncedDecisions })
@@ -567,9 +577,14 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
 
   const unsubState = mobileSync.onStateChanged((st) => {
     const wasRunning = status?.running
+    const hadClients = hasClients()
     status = st
     if (wasRunning === false && st.running) lastSyncedSnapshot = undefined
     if (!hasClients()) cancelSnapshotPush()
+    else if (!hadClients) {
+      refreshApprovalTargets()
+      void refreshExternalDecisions()
+    }
     if (st.snapshotRequestId) {
       // A pending store update can share the same snapshot as the explicit request.
       const publishSnapshot = timer !== null
@@ -592,6 +607,16 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
   const unsubCredentialDecisions = externalSources.length > 0
     ? getBridge()?.credentialVault?.onDecisionsChanged?.(() => {
         void refreshExternalDecisions()
+      })
+    : undefined
+  const unsubDsBotSecretStore = externalSources.length > 0
+    ? useDsBotSecretsStore.subscribe((state, prev) => {
+        if (state.byAccount !== prev.byAccount) void refreshExternalDecisions()
+      })
+    : undefined
+  const unsubDsBotSecretEvents = externalSources.length > 0
+    ? getBridge()?.dsBot?.onEvent?.((ev) => {
+        if (ev.type === 'secrets' || ev.type === 'roster_changed') void refreshExternalDecisions()
       })
     : undefined
   void mobileSync.getState().then((st) => {
@@ -617,6 +642,8 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     unsubState()
     unsubDispatchDecisions?.()
     unsubCredentialDecisions?.()
+    unsubDsBotSecretStore?.()
+    unsubDsBotSecretEvents?.()
     for (const u of adapterUnsubs) u()
   }
 }

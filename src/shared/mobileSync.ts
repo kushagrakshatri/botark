@@ -188,9 +188,22 @@ export interface MobileSyncedApproval extends HermesApprovalView {
   expiresAt?: number
 }
 
-export type MobileDecisionSource = 'hermes' | 'muse-sentinel' | 'internal'
+export type MobileDecisionSource = 'hermes' | 'muse-sentinel' | 'internal' | 'ds-bot-secret'
 export type MobileDecisionStatus = 'pending' | 'resolved' | 'expired'
 export type MobileDecisionOptionStyle = 'primary' | 'danger' | 'default'
+
+/** Metadata only — never carries a secret value. */
+export interface MobileDecisionSecretInput {
+  requestId: string
+  name: string
+  kind: 'fill' | 'allow'
+  delivery: 'vault' | 'ref' | 'file'
+  botName: string
+  purpose?: string
+  minLength: number
+  allowsScope: boolean
+  locked?: boolean
+}
 
 export interface MobileSyncedDecisionOption {
   id: string
@@ -219,6 +232,7 @@ export interface MobileSyncedDecision {
   status: MobileDecisionStatus
   resolvedOptionId?: string
   options: MobileSyncedDecisionOption[]
+  secretInput?: MobileDecisionSecretInput
 }
 
 export interface MobileWorkspaceSnapshot {
@@ -274,13 +288,25 @@ export const MOBILE_SYNC_ROOM_CREATE_CAPABILITY = 'room-create-v1' as const
  */
 export const MOBILE_SYNC_DECISIONS_CAPABILITY = 'decisions-v1' as const
 
+/**
+ * Advertised by companion builds (alongside `decisions-v1`) that render a masked
+ * write-only secret input for DS Bot `request_secret` cards and submit it via
+ * `POST /api/mobile/v1/decisions/:id/decide` without persisting the value.
+ * Clients without this capability receive a safe desktop-only notice + Cancel.
+ */
+export const MOBILE_SYNC_SECRET_INPUT_CAPABILITY = 'secret-input-v1' as const
+
 export function serverCapabilitiesForMobileClient(capabilities: {
   supportsRoomCreate?: boolean
   supportsDecisions?: boolean
+  supportsSecretInput?: boolean
 }): string[] | undefined {
   const out: string[] = []
   if (capabilities.supportsRoomCreate) out.push(MOBILE_SYNC_ROOM_CREATE_CAPABILITY)
-  if (capabilities.supportsDecisions) out.push(MOBILE_SYNC_DECISIONS_CAPABILITY)
+  if (capabilities.supportsDecisions) {
+    out.push(MOBILE_SYNC_DECISIONS_CAPABILITY)
+    if (capabilities.supportsSecretInput) out.push(MOBILE_SYNC_SECRET_INPUT_CAPABILITY)
+  }
   return out.length > 0 ? out : undefined
 }
 
@@ -496,6 +522,47 @@ export function stripDecisionsFromMobileSnapshotPatch(
     ...(patch.messages !== undefined ? { messages: patch.messages } : {}),
     ...(patch.rooms !== undefined ? { rooms: patch.rooms } : {})
   }
+}
+
+/**
+ * Strips `secret-input-v1` metadata for `decisions-v1` clients that cannot render
+ * a secure input: `fill` cards keep only Cancel plus a safe desktop notice, while
+ * `allow` cards keep their Allow/Cancel buttons. Never mutates the input.
+ */
+export function stripSecretInputFromDecisionList(
+  list: readonly MobileSyncedDecision[]
+): MobileSyncedDecision[] {
+  if (!list.some((d) => d.secretInput !== undefined)) return list as MobileSyncedDecision[]
+  return list.map((decision) => {
+    const input = decision.secretInput
+    if (!input) return decision
+    const { secretInput: _omitted, ...base } = decision
+    if (input.kind !== 'fill') return base
+    const notice = `Enter ${input.name} securely in BotArk on the desktop or in DS Bot; values are never sent as chat messages.`
+    return {
+      ...base,
+      detail: base.detail ? `${base.detail}\n${notice}` : notice,
+      options: base.options.filter((opt) => opt.id !== 'fill')
+    }
+  })
+}
+
+export function stripSecretInputFromMobileSnapshot(
+  snapshot: MobileWorkspaceSnapshot
+): MobileWorkspaceSnapshot {
+  if (!snapshot.decisions) return snapshot
+  const decisions = stripSecretInputFromDecisionList(snapshot.decisions)
+  if (decisions === snapshot.decisions) return snapshot
+  return { ...snapshot, decisions }
+}
+
+export function stripSecretInputFromMobileSnapshotPatch(
+  patch: MobileWorkspaceSnapshotPatch
+): MobileWorkspaceSnapshotPatch {
+  if (!patch.decisions) return patch
+  const decisions = stripSecretInputFromDecisionList(patch.decisions)
+  if (decisions === patch.decisions) return patch
+  return { ...patch, decisions }
 }
 
 const OPTIONAL_ROOM_KEYS = ['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory', 'promptBudget'] as const
@@ -949,6 +1016,9 @@ export interface MobileDecisionDecideCommand {
   approvalId?: string
   platformId?: MobilePlatformId
   optionId: string
+  /** Write-only DS Bot secret value; never persisted, hashed, logged, or echoed. */
+  secretValue?: string
+  secretScope?: 'all' | 'bot'
   clientRequestId?: string
 }
 
@@ -977,10 +1047,13 @@ export type MobileDecisionDecideResult =
       message: string
     }
 
+export const MOBILE_SECRET_VALUE_MIN_CHARS = 4
+export const MOBILE_SECRET_VALUE_MAX_CHARS = 16_384
+
 export function validateMobileDecisionDecideInput(
   raw: unknown
 ):
-  | { ok: true; optionId: string; clientRequestId?: string }
+  | { ok: true; optionId: string; secretValue?: string; secretScope?: 'all' | 'bot'; clientRequestId?: string }
   | { ok: false; code: 'invalid_request'; message: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, code: 'invalid_request', message: 'JSON object expected' }
@@ -989,6 +1062,30 @@ export function validateMobileDecisionDecideInput(
   const optionId = body['optionId']
   if (typeof optionId !== 'string' || !optionId.trim() || optionId.length > 256 || optionId.trim() !== optionId) {
     return { ok: false, code: 'invalid_request', message: 'optionId must be a non-empty string' }
+  }
+  let secretValue: string | undefined
+  if (body['secretValue'] !== undefined) {
+    const rawValue = body['secretValue']
+    if (typeof rawValue !== 'string') {
+      return { ok: false, code: 'invalid_request', message: 'secretValue must be a string' }
+    }
+    if (rawValue.includes('\0')) {
+      return { ok: false, code: 'invalid_request', message: 'Secret value cannot contain null bytes' }
+    }
+    if (rawValue.trim().length < MOBILE_SECRET_VALUE_MIN_CHARS) {
+      return { ok: false, code: 'invalid_request', message: `Secret value must have at least ${MOBILE_SECRET_VALUE_MIN_CHARS} characters` }
+    }
+    if (rawValue.length > MOBILE_SECRET_VALUE_MAX_CHARS) {
+      return { ok: false, code: 'invalid_request', message: `Secret value can have at most ${MOBILE_SECRET_VALUE_MAX_CHARS} characters` }
+    }
+    secretValue = rawValue
+  }
+  let secretScope: 'all' | 'bot' | undefined
+  if (body['secretScope'] !== undefined) {
+    if (body['secretScope'] !== 'all' && body['secretScope'] !== 'bot') {
+      return { ok: false, code: 'invalid_request', message: 'secretScope must be "all" or "bot"' }
+    }
+    secretScope = body['secretScope']
   }
   let clientRequestId: string | undefined
   if (body['clientRequestId'] !== undefined) {
@@ -1000,7 +1097,13 @@ export function validateMobileDecisionDecideInput(
     }
     clientRequestId = body['clientRequestId']
   }
-  return { ok: true, optionId, ...(clientRequestId !== undefined ? { clientRequestId } : {}) }
+  return {
+    ok: true,
+    optionId,
+    ...(secretValue !== undefined ? { secretValue } : {}),
+    ...(secretScope !== undefined ? { secretScope } : {}),
+    ...(clientRequestId !== undefined ? { clientRequestId } : {})
+  }
 }
 
 export type MobileRelayCommand =

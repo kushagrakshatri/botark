@@ -307,6 +307,7 @@ const bridge: BotHubBridge = {
     listAccounts: () => ipcRenderer.invoke(DS_BOT_CHANNELS.listAccounts),
     clearAuth: (accountId) => ipcRenderer.invoke(DS_BOT_CHANNELS.clearAuth, accountId),
     rpc: (request) => ipcRenderer.invoke(DS_BOT_CHANNELS.rpc, request),
+    secretWrite: (request) => ipcRenderer.invoke(DS_BOT_CHANNELS.secretWrite, request),
     onEvent: (listener) => {
       const handler = (_event: unknown, payload: DsBotMainEvent) => listener(payload)
       ipcRenderer.on(DS_BOT_CHANNELS.event, handler)

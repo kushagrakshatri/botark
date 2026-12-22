@@ -1891,6 +1891,7 @@ export const DS_BOT_CHANNELS = {
   listAccounts: 'bothub:dsbot:list-accounts',
   clearAuth: 'bothub:dsbot:clear-auth',
   rpc: 'bothub:dsbot:rpc',
+  secretWrite: 'bothub:dsbot:secret-write',
   event: 'bothub:dsbot:event'
 } as const
 
@@ -2055,6 +2056,82 @@ export interface DsBotHistoryMessage {
   media?: MuseMediaPartView[]
 }
 
+export type DsBotSecretDelivery = 'vault' | 'ref' | 'file'
+export type DsBotSecretRequestKind = 'fill' | 'allow'
+export type DsBotSecretRequestStatus = 'pending' | 'saved' | 'allowed' | 'canceled' | 'expired'
+export type DsBotSecretScopeChoice = 'all' | 'bot'
+
+export interface DsBotSecretRequestView {
+  id: string
+  accountId: string
+  /** Raw DS Bot bot id. */
+  botId: string
+  /** Prefixed BotArk agent id (`bot:<rawId>`). */
+  agentId: string
+  botName: string
+  callId?: string
+  rootCallId?: string
+  sessionId?: string
+  roomId?: string
+  roomName?: string
+  name: string
+  purpose?: string
+  kind: DsBotSecretRequestKind
+  delivery: DsBotSecretDelivery
+  status: DsBotSecretRequestStatus
+  scope?: 'all' | string[]
+  askedAt?: number
+  settledAt?: number
+  expiresAt?: number
+}
+
+/** Metadata only — never carries a secret value. */
+export interface DsBotSecretMetadataView {
+  name: string
+  purpose?: string
+  scope: 'all' | string[]
+  kind?: 'external'
+  providerId?: string
+  reference?: string
+  externalStatus?: 'pending' | 'ready' | 'error'
+  externalError?: string
+  createdAt?: number
+  updatedAt?: number
+  lastUsedAt?: number
+}
+
+export interface DsBotSecretsView {
+  accountId: string
+  supported: boolean
+  readOnly: boolean
+  locked: boolean
+  lockReason?: string
+  secretShellMode: 'env' | 'file'
+  requests: DsBotSecretRequestView[]
+  secrets: DsBotSecretMetadataView[]
+  updatedAtMs: number
+}
+
+export type DsBotSecretWriteRequest =
+  | { accountId: string; op: 'fill'; requestId: string; value: string; scope?: DsBotSecretScopeChoice }
+  | { accountId: string; op: 'fillReference'; requestId: string; reference: string; scope?: DsBotSecretScopeChoice }
+  | { accountId: string; op: 'allow'; requestId: string }
+  | { accountId: string; op: 'cancel'; requestId: string }
+
+export type DsBotSecretWriteErrorCode =
+  | 'invalid_value'
+  | 'unknown_request'
+  | 'already_settled'
+  | 'expired'
+  | 'locked'
+  | 'unsupported'
+  | 'unavailable'
+  | 'failed'
+
+export type DsBotSecretWriteResponse =
+  | { ok: true; status: DsBotSecretRequestStatus; snapshot: DsBotSecretsView }
+  | { ok: false; code: DsBotSecretWriteErrorCode; message: string }
+
 export type DsBotMainEvent =
   | { type: 'accepted'; accountId: string; requestId: string; agentId?: string }
   | {
@@ -2102,9 +2179,15 @@ export type DsBotMainEvent =
       pending: DsBotApprovalView[]
       questions?: DsBotQuestionView[]
     }
+  | {
+      type: 'secrets'
+      accountId: string
+      snapshot: DsBotSecretsView
+    }
 
 export type DsBotRpcRequest =
   | { accountId: string; op: 'listTargets' }
+  | { accountId: string; op: 'listSecrets' }
   | { accountId: string; op: 'getState' }
   | { accountId: string; op: 'listModels' }
   | { accountId: string; op: 'getHistory'; agentId: string }

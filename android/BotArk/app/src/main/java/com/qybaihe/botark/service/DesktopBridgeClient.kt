@@ -87,7 +87,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
          * - `decisions-v1`: this build renders unified Decision Inbox quick replies
          *   when the desktop echoes `decisions-v1`; older desktops use legacy approvals.
          */
-        const val CAPS_QUERY = "caps=orca-platform-v1,room-create-v1,decisions-v1"
+        const val CAPS_QUERY = "caps=orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1"
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -308,9 +308,11 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         desktop: PairedDesktopInfo,
         decisionId: String,
         optionId: String,
-        clientRequestId: String
+        clientRequestId: String,
+        secretValue: String? = null,
+        secretScope: String? = null
     ): DecideDecisionApiResponse = withContext(Dispatchers.IO) {
-        val body = json.encodeToString(DecideDecisionRequest(optionId, clientRequestId))
+        val body = json.encodeToString(DecideDecisionRequest(optionId, clientRequestId, secretValue, secretScope))
             .toRequestBody(jsonMedia)
         val req = Request.Builder()
             .url(decisionUrl(desktop, decisionId))

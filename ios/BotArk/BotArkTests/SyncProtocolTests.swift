@@ -716,4 +716,57 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertNil(store.decisionFeedback[decision.id])
         store.wipeAllLocalData()
     }
+
+    func testDsBotSecretDecisionMetadataAndWriteOnlyRequest() throws {
+        let json = """
+        {
+          "id": "ds-bot-secret:acc-1:req-1",
+          "source": "ds-bot-secret",
+          "accountId": "acc-1",
+          "platformId": "ds-bot",
+          "approvalId": "req-1",
+          "title": "Chief needs NAS_PASSWORD",
+          "createdAt": 1000,
+          "status": "pending",
+          "options": [
+            {"id": "fill", "label": "Save", "style": "primary"},
+            {"id": "cancel", "label": "Cancel", "style": "danger"}
+          ],
+          "secretInput": {
+            "requestId": "req-1",
+            "name": "NAS_PASSWORD",
+            "kind": "fill",
+            "delivery": "vault",
+            "botName": "Chief",
+            "purpose": "Unlock NAS",
+            "minLength": 4,
+            "allowsScope": true
+          }
+        }
+        """
+        let decision = try JSONDecoder().decode(SyncedDecision.self, from: Data(json.utf8))
+        XCTAssertEqual(decision.platform, .dsBot)
+        XCTAssertEqual(decision.sourceBadge, "DS Bot")
+        XCTAssertEqual(decision.secretInput?.name, "NAS_PASSWORD")
+        XCTAssertEqual(decision.secretInput?.allowsScope, true)
+        XCTAssertEqual(PlatformId.dsBot.assetImageName, "PlatformDsBot")
+
+        let snapshot = WorkspaceSnapshot(
+            version: 1, updatedAtMs: 1000, hostName: "PC", selectedBotId: nil,
+            groups: [], bots: [], accounts: [:], messages: [:], approvals: [:],
+            decisions: [decision]
+        )
+        let snapshotData = try JSONEncoder().encode(snapshot)
+        XCTAssertFalse(String(data: snapshotData, encoding: .utf8)!.contains("WriteOnlyCanary"))
+
+        let request = DecideDecisionRequest(
+            optionId: "fill", clientRequestId: "ios_req_1", secretValue: "WriteOnlyCanary!123", secretScope: "bot"
+        )
+        let body = try JSONEncoder().encode(request)
+        let decodedBody = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+        XCTAssertEqual(decodedBody?["optionId"] as? String, "fill")
+        XCTAssertEqual(decodedBody?["secretScope"] as? String, "bot")
+        XCTAssertEqual(decodedBody?["secretValue"] as? String, "WriteOnlyCanary!123")
+        XCTAssertTrue(DesktopBridgeClient.syncCapabilities.contains("secret-input-v1"))
+    }
 }

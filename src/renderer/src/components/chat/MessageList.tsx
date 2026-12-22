@@ -1,9 +1,13 @@
-import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ChevronUp } from 'lucide-react'
+import type { DsBotSecretRequestView } from '@shared/ipc'
+import { DsBotSecretRequestCard } from '@/components/dsbot/DsBotSecretCard'
+import { planDsBotSecretPlacements } from '@/components/dsbot/dsBotSecretPlacement'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { revealTranscriptRow } from '@/lib/transcriptFocus'
 import { cn } from '@/lib/cn'
 import { formatDayLabel } from '@/lib/format'
+import { useDsBotSecretsStore } from '@/store/dsBotSecretsStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 import { MessageBubble } from './MessageBubble'
 import { TypingIndicator } from './TypingIndicator'
@@ -62,6 +66,8 @@ interface TranscriptRowProps {
   next?: RunMeta
   dayLabel?: string
   accountLabel?: string
+  secretCards?: readonly DsBotSecretRequestView[]
+  secretByToolCallId?: ReadonlyMap<string, DsBotSecretRequestView>
   onRetry: (messageId: string) => void
 }
 
@@ -73,6 +79,8 @@ const TranscriptRow = memo(function TranscriptRow({
   next,
   dayLabel,
   accountLabel,
+  secretCards,
+  secretByToolCallId,
   onRetry
 }: TranscriptRowProps) {
   const isFirstInRun = !sameRun(prev, meta)
@@ -114,8 +122,16 @@ const TranscriptRow = memo(function TranscriptRow({
               isFirstInRun={isFirstInRun}
               isLastInRun={isLastInRun}
               accountLabel={accountLabel}
+              secretByToolCallId={secretByToolCallId}
               onRetry={onRetry}
             />
+            {secretCards && secretCards.length > 0 && (
+              <div className="mt-2 flex max-w-[560px] flex-col gap-2">
+                {secretCards.map((req) => (
+                  <DsBotSecretRequestCard key={req.id} request={req} />
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </li>
@@ -151,6 +167,17 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
   const focusCount = focusIndex < 0 ? 0 : messages.length - focusIndex
   const hiddenCount = Math.max(0, messages.length - Math.max(visibleCount, focusCount))
   const visibleMessages = useMemo(() => messages.slice(hiddenCount), [messages, hiddenCount])
+  const secretsView = useDsBotSecretsStore((s) =>
+    bot.platformId === 'ds-bot' && bot.activeAccountId ? s.byAccount[bot.activeAccountId] : undefined
+  )
+  useEffect(() => {
+    if (bot.platformId !== 'ds-bot' || !bot.activeAccountId) return
+    void useDsBotSecretsStore.getState().refresh(bot.activeAccountId).catch(() => undefined)
+  }, [bot.platformId, bot.activeAccountId])
+  const secretPlacements = useMemo(
+    () => planDsBotSecretPlacements(bot, visibleMessages, secretsView?.requests),
+    [bot, visibleMessages, secretsView?.requests]
+  )
   const runMetaById = useRef(new Map<string, RunMeta>())
   const dayStartCache = useRef(new Map<number, number>())
   const previous = useRef({ lastMessage, count: messages.length })
@@ -314,10 +341,22 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
                 next={nextMeta}
                 dayLabel={newDay ? formatDayLabel(message.createdAt) : undefined}
                 accountLabel={showAccount ? accountNames.get(message.accountId) : undefined}
+                secretCards={secretPlacements.afterMessageId.get(message.id)}
+                secretByToolCallId={secretPlacements.byToolCallId.size > 0 ? secretPlacements.byToolCallId : undefined}
                 onRetry={onRetry}
               />
             )
           })}
+          {secretPlacements.tail.map((req) => (
+            <li key={req.id} className="mt-3 flex items-start gap-2.5" data-dsbot-secret-tail={req.id}>
+              <span className="mt-0.5 w-7 shrink-0" />
+              <div className="min-w-0 flex-1">
+                <div className="max-w-[560px]">
+                  <DsBotSecretRequestCard request={req} />
+                </div>
+              </div>
+            </li>
+          ))}
           {typing && (
             <li className="mt-4">
               <TypingIndicator bot={bot} />

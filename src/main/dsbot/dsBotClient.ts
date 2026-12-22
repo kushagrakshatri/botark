@@ -17,12 +17,22 @@ import type {
   DsBotModelInfo,
   DsBotQuestionView,
   DsBotScheduleItem,
+  DsBotSecretsView,
+  DsBotSecretWriteRequest,
+  DsBotSecretWriteResponse,
   DsBotTargetInfo,
   DsBotUsageSummary
 } from '@shared/ipc'
 import { loadAccountProxyUrl } from '../muse/accountProxy'
 import { proxyFetch, proxyWsAgent } from '../proxyTransport'
 import { SseParser } from '../sseParser'
+import {
+  emptyDsBotSecretsView,
+  mapDsBotSecretsState,
+  mapDsBotSecretWriteError,
+  validateDsBotSecretReference,
+  validateDsBotSecretValue
+} from './dsBotSecrets'
 import {
   deviceIdForPublicKey,
   generateX25519KeyPair,
@@ -147,6 +157,88 @@ const activeRelayConnects = new Map<string, Promise<DsBotRelayClient>>()
 const activeChannelFeeds = new Map<string, AbortController>()
 const activeTurns = new Map<string, ActiveTurnTracker>()
 const accountBotNameMap = new Map<string, Map<string, string>>()
+const SECRET_SYNC_DEBOUNCE_MS = 80
+const SECRET_PENDING_POLL_MS = 5_000
+/** Metadata-only last-broadcast fingerprints. Secret values are never stored here. */
+const lastSecretBroadcastKey = new Map<string, string>()
+const secretSyncTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const secretPollTimers = new Map<string, ReturnType<typeof setInterval>>()
+
+function secretsBroadcastFingerprint(view: DsBotSecretsView): string {
+  return JSON.stringify([
+    view.supported,
+    view.readOnly,
+    view.locked,
+    view.lockReason,
+    view.secretShellMode,
+    view.requests,
+    view.secrets
+  ])
+}
+
+function stopSecretPoll(accountId: string): void {
+  const timer = secretPollTimers.get(accountId)
+  if (timer) clearInterval(timer)
+  secretPollTimers.delete(accountId)
+}
+
+function ensureSecretPoll(accountId: string, view: DsBotSecretsView): void {
+  const hasPending = view.supported && view.requests.some((r) => r.status === 'pending')
+  if (!hasPending) {
+    stopSecretPoll(accountId)
+    return
+  }
+  if (secretPollTimers.has(accountId)) return
+  const timer = setInterval(() => {
+    if (!getDsBotAccount(accountId)) {
+      stopSecretPoll(accountId)
+      return
+    }
+    void syncDsBotSecrets(accountId, false).catch(() => undefined)
+  }, SECRET_PENDING_POLL_MS)
+  timer.unref?.()
+  secretPollTimers.set(accountId, timer)
+}
+
+async function syncDsBotSecrets(accountId: string, forceBroadcast: boolean): Promise<DsBotSecretsView> {
+  const view = await getDsBotSecrets(accountId)
+  const key = secretsBroadcastFingerprint(view)
+  if (forceBroadcast || lastSecretBroadcastKey.get(accountId) !== key) {
+    lastSecretBroadcastKey.set(accountId, key)
+    broadcastEvent({ type: 'secrets', accountId, snapshot: view })
+  }
+  ensureSecretPoll(accountId, view)
+  return view
+}
+
+function scheduleDsBotSecretsSync(accountId: string, delayMs = SECRET_SYNC_DEBOUNCE_MS): void {
+  if (secretSyncTimers.has(accountId)) return
+  const timer = setTimeout(() => {
+    secretSyncTimers.delete(accountId)
+    void syncDsBotSecrets(accountId, false).catch(() => undefined)
+  }, delayMs)
+  timer.unref?.()
+  secretSyncTimers.set(accountId, timer)
+}
+
+function noteSecretsFromState(accountId: string, state: Record<string, unknown>): void {
+  if (!state || typeof state !== 'object' || state['unchanged'] === true) return
+  if (state['secretRequests'] === undefined && state['secrets'] === undefined) return
+  const view = mapDsBotSecretsState(accountId, state)
+  const key = secretsBroadcastFingerprint(view)
+  if (lastSecretBroadcastKey.get(accountId) !== key) {
+    lastSecretBroadcastKey.set(accountId, key)
+    broadcastEvent({ type: 'secrets', accountId, snapshot: view })
+  }
+  ensureSecretPoll(accountId, view)
+}
+
+export function registerDsBotSecretsTestReset(): void {
+  lastSecretBroadcastKey.clear()
+  for (const [, timer] of secretSyncTimers) clearTimeout(timer)
+  secretSyncTimers.clear()
+  for (const id of [...secretPollTimers.keys()]) stopSecretPoll(id)
+}
 
 function trackBotNames(accountId: string, targets: DsBotTargetInfo[]): void {
   const map = new Map<string, string>()
@@ -489,10 +581,12 @@ function handleNativeFeedEvent(accountId: string, ev: DsBotRelayEvent): void {
 
   if (ev.event === 'revision') {
     broadcastEvent({ type: 'roster_changed', accountId })
+    scheduleDsBotSecretsSync(accountId)
     return
   }
 
   if (ev.event === 'live') {
+    scheduleDsBotSecretsSync(accountId, 250)
     void listDsBotWaiting(accountId)
       .then((waiting) => {
         broadcastEvent({
@@ -561,6 +655,7 @@ export function stopDsBotLiveConnection(accountId: string): void {
     activeRelayConnects.clear()
     for (const [, relay] of activeRelays) relay.close()
     activeRelays.clear()
+    registerDsBotSecretsTestReset()
     return
   }
   activeChannelFeeds.get(accountId)?.abort()
@@ -568,6 +663,11 @@ export function stopDsBotLiveConnection(accountId: string): void {
   activeRelayConnects.delete(accountId)
   activeRelays.get(accountId)?.close()
   activeRelays.delete(accountId)
+  const syncTimer = secretSyncTimers.get(accountId)
+  if (syncTimer) clearTimeout(syncTimer)
+  secretSyncTimers.delete(accountId)
+  stopSecretPoll(accountId)
+  lastSecretBroadcastKey.delete(accountId)
 }
 
 async function callNativeEndpoint<T = unknown>(
@@ -975,6 +1075,33 @@ export async function listDsBotModels(accountId: string): Promise<{
   }
 }
 
+function extractRequestSecretTools(item: Record<string, unknown>): DsBotHistoryMessage['tools'] {
+  const tools: NonNullable<DsBotHistoryMessage['tools']> = []
+  const toolName = typeof item.tool === 'string' ? item.tool : typeof item.name === 'string' ? item.name : ''
+  if ((item.kind === 'tool' || item.kind === 'tool-call') && toolName === 'request_secret') {
+    const callId = typeof item.callId === 'string' && item.callId ? item.callId : String(item.id ?? item.seq ?? 'secret')
+    tools.push({
+      id: callId,
+      name: 'request_secret',
+      status: item.done === false ? 'running' : item.isError === true ? 'errored' : 'completed'
+    })
+  }
+  const nested = Array.isArray(item.tools) ? item.tools : Array.isArray(item.steps) ? item.steps : []
+  for (const entry of nested) {
+    if (!entry || typeof entry !== 'object') continue
+    const rec = entry as Record<string, unknown>
+    if (rec.name !== 'request_secret') continue
+    const callId = typeof rec.callId === 'string' && rec.callId ? rec.callId : typeof rec.id === 'string' && rec.id ? rec.id : ''
+    if (!callId || tools.some((t) => t.id === callId)) continue
+    tools.push({
+      id: callId,
+      name: 'request_secret',
+      status: rec.done === false ? 'running' : rec.isError === true || rec.ok === false ? 'errored' : 'completed'
+    })
+  }
+  return tools.length > 0 ? tools : undefined
+}
+
 function normalizeNativeItems(
   items: unknown[],
   prefix: string
@@ -991,17 +1118,19 @@ function normalizeNativeItems(
         : Array.isArray(item.texts)
           ? item.texts.filter((x): x is string => typeof x === 'string').join('\n\n')
           : ''
-    if (!text.trim()) continue
-    if (kind !== 'user' && kind !== 'bot' && kind !== 'post') continue
+    const secretTools = kind === 'user' ? undefined : extractRequestSecretTools(item)
+    if (!text.trim() && !secretTools?.length) continue
+    if (kind !== 'user' && kind !== 'bot' && kind !== 'post' && !(secretTools?.length && (kind === 'tool' || kind === 'tool-call' || kind === 'steps'))) continue
     const id = String(item.id ?? item.seq ?? `${prefix}_${idx++}`)
     const createdAt = typeof item.time === 'number' && Number.isFinite(item.time) ? item.time : Date.now()
-    const senderName = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : undefined
+    const senderName = kind !== 'tool' && kind !== 'tool-call' && typeof item.name === 'string' && item.name.trim() ? item.name.trim() : undefined
     out.push({
       id: `${prefix}_${id}`,
       role: kind === 'user' ? 'user' : 'assistant',
       text,
       createdAt,
-      ...(senderName ? { senderName } : {})
+      ...(senderName ? { senderName } : {}),
+      ...(secretTools ? { tools: secretTools } : {})
     })
   }
   return out
@@ -1042,7 +1171,8 @@ export async function getDsBotHistory(accountId: string, agentId: string): Promi
   }
 
   const page = await callNativeEndpoint<{ items?: unknown[] }>(account, 'chat', {
-    botId: target.rawId
+    botId: target.rawId,
+    steps: true
   })
   return normalizeNativeItems(Array.isArray(page?.items) ? page.items : [], `dsbot_${target.rawId}`)
 }
@@ -1243,6 +1373,7 @@ export async function sendDsBotMessage(args: {
             callNativeEndpoint<{ items?: Array<Record<string, unknown>> }>(account, 'chat', { botId: target.rawId }, controller.signal).catch(() => null)
           ])
           if (tracker.done) break
+          if (state) noteSecretsFromState(args.accountId, state)
           const workBots = ((state?.work as Record<string, unknown> | undefined)?.bots ?? {}) as Record<string, unknown>
           const isWorking = Boolean(workBots[target.rawId])
           const fresh = (page?.items ?? []).filter(
@@ -1590,4 +1721,113 @@ export async function createDsBotMember(
   })
   broadcastEvent({ type: 'roster_changed', accountId })
   return created
+}
+
+export async function getDsBotSecrets(accountId: string): Promise<DsBotSecretsView> {
+  const account = requireAccount(accountId)
+  if (account.mode === 'mcp') {
+    return emptyDsBotSecretsView(accountId, false)
+  }
+  const state = await callNativeEndpoint<Record<string, unknown>>(account, 'state', {
+    locale: 'zh',
+    avatars: 'ref'
+  })
+  const view = mapDsBotSecretsState(accountId, state)
+  ensureSecretPoll(accountId, view)
+  return view
+}
+
+export async function writeDsBotSecret(req: DsBotSecretWriteRequest): Promise<DsBotSecretWriteResponse> {
+  try {
+    if (!req || typeof req !== 'object') {
+      return { ok: false, code: 'invalid_value', message: 'Invalid secret request' }
+    }
+    const account = requireAccount(req.accountId)
+    if (account.mode === 'mcp') {
+      return {
+        ok: false,
+        code: 'unsupported',
+        message: '当前使用 MCP 模式连接，安全输入卡片需要通过 DSH Web 或加密配对链接使用'
+      }
+    }
+    const requestId = typeof req.requestId === 'string' ? req.requestId.trim() : ''
+    if (!requestId || requestId.length > 256) {
+      return { ok: false, code: 'unknown_request', message: 'This request is gone' }
+    }
+
+    let validatedValue: string | undefined
+    let validatedReference: string | undefined
+    if (req.op === 'fill') {
+      const checked = validateDsBotSecretValue(req.value)
+      if (!checked.ok) return { ok: false, code: 'invalid_value', message: checked.message }
+      validatedValue = checked.value
+    } else if (req.op === 'fillReference') {
+      const checked = validateDsBotSecretReference(req.reference)
+      if (!checked.ok) return { ok: false, code: 'invalid_value', message: checked.message }
+      validatedReference = checked.reference
+    } else if (req.op !== 'allow' && req.op !== 'cancel') {
+      return { ok: false, code: 'invalid_value', message: 'Unknown secret operation' }
+    }
+
+    const sensitiveInputs = [validatedValue, validatedReference]
+    try {
+      // Verify the request is still pending for THIS account before sending any secret bytes.
+      const current = await getDsBotSecrets(req.accountId)
+      const target = current.requests.find((r) => r.id === requestId)
+      if (!target) {
+        return { ok: false, code: 'unknown_request', message: 'This request is gone' }
+      }
+      if (target.status === 'expired') {
+        return { ok: false, code: 'expired', message: 'This request has expired' }
+      }
+      if (target.status !== 'pending') {
+        return { ok: false, code: 'already_settled', message: 'This request was already answered' }
+      }
+      if (current.locked && req.op !== 'cancel') {
+        return {
+          ok: false,
+          code: 'locked',
+          message: 'The secrets store is locked. Unlock it in DS Bot Settings → Secrets first.'
+        }
+      }
+      if (req.op === 'allow' && target.delivery !== 'vault') {
+        return { ok: false, code: 'invalid_value', message: 'This request cannot be answered with an existing key' }
+      }
+      if (req.op === 'fillReference' && target.delivery !== 'vault') {
+        return { ok: false, code: 'invalid_value', message: 'Only vault requests support 1Password references' }
+      }
+
+      let endpoint: 'secret-set' | 'secret-allow' | 'secret-cancel'
+      let payload: Record<string, unknown>
+      if (req.op === 'cancel') {
+        endpoint = 'secret-cancel'
+        payload = { requestId }
+      } else if (req.op === 'allow') {
+        endpoint = 'secret-allow'
+        payload = { requestId }
+      } else {
+        endpoint = 'secret-set'
+        const scope = target.delivery === 'vault' ? { scope: req.scope === 'bot' ? 'bot' : 'all' } : {}
+        payload =
+          validatedReference !== undefined
+            ? { requestId, reference: validatedReference, ...scope }
+            : { requestId, value: validatedValue!, ...scope }
+      }
+
+      await callNativeEndpoint(account, endpoint, payload)
+      const snapshot = await syncDsBotSecrets(req.accountId, true)
+      const settledStatus =
+        snapshot.requests.find((r) => r.id === requestId)?.status ??
+        (req.op === 'cancel' ? 'canceled' : req.op === 'allow' ? 'allowed' : 'saved')
+      return {
+        ok: true,
+        status: settledStatus === 'pending' ? (req.op === 'cancel' ? 'canceled' : req.op === 'allow' ? 'allowed' : 'saved') : settledStatus,
+        snapshot
+      }
+    } catch (error) {
+      return mapDsBotSecretWriteError(error, sensitiveInputs)
+    }
+  } catch (error) {
+    return mapDsBotSecretWriteError(error)
+  }
 }

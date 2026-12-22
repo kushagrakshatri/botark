@@ -1,6 +1,8 @@
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useCallback, useMemo, useState } from 'react'
 import { AlertCircle, Check, Clock3, Copy, CornerDownRight, ExternalLink, FileText, Globe, KeyRound, Loader2, Maximize2, RotateCw, Wrench } from 'lucide-react'
+import type { DsBotSecretRequestView } from '@shared/ipc'
+import { DsBotSecretRequestCard } from '@/components/dsbot/DsBotSecretCard'
 import { cn } from '@/lib/cn'
 import { formatClock } from '@/lib/format'
 import { useBotStore } from '@/store/botStore'
@@ -34,6 +36,7 @@ interface MessageBubbleProps {
   isLastInRun: boolean
   /** Shown in the meta line when a bot has several accounts. */
   accountLabel?: string
+  secretByToolCallId?: ReadonlyMap<string, DsBotSecretRequestView>
   onRetry?: (messageId: string) => void
 }
 
@@ -907,12 +910,21 @@ export const MessageBubble = memo(function MessageBubble({
   isFirstInRun: _isFirstInRun,
   isLastInRun,
   accountLabel,
+  secretByToolCallId,
   onRetry
 }: MessageBubbleProps) {
   useDesktopLocale()
   const mine = message.role === 'user'
   const optionWidgets = (!mine && message.widgets?.filter((w) => w.kind === 'option')) || []
-  const tools = (!mine && message.tools) || []
+  const allTools = (!mine && message.tools) || []
+  const secretRequests = !mine && secretByToolCallId
+    ? allTools.flatMap((tool) => {
+        if (tool.name !== 'request_secret') return []
+        const req = secretByToolCallId.get(tool.id)
+        return req ? [req] : []
+      })
+    : []
+  const tools = secretRequests.length > 0 ? allTools.filter((tool) => tool.name !== 'request_secret') : allTools
   const media = useMemo(() => getMessageMedia(message), [message])
   const rich = (!mine && message.richWidgets) || []
   const setActiveDocument = useBotStore((s) => s.setActiveDocument)
@@ -1052,6 +1064,13 @@ export const MessageBubble = memo(function MessageBubble({
       )}
 
       {/* 1. Tool execution trace / thinking status above the assistant reply */}
+      {!mine && secretRequests.length > 0 && (
+        <div className="mb-1.5 flex w-full max-w-[560px] flex-col gap-2">
+          {secretRequests.map((req) => (
+            <DsBotSecretRequestCard key={req.id} request={req} />
+          ))}
+        </div>
+      )}
       {!mine && tools.length > 0 && <ToolChips tools={tools} />}
 
       {/* 2. User uploaded attachment chips / image & video previews */}

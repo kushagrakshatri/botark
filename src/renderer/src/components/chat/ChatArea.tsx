@@ -21,6 +21,7 @@ const OnboardingStage = lazy(() =>
 )
 import { getBotAccounts } from '@/lib/selectors'
 import { useBotStore } from '@/store/botStore'
+import { useDsBotSecretsStore } from '@/store/dsBotSecretsStore'
 import { useOutboxStore } from '@/store/outboxStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 import { ChatHeader } from './ChatHeader'
@@ -141,6 +142,15 @@ export function ChatArea() {
   const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
   const activeDocument = useBotStore((s) => s.activeDocument)
   const setActiveDocument = useBotStore((s) => s.setActiveDocument)
+  const hasPendingDsBotSecrets = useDsBotSecretsStore((s) => {
+    if (bot?.platformId !== 'ds-bot' || !bot.activeAccountId || (bot.selectedAgentId ?? '').startsWith('room:')) return false
+    const view = s.byAccount[bot.activeAccountId]
+    return Boolean(
+      view?.requests.some(
+        (r) => r.status === 'pending' && r.roomId === undefined && (!bot.selectedAgentId || r.agentId === bot.selectedAgentId)
+      )
+    )
+  })
 
   const activeAccount = accounts.find((account) => account.id === bot?.activeAccountId)
   const botId = bot?.id
@@ -338,7 +348,7 @@ export function ChatArea() {
               <MuseBrowserCard accountId={activeAccount.id} sessionId={bot.activeSessionId}
                 replyId={latestMuseReply?.id} typing={typing} activeHint={museBrowserHint} />
             )}
-            {messages.length === 0 && !typing ? (
+            {messages.length === 0 && !typing && !hasPendingDsBotSecrets ? (
               <ConversationIntro
                 bot={bot}
                 canSend={canSend}

@@ -9,6 +9,7 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
     case antigravity = "antigravity"
     case cue = "cue"
     case orca = "orca"
+    case dsBot = "ds-bot"
 
     public var id: String { rawValue }
 
@@ -22,6 +23,7 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .antigravity: return "Antigravity"
         case .cue: return "Cue (Manus)"
         case .orca: return "Orca"
+        case .dsBot: return "DS Bot"
         }
     }
 
@@ -35,6 +37,7 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .antigravity: return "Antigravity"
         case .cue: return "Cue"
         case .orca: return "Orca"
+        case .dsBot: return "DSH"
         }
     }
 
@@ -48,6 +51,7 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .antigravity: return "PlatformAntigravity"
         case .cue: return "PlatformCue"
         case .orca: return "PlatformOrca"
+        case .dsBot: return "PlatformDsBot"
         }
     }
 
@@ -68,7 +72,7 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .hark: return "https://app.hark.com"
         case .cue: return "https://cue.im"
         case .orca: return "https://orca.dev/docs/bots"
-        case .hermes: return ""
+        case .dsBot, .hermes: return ""
         }
     }
 
@@ -82,6 +86,7 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .cue: return String(localized: "Manus Cue Personal Agent")
         case .hermes: return String(localized: "Open-Source SSE Gateway")
         case .orca: return "Orca Desktop Agent"
+        case .dsBot: return "DeepSeek Harness"
         }
     }
 
@@ -444,6 +449,41 @@ public struct SyncedDecisionOption: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+/// Metadata only — describes a DS Bot `request_secret` card; never carries a value.
+public struct SyncedDecisionSecretInput: Codable, Equatable, Sendable {
+    public let requestId: String
+    public let name: String
+    public let kind: String
+    public let delivery: String
+    public let botName: String
+    public let purpose: String?
+    public let minLength: Int
+    public let allowsScope: Bool
+    public let locked: Bool?
+
+    public init(
+        requestId: String,
+        name: String,
+        kind: String,
+        delivery: String,
+        botName: String,
+        purpose: String? = nil,
+        minLength: Int = 4,
+        allowsScope: Bool = false,
+        locked: Bool? = nil
+    ) {
+        self.requestId = requestId
+        self.name = name
+        self.kind = kind
+        self.delivery = delivery
+        self.botName = botName
+        self.purpose = purpose
+        self.minLength = minLength
+        self.allowsScope = allowsScope
+        self.locked = locked
+    }
+}
+
 public struct SyncedDecision: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let source: String
@@ -460,6 +500,7 @@ public struct SyncedDecision: Codable, Identifiable, Equatable, Sendable {
     public let status: String
     public let resolvedOptionId: String?
     public let options: [SyncedDecisionOption]
+    public let secretInput: SyncedDecisionSecretInput?
 
     public var platform: PlatformId? { PlatformId(rawValue: platformId) }
 
@@ -477,7 +518,8 @@ public struct SyncedDecision: Codable, Identifiable, Equatable, Sendable {
         expiresAt: Double? = nil,
         status: String = "pending",
         resolvedOptionId: String? = nil,
-        options: [SyncedDecisionOption]
+        options: [SyncedDecisionOption],
+        secretInput: SyncedDecisionSecretInput? = nil
     ) {
         self.id = id
         self.source = source
@@ -493,6 +535,7 @@ public struct SyncedDecision: Codable, Identifiable, Equatable, Sendable {
         self.status = status
         self.resolvedOptionId = resolvedOptionId
         self.options = options
+        self.secretInput = secretInput
     }
 
     public func isPending(nowMs: Double = Date().timeIntervalSince1970 * 1000) -> Bool {
@@ -505,6 +548,7 @@ public struct SyncedDecision: Codable, Identifiable, Equatable, Sendable {
         switch source {
         case "hermes": return "Hermes"
         case "muse-sentinel": return "Muse Sentinel"
+        case "ds-bot-secret": return "DS Bot"
         default: return "BotArk"
         }
     }
@@ -890,10 +934,20 @@ public struct CreateRoomApiResponse: Decodable, Sendable {
 public struct DecideDecisionRequest: Encodable, Equatable, Sendable {
     public let optionId: String
     public let clientRequestId: String
+    /// Write-only secret value for DS Bot `request_secret`; never stored on device.
+    public let secretValue: String?
+    public let secretScope: String?
 
-    public init(optionId: String, clientRequestId: String) {
+    public init(
+        optionId: String,
+        clientRequestId: String,
+        secretValue: String? = nil,
+        secretScope: String? = nil
+    ) {
         self.optionId = optionId
         self.clientRequestId = clientRequestId
+        self.secretValue = secretValue
+        self.secretScope = secretScope
     }
 }
 

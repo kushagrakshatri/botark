@@ -539,6 +539,65 @@ class SyncProtocolTest {
         assertEquals(2, state.inboxBadgeCount)
     }
 
+    @Test
+    fun dsBotSecretDecisionDecodesMetadataAndEncodesWriteOnlySecret() {
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+        val raw = """
+            {
+              "id": "ds-bot-secret:acc-1:req-1",
+              "source": "ds-bot-secret",
+              "accountId": "acc-1",
+              "platformId": "ds-bot",
+              "approvalId": "req-1",
+              "title": "Chief needs NAS_PASSWORD",
+              "createdAt": 1000.0,
+              "status": "pending",
+              "options": [
+                {"id": "fill", "label": "Save", "style": "primary"},
+                {"id": "cancel", "label": "Cancel", "style": "danger"}
+              ],
+              "secretInput": {
+                "requestId": "req-1",
+                "name": "NAS_PASSWORD",
+                "kind": "fill",
+                "delivery": "vault",
+                "botName": "Chief",
+                "purpose": "Unlock NAS",
+                "minLength": 4,
+                "allowsScope": true
+              }
+            }
+        """.trimIndent()
+        val decoded = json.decodeFromString<SyncedDecision>(raw)
+        assertEquals(PlatformId.DS_BOT, decoded.platform)
+        assertEquals("DS Bot", decoded.sourceBadge)
+        assertEquals("NAS_PASSWORD", decoded.secretInput?.name)
+        assertEquals(true, decoded.secretInput?.allowsScope)
+
+        val legacy = json.decodeFromString<SyncedDecision>(
+            """{"id":"d1","source":"hermes","accountId":"a","platformId":"hermes","title":"t","options":[]}"""
+        )
+        assertNull(legacy.secretInput)
+
+        val encoded = json.encodeToString(
+            com.qybaihe.botark.model.DecideDecisionRequest.serializer(),
+            com.qybaihe.botark.model.DecideDecisionRequest(
+                optionId = "fill",
+                clientRequestId = "and_req_1",
+                secretValue = "WriteOnlyCanary!123",
+                secretScope = "bot"
+            )
+        )
+        val roundTrip = json.decodeFromString(com.qybaihe.botark.model.DecideDecisionRequest.serializer(), encoded)
+        assertEquals("fill", roundTrip.optionId)
+        assertEquals("bot", roundTrip.secretScope)
+        assertEquals("WriteOnlyCanary!123", roundTrip.secretValue)
+        // Snapshots carry metadata only; no secret value ever enters WorkspaceSnapshot.
+        val snapshot = WorkspaceSnapshot(decisions = listOf(decoded))
+        assertFalse(json.encodeToString(WorkspaceSnapshot.serializer(), snapshot).contains("WriteOnlyCanary"))
+        assertTrue(com.qybaihe.botark.service.DesktopBridgeClient.CAPS_QUERY.contains("secret-input-v1"))
+    }
+
     private fun jsonError(code: String): DecideDecisionApiResponse =
         Json { ignoreUnknownKeys = true }.decodeFromString("""{"ok":false,"code":"$code","message":"err"}""")
 }

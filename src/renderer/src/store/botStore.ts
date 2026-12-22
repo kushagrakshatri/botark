@@ -24,6 +24,7 @@ import {
   SEND_STILL_PENDING_TEXT, SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout
 } from './delivery'
 import { createShardedWorkspaceStorage } from './workspaceStorage'
+import { useDsBotSecretsStore } from './dsBotSecretsStore'
 import {
   antigravityHistory, cueHistory, dotHistory, dsBotHistory, geminiWebHistory, grokHistory, harkHistory, hermesHistory, mergeHydratedMessages, orcaHistory,
   mergeIncomingReply, mergeReplyDelta, museHistory, reconcileOrcaHistory, sameChatMessage, type HydratedMergeOptions
@@ -3091,6 +3092,7 @@ export const useBotStore = create<BotHubState>()(
       if (agents.length === 0) {
         agents = adapter.listCachedAgents?.(accountId) ?? []
       }
+      void useDsBotSecretsStore.getState().refresh(accountId).catch(() => undefined)
       if (!isCurrent()) return 0
 
       const state = get()

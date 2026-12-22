@@ -6,7 +6,9 @@ import {
   type DsBotLocalDetection,
   type DsBotMainEvent,
   type DsBotRpcRequest,
-  type DsBotRpcResponse
+  type DsBotRpcResponse,
+  type DsBotSecretWriteRequest,
+  type DsBotSecretWriteResponse
 } from '@shared/ipc'
 import { loadAccountProxyUrl } from '../muse/accountProxy'
 import {
@@ -21,6 +23,7 @@ import {
   forgetDsBotMemory,
   getDsBotHistory,
   getDsBotMemory,
+  getDsBotSecrets,
   getDsBotTeamState,
   getDsBotUsage,
   listDsBotModels,
@@ -33,8 +36,10 @@ import {
   setDsBotModel,
   startDsBotChannelFeed,
   stopDsBotRun,
-  toggleDsBotSchedule
+  toggleDsBotSchedule,
+  writeDsBotSecret
 } from './dsBotClient'
+import { emptyDsBotSecretsView } from './dsBotSecrets'
 import {
   clearDsBotAccount,
   dsBotHandleForAccount,
@@ -52,6 +57,16 @@ function broadcast(payload: DsBotMainEvent): void {
   for (const win of BrowserWindow.getAllWindows()) {
     if (win.isDestroyed() || win.webContents.isDestroyed()) continue
     win.webContents.send(DS_BOT_CHANNELS.event, payload)
+  }
+}
+
+function assertMainFrame(event: { sender: unknown; senderFrame?: unknown }): void {
+  const win =
+    event.sender && typeof event.sender === 'object'
+      ? BrowserWindow.fromWebContents(event.sender as Parameters<typeof BrowserWindow.fromWebContents>[0])
+      : null
+  if (!win || win.isDestroyed() || !event.senderFrame || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) {
+    throw new Error('Desktop window required')
   }
 }
 
@@ -164,6 +179,8 @@ async function runDsBotRpc(req: DsBotRpcRequest): Promise<DsBotRpcResponse> {
     switch (req.op) {
       case 'listTargets':
         return { ok: true, data: await listDsBotTargets(req.accountId) }
+      case 'listSecrets':
+        return { ok: true, data: await getDsBotSecrets(req.accountId) }
       case 'getState':
         return { ok: true, data: await getDsBotTeamState(req.accountId) }
       case 'listModels':
@@ -409,11 +426,21 @@ export function registerDsBotIpc(): void {
     await clearDsBotAccount(accountId)
     if (accountId !== '*') {
       broadcast({ type: 'login', accountId, signedIn: false })
+      broadcast({ type: 'secrets', accountId, snapshot: emptyDsBotSecretsView(accountId, false) })
     }
     return { accountId, signedIn: false }
   })
 
-  ipcMain.handle(DS_BOT_CHANNELS.rpc, async (_event, req: DsBotRpcRequest): Promise<DsBotRpcResponse> => {
+  ipcMain.handle(DS_BOT_CHANNELS.rpc, async (event, req: DsBotRpcRequest): Promise<DsBotRpcResponse> => {
+    assertMainFrame(event)
     return runDsBotRpc(req)
   })
+
+  ipcMain.handle(
+    DS_BOT_CHANNELS.secretWrite,
+    async (event, req: DsBotSecretWriteRequest): Promise<DsBotSecretWriteResponse> => {
+      assertMainFrame(event)
+      return writeDsBotSecret(req)
+    }
+  )
 }

@@ -10,8 +10,24 @@ import type {
   MobileSyncedDecisionOption
 } from '@shared/mobileSync'
 
-export type DecisionSourceKind = 'hermes' | 'muse-sentinel' | 'internal'
+export type DecisionSourceKind = 'hermes' | 'muse-sentinel' | 'internal' | 'ds-bot-secret'
 export type DecisionStatus = 'pending' | 'resolved' | 'expired'
+
+/** Metadata only — describes a DS Bot `request_secret` card; never carries a value. */
+export interface DecisionSecretInputMeta {
+  requestId: string
+  name: string
+  kind: 'fill' | 'allow'
+  delivery: 'vault' | 'ref' | 'file'
+  botName: string
+  purpose?: string
+  minLength: number
+  allowsScope: boolean
+  secretShellMode?: 'env' | 'file'
+  savedScopeLabel?: string
+  locked?: boolean
+  readOnly?: boolean
+}
 export type DecisionOptionStyle = 'primary' | 'danger' | 'default'
 
 export interface DecisionOption {
@@ -60,6 +76,7 @@ export interface DecisionItem {
   callerLabel?: string
   resolvedOptionId?: string
   optionRoutes?: Record<string, DecisionOptionRoute>
+  secretInput?: DecisionSecretInputMeta
 }
 
 export type DecisionDecideErrorCode =
@@ -85,6 +102,8 @@ export interface DecisionSource {
   matches(item: DecisionItem): boolean
   list?(): Promise<DecisionItem[]> | DecisionItem[]
   decide(item: DecisionItem, optionId: string): Promise<DecisionDecideOutcome>
+  /** Write-only secret submission for sources that accept a masked value. */
+  submitInput?(item: DecisionItem, value: string, scope?: 'all' | 'bot'): Promise<DecisionDecideOutcome>
 }
 
 export interface DecisionSourceRegistry {
@@ -93,6 +112,7 @@ export interface DecisionSourceRegistry {
   list(): Promise<DecisionItem[]>
   sourceFor(item: DecisionItem): DecisionSource | undefined
   decide(item: DecisionItem, optionId: string, now?: number): Promise<DecisionDecideOutcome>
+  submitInput(item: DecisionItem, value: string, scope?: 'all' | 'bot', now?: number): Promise<DecisionDecideOutcome>
 }
 
 export const DECISION_RESOLVED_FEEDBACK_MS = 2_500
@@ -106,7 +126,9 @@ const TERMINAL_RESOLVED_STATUSES = new Set([
   'cancelled',
   'canceled',
   'resolved',
-  'decided'
+  'decided',
+  'saved',
+  'filled'
 ])
 
 const TERMINAL_EXPIRED_STATUSES = new Set(['timed_out', 'expired'])
@@ -505,7 +527,22 @@ export function toMobileSyncedDecision(item: DecisionItem): MobileSyncedDecision
     ...(item.expiresAt !== undefined ? { expiresAt: item.expiresAt } : {}),
     status: item.status,
     ...(item.resolvedOptionId ? { resolvedOptionId: item.resolvedOptionId } : {}),
-    options
+    options,
+    ...(item.secretInput
+      ? {
+          secretInput: {
+            requestId: item.secretInput.requestId,
+            name: item.secretInput.name,
+            kind: item.secretInput.kind,
+            delivery: item.secretInput.delivery,
+            botName: item.secretInput.botName,
+            ...(item.secretInput.purpose ? { purpose: item.secretInput.purpose } : {}),
+            minLength: item.secretInput.minLength,
+            allowsScope: item.secretInput.allowsScope,
+            ...(item.secretInput.locked ? { locked: true } : {})
+          }
+        }
+      : {})
   }
 }
 
@@ -539,7 +576,8 @@ export function fromMobileSyncedDecision(item: MobileSyncedDecision): DecisionIt
       label: opt.label,
       ...(opt.style ? { style: opt.style } : {})
     })),
-    optionRoutes
+    optionRoutes,
+    ...(item.secretInput ? { secretInput: { ...item.secretInput } } : {})
   }
 }
 
@@ -649,6 +687,22 @@ export function createDecisionSourceRegistry(initial: readonly DecisionSource[] 
         return { ok: false, code: 'unavailable', message: 'No decision handler is registered for this item' }
       }
       return source.decide(item, optionId)
+    },
+    async submitInput(item, value, scope, now = Date.now()) {
+      if (isDecisionExpired(item, now)) {
+        return { ok: false, code: 'decision_expired', message: 'This decision has expired' }
+      }
+      if (item.status === 'resolved') {
+        return { ok: false, code: 'already_resolved', message: 'This decision was already resolved' }
+      }
+      if (!item.secretInput || typeof value !== 'string' || value.trim().length < item.secretInput.minLength) {
+        return { ok: false, code: 'invalid_option', message: 'A valid secret value is required' }
+      }
+      const source = sources.find((candidate) => candidate.matches(item) && typeof candidate.submitInput === 'function')
+      if (!source?.submitInput) {
+        return { ok: false, code: 'unavailable', message: 'This decision source cannot accept secret input' }
+      }
+      return source.submitInput(item, value, scope)
     }
   }
 }

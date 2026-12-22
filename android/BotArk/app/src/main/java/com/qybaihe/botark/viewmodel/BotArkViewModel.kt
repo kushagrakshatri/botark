@@ -781,7 +781,12 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun decideDecision(decision: SyncedDecision, option: SyncedDecisionOption) {
+    fun decideDecision(
+        decision: SyncedDecision,
+        option: SyncedDecisionOption,
+        secretValue: String? = null,
+        secretScope: String? = null
+    ) {
         // Double-tap guard: ignore taps while this decision is already in flight.
         if (!pendingDecisionIds.add(decision.id)) return
         val state = _uiState.value
@@ -810,13 +815,16 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         val requestId = decisionRequestTracker.clientRequestId(decision.id, option.id)
         viewModelScope.launch {
             try {
-                bridge.decideDecision(desktop, decision.id, option.id, requestId)
+                bridge.decideDecision(desktop, decision.id, option.id, requestId, secretValue, secretScope)
                 decisionRequestTracker.clear(decision.id)
                 removeDecisionOptimistically(decision.id)
                 setTemporaryDecisionFeedback(decision.id, DecisionCardFeedback.Resolved(option.displayLabel))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (secretValue != null) {
+                    decisionRequestTracker.clear(decision.id)
+                }
                 val message = e.message ?: tr("决策提交失败")
                 val lowered = message.lowercase()
                 when {

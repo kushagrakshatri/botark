@@ -85,6 +85,15 @@ struct ApprovalsView: View {
 
     @ViewBuilder
     private func decisionCard(_ decision: SyncedDecision) -> some View {
+        if decision.secretInput != nil {
+            SecretInputDecisionCard(decision: decision, store: store)
+        } else {
+            standardDecisionCard(decision)
+        }
+    }
+
+    @ViewBuilder
+    private func standardDecisionCard(_ decision: SyncedDecision) -> some View {
         let isBusy = store.decidingDecisionIds.contains(decision.id)
         let feedback = store.decisionFeedback[decision.id]
         let platform = decision.platform ?? (decision.source == "hermes" ? .hermes : .metaMuse)
@@ -340,6 +349,251 @@ private struct DecisionFlowLayout: Layout {
             subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
             x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+
+/// Masked write-only DS Bot `request_secret` card. The typed value lives only in local
+/// `@State`, is sent once to the authenticated desktop `/decisions/:id/decide` endpoint,
+/// and is cleared on completion or disappearance — never cached to disk or sent as chat.
+private struct SecretInputDecisionCard: View {
+    let decision: SyncedDecision
+    @Bindable var store: BotArkStore
+
+    @State private var draft: String = ""
+    @State private var scope: String = "all"
+    @State private var replacing: Bool = false
+    @State private var localSubmitting: Bool = false
+
+    private var meta: SyncedDecisionSecretInput { decision.secretInput! }
+    private var isBusy: Bool { localSubmitting || store.decidingDecisionIds.contains(decision.id) }
+    private var filling: Bool { meta.kind == "fill" || replacing }
+    private var trimmedCount: Int { draft.trimmingCharacters(in: .whitespacesAndNewlines).count }
+    private var ready: Bool { trimmedCount >= max(1, meta.minLength) && meta.locked != true }
+    private var platform: PlatformId { decision.platform ?? .dsBot }
+
+    private var title: String {
+        meta.kind == "allow"
+            ? String.localizedStringWithFormat(String(localized: "Let %@ use %@?"), meta.botName, meta.name)
+            : String.localizedStringWithFormat(String(localized: "%@ needs a key"), meta.botName)
+    }
+
+    private var deliveryNote: String {
+        switch meta.delivery {
+        case "ref":
+            return String(localized: "One-time reference: deleted on first use and expires in 24 hours. Never sent as a chat message.")
+        case "file":
+            return String.localizedStringWithFormat(
+                String(localized: "Saved to a private temporary file deleted after 24 hours. %@ receives only the file path."),
+                meta.botName
+            )
+        default:
+            return String.localizedStringWithFormat(
+                String(localized: "%@ never sees the value. It is delivered directly to the DS Bot vault."),
+                meta.botName
+            )
+        }
+    }
+
+    private var submitLabel: String {
+        switch meta.delivery {
+        case "ref": return String(localized: "Provide once")
+        case "file": return String(localized: "Save to file")
+        default: return String(localized: "Save")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                PlatformIconView(platform: platform, size: 17)
+                Text(meta.botName)
+                    .font(ArkFont.semibold(13))
+                Text(decision.sourceBadge)
+                    .font(ArkFont.medium(10))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(ArkTheme.subtleFill, in: Capsule())
+                Spacer()
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+
+            Text(title)
+                .font(ArkFont.semibold(14))
+
+            HStack(spacing: 6) {
+                Text(meta.name)
+                    .font(ArkFont.mono(11.5))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(ArkTheme.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                if let purpose = meta.purpose, !purpose.isEmpty {
+                    Text(purpose)
+                        .font(ArkFont.medium(11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                }
+            }
+
+            if meta.locked == true {
+                Label(String(localized: "The DS Bot secrets store is locked. Unlock it on the desktop first."), systemImage: "lock.fill")
+                    .font(ArkFont.medium(11))
+                    .foregroundStyle(ArkTheme.amber)
+            }
+
+            if filling {
+                SecureField(
+                    String.localizedStringWithFormat(String(localized: "Value of %@"), meta.name),
+                    text: $draft
+                )
+                .font(ArkFont.mono(13))
+                .textContentType(.none)
+                .autocorrectionDisabled(true)
+                .textInputAutocapitalization(.never)
+                .disabled(isBusy)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
+                .background(ArkTheme.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(ArkTheme.hairline, lineWidth: 0.8)
+                )
+
+                if meta.allowsScope {
+                    Picker(String(localized: "Who may use it"), selection: $scope) {
+                        Text(String(localized: "All Bots")).tag("all")
+                        Text(String.localizedStringWithFormat(String(localized: "Only %@"), meta.botName)).tag("bot")
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(isBusy)
+                }
+            }
+
+            Label(deliveryNote, systemImage: "lock")
+                .font(ArkFont.medium(11))
+                .foregroundStyle(.secondary)
+
+            if filling && !draft.isEmpty && trimmedCount < meta.minLength {
+                Text(String.localizedStringWithFormat(String(localized: "At least %lld characters."), meta.minLength))
+                    .font(ArkFont.medium(11))
+                    .foregroundStyle(ArkTheme.amber)
+            }
+
+            if let feedback = store.decisionFeedback[decision.id] {
+                ApprovalsFeedbackBannerView(feedback: feedback)
+            }
+
+            HStack(spacing: 8) {
+                if meta.kind == "allow" && !replacing {
+                    Button(String(localized: "Replace value")) { replacing = true }
+                        .font(ArkFont.medium(11.5))
+                        .foregroundStyle(.secondary)
+                        .disabled(isBusy)
+                }
+                Spacer()
+                if let cancelOption = decision.options.first(where: { $0.id == "cancel" }) {
+                    Button(String(localized: "Cancel")) {
+                        guard !isBusy else { return }
+                        draft = ""
+                        Task { await store.decideDecision(decision, option: cancelOption) }
+                    }
+                    .font(ArkFont.semibold(11.5))
+                    .foregroundStyle(ArkTheme.rose)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(ArkTheme.rose.opacity(0.10), in: Capsule())
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+                }
+                if filling {
+                    Button {
+                        submitSecret()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isBusy { ProgressView().controlSize(.mini) }
+                            Text(submitLabel).font(ArkFont.semibold(11.5))
+                        }
+                        .foregroundStyle(ArkTheme.onInk)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 6)
+                        .background(ArkTheme.ink, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!ready || isBusy)
+                    .opacity(!ready || isBusy ? 0.45 : 1)
+                } else if let allowOption = decision.options.first(where: { $0.id == "allow" }) {
+                    Button(String(localized: "Allow")) {
+                        guard !isBusy else { return }
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        Task { await store.decideDecision(decision, option: allowOption) }
+                    }
+                    .font(ArkFont.semibold(11.5))
+                    .foregroundStyle(ArkTheme.onInk)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 6)
+                    .background(ArkTheme.ink, in: Capsule())
+                    .buttonStyle(.plain)
+                    .disabled(isBusy || meta.locked == true)
+                }
+            }
+        }
+        .padding(14)
+        .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(ArkTheme.hairline, lineWidth: 0.8)
+        )
+        .shadow(color: ArkTheme.cardShadow, radius: 10, y: 4)
+        .onDisappear {
+            draft = ""
+        }
+    }
+
+    private func submitSecret() {
+        guard ready, !isBusy else { return }
+        guard let fillOption = decision.options.first(where: { $0.id == "fill" }) else { return }
+        let valueToSend = draft
+        let scopeToSend = meta.allowsScope ? scope : nil
+        localSubmitting = true
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        Task {
+            await store.decideDecision(
+                decision,
+                option: fillOption,
+                secretValue: valueToSend,
+                secretScope: scopeToSend
+            )
+            draft = ""
+            localSubmitting = false
+        }
+    }
+}
+
+private struct ApprovalsFeedbackBannerView: View {
+    let feedback: DecisionCardFeedback
+
+    var body: some View {
+        switch feedback {
+        case .resolved(let optionLabel):
+            Label(String.localizedStringWithFormat(String(localized: "Resolved · %@"), optionLabel), systemImage: "checkmark.circle.fill")
+                .font(ArkFont.medium(11.5))
+                .foregroundStyle(.green)
+        case .alreadyResolved:
+            Label(String(localized: "Already resolved"), systemImage: "checkmark.circle")
+                .font(ArkFont.medium(11.5))
+                .foregroundStyle(.secondary)
+        case .expired:
+            Label(String(localized: "Expired"), systemImage: "clock")
+                .font(ArkFont.medium(11.5))
+                .foregroundStyle(.secondary)
+        case .failed(let message):
+            Label(message, systemImage: "exclamationmark.triangle.fill")
+                .font(ArkFont.medium(11.5))
+                .foregroundStyle(ArkTheme.rose)
         }
     }
 }

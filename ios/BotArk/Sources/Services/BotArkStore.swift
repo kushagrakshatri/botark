@@ -754,7 +754,12 @@ public final class BotArkStore {
         }
     }
 
-    public func decideDecision(_ decision: SyncedDecision, option: SyncedDecisionOption) async {
+    public func decideDecision(
+        _ decision: SyncedDecision,
+        option: SyncedDecisionOption,
+        secretValue: String? = nil,
+        secretScope: String? = nil
+    ) async {
         // Double-tap guard: ignore taps while a decision for this card is already in flight.
         guard !decidingDecisionIds.contains(decision.id) else { return }
         guard let desktop = pairedDesktop, connectionState.isBridgeConnected else {
@@ -777,7 +782,9 @@ public final class BotArkStore {
                 desktop: desktop,
                 decisionId: decision.id,
                 optionId: option.id,
-                clientRequestId: requestId
+                clientRequestId: requestId,
+                secretValue: secretValue,
+                secretScope: secretScope
             )
             decisionRequestTracker.clear(decisionId: decision.id)
             if var decisions = snapshot.decisions {
@@ -787,6 +794,10 @@ public final class BotArkStore {
             }
             setTemporaryDecisionFeedback(.resolved(optionLabel: option.displayLabel), for: decision.id)
         } catch {
+            if secretValue != nil {
+                // Allow a corrected secret submission to dispatch with a fresh idempotency key.
+                decisionRequestTracker.clear(decisionId: decision.id)
+            }
             let message = error.localizedDescription
             let lowered = message.lowercased()
             if lowered.contains("expired") {

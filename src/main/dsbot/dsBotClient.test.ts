@@ -39,6 +39,7 @@ import {
   forgetDsBotMemory,
   getDsBotHistory,
   getDsBotMemory,
+  getDsBotSecrets,
   getDsBotUsage,
   listDsBotModels,
   listDsBotSchedules,
@@ -47,7 +48,8 @@ import {
   probeDsBotConnection,
   sendDsBotMessage,
   setDsBotModel,
-  toggleDsBotSchedule
+  toggleDsBotSchedule,
+  writeDsBotSecret
 } from './dsBotClient'
 import {
   createDsBotNoisePrologue,
@@ -82,6 +84,7 @@ describe('dsBotClient (MCP, Channel SSE, and Encrypted Relay)', () => {
   let relayPort = 0
   let relayConnectionCount = 0
   let relayHandshakeDelayMs = 0
+  let relaySecretCanceled = false
   const relaySessions = new Set<{
     ws: WebSocket
     ready: boolean
@@ -375,17 +378,35 @@ describe('dsBotClient (MCP, Channel SSE, and Encrypted Relay)', () => {
           }
           if (req.type !== 'rpc.request') return
           const ep = req.payload.params.endpoint
+          channelCalls.push({ endpoint: `relay:${ep}`, payload: req.payload.params.payload })
           let value: unknown = true
           if (ep === 'hello') value = { api: 1, plugin: { name: 'ds-bot', version: '0.3.9' } }
           else if (ep === 'state') {
+            const canceled = relaySecretCanceled
             value = {
               revision: 1,
               mainBotId: 'chief',
               bots: [{ id: 'chief', name: 'Chief', role: 'Relay Lead', main: true }],
               rooms: [],
               work: { bots: {}, rooms: {}, approvals: [] },
-              questions: {}
+              questions: {},
+              secrets: [{ name: 'RELAY_TOKEN', scope: 'all', purpose: 'Relay test', value: 'host-only-canary' }],
+              secretRequests: {
+                chief: [
+                  {
+                    id: 'relay_req_1',
+                    sessionId: 'sess_chief',
+                    name: 'RELAY_TOKEN',
+                    kind: 'fill',
+                    delivery: 'vault',
+                    status: canceled ? 'canceled' : 'pending',
+                    askedAt: 1
+                  }
+                ]
+              }
             }
+          } else if (ep === 'secret-cancel') {
+            relaySecretCanceled = true
           } else if (ep === 'send') {
             setTimeout(() => {
               for (const peer of relaySessions) {
@@ -431,6 +452,7 @@ describe('dsBotClient (MCP, Channel SSE, and Encrypted Relay)', () => {
     cancelAllDsBotRuns('*')
     await clearDsBotAccount('*')
     channelCalls.length = 0
+    relaySecretCanceled = false
   })
 
   afterAll(async () => {
@@ -646,6 +668,29 @@ describe('dsBotClient (MCP, Channel SSE, and Encrypted Relay)', () => {
       text: 'Encrypted ping'
     })
     expect(res.replyText).toBe('Encrypted reply!')
+
+    const secrets = await getDsBotSecrets(accountId)
+    expect(secrets.supported).toBe(true)
+    expect(secrets.requests[0]).toMatchObject({ id: 'relay_req_1', botName: 'Chief', status: 'pending' })
+    expect(JSON.stringify(secrets)).not.toContain('host-only-canary')
+
+    const filled = await writeDsBotSecret({
+      accountId,
+      op: 'fill',
+      requestId: 'relay_req_1',
+      value: 'RelaySecretCanary!42',
+      scope: 'bot'
+    })
+    expect(filled.ok).toBe(true)
+    expect(channelCalls).toContainEqual({
+      endpoint: 'relay:secret-set',
+      payload: { requestId: 'relay_req_1', value: 'RelaySecretCanary!42', scope: 'bot' }
+    })
+    expect(JSON.stringify(filled)).not.toContain('RelaySecretCanary!42')
+
+    const canceled = await writeDsBotSecret({ accountId, op: 'cancel', requestId: 'relay_req_1' })
+    expect(canceled.ok).toBe(true)
+    expect(canceled.ok && canceled.snapshot.requests[0]?.status).toBe('canceled')
   })
 
   it('shares a single in-flight relay connection across concurrent calls without duplicating stream deltas', async () => {

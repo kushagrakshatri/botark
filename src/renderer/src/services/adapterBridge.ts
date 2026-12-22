@@ -2,6 +2,7 @@ import { getEventBot } from './sessionEvents'
 import { adapterRegistry } from "@adapters/registry"
 import type { AdapterEvent, IncomingMessage, PlatformId } from "@adapters/types"
 import { useBotStore } from "@/store/botStore"
+import { useDsBotSecretsStore } from "@/store/dsBotSecretsStore"
 import { usePeerSelection } from "@/services/peerSelection"
 import { HISTORY_POLL_INTERVAL_MS, historyRefreshCoordinator, type HistoryRefreshReason } from "@/store/historyRefresh"
 import { replyWatchdog as watchdog } from "@/store/replyWatchdog"
@@ -375,10 +376,19 @@ export function startAdapterBridge(): () => void {
   if (dsBotBridge?.onEvent) {
     unsubscribers.push(
       dsBotBridge.onEvent((event) => {
+        if (event.type === "secrets") {
+          useDsBotSecretsStore.getState().applySnapshot(event.snapshot)
+          return
+        }
         const store = useBotStore.getState()
         if (!store.accounts[event.accountId]) return
         if (event.type === "roster_changed") {
           void store.syncDsBotAccountBots(event.accountId).catch(() => undefined)
+          void useDsBotSecretsStore.getState().refresh(event.accountId).catch(() => undefined)
+          return
+        }
+        if (event.type === "login" && !event.signedIn) {
+          useDsBotSecretsStore.getState().clearAccount(event.accountId)
           return
         }
         if (event.type === "stream" && !event.conversationId && event.agentId) {
