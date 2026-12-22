@@ -8,16 +8,22 @@ import type { Bot, ChatMessage } from '@/types'
 import { createDecisionSourceRegistry, toMobileSyncedDecision } from '@/workspace/decisionsModel'
 import {
   dsBotSecretDecisionSource,
+  formatDsBotSecretScope,
   listDsBotSecretDecisions,
   mapDsBotSecretRequestToDecision
 } from '@/workspace/dsBotSecretDecisionSource'
+import { startMobileSyncBridge } from '@/services/mobileSyncBridge'
+import type { MobileDecisionDecideCommand, MobileDecisionDecideResult, MobileSyncStateView } from '@shared/mobileSync'
 
 const CANARY = 'RendererCanarySecret!654'
 
 const bridgeMocks = vi.hoisted(() => ({
   rpc: vi.fn(),
   secretWrite: vi.fn(),
-  onEvent: vi.fn(() => () => undefined)
+  onEvent: vi.fn(() => () => undefined),
+  mobileDecideHandler: undefined as undefined | ((cmd: MobileDecisionDecideCommand) => Promise<MobileDecisionDecideResult>),
+  pushEvent: vi.fn(),
+  pushSnapshot: vi.fn()
 }))
 
 vi.mock('@/lib/bridge', () => ({
@@ -26,6 +32,31 @@ vi.mock('@/lib/bridge', () => ({
       rpc: bridgeMocks.rpc,
       secretWrite: bridgeMocks.secretWrite,
       onEvent: bridgeMocks.onEvent
+    },
+    mobileSync: {
+      getState: async (): Promise<MobileSyncStateView> => ({
+        running: false,
+        port: null,
+        primaryHost: null,
+        hostName: 'Test',
+        hosts: [],
+        pairUri: null,
+        pairExpiresAtMs: 0,
+        fingerprint: '',
+        includeDirectCredentials: false,
+        devices: []
+      }),
+      pushEvent: bridgeMocks.pushEvent,
+      pushSnapshot: bridgeMocks.pushSnapshot,
+      onStateChanged: () => () => undefined,
+      onCommand: () => () => undefined,
+      onSendCommand: () => () => undefined,
+      onDecideDecisionCommand: (fn: (cmd: MobileDecisionDecideCommand) => Promise<MobileDecisionDecideResult>) => {
+        bridgeMocks.mobileDecideHandler = fn
+        return () => {
+          bridgeMocks.mobileDecideHandler = undefined
+        }
+      }
     }
   })
 }))
@@ -267,6 +298,80 @@ describe('dsBotSecretDecisionSource & Decision Inbox coalescing', () => {
     expect(mapped?.status).toBe('pending')
     const settledReq = { ...makeView().requests[0]!, status: 'canceled' as const }
     expect(mapDsBotSecretRequestToDecision(settledReq, makeView(), [makeBot()])).toBeNull()
+  })
+
+  it('never routes cancel/allow + secretValue to submitInput and ignores disallowed secretScope widening', async () => {
+    const view = makeView({
+      requests: [
+        { ...makeView().requests[0]!, id: 'req-ref', delivery: 'ref' },
+        { ...makeView().requests[0]!, id: 'req-allow', name: 'SAVED_KEY', kind: 'allow' }
+      ],
+      secrets: [{ name: 'SAVED_KEY', scope: ['other'] }]
+    })
+    useDsBotSecretsStore.getState().applySnapshot(view)
+    bridgeMocks.rpc.mockResolvedValue({ ok: true, data: view })
+    bridgeMocks.secretWrite.mockImplementation(async (req: DsBotSecretWriteRequest) => ({
+      ok: true,
+      status: req.op === 'cancel' ? 'canceled' : req.op === 'allow' ? 'allowed' : 'saved',
+      snapshot: view
+    }))
+
+    const stop = startMobileSyncBridge()
+    try {
+      const handle = bridgeMocks.mobileDecideHandler!
+      expect(handle).toBeTypeOf('function')
+
+      const cancelWithSecret = await handle({
+        decisionId: 'ds-bot-secret:acc-1:req-ref',
+        accountId: 'acc-1',
+        approvalId: 'req-ref',
+        optionId: 'cancel',
+        secretValue: CANARY
+      })
+      expect(cancelWithSecret.ok).toBe(true)
+      expect(bridgeMocks.secretWrite).toHaveBeenLastCalledWith({ accountId: 'acc-1', op: 'cancel', requestId: 'req-ref' })
+
+      const allowWithSecret = await handle({
+        decisionId: 'ds-bot-secret:acc-1:req-allow',
+        accountId: 'acc-1',
+        approvalId: 'req-allow',
+        optionId: 'allow',
+        secretValue: CANARY,
+        secretScope: 'all'
+      })
+      expect(allowWithSecret.ok).toBe(true)
+      expect(bridgeMocks.secretWrite).toHaveBeenLastCalledWith({ accountId: 'acc-1', op: 'allow', requestId: 'req-allow' })
+
+      const refFill = await handle({
+        decisionId: 'ds-bot-secret:acc-1:req-ref',
+        accountId: 'acc-1',
+        approvalId: 'req-ref',
+        optionId: 'fill',
+        secretValue: CANARY,
+        secretScope: 'all'
+      })
+      expect(refFill.ok).toBe(true)
+      const lastCall = bridgeMocks.secretWrite.mock.calls.at(-1)![0] as DsBotSecretWriteRequest
+      expect(lastCall.op).toBe('fill')
+      expect(lastCall).not.toHaveProperty('scope')
+    } finally {
+      stop()
+    }
+  })
+
+  it('propagates readOnly in mobile decision metadata', () => {
+    const view = makeView({ readOnly: true })
+    const mapped = mapDsBotSecretRequestToDecision(view.requests[0]!, view, [makeBot()])!
+    expect(mapped.secretInput?.readOnly).toBe(true)
+    const wire = toMobileSyncedDecision(mapped)
+    expect(wire.secretInput?.readOnly).toBe(true)
+  })
+
+  it('formats secret scopes as No Bot or resolved bot names instead of raw ids', () => {
+    const bots = [makeBot(), makeBot({ id: 'b2', name: 'Coder', selectedAgentId: 'bot:coder' })]
+    expect(formatDsBotSecretScope([], 'Chief', translate.bind(null, 'en'), bots)).toBe('No Bot')
+    expect(formatDsBotSecretScope(['chief', 'coder'], 'Chief', translate.bind(null, 'en'), bots)).toBe('Chief and Coder')
+    expect(formatDsBotSecretScope('all', 'Chief', translate.bind(null, 'en'), bots)).toBe('All Bots')
   })
 })
 

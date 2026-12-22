@@ -92,6 +92,11 @@ public final class BotArkStore {
         connectionState.isBridgeConnected && desktopCapabilities.contains(DesktopBridgeClient.decisionsCapability)
     }
 
+    /// True only when the paired desktop echoed `secret-input-v1`.
+    public var supportsSecretInput: Bool {
+        connectionState.isBridgeConnected && desktopCapabilities.contains(DesktopBridgeClient.secretInputCapability)
+    }
+
     public var pendingDecisions: [SyncedDecision] {
         let now = Date().timeIntervalSince1970 * 1000
         return (snapshot.decisions ?? [])

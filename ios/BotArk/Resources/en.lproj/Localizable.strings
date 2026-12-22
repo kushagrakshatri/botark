@@ -228,3 +228,5 @@
 "Save" = "Save";
 "Cancel" = "Cancel";
 "Allow" = "Allow";
+"Enter %@ securely in BotArk on the desktop or in DS Bot; values are never sent as chat messages." = "Enter %@ securely in BotArk on the desktop or in DS Bot; values are never sent as chat messages.";
+"DS Bot is currently read-only. Answer the card in the DS Bot native client." = "DS Bot is currently read-only. Answer the card in the DS Bot native client.";

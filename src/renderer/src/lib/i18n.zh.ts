@@ -1400,4 +1400,7 @@ export const ZH: Record<string, string> = {
   "One-time reference: deleted on first use and expires in 24 hours. Never sent as a chat message.": "一次性引用：首次使用后即删除，24 小时后过期。绝不会作为聊天消息发送。",
   "Saved to a private temporary file (0600) deleted after 24 hours. {bot} receives only the file path.": "保存到 24 小时后删除的私有临时文件（0600）。{bot} 只能拿到文件路径。",
   "Delivered directly to the DS Bot vault. {bot} never sees the plaintext value.": "直接送入 DS Bot 密钥库。{bot} 永远看不到明文。",
+  "No Bot": "无 Bot",
+  " and ": " 和 ",
+  "Press Ctrl/⌘ + Enter to submit.": "按 Ctrl/⌘ + Enter 提交。",
 }

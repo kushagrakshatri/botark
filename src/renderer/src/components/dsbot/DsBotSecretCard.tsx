@@ -9,6 +9,8 @@ import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
 import { useT } from '@/lib/i18n'
 import { useDsBotSecretsStore } from '@/store/dsBotSecretsStore'
+import { useBotStore } from '@/store/botStore'
+import type { Bot } from '@/types'
 import { findDsBotSavedSecret, formatDsBotSecretScope } from '@/workspace/dsBotSecretDecisionSource'
 
 export const DS_BOT_SECRET_MIN_LENGTH = 4
@@ -30,11 +32,14 @@ export interface DsBotSecretCardProps {
   busyOp?: string
   errorMessage?: string
   compact?: boolean
+  bots?: readonly Bot[]
   onFill: (value: string, scope: DsBotSecretScopeChoice) => Promise<{ ok: boolean; message?: string }>
   onFillReference?: (reference: string, scope: DsBotSecretScopeChoice) => Promise<{ ok: boolean; message?: string }>
   onAllow: () => Promise<unknown>
   onCancel: () => Promise<unknown>
 }
+
+const NO_BOTS: readonly Bot[] = []
 
 export const DsBotSecretCard = memo(function DsBotSecretCard({
   request,
@@ -45,6 +50,7 @@ export const DsBotSecretCard = memo(function DsBotSecretCard({
   busyOp,
   errorMessage,
   compact = false,
+  bots = NO_BOTS,
   onFill,
   onFillReference,
   onAllow,
@@ -82,7 +88,7 @@ export const DsBotSecretCard = memo(function DsBotSecretCard({
   }, [])
 
   if (request.status !== 'pending') {
-    return <SettledSecretCard request={request} compact={compact} />
+    return <SettledSecretCard request={request} compact={compact} bots={bots} />
   }
 
   const delivery = request.delivery
@@ -142,13 +148,19 @@ export const DsBotSecretCard = memo(function DsBotSecretCard({
   }
 
   const handleCancel = () => {
-    if (submittingRef.current || effectiveBusyOp) return
+    if (readOnly || submittingRef.current || effectiveBusyOp) return
     runAction('cancel', onCancel)
   }
 
-  const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+  const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     if (event.key !== 'Enter') return
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
+    if (event.currentTarget.tagName === 'TEXTAREA') {
+      if (!event.metaKey && !event.ctrlKey) return
+      event.preventDefault()
+      handleSave()
+      return
+    }
     if (event.shiftKey) return
     event.preventDefault()
     handleSave()
@@ -194,7 +206,7 @@ export const DsBotSecretCard = memo(function DsBotSecretCard({
       {request.kind === 'allow' && !replacing && (
         <div className="mt-2.5 flex items-center gap-2 rounded-lg bg-hover px-2.5 py-2 text-[12px] text-ink-secondary">
           <KeyRound className="size-3.5 shrink-0 text-ink" aria-hidden />
-          <span>{t('Saved for {scope}', { scope: formatDsBotSecretScope(savedSecret?.scope, request.botName, t) })}</span>
+          <span>{t('Saved for {scope}', { scope: formatDsBotSecretScope(savedSecret?.scope, request.botName, t, bots) })}</span>
         </div>
       )}
 
@@ -252,8 +264,9 @@ export const DsBotSecretCard = memo(function DsBotSecretCard({
               className="h-9 w-full rounded-lg border border-line-strong bg-main px-3 font-mono text-[13px] text-ink outline-none placeholder:text-ink-faint focus:border-accent-600"
             />
           ) : (
-            <input
-              type="password"
+            <textarea
+              rows={2}
+              data-masked=""
               aria-label={t('Value of {name}', { name: request.name })}
               placeholder={t('Value of {name}', { name: request.name })}
               value={value}
@@ -264,10 +277,11 @@ export const DsBotSecretCard = memo(function DsBotSecretCard({
               autoCapitalize="off"
               data-1p-ignore="true"
               data-lpignore="true"
+              data-bwignore="true"
               data-form-type="other"
               onChange={(e) => setValue(e.target.value)}
               onKeyDown={handleInputKeyDown}
-              className="h-9 w-full rounded-lg border border-line-strong bg-main px-3 font-mono text-[13px] text-ink outline-none placeholder:font-sans placeholder:text-ink-faint focus:border-accent-600"
+              className="max-h-40 min-h-[42px] w-full resize-y whitespace-pre-wrap break-all rounded-lg border border-line-strong bg-main px-3 py-2 font-mono text-[13px] leading-5 text-ink outline-none [-webkit-text-security:disc] placeholder:font-sans placeholder:text-ink-faint placeholder:[-webkit-text-security:none] focus:border-accent-600"
             />
           )}
         </div>
@@ -284,6 +298,9 @@ export const DsBotSecretCard = memo(function DsBotSecretCard({
                 ? t('{bot} never sees the value. Only the op:// reference is saved; 1Password unlocks it on demand.', { bot: request.botName })
                 : t("{bot} never sees the value. It reaches {bot}'s shell as {envVar}.", { bot: request.botName, envVar })}
           {shortHint && <span className="ml-1 font-medium text-status-attention-ink">{shortHint}</span>}
+          {!usingExternal && value.includes('\n') && (
+            <span className="ml-1 text-ink-faint">{t('Press Ctrl/⌘ + Enter to submit.')}</span>
+          )}
           {usingExternal && reference !== '' && !refReady && (
             <span className="ml-1 font-medium text-status-attention-ink">{t('Use op://vault/item/field.')}</span>
           )}
@@ -333,7 +350,7 @@ export const DsBotSecretCard = memo(function DsBotSecretCard({
         )}
 
         <div className="flex items-center gap-1.5">
-          <Button size="sm" variant="secondary" disabled={Boolean(effectiveBusyOp)} onClick={handleCancel}>
+          <Button size="sm" variant="secondary" disabled={readOnly || Boolean(effectiveBusyOp)} onClick={handleCancel}>
             {effectiveBusyOp === 'cancel' ? t('Canceling…') : t('Cancel')}
           </Button>
           {filling ? (
@@ -353,7 +370,15 @@ export const DsBotSecretCard = memo(function DsBotSecretCard({
   )
 })
 
-function SettledSecretCard({ request, compact }: { request: DsBotSecretRequestView; compact: boolean }) {
+function SettledSecretCard({
+  request,
+  compact,
+  bots
+}: {
+  request: DsBotSecretRequestView
+  compact: boolean
+  bots: readonly Bot[]
+}) {
   const t = useT()
   const canceled = request.status === 'canceled'
   const expired = request.status === 'expired'
@@ -396,7 +421,7 @@ function SettledSecretCard({ request, compact }: { request: DsBotSecretRequestVi
       <p className="min-w-0 flex-1 text-[13px] leading-[18px] font-medium text-ink-secondary">
         <span className="break-words">{text}</span>
         {showScope && (
-          <span className="font-normal text-ink-muted"> · {formatDsBotSecretScope(request.scope, request.botName, t)}</span>
+          <span className="font-normal text-ink-muted"> · {formatDsBotSecretScope(request.scope, request.botName, t, bots)}</span>
         )}
       </p>
       {canceled && (
@@ -418,6 +443,7 @@ export const DsBotSecretRequestCard = memo(function DsBotSecretRequestCard({
   compact?: boolean
 }) {
   const view = useDsBotSecretsStore((s) => s.byAccount[request.accountId])
+  const bots = useBotStore((s) => s.bots)
   const busyOp = useDsBotSecretsStore((s) => s.inFlightByRequest[request.id])
   const error = useDsBotSecretsStore((s) => s.errorByRequest[request.id])
   const fill = useDsBotSecretsStore((s) => s.fill)
@@ -435,6 +461,7 @@ export const DsBotSecretRequestCard = memo(function DsBotSecretRequestCard({
       busyOp={busyOp}
       errorMessage={error?.message}
       compact={compact}
+      bots={bots}
       onFill={async (val, scope) => fill(request.accountId, request.id, val, scope)}
       onFillReference={async (ref, scope) => fillReference(request.accountId, request.id, ref, scope)}
       onAllow={() => allow(request.accountId, request.id)}

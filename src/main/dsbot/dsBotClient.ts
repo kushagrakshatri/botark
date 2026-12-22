@@ -1790,6 +1790,13 @@ export async function writeDsBotSecret(req: DsBotSecretWriteRequest): Promise<Ds
           message: 'The secrets store is locked. Unlock it in DS Bot Settings → Secrets first.'
         }
       }
+      if (current.readOnly) {
+        return {
+          ok: false,
+          code: 'unavailable',
+          message: 'DS Bot is currently read-only in this window. Answer the card in the DS Bot native client.'
+        }
+      }
       if (req.op === 'allow' && target.delivery !== 'vault') {
         return { ok: false, code: 'invalid_value', message: 'This request cannot be answered with an existing key' }
       }

@@ -3013,4 +3013,7 @@ export const CA: Record<string, string> = {
   "One-time reference: deleted on first use and expires in 24 hours. Never sent as a chat message.": "Referència d’un sol ús: se suprimeix després del primer ús i caduca en 24 hores. Mai no s’envia com a missatge de xat.",
   "Saved to a private temporary file (0600) deleted after 24 hours. {bot} receives only the file path.": "Es desa en un fitxer temporal privat (0600) que se suprimeix al cap de 24 hores. {bot} només rep el camí del fitxer.",
   "Delivered directly to the DS Bot vault. {bot} never sees the plaintext value.": "Es lliura directament a la caixa forta de DS Bot. {bot} mai no veu el valor en text pla.",
+  "No Bot": "Cap bot",
+  " and ": " i ",
+  "Press Ctrl/⌘ + Enter to submit.": "Prem Ctrl/⌘ + Retorn per enviar.",
 }

@@ -203,6 +203,7 @@ export interface MobileDecisionSecretInput {
   minLength: number
   allowsScope: boolean
   locked?: boolean
+  readOnly?: boolean
 }
 
 export interface MobileSyncedDecisionOption {

@@ -3012,4 +3012,7 @@ export const JA: Record<string, string> = {
   "One-time reference: deleted on first use and expires in 24 hours. Never sent as a chat message.": "ワンタイム参照：初回使用後に削除され、24時間で期限切れになります。チャットメッセージとして送信されることはありません。",
   "Saved to a private temporary file (0600) deleted after 24 hours. {bot} receives only the file path.": "24時間後に削除されるプライベートな一時ファイル (0600) に保存されます。{bot} はファイルパスのみを受け取ります。",
   "Delivered directly to the DS Bot vault. {bot} never sees the plaintext value.": "DS Bot ボールトに直接届きます。{bot} が平文の値を見ることはありません。",
+  "No Bot": "Bot なし",
+  " and ": " と ",
+  "Press Ctrl/⌘ + Enter to submit.": "Ctrl/⌘ + Enter で送信します。",
 }

@@ -5,6 +5,7 @@ import {
   mapDsBotSecretWriteError,
   redactDsBotSecretText,
   sanitizeDsBotSecretMetadata,
+  toWellFormedSafe,
   validateDsBotSecretReference,
   validateDsBotSecretValue
 } from './dsBotSecrets'
@@ -240,5 +241,37 @@ describe('dsBotSecrets protocol mapping & security boundaries', () => {
   it('creates an empty unsupported view for MCP mode', () => {
     const empty = emptyDsBotSecretsView('acc-mcp')
     expect(empty).toMatchObject({ accountId: 'acc-mcp', supported: false, requests: [], secrets: [] })
+  })
+
+  it('redacts base64, base64url, double-JSON-escaped, space-folded, and partial secret reflections', () => {
+    const secret = '  MultilineSecret!42\nSecondLineKey!88  '
+    const trimmed = secret.trim()
+    const lf = trimmed.replace(/\n/g, '\r\n')
+    const b64 = Buffer.from(trimmed, 'utf8').toString('base64')
+    const b64url = Buffer.from(trimmed, 'utf8').toString('base64url')
+    const doubleJson = JSON.stringify(JSON.stringify(trimmed).slice(1, -1)).slice(1, -1)
+    const folded = trimmed.replace(/\s*\n\s*/g, ' ')
+    const partial = trimmed.slice(3, 24)
+
+    for (const reflected of [b64, b64url, doubleJson, folded, partial, lf]) {
+      const out = redactDsBotSecretText(`Host error: ${reflected}`, [secret])
+      expect(out, `reflection ${reflected}`).toContain('[secret]')
+      expect(out).not.toContain('MultilineSecret')
+      expect(out).not.toContain('SecondLineKey')
+    }
+  })
+
+  it('handles lone surrogates in submitted secrets without throwing URIError and redacts well-formed forms', () => {
+    const lone = 'Key\uD800Secret!\uDFFF42'
+    expect(() => redactDsBotSecretText(`Bad key ${toWellFormedSafe(lone)}`, [lone])).not.toThrow()
+    const out = redactDsBotSecretText(`Bad key ${toWellFormedSafe(lone)}`, [lone])
+    expect(out).toContain('[secret]')
+    expect(out).not.toContain('Key')
+  })
+
+  it('returns a generic safe message for unrecognized secret-write host errors instead of reflecting arbitrary text', () => {
+    const weird = mapDsBotSecretWriteError(new Error('Unexpected host dump: eyJhbGciOiJIUzI1NiJ9'), [CANARY])
+    expect(weird.ok).toBe(false)
+    expect(weird.message).not.toContain('eyJhbGciOiJIUzI1NiJ9')
   })
 })

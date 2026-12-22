@@ -460,6 +460,7 @@ public struct SyncedDecisionSecretInput: Codable, Equatable, Sendable {
     public let minLength: Int
     public let allowsScope: Bool
     public let locked: Bool?
+    public let readOnly: Bool?
 
     public init(
         requestId: String,
@@ -470,7 +471,8 @@ public struct SyncedDecisionSecretInput: Codable, Equatable, Sendable {
         purpose: String? = nil,
         minLength: Int = 4,
         allowsScope: Bool = false,
-        locked: Bool? = nil
+        locked: Bool? = nil,
+        readOnly: Bool? = nil
     ) {
         self.requestId = requestId
         self.name = name
@@ -481,6 +483,7 @@ public struct SyncedDecisionSecretInput: Codable, Equatable, Sendable {
         self.minLength = minLength
         self.allowsScope = allowsScope
         self.locked = locked
+        self.readOnly = readOnly
     }
 }
 

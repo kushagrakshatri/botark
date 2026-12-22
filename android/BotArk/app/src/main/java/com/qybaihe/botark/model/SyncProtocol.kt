@@ -277,7 +277,8 @@ data class SyncedDecisionSecretInput(
     val purpose: String? = null,
     val minLength: Int = 4,
     val allowsScope: Boolean = false,
-    val locked: Boolean? = null
+    val locked: Boolean? = null,
+    val readOnly: Boolean? = null
 )
 
 @Serializable

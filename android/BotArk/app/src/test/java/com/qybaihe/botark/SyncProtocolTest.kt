@@ -598,6 +598,35 @@ class SyncProtocolTest {
         assertTrue(com.qybaihe.botark.service.DesktopBridgeClient.CAPS_QUERY.contains("secret-input-v1"))
     }
 
+    @Test
+    fun secretInputUiRequiresDesktopEchoedCapabilityAndDecodesReadOnly() {
+        val json = Json { ignoreUnknownKeys = true }
+        val decision = json.decodeFromString<SyncedDecision>(
+            """
+            {
+              "id":"ds-bot-secret:acc_ds:r1","source":"ds-bot-secret","accountId":"acc_ds","platformId":"ds-bot",
+              "title":"Chief needs KEY","options":[{"id":"fill","label":"Save"},{"id":"cancel","label":"Cancel"}],
+              "secretInput":{"requestId":"r1","name":"KEY","kind":"fill","delivery":"vault","botName":"Chief","minLength":4,"allowsScope":true,"readOnly":true}
+            }
+            """.trimIndent()
+        )
+        assertEquals(true, decision.secretInput?.readOnly)
+
+        val connected = BridgeConnectionState.Connected("Mac", "127.0.0.1")
+        val withoutEcho = BotArkUiState(
+            snapshot = WorkspaceSnapshot(decisions = listOf(decision)),
+            connectionState = connected,
+            desktopCapabilities = setOf(MOBILE_CAP_DECISIONS)
+        )
+        assertFalse(withoutEcho.supportsSecretInput)
+
+        val withEcho = withoutEcho.copy(
+            desktopCapabilities = setOf(MOBILE_CAP_DECISIONS, com.qybaihe.botark.model.MOBILE_CAP_SECRET_INPUT)
+        )
+        assertTrue(withEcho.supportsSecretInput)
+        assertFalse(withEcho.copy(connectionState = BridgeConnectionState.Offline("Mac")).supportsSecretInput)
+    }
+
     private fun jsonError(code: String): DecideDecisionApiResponse =
         Json { ignoreUnknownKeys = true }.decodeFromString("""{"ok":false,"code":"$code","message":"err"}""")
 }

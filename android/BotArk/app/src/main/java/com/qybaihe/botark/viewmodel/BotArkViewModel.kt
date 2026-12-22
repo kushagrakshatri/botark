@@ -79,6 +79,10 @@ data class BotArkUiState(
     val supportsDecisionInbox: Boolean
         get() = connectionState.isBridgeConnected && desktopCapabilities.contains(MOBILE_CAP_DECISIONS)
 
+    /** True only when the paired desktop echoed `secret-input-v1`. */
+    val supportsSecretInput: Boolean
+        get() = connectionState.isBridgeConnected && desktopCapabilities.contains(com.qybaihe.botark.model.MOBILE_CAP_SECRET_INPUT)
+
     val pendingDecisions: List<SyncedDecision>
         get() = snapshot.decisions.orEmpty()
             .filter { it.isPending() }

@@ -539,7 +539,8 @@ export function toMobileSyncedDecision(item: DecisionItem): MobileSyncedDecision
             ...(item.secretInput.purpose ? { purpose: item.secretInput.purpose } : {}),
             minLength: item.secretInput.minLength,
             allowsScope: item.secretInput.allowsScope,
-            ...(item.secretInput.locked ? { locked: true } : {})
+            ...(item.secretInput.locked ? { locked: true } : {}),
+            ...(item.secretInput.readOnly ? { readOnly: true } : {})
           }
         }
       : {})

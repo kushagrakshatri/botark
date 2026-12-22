@@ -123,6 +123,14 @@ class UiTextTest {
         assertEquals("한 번만 제공", ko("单次提供"))
         assertEquals("ファイルに保存", ja("保存到文件"))
         assertEquals("파일에 저장", ko("保存到文件"))
+        val fallbackNotice = "请在电脑端 BotArk 或 DS Bot 客户端中安全填写；密钥不会作为聊天消息发送。"
+        val readOnlyNotice = "DS Bot 当前为只读模式，请在 DS Bot 原生客户端中处理此卡片。"
+        assertTrue(ja(fallbackNotice) != fallbackNotice)
+        assertTrue(ko(fallbackNotice) != fallbackNotice)
+        assertTrue(ja(fallbackNotice) != ko(fallbackNotice))
+        assertTrue(ja(readOnlyNotice) != readOnlyNotice)
+        assertTrue(ko(readOnlyNotice) != readOnlyNotice)
+        assertTrue(ja(readOnlyNotice) != ko(readOnlyNotice))
     }
 
     @Test

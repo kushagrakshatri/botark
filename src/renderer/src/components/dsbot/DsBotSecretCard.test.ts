@@ -288,8 +288,10 @@ function allNodes(root: TestNode): TestNode[] {
 }
 
 function findInput(root: TestNode): TestNode {
-  const input = allNodes(root).find((n) => n.nodeName === 'INPUT' && n.type === 'password')
-  if (!input) throw new Error('Expected masked password input')
+  const input = allNodes(root).find(
+    (n) => (n.nodeName === 'INPUT' && n.type === 'password') || (n.nodeName === 'TEXTAREA' && n.attributes['data-masked'] !== undefined)
+  )
+  if (!input) throw new Error('Expected masked secret input')
   return input
 }
 
@@ -442,7 +444,7 @@ describe('DsBotSecretCard UI', () => {
     )
     await fire(findButton(container, 'Only Chief'), 'click')
     await typeInto(findInput(container), CANARY)
-    await fire(findInput(container), 'keydown', { key: 'Enter', keyCode: 13 })
+    await fire(findInput(container), 'keydown', { key: 'Enter', keyCode: 13, ctrlKey: true })
     expect(onFill).toHaveBeenCalledWith(CANARY, 'bot')
 
     await render(
@@ -570,6 +572,29 @@ describe('DsBotSecretCard UI', () => {
     })
     expect(container.textContent).toContain('Saved NAS_PASSWORD')
     expect(container.textContent).not.toContain(CANARY)
+  })
+
+  it('preserves exact multiline PEM/SSH bytes and trailing newlines on paste, submitting via Cmd/Ctrl+Enter', async () => {
+    const onFill = vi.fn(async () => ({ ok: true }))
+    const pem = '  -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nbm9uZQ==\n-----END OPENSSH PRIVATE KEY-----\n'
+    await render(
+      createElement(DsBotSecretCard, {
+        request: makeRequest({ delivery: 'file', name: 'SSH_PRIVATE_KEY' }),
+        onFill,
+        onAllow: vi.fn(),
+        onCancel: vi.fn()
+      })
+    )
+    const input = findInput(container)
+    expect(input.nodeName).toBe('TEXTAREA')
+    await typeInto(input, pem)
+    // Plain Enter inserts a newline rather than submitting on multiline input.
+    await fire(input, 'keydown', { key: 'Enter', keyCode: 13 })
+    expect(onFill).not.toHaveBeenCalled()
+
+    await fire(input, 'keydown', { key: 'Enter', keyCode: 13, metaKey: true })
+    expect(onFill).toHaveBeenCalledTimes(1)
+    expect(onFill).toHaveBeenCalledWith(pem, 'all')
   })
 
   it('keeps store-connected DsBotSecretRequestCard selector references stable under StrictMode', async () => {

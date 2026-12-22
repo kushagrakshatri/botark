@@ -2886,4 +2886,7 @@ export const ES: Record<string, string> = {
   "One-time reference: deleted on first use and expires in 24 hours. Never sent as a chat message.": "Referencia de un solo uso: se elimina tras el primer uso y caduca en 24 horas. Nunca se envía como mensaje de chat.",
   "Saved to a private temporary file (0600) deleted after 24 hours. {bot} receives only the file path.": "Se guarda en un archivo temporal privado (0600) que se elimina tras 24 horas. {bot} solo recibe la ruta del archivo.",
   "Delivered directly to the DS Bot vault. {bot} never sees the plaintext value.": "Se entrega directamente a la bóveda de DS Bot. {bot} nunca ve el valor en texto plano.",
+  "No Bot": "Ningún bot",
+  " and ": " y ",
+  "Press Ctrl/⌘ + Enter to submit.": "Pulsa Ctrl/⌘ + Intro para enviar.",
 }

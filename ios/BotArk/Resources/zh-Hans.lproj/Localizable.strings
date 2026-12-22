@@ -228,3 +228,5 @@
 "Save" = "保存";
 "Cancel" = "取消";
 "Allow" = "允许";
+"Enter %@ securely in BotArk on the desktop or in DS Bot; values are never sent as chat messages." = "请在电脑端 BotArk 或 DS Bot 中安全填写 %@；密钥绝不会作为聊天消息发送。";
+"DS Bot is currently read-only. Answer the card in the DS Bot native client." = "DS Bot 当前为只读模式。请在 DS Bot 原生客户端中处理此卡片。";

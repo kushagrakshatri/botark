@@ -5,7 +5,6 @@ import type {
   DsBotSecretRequestStatus,
   DsBotSecretRequestView,
   DsBotSecretsView,
-  DsBotSecretWriteErrorCode,
   DsBotSecretWriteResponse
 } from '@shared/ipc'
 
@@ -235,6 +234,31 @@ export function validateDsBotSecretReference(
   return { ok: true, reference: trimmed }
 }
 
+export function toWellFormedSafe(value: string): string {
+  return value.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD')
+}
+
+function addEncodedVariants(needles: Set<string>, rawCandidate: string): void {
+  const candidate = toWellFormedSafe(rawCandidate)
+  if (candidate.length < 3) return
+  needles.add(candidate)
+  needles.add(candidate.replace(/\n/g, '\r\n'))
+  needles.add(candidate.replace(/\s*\r?\n\s*/g, ' '))
+  needles.add(JSON.stringify(candidate).slice(1, -1))
+  needles.add(JSON.stringify(JSON.stringify(candidate).slice(1, -1)).slice(1, -1))
+  const b64 = Buffer.from(candidate, 'utf8').toString('base64')
+  needles.add(b64)
+  needles.add(b64.replace(/=+$/, ''))
+  needles.add(Buffer.from(candidate, 'utf8').toString('base64url'))
+  try {
+    needles.add(encodeURIComponent(candidate))
+    needles.add(encodeURI(candidate))
+    needles.add(new URLSearchParams({ s: candidate }).toString().slice(2))
+  } catch {
+    /* never throw on malformed Unicode */
+  }
+}
+
 /** Replaces every variant of a submitted secret so upstream errors cannot echo it back. */
 export function redactDsBotSecretText(text: string, secrets: readonly (string | undefined)[]): string {
   const needles = new Set<string>()
@@ -245,21 +269,29 @@ export function redactDsBotSecretText(text: string, secrets: readonly (string | 
     const withoutTrailing = lf.replace(/\n+$/, '')
     for (const candidate of [raw, lf, trimmed, withoutTrailing]) {
       if (candidate.length < 3) continue
-      needles.add(candidate)
-      needles.add(candidate.replace(/\n/g, '\r\n'))
-      needles.add(JSON.stringify(candidate).slice(1, -1))
-      needles.add(encodeURIComponent(candidate))
-      needles.add(encodeURI(candidate))
-      needles.add(new URLSearchParams({ s: candidate }).toString().slice(2))
+      addEncodedVariants(needles, candidate)
+    }
+    const cleanTrimmed = toWellFormedSafe(trimmed)
+    // Catch partial host reflections (half the secret or >= 8 chars) without matching short prose words.
+    if (cleanTrimmed.length >= 10) {
+      const minChunk = Math.max(8, Math.floor(cleanTrimmed.length / 2))
+      for (let len = cleanTrimmed.length; len >= minChunk; len -= 1) {
+        for (let start = 0; start + len <= cleanTrimmed.length; start += 1) {
+          const part = cleanTrimmed.slice(start, start + len)
+          if (part.trim().length >= 6) needles.add(part)
+        }
+      }
     }
   }
   const ordered = [...needles].filter(Boolean).sort((a, b) => b.length - a.length)
-  let out = text
+  let out = toWellFormedSafe(text)
   for (const needle of ordered) {
     if (out.includes(needle)) out = out.split(needle).join('[secret]')
   }
   return out
 }
+
+const GENERIC_SECRET_WRITE_ERROR = 'DS Bot could not complete the secret request.'
 
 export function mapDsBotSecretWriteError(
   error: unknown,
@@ -270,21 +302,53 @@ export function mapDsBotSecretWriteError(
   const message = redactDsBotSecretText(rawMessage, secrets).slice(0, 300)
   const status = finiteNumber(rec?.['status'])
   const rawCode = str(rec?.['code']) ?? ''
-  let code: DsBotSecretWriteErrorCode = 'failed'
   if (rawCode === 'mcp_mode_readonly' || rawCode === 'unsupported') {
-    code = 'unsupported'
-  } else if (status === 401 || status === 403 || rawCode === 'not_configured' || rawCode === 'incomplete_relay') {
-    code = 'unavailable'
-  } else if (/already answered|already_settled|already resolved/i.test(message)) {
-    code = 'already_settled'
-  } else if (/request is gone|unknown.*request/i.test(message)) {
-    code = 'unknown_request'
-  } else if (/expired|timed.?out/i.test(message)) {
-    code = 'expired'
-  } else if (/locked/i.test(message)) {
-    code = 'locked'
-  } else if (/at least|at most|null bytes|Type the key|valid 1Password/i.test(message)) {
-    code = 'invalid_value'
+    return { ok: false, code: 'unsupported', message: 'Secret cards require a DSH Web or encrypted relay connection' }
   }
-  return { ok: false, code, message }
+  if (status === 401 || status === 403 || rawCode === 'not_configured' || rawCode === 'incomplete_relay') {
+    const safe = message.includes('[secret]') ? message : 'DS Bot authorization failed. Reconnect the account and try again.'
+    return { ok: false, code: 'unavailable', message: safe }
+  }
+  if (/already answered|already_settled|already resolved/i.test(message)) {
+    return { ok: false, code: 'already_settled', message: 'This request was already answered' }
+  }
+  if (/request is gone|unknown.*request/i.test(message)) {
+    return { ok: false, code: 'unknown_request', message: 'This request is gone' }
+  }
+  if (/expired|timed.?out/i.test(message)) {
+    return { ok: false, code: 'expired', message: 'This request has expired' }
+  }
+  if (/locked/i.test(message)) {
+    return { ok: false, code: 'locked', message: 'The secrets store is locked. Unlock it in DS Bot Settings → Secrets first.' }
+  }
+  if (rawCode === 'bot/read-only' || /read-only|readonly|write lock/i.test(rawMessage)) {
+    return {
+      ok: false,
+      code: 'unavailable',
+      message: 'DS Bot is currently read-only in this window. Answer the card in the DS Bot native client.'
+    }
+  }
+  if (/at least (\d+) characters/i.test(message)) {
+    const count = /at least (\d+) characters/i.exec(message)?.[1] ?? String(DS_BOT_SECRET_MIN_VALUE)
+    return { ok: false, code: 'invalid_value', message: `A key must have at least ${count} characters` }
+  }
+  if (/at most (\d+) characters/i.test(message)) {
+    const count = /at most (\d+) characters/i.exec(message)?.[1] ?? String(DS_BOT_SECRET_MAX_VALUE)
+    return { ok: false, code: 'invalid_value', message: `A key can have at most ${count} characters` }
+  }
+  if (/null bytes/i.test(message)) {
+    return { ok: false, code: 'invalid_value', message: 'A key cannot contain null bytes' }
+  }
+  if (/Type the key/i.test(message)) {
+    return { ok: false, code: 'invalid_value', message: 'Type the key first' }
+  }
+  if (/valid 1Password|op:\/\//i.test(message)) {
+    return { ok: false, code: 'invalid_value', message: 'Enter a valid 1Password reference like op://vault/item/field' }
+  }
+  // Never reflect arbitrary host error text on secret writes; only redacted messages are returned.
+  return {
+    ok: false,
+    code: 'failed',
+    message: message.includes('[secret]') ? message : GENERIC_SECRET_WRITE_ERROR
+  }
 }

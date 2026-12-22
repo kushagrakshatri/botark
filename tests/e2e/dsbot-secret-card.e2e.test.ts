@@ -33,6 +33,7 @@ import { listDsBotSecretDecisions } from '@/workspace/dsBotSecretDecisionSource'
 
 const DESKTOP_SECRET = 'E2E-Desktop-NAS-Password!42'
 const PHONE_SECRET = 'E2E-Phone-OneTime-Token!99'
+const PEM_SECRET = '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n'
 
 interface HostRequest {
   id: string
@@ -438,6 +439,52 @@ describe('DS Bot request_secret secure card + mobile sync (e2e)', () => {
       expect(liveDecisionLists.at(-1)?.some((d) => d.id === 'ds-bot-secret:acc_ds:req_e2e_external')).toBe(false)
     })
 
+    // 6.5. Legacy phone without secret-input-v1 cannot submit fill/secretValue, and cancel+secretValue never fills.
+    hostRequests.push({
+      id: 'req_e2e_pem',
+      botId: 'chief',
+      sessionId: 'sess_chief',
+      name: 'SSH_KEY',
+      purpose: 'Temp file delivery',
+      kind: 'fill',
+      delivery: 'file',
+      status: 'pending',
+      askedAt: 4_500
+    })
+    latestFeedWriter!(`event: revision\ndata: ${JSON.stringify({ revision: 9 })}\n\n`)
+    await vi.waitFor(() => {
+      expect(liveDecisionLists.at(-1)?.some((d) => d.id === 'ds-bot-secret:acc_ds:req_e2e_pem')).toBe(true)
+    })
+
+    const legacyPairRes = await fetch(`${base}/api/mobile/v1/pair?caps=orca-platform-v1,decisions-v1`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pairToken: mobileServer.getState().pairUri ? parsePairingUri(mobileServer.getState().pairUri!)!.token : '', deviceName: 'Old Phone' })
+    })
+    const legacyPaired = (await legacyPairRes.json()) as { deviceToken: string }
+    const legacyAttempt = await fetch(`${base}/api/mobile/v1/decisions/${encodeURIComponent('ds-bot-secret:acc_ds:req_e2e_pem')}/decide`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${legacyPaired.deviceToken}` },
+      body: JSON.stringify({ optionId: 'fill', secretValue: PHONE_SECRET, clientRequestId: 'legacy_fill_1' })
+    })
+    expect(legacyAttempt.status).toBe(400)
+
+    const confusedCancel = await fetch(`${base}/api/mobile/v1/decisions/${encodeURIComponent('ds-bot-secret:acc_ds:req_e2e_pem')}/decide`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${paired.deviceToken}` },
+      body: JSON.stringify({ optionId: 'cancel', secretValue: PHONE_SECRET, clientRequestId: 'confused_cancel_1' })
+    })
+    expect(confusedCancel.status).toBe(400)
+    expect(hostRequests.find((r) => r.id === 'req_e2e_pem')?.status).toBe('pending')
+
+    // Multiline PEM delivered via file mode keeps exact newlines and trailing newline.
+    const pemRes = await useDsBotSecretsStore.getState().fill('acc_ds', 'req_e2e_pem', PEM_SECRET)
+    expect(pemRes.ok).toBe(true)
+    expect(hostCalls.filter((c) => c.endpoint === 'secret-set').at(-1)?.payload).toEqual({
+      requestId: 'req_e2e_pem',
+      value: PEM_SECRET
+    })
+
     // 7. Security audit: neither secret ever entered transcripts, persisted stores, snapshots, WS frames, or logs.
     await flushWorkspacePersistence()
     const persistedWorkspace = storage.get('bothub-workspace-v1') ?? ''
@@ -445,7 +492,7 @@ describe('DS Bot request_secret secure card + mobile sync (e2e)', () => {
     const wsText = wsFrames.join('\n')
     const logText = [...logSpy.mock.calls, ...warnSpy.mock.calls, ...errorSpy.mock.calls].flat().join(' ')
     const chatTranscript = JSON.stringify(useBotStore.getState().messages)
-    for (const secret of [DESKTOP_SECRET, PHONE_SECRET]) {
+    for (const secret of [DESKTOP_SECRET, PHONE_SECRET, PEM_SECRET]) {
       expect(chatTranscript).not.toContain(secret)
       expect(persistedWorkspace).not.toContain(secret)
       expect(userData).not.toContain(secret)

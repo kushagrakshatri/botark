@@ -144,6 +144,7 @@ fun ApprovalsScreen(
                             SecretDecisionInputCard(
                                 decision = decision,
                                 isBusy = decision.id in state.decidingDecisionIds,
+                                supportsSecretInput = state.supportsSecretInput,
                                 feedback = state.decisionFeedback[decision.id],
                                 palette = palette,
                                 onChoose = { option -> onDecideDecision(decision, option) },
@@ -419,6 +420,7 @@ private fun LegacyApprovalCard(
 private fun SecretDecisionInputCard(
     decision: SyncedDecision,
     isBusy: Boolean,
+    supportsSecretInput: Boolean = true,
     feedback: DecisionCardFeedback?,
     palette: ArkPalette,
     onChoose: (SyncedDecisionOption) -> Unit,
@@ -432,8 +434,9 @@ private fun SecretDecisionInputCard(
     var replacing by remember(decision.id) { mutableStateOf(false) }
     var localSubmitting by remember(decision.id) { mutableStateOf(false) }
     val busy = isBusy || localSubmitting
-    val filling = meta.kind == "fill" || replacing
-    val ready = draft.trim().length >= meta.minLength.coerceAtLeast(1) && meta.locked != true
+    val canWrite = supportsSecretInput && meta.locked != true && meta.readOnly != true
+    val filling = (meta.kind == "fill" || replacing) && canWrite
+    val ready = canWrite && draft.trim().length >= meta.minLength.coerceAtLeast(1)
     val title = if (meta.kind == "allow") {
         tr("允许 ${meta.botName} 使用 ${meta.name}？")
     } else {
@@ -513,7 +516,19 @@ private fun SecretDecisionInputCard(
             }
         }
 
-        if (meta.locked == true) {
+        if (!supportsSecretInput) {
+            Text(
+                text = tr("请在电脑端 BotArk 或 DS Bot 客户端中安全填写；密钥不会作为聊天消息发送。"),
+                fontSize = 11.sp,
+                color = palette.amber
+            )
+        } else if (meta.readOnly == true) {
+            Text(
+                text = tr("DS Bot 当前为只读模式，请在 DS Bot 原生客户端中处理此卡片。"),
+                fontSize = 11.sp,
+                color = palette.amber
+            )
+        } else if (meta.locked == true) {
             Text(
                 text = tr("DS Bot 密钥库已锁定，请先在电脑端解锁。"),
                 fontSize = 11.sp,
@@ -526,7 +541,9 @@ private fun SecretDecisionInputCard(
                 value = draft,
                 onValueChange = { draft = it },
                 enabled = !busy,
-                singleLine = true,
+                singleLine = false,
+                minLines = 2,
+                maxLines = 6,
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                 label = { Text(tr("${meta.name} 的值"), fontSize = 11.5.sp) },
@@ -575,7 +592,7 @@ private fun SecretDecisionInputCard(
             verticalArrangement = Arrangement.spacedBy(7.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            if (meta.kind == "allow" && !replacing) {
+            if (meta.kind == "allow" && !replacing && canWrite) {
                 DecisionOptionPill(
                     option = SyncedDecisionOption(id = "replace", label = tr("替换值")),
                     enabled = !busy,
@@ -587,7 +604,7 @@ private fun SecretDecisionInputCard(
             if (cancelOption != null) {
                 DecisionOptionPill(
                     option = cancelOption,
-                    enabled = !busy,
+                    enabled = !busy && canWrite,
                     showSpinner = false,
                     palette = palette,
                     onClick = {
@@ -612,10 +629,10 @@ private fun SecretDecisionInputCard(
                         localSubmitting = false
                     }
                 )
-            } else if (!filling && allowOption != null) {
+            } else if (!filling && meta.kind == "allow" && allowOption != null) {
                 DecisionOptionPill(
                     option = allowOption,
-                    enabled = !busy && meta.locked != true,
+                    enabled = !busy && canWrite,
                     showSpinner = busy,
                     palette = palette,
                     onClick = { onChoose(allowOption) }

@@ -229,10 +229,23 @@ export function DecisionOptionButtons({
   )
 }
 
+function DsBotDecisionCardWithBots(props: {
+  row: ReturnType<typeof buildDecisionInboxRows>[number]
+  now: number
+  sourceLabel?: string
+  onChoose: (item: DecisionItem, optionId: string) => void
+  onSubmitInput?: (item: DecisionItem, value: string, scope: DsBotSecretScopeChoice) => Promise<{ ok: boolean; message?: string }>
+  onOpen?: (item: DecisionItem) => void
+}) {
+  const bots = useBotStore((s) => s.bots)
+  return <DsBotDecisionCard {...props} bots={bots} />
+}
+
 function DsBotDecisionCard({
   row,
   now,
   sourceLabel,
+  bots,
   onChoose,
   onSubmitInput,
   onOpen
@@ -240,6 +253,7 @@ function DsBotDecisionCard({
   row: ReturnType<typeof buildDecisionInboxRows>[number]
   now: number
   sourceLabel?: string
+  bots: readonly import('@/types').Bot[]
   onChoose: (item: DecisionItem, optionId: string) => void
   onSubmitInput?: (item: DecisionItem, value: string, scope: DsBotSecretScopeChoice) => Promise<{ ok: boolean; message?: string }>
   onOpen?: (item: DecisionItem) => void
@@ -313,6 +327,7 @@ function DsBotDecisionCard({
         busyOp={storeBusy ?? (effectiveStatus === 'submitting' ? pendingOptionId : undefined)}
         errorMessage={storeError?.message ?? (feedback?.kind === 'error' ? feedback.message : undefined)}
         compact
+        bots={bots}
         onFill={async (val, scope) =>
           onSubmitInput
             ? onSubmitInput(item, val, scope)
@@ -358,7 +373,7 @@ export const DecisionCard = memo(function DecisionCard({
 
   if (item.secretInput) {
     return (
-      <DsBotDecisionCard
+      <DsBotDecisionCardWithBots
         row={row}
         now={now}
         sourceLabel={sourceLabel}

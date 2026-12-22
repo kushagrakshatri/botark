@@ -401,10 +401,10 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     if (!item) {
       return { ok: false, status: 404, code: 'unknown_decision', message: 'Decision not found on the desktop' }
     }
-    const outcome =
-      command.secretValue !== undefined
-        ? await decisionRegistry.submitInput(item, command.secretValue, command.secretScope)
-        : await decisionRegistry.decide(item, command.optionId)
+    const isSecretFill = Boolean(item.secretInput && item.secretInput.kind === 'fill' && command.optionId === 'fill')
+    const outcome = isSecretFill
+      ? await decisionRegistry.submitInput(item, command.secretValue ?? '', command.secretScope)
+      : await decisionRegistry.decide(item, command.optionId)
     if ((outcome.ok || outcome.code === 'already_resolved') && item.approvalId && item.source !== 'ds-bot-secret') {
       await refreshAccountApprovals(item.accountId, item.platformId, item.approvalId)
     } else if (outcome.ok || (outcome.code === 'already_resolved' && item.source === 'ds-bot-secret')) {

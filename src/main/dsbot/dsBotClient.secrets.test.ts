@@ -104,6 +104,7 @@ describe('DS Bot secret-request main-process bridge', () => {
   let requestsA: MockRequest[] = []
   let savedSecretsA: Array<Record<string, unknown>> = []
   let nextErrorMessage: string | undefined
+  let hostReadOnly = false
 
   const makeHandler = (label: string, calls?: typeof callsA) => async (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -142,6 +143,7 @@ describe('DS Bot secret-request main-process bridge', () => {
               rooms: [{ id: 'room-1', name: 'Ops', members: ['chief'] }],
               prefs: { secretShellMode: 'env' },
               secretStore: { mode: 'plaintext', locked: false },
+              ...(hostReadOnly ? { readOnly: 'Another window holds the write lock' } : {}),
               secrets: savedSecretsA,
               secretRequests: byBot
             }
@@ -242,6 +244,7 @@ describe('DS Bot secret-request main-process bridge', () => {
     callsA.length = 0
     capturedEvents.length = 0
     nextErrorMessage = undefined
+    hostReadOnly = false
     savedSecretsA = []
     requestsA = [
       {
@@ -412,5 +415,26 @@ describe('DS Bot secret-request main-process bridge', () => {
       const secretEvent = ipcEvents.find((e) => e.type === 'secrets' && e.accountId === 'acc-a')
       expect(secretEvent && secretEvent.type === 'secrets' && secretEvent.snapshot.requests[0]?.status).toBe('canceled')
     })
+  })
+
+  it('enforces readOnly fail-closed before transmitting fill, fillReference, or allow payloads', async () => {
+    hostReadOnly = true
+    savedSecretsA = [{ name: 'NAS_PASSWORD', scope: ['other'] }]
+    const fill = await writeDsBotSecret({ accountId: 'acc-a', op: 'fill', requestId: 'req-vault', value: CANARY })
+    expect(fill).toMatchObject({ ok: false, code: 'unavailable' })
+    expect(JSON.stringify(fill)).not.toContain(CANARY)
+
+    const fillRef = await writeDsBotSecret({
+      accountId: 'acc-a',
+      op: 'fillReference',
+      requestId: 'req-vault',
+      reference: 'op://vault/item/field'
+    })
+    expect(fillRef).toMatchObject({ ok: false, code: 'unavailable' })
+
+    const allow = await writeDsBotSecret({ accountId: 'acc-a', op: 'allow', requestId: 'req-vault' })
+    expect(allow).toMatchObject({ ok: false, code: 'unavailable' })
+
+    expect(callsA.some((c) => c.endpoint === 'secret-set' || c.endpoint === 'secret-allow' || c.endpoint === 'secret-cancel')).toBe(false)
   })
 })

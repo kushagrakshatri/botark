@@ -3014,4 +3014,7 @@ export const KO: Record<string, string> = {
   "One-time reference: deleted on first use and expires in 24 hours. Never sent as a chat message.": "일회성 참조: 처음 사용하면 삭제되고 24시간 후에 만료돼요. 채팅 메시지로 전송되지 않아요.",
   "Saved to a private temporary file (0600) deleted after 24 hours. {bot} receives only the file path.": "24시간 후에 삭제되는 비공개 임시 파일(0600)에 저장돼요. {bot}은(는) 파일 경로만 전달받아요.",
   "Delivered directly to the DS Bot vault. {bot} never sees the plaintext value.": "DS Bot 금고로 직접 전달돼요. {bot}은(는) 평문 값을 볼 수 없어요.",
+  "No Bot": "Bot 없음",
+  " and ": " 및 ",
+  "Press Ctrl/⌘ + Enter to submit.": "Ctrl/⌘ + Enter를 눌러 제출해 주세요.",
 }

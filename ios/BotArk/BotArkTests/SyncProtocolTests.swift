@@ -783,4 +783,37 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertEqual(decodedBody?["secretValue"] as? String, "WriteOnlyCanary!123")
         XCTAssertTrue(DesktopBridgeClient.syncCapabilities.contains("secret-input-v1"))
     }
+
+    @MainActor
+    func testSecretInputCapabilityGateAndReadOnlyMetadata() throws {
+        let json = """
+        {
+          "id": "ds-bot-secret:acc_ds:r1",
+          "source": "ds-bot-secret",
+          "accountId": "acc_ds",
+          "platformId": "ds-bot",
+          "title": "Chief needs KEY",
+          "createdAt": 1,
+          "status": "pending",
+          "options": [{"id": "fill", "label": "Save"}, {"id": "cancel", "label": "Cancel"}],
+          "secretInput": {
+            "requestId": "r1", "name": "KEY", "kind": "fill", "delivery": "vault",
+            "botName": "Chief", "minLength": 4, "allowsScope": true, "readOnly": true
+          }
+        }
+        """
+        let decision = try JSONDecoder().decode(SyncedDecision.self, from: Data(json.utf8))
+        XCTAssertEqual(decision.secretInput?.readOnly, true)
+
+        let store = BotArkStore()
+        store.wipeAllLocalData()
+        store.connectionState = .connected(hostName: "Mac", activeHost: "127.0.0.1")
+        store.desktopCapabilities = ["decisions-v1"]
+        XCTAssertFalse(store.supportsSecretInput)
+        store.desktopCapabilities = ["decisions-v1", "secret-input-v1"]
+        XCTAssertTrue(store.supportsSecretInput)
+        store.connectionState = .offline(hostName: "Mac")
+        XCTAssertFalse(store.supportsSecretInput)
+        store.wipeAllLocalData()
+    }
 }

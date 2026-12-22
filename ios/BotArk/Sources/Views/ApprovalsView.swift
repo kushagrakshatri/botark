@@ -368,9 +368,10 @@ private struct SecretInputDecisionCard: View {
 
     private var meta: SyncedDecisionSecretInput { decision.secretInput! }
     private var isBusy: Bool { localSubmitting || store.decidingDecisionIds.contains(decision.id) }
-    private var filling: Bool { meta.kind == "fill" || replacing }
+    private var canWrite: Bool { store.supportsSecretInput && meta.locked != true && meta.readOnly != true }
+    private var filling: Bool { (meta.kind == "fill" || replacing) && canWrite }
     private var trimmedCount: Int { draft.trimmingCharacters(in: .whitespacesAndNewlines).count }
-    private var ready: Bool { trimmedCount >= max(1, meta.minLength) && meta.locked != true }
+    private var ready: Bool { canWrite && trimmedCount >= max(1, meta.minLength) }
     private var platform: PlatformId { decision.platform ?? .dsBot }
 
     private var title: String {
@@ -439,24 +440,39 @@ private struct SecretInputDecisionCard: View {
                 }
             }
 
-            if meta.locked == true {
+            if !store.supportsSecretInput {
+                Label(
+                    String.localizedStringWithFormat(
+                        String(localized: "Enter %@ securely in BotArk on the desktop or in DS Bot; values are never sent as chat messages."),
+                        meta.name
+                    ),
+                    systemImage: "desktopcomputer"
+                )
+                .font(ArkFont.medium(11))
+                .foregroundStyle(ArkTheme.amber)
+            } else if meta.readOnly == true {
+                Label(String(localized: "DS Bot is currently read-only. Answer the card in the DS Bot native client."), systemImage: "lock.fill")
+                    .font(ArkFont.medium(11))
+                    .foregroundStyle(ArkTheme.amber)
+            } else if meta.locked == true {
                 Label(String(localized: "The DS Bot secrets store is locked. Unlock it on the desktop first."), systemImage: "lock.fill")
                     .font(ArkFont.medium(11))
                     .foregroundStyle(ArkTheme.amber)
             }
 
             if filling {
-                SecureField(
-                    String.localizedStringWithFormat(String(localized: "Value of %@"), meta.name),
-                    text: $draft
-                )
-                .font(ArkFont.mono(13))
-                .textContentType(.none)
-                .autocorrectionDisabled(true)
-                .textInputAutocapitalization(.never)
-                .disabled(isBusy)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 9)
+                ZStack(alignment: .topLeading) {
+                    if draft.isEmpty {
+                        Text(String.localizedStringWithFormat(String(localized: "Value of %@"), meta.name))
+                            .font(ArkFont.medium(13))
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .allowsHitTesting(false)
+                    }
+                    MultilineSecureTextView(text: $draft, isDisabled: isBusy)
+                        .frame(minHeight: 48, maxHeight: 140)
+                }
                 .background(ArkTheme.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -488,7 +504,7 @@ private struct SecretInputDecisionCard: View {
             }
 
             HStack(spacing: 8) {
-                if meta.kind == "allow" && !replacing {
+                if meta.kind == "allow" && !replacing && canWrite {
                     Button(String(localized: "Replace value")) { replacing = true }
                         .font(ArkFont.medium(11.5))
                         .foregroundStyle(.secondary)
@@ -497,7 +513,7 @@ private struct SecretInputDecisionCard: View {
                 Spacer()
                 if let cancelOption = decision.options.first(where: { $0.id == "cancel" }) {
                     Button(String(localized: "Cancel")) {
-                        guard !isBusy else { return }
+                        guard !isBusy, canWrite else { return }
                         draft = ""
                         Task { await store.decideDecision(decision, option: cancelOption) }
                     }
@@ -507,7 +523,7 @@ private struct SecretInputDecisionCard: View {
                     .padding(.vertical, 6)
                     .background(ArkTheme.rose.opacity(0.10), in: Capsule())
                     .buttonStyle(.plain)
-                    .disabled(isBusy)
+                    .disabled(isBusy || !canWrite)
                 }
                 if filling {
                     Button {
@@ -525,9 +541,9 @@ private struct SecretInputDecisionCard: View {
                     .buttonStyle(.plain)
                     .disabled(!ready || isBusy)
                     .opacity(!ready || isBusy ? 0.45 : 1)
-                } else if let allowOption = decision.options.first(where: { $0.id == "allow" }) {
+                } else if meta.kind == "allow", let allowOption = decision.options.first(where: { $0.id == "allow" }) {
                     Button(String(localized: "Allow")) {
-                        guard !isBusy else { return }
+                        guard !isBusy, canWrite else { return }
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         Task { await store.decideDecision(decision, option: allowOption) }
                     }
@@ -537,7 +553,7 @@ private struct SecretInputDecisionCard: View {
                     .padding(.vertical, 6)
                     .background(ArkTheme.ink, in: Capsule())
                     .buttonStyle(.plain)
-                    .disabled(isBusy || meta.locked == true)
+                    .disabled(isBusy || !canWrite)
                 }
             }
         }
@@ -554,7 +570,7 @@ private struct SecretInputDecisionCard: View {
     }
 
     private func submitSecret() {
-        guard ready, !isBusy else { return }
+        guard ready, canWrite, !isBusy else { return }
         guard let fillOption = decision.options.first(where: { $0.id == "fill" }) else { return }
         let valueToSend = draft
         let scopeToSend = meta.allowsScope ? scope : nil
@@ -594,6 +610,54 @@ private struct ApprovalsFeedbackBannerView: View {
             Label(message, systemImage: "exclamationmark.triangle.fill")
                 .font(ArkFont.medium(11.5))
                 .foregroundStyle(ArkTheme.rose)
+        }
+    }
+}
+
+
+/// Multiline masked editor (`UITextView.isSecureTextEntry = true`) so PEM / OpenSSH
+/// private keys keep every newline and trailing newline on paste without exposing plaintext.
+private struct MultilineSecureTextView: UIViewRepresentable {
+    @Binding var text: String
+    var isDisabled: Bool = false
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isSecureTextEntry = true
+        view.autocorrectionType = .no
+        view.autocapitalizationType = .none
+        view.smartDashesType = .no
+        view.smartQuotesType = .no
+        view.smartInsertDeleteType = .no
+        view.textContentType = .none
+        view.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        view.backgroundColor = .clear
+        view.textColor = .label
+        view.textContainerInset = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+        view.delegate = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        if uiView.text != text {
+            uiView.text = text
+        }
+        uiView.isEditable = !isDisabled
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        @Binding var text: String
+
+        init(text: Binding<String>) {
+            _text = text
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            text = textView.text ?? ""
         }
     }
 }

@@ -273,8 +273,10 @@ export class MobileSyncServer {
   private readonly decisionRequests = new Map<string, PendingDecision>()
   private readonly inFlightDecisions = new Map<
     string,
-    { optionId: string; promise: Promise<MobileDecisionDecideResult> }
+    { optionId: string; submissionDigest?: string; promise: Promise<MobileDecisionDecideResult> }
   >()
+  /** In-memory negotiated capabilities per deviceId (from /pair, WS caps, or WS hello). */
+  private readonly deviceNegotiatedCaps = new Map<string, Set<string>>()
   private readonly resolvedDecisions = new Map<string, { optionId: string; expiresAt: number }>()
   private readonly knownDecisionIds = new Map<string, number>()
   /** Metadata-only decisions recently pushed via live events, bridging the snapshot debounce window. */
@@ -572,8 +574,10 @@ export class MobileSyncServer {
     const cleanId = (deviceId ?? '').trim()
     if (cleanId === '*') {
       this.devices.clear()
+      this.deviceNegotiatedCaps.clear()
     } else if (cleanId) {
       this.devices.delete(cleanId)
+      this.deviceNegotiatedCaps.delete(cleanId)
     }
     for (const [ws, client] of this.sockets) {
       if (cleanId !== '*' && client.deviceId !== cleanId) continue
@@ -799,6 +803,20 @@ export class MobileSyncServer {
     return { ok: true, pending: decision }
   }
 
+  private recordDeviceCapabilities(
+    deviceId: string,
+    caps: { supportsDecisions?: boolean; supportsSecretInput?: boolean }
+  ): void {
+    if (!deviceId) return
+    let set = this.deviceNegotiatedCaps.get(deviceId)
+    if (!set) {
+      set = new Set()
+      this.deviceNegotiatedCaps.set(deviceId, set)
+    }
+    if (caps.supportsDecisions) set.add(MOBILE_SYNC_DECISIONS_CAPABILITY)
+    if (caps.supportsDecisions && caps.supportsSecretInput) set.add(MOBILE_SYNC_SECRET_INPUT_CAPABILITY)
+  }
+
   private async decideDecision(
     deviceId: string,
     decisionId: string,
@@ -809,13 +827,19 @@ export class MobileSyncServer {
     if (!parsed.ok) {
       return { ok: false, status: 400, code: parsed.code, message: parsed.message }
     }
+    const negotiated = this.deviceNegotiatedCaps.get(deviceId)
+    if (!negotiated?.has(MOBILE_SYNC_DECISIONS_CAPABILITY)) {
+      return { ok: false, status: 400, code: 'unavailable', message: 'This device has not negotiated decisions-v1' }
+    }
     const { optionId, secretValue, secretScope, clientRequestId } = parsed
     const now = Date.now()
     for (const [id, entry] of this.decisionRequests) {
       if (entry.expiresAt <= now) this.decisionRequests.delete(id)
     }
-    // Never hash or persist the secret value itself.
-    const fingerprint = sha256Hex(JSON.stringify([decisionId, optionId, secretScope ?? null]))
+    // Transient in-memory digest only: the plaintext value is never persisted or logged.
+    const submissionDigest =
+      secretValue !== undefined ? sha256Hex(JSON.stringify([optionId, secretValue, secretScope ?? null])) : undefined
+    const fingerprint = sha256Hex(JSON.stringify([decisionId, optionId, secretScope ?? null, submissionDigest ?? null]))
     const key = clientRequestId ? JSON.stringify([deviceId, clientRequestId]) : undefined
     if (key) {
       const previous = this.decisionRequests.get(key)
@@ -829,14 +853,33 @@ export class MobileSyncServer {
     const evaluated = this.evaluateDecisionRequest(decisionId, optionId, fallback)
     if (!('pending' in evaluated)) return evaluated
     const pendingDecision = evaluated.pending
-    if (secretValue !== undefined && !pendingDecision.secretInput) {
-      return { ok: false, status: 400, code: 'invalid_request', message: 'This decision does not accept a secret value' }
+    const input = pendingDecision.secretInput
+    const isSecretFill = optionId === 'fill'
+    if (secretValue !== undefined || secretScope !== undefined || isSecretFill) {
+      if (!input) {
+        return { ok: false, status: 400, code: 'invalid_request', message: 'This decision does not accept a secret value' }
+      }
+      if (!negotiated.has(MOBILE_SYNC_SECRET_INPUT_CAPABILITY)) {
+        return { ok: false, status: 400, code: 'unavailable', message: 'Update the mobile app to submit secrets securely' }
+      }
+      if (!isSecretFill || input.kind !== 'fill') {
+        return { ok: false, status: 400, code: 'invalid_request', message: 'Secret value is only valid for fill submissions' }
+      }
+      if (secretValue === undefined) {
+        return { ok: false, status: 400, code: 'invalid_request', message: 'Secret value is required' }
+      }
+      if (secretScope !== undefined && !input.allowsScope) {
+        return { ok: false, status: 400, code: 'invalid_request', message: 'This secret request does not accept a scope' }
+      }
     }
-    if (pendingDecision.secretInput?.kind === 'fill' && optionId === 'fill' && secretValue === undefined) {
-      return { ok: false, status: 400, code: 'invalid_request', message: 'Secret value is required' }
+    if (input && optionId !== 'cancel' && optionId !== input.kind) {
+      return { ok: false, status: 400, code: 'invalid_option', message: 'Option is not valid for this secret request' }
     }
-    if (pendingDecision.secretInput?.locked && optionId !== 'cancel') {
+    if (input?.locked && optionId !== 'cancel') {
       return { ok: false, status: 503, code: 'unavailable', message: 'The DS Bot secrets store is locked' }
+    }
+    if (input?.readOnly && optionId !== 'cancel') {
+      return { ok: false, status: 503, code: 'unavailable', message: 'DS Bot is currently read-only' }
     }
     const dispatch = this.options.onDecideDecision
     if (!dispatch) {
@@ -851,8 +894,8 @@ export class MobileSyncServer {
         : {}),
       ...(pendingDecision.platformId ? { platformId: pendingDecision.platformId } : {}),
       optionId,
-      ...(secretValue !== undefined ? { secretValue } : {}),
-      ...(secretScope !== undefined ? { secretScope } : {}),
+      ...(isSecretFill && secretValue !== undefined ? { secretValue } : {}),
+      ...(isSecretFill && secretScope !== undefined ? { secretScope } : {}),
       ...(clientRequestId !== undefined ? { clientRequestId } : {})
     }
 
@@ -878,16 +921,16 @@ export class MobileSyncServer {
       return created
     }
 
-    // Per-decision lock across devices and requestIds: coalesce same-option submissions
-    // onto the active dispatch, and reject conflicting options immediately with 409.
+    // Per-decision lock across devices and requestIds: coalesce identical submissions
+    // (same option and, for secret fills, same transient digest) and reject conflicts with 409.
     const inFlight = this.inFlightDecisions.get(decisionId)
     if (inFlight) {
-      if (inFlight.optionId !== optionId) {
+      if (inFlight.optionId !== optionId || inFlight.submissionDigest !== submissionDigest) {
         return {
           ok: false,
           status: 409,
           code: 'already_resolved',
-          message: 'Decision is already being resolved with another option'
+          message: 'Decision is already being resolved with another submission'
         }
       }
       if (!key) return inFlight.promise
@@ -905,7 +948,11 @@ export class MobileSyncServer {
           if (result.ok) this.rememberResolvedDecision(decisionId, optionId)
           return result
         })
-      this.inFlightDecisions.set(decisionId, { optionId, promise })
+      this.inFlightDecisions.set(decisionId, {
+        optionId,
+        ...(submissionDigest !== undefined ? { submissionDigest } : {}),
+        promise
+      })
       const cleanup = () => {
         if (this.inFlightDecisions.get(decisionId)?.promise === promise) {
           this.inFlightDecisions.delete(decisionId)
@@ -1178,6 +1225,7 @@ export class MobileSyncServer {
       supportsDecisions: Boolean(capabilities.supportsDecisions),
       supportsSecretInput: Boolean(capabilities.supportsDecisions && capabilities.supportsSecretInput)
     }
+    this.recordDeviceCapabilities(deviceId, client)
     ws.on('error', () => this.dropSocket(ws))
     ws.on('close', () => {
       if (this.sockets.delete(ws)) this.emitState()
@@ -1237,6 +1285,7 @@ export class MobileSyncServer {
             client.supportsSecretInput = true
             upgraded = true
           }
+          if (upgraded) this.recordDeviceCapabilities(client.deviceId, client)
           if (upgraded && client.ready) {
             this.sendWs(ws, { text: this.encodeSnapshotForClient(client) })
           }
@@ -1439,6 +1488,10 @@ export class MobileSyncServer {
             if (typeof cap === 'string') pairCaps.add(cap.trim())
           }
         }
+        this.recordDeviceCapabilities(deviceId, {
+          supportsDecisions: pairCaps.has(MOBILE_SYNC_DECISIONS_CAPABILITY),
+          supportsSecretInput: pairCaps.has(MOBILE_SYNC_SECRET_INPUT_CAPABILITY)
+        })
         const serverCaps = serverCapabilitiesForMobileClient({
           supportsRoomCreate: pairCaps.has(MOBILE_SYNC_ROOM_CREATE_CAPABILITY),
           supportsDecisions: pairCaps.has(MOBILE_SYNC_DECISIONS_CAPABILITY),

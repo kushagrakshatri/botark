@@ -27,9 +27,17 @@ export function isDsBotSecretDecision(item: Pick<DecisionItem, 'id' | 'source'>)
   return item.source === 'ds-bot-secret' && item.id.startsWith(DS_BOT_SECRET_DECISION_ID_PREFIX)
 }
 
-export function formatDsBotSecretScope(scope: 'all' | string[] | undefined, botName: string, tr: TFn = t): string {
+export function formatDsBotSecretScope(
+  scope: 'all' | string[] | undefined,
+  _botName: string,
+  tr: TFn = t,
+  bots: readonly Pick<Bot, 'name' | 'selectedAgentId'>[] = []
+): string {
   if (!scope || scope === 'all') return tr('All Bots')
-  return scope.length === 0 ? tr('Only {bot}', { bot: botName }) : scope.join(', ')
+  const names = scope
+    .map((id) => bots.find((b) => b.selectedAgentId === `bot:${id}` || b.selectedAgentId === id)?.name)
+    .filter((name): name is string => Boolean(name))
+  return names.length === 0 ? tr('No Bot') : names.join(tr(' and '))
 }
 
 export function findDsBotSavedSecret(view: DsBotSecretsView | undefined, name: string): DsBotSecretMetadataView | undefined {
@@ -104,7 +112,7 @@ export function mapDsBotSecretRequestToDecision(
       minLength: DS_BOT_SECRET_MIN_VALUE,
       allowsScope: request.delivery === 'vault' && request.kind === 'fill',
       ...(view ? { secretShellMode: view.secretShellMode } : {}),
-      ...(request.kind === 'allow' ? { savedScopeLabel: formatDsBotSecretScope(saved?.scope, request.botName, tr) } : {}),
+      ...(request.kind === 'allow' ? { savedScopeLabel: formatDsBotSecretScope(saved?.scope, request.botName, tr, bots) } : {}),
       ...(view?.locked ? { locked: true } : {}),
       ...(view?.readOnly ? { readOnly: true } : {})
     }
@@ -163,6 +171,12 @@ export function createDsBotSecretDecisionSource(): DecisionSource {
     async decide(item, optionId): Promise<DecisionDecideOutcome> {
       const requestId = item.secretInput?.requestId ?? item.approvalId
       if (!requestId) return { ok: false, code: 'unknown_decision', message: 'Secret request ID is missing' }
+      if (item.secretInput?.readOnly) {
+        return { ok: false, code: 'unavailable', message: 'DS Bot is currently read-only in this window. Answer the card in the DS Bot native client.' }
+      }
+      if (item.secretInput?.locked && optionId !== 'cancel') {
+        return { ok: false, code: 'unavailable', message: 'The secrets store is locked. Unlock it in DS Bot Settings → Secrets first.' }
+      }
       const store = useDsBotSecretsStore.getState()
       if (optionId === 'cancel') return toOutcome(requestId, await store.cancel(item.accountId, requestId), optionId)
       if (optionId === 'allow' && item.secretInput?.kind === 'allow') {
@@ -172,8 +186,19 @@ export function createDsBotSecretDecisionSource(): DecisionSource {
     },
     async submitInput(item, value, scope): Promise<DecisionDecideOutcome> {
       const requestId = item.secretInput?.requestId ?? item.approvalId
-      if (!requestId) return { ok: false, code: 'unknown_decision', message: 'Secret request ID is missing' }
-      const res = await useDsBotSecretsStore.getState().fill(item.accountId, requestId, value, scope ?? 'all')
+      if (!requestId || !item.secretInput) {
+        return { ok: false, code: 'unknown_decision', message: 'Secret request ID is missing' }
+      }
+      if (item.secretInput.kind !== 'fill') {
+        return { ok: false, code: 'invalid_option', message: 'Secret value is only valid for fill submissions' }
+      }
+      if (item.secretInput.locked || item.secretInput.readOnly) {
+        return { ok: false, code: 'unavailable', message: 'DS Bot cannot accept secret writes right now' }
+      }
+      const effectiveScope = item.secretInput.allowsScope ? (scope === 'bot' ? 'bot' : 'all') : undefined
+      const res = await useDsBotSecretsStore
+        .getState()
+        .fill(item.accountId, requestId, value, effectiveScope)
       return toOutcome(requestId, res, 'fill')
     }
   }
