@@ -5,6 +5,7 @@ import {
   allNodes,
   clickNode,
   deferred,
+  findButton,
   findByAriaLabel,
   type TestNode
 } from '@/components/info/fakeDom'
@@ -390,6 +391,7 @@ describe('PeersSection trust preset ACL gating (#277)', () => {
         return {
           peers: [
             { muse_id: 'muse_locked', display_name: 'Locked', trust_preset: 'restricted', allowed_operations: ['list_contacts'] },
+            { muse_id: 'muse_empty', display_name: 'Empty', trust_preset: 'restricted', allowed_operations: [] },
             { muse_id: 'muse_open', display_name: 'Open', trust_preset: 'restricted' }
           ]
         }
@@ -403,8 +405,9 @@ describe('PeersSection trust preset ACL gating (#277)', () => {
       await new Promise((resolve) => setTimeout(resolve, 0))
     })
 
-    const [locked, open] = trustTriggers(container)
+    const [locked, empty, open] = trustTriggers(container)
     expect(locked!.disabled).toBe(true)
+    expect(empty!.disabled).toBe(true)
     expect(open!.disabled).toBe(false)
     expect(container.textContent).toContain(EN_TRUST_EXPLANATION)
   })
@@ -467,8 +470,124 @@ describe('PeersSection trust preset ACL gating (#277)', () => {
     expect(trigger().disabled).toBe(true)
     expect(container.textContent).toContain(EN_TRUST_EXPLANATION)
 
+    // Switching locale re-renders the stored error in the new language immediately.
+    await act(async () => {
+      usePrefsStore.setState({ locale: 'zh' })
+    })
+    expect(container.textContent).toContain(
+      'Muse 拒绝了修改信任级别请求（HTTP 403）：当前账号或客户端未获此接口权限，请前往 Muse 网页端调整或检查权限'
+    )
+    expect(container.textContent).not.toContain('Muse denied changing the trust level')
+
+    await act(async () => {
+      usePrefsStore.setState({ locale: 'en' })
+    })
     await clickNode(findByAriaLabel(container, 'Refresh')!)
     expect(trigger().disabled).toBe(false)
     expect(container.textContent).not.toContain(EN_TRUST_EXPLANATION)
+  })
+
+  it('keeps contact A disabled while contact B is busy and allows at most one in-flight peers.update per contact', async () => {
+    const pendingA = deferred<unknown>()
+    const pendingB = deferred<unknown>()
+    let inFlightA = 0
+    let maxInFlightA = 0
+    const rpc = vi.fn((req: { accountId: string; method: string; params?: Record<string, unknown> }) => {
+      if (req.method === 'peers.status') {
+        return Promise.resolve({ supported: true, allowed_operations: ['list_contacts', 'change_trust_preset'] })
+      }
+      if (req.method === 'peers.list') {
+        return Promise.resolve({
+          peers: [
+            { muse_id: 'muse_a', display_name: 'Contact A', trust_preset: 'restricted' },
+            { muse_id: 'muse_b', display_name: 'Contact B', trust_preset: 'restricted' }
+          ]
+        })
+      }
+      if (req.method === 'peers.update') {
+        if (req.params?.['muse_id'] === 'muse_a') {
+          inFlightA++
+          maxInFlightA = Math.max(maxInFlightA, inFlightA)
+          return pendingA.promise.finally(() => { inFlightA-- })
+        }
+        return pendingB.promise
+      }
+      return Promise.resolve({})
+    })
+    Object.assign(window, { electron: { muse: { rpc } } })
+
+    await act(async () => {
+      root.render(createElement(PeersSection, { accountId: 'acc_277' }))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    const [triggerA, triggerB] = [trustTriggers(container)[0]!, trustTriggers(container)[1]!]
+    await clickNode(triggerA)
+    await act(async () => {
+      menuItem(container, 'Trusted').click()
+    })
+    expect(triggerA.disabled).toBe(true)
+    expect(inFlightA).toBe(1)
+
+    // Start an update on B while A is still in flight: busy flips to trust:muse_b.
+    await clickNode(triggerB)
+    await act(async () => {
+      menuItem(container, 'Collaborator').click()
+    })
+    expect(triggerB.disabled).toBe(true)
+    expect(triggerA.disabled).toBe(true)
+
+    // Clicking A while B owns `busy` must not send a duplicate peers.update for A.
+    await clickNode(triggerA)
+    const callsForA = rpc.mock.calls.filter(([req]) => req.method === 'peers.update' && req.params?.['muse_id'] === 'muse_a')
+    expect(callsForA).toHaveLength(1)
+    expect(maxInFlightA).toBe(1)
+
+    await act(async () => {
+      pendingB.resolve({})
+      await pendingB.promise
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(triggerA.disabled).toBe(true)
+
+    await act(async () => {
+      pendingA.resolve({})
+      await pendingA.promise
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(trustTriggers(container)[0]!.disabled).toBe(false)
+    expect(trustTriggers(container)[1]!.disabled).toBe(false)
+  })
+
+  it('uses generic 403 guidance instead of trust copy when a non-trust action fails with a Muse forbidden envelope', async () => {
+    const rpc = vi.fn(async (req: { accountId: string; method: string }) => {
+      if (req.method === 'peers.status') {
+        return {
+          supported: true,
+          allowed_operations: ['list_contacts', 'create_invitation', 'change_trust_preset']
+        }
+      }
+      if (req.method === 'peers.list') {
+        return { peers: [{ muse_id: 'muse_1', display_name: 'Alice', trust_preset: 'restricted' }] }
+      }
+      if (req.method === 'peers.invites.create') {
+        throw new Error(
+          'Error invoking remote method \'bothub:muse:rpc\': Error: Muse: {"code":"forbidden","message":"matched route missing from endpoint ACL"}'
+        )
+      }
+      return {}
+    })
+    Object.assign(window, { electron: { muse: { rpc } } })
+
+    await act(async () => {
+      root.render(createElement(PeersSection, { accountId: 'acc_277' }))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    await clickNode(findButton(container, 'Create invite')!)
+    expect(container.textContent).toContain(
+      "Muse denied this Trusted Network action (HTTP 403): this account or client isn't permitted to use that endpoint. Check permissions in Muse web."
+    )
+    expect(container.textContent).not.toContain('Muse denied changing the trust level')
   })
 })

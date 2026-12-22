@@ -103,7 +103,7 @@ export function parseStatus(raw: unknown): PeersStatus {
   }
 }
 
-export function parseContacts(raw: unknown, accountAllowedOperations?: readonly string[]): PeerContact[] {
+export function parseContacts(raw: unknown): PeerContact[] {
   const root = asObj(raw) || {}
   const list =
     (Array.isArray(root['peers']) && root['peers']) ||
@@ -121,7 +121,7 @@ export function parseContacts(raw: unknown, accountAllowedOperations?: readonly 
       museId,
       displayName: str(o['display_name'] || o['displayName'] || o['name'] || museId),
       trustPreset: str(o['trust_preset'] || o['trustPreset']) || undefined,
-      allowedOperations: ownOps ?? (accountAllowedOperations ? [...accountAllowedOperations] : undefined),
+      allowedOperations: ownOps,
       relationshipGenerationId: str(o['relationship_generation_id'] || o['relationshipGenerationId']) || undefined,
       relationshipRevision:
         typeof o['relationship_revision'] === 'number'
@@ -277,7 +277,11 @@ export function can(ops: readonly string[], name: string): boolean {
 }
 
 export function canPeerChangeTrust(peer: PeerContact, accountOps: readonly string[]): boolean {
-  return can(peer.allowedOperations ?? accountOps, 'change_trust_preset')
+  if (peer.allowedOperations !== undefined) {
+    if (peer.allowedOperations.length === 0) return false
+    return can(peer.allowedOperations, 'change_trust_preset')
+  }
+  return can(accountOps, 'change_trust_preset')
 }
 
 export function stripIpcErrorPrefix(raw: string): string {
@@ -291,24 +295,74 @@ export function isTrustPresetAclError(err: unknown): boolean {
   return ACL_FORBIDDEN_RE.test(stripIpcErrorPrefix(raw))
 }
 
-export function describePeerActionError(err: unknown): string | undefined {
+export type PeerErrorContext = 'trust' | 'action' | 'refresh'
+
+function extractMuseErrorPayload(cleaned: string): { code?: string; message?: string } | undefined {
+  const jsonStart = cleaned.indexOf('{')
+  if (jsonStart >= 0) {
+    try {
+      const parsed = asObj(JSON.parse(cleaned.slice(jsonStart)))
+      const errObj = asObj(parsed?.['error']) ?? parsed
+      if (errObj) {
+        const code = str(errObj['code']).trim()
+        const message = str(errObj['message']).trim()
+        if (code || message) return { code: code || undefined, message: message || undefined }
+      }
+    } catch {
+      /* not a JSON payload */
+    }
+  }
+  const quoted = /^Muse:\s*"([^"]+)"\s*$/.exec(cleaned)
+  if (quoted?.[1]) return { message: quoted[1] }
+  if (/^Muse:\s*/.test(cleaned)) {
+    const message = cleaned.replace(/^Muse:\s*/, '').trim()
+    if (message) return { message }
+  }
+  return undefined
+}
+
+export function describePeerActionError(err: unknown, context: PeerErrorContext = 'action'): string | undefined {
   const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : String(err ?? '')
   const cleaned = stripIpcErrorPrefix(raw)
-  if (!cleaned) return undefined
+  if (!cleaned && (err as { status?: unknown } | null)?.status === undefined) return undefined
   if (isTrustPresetAclError(err)) {
-    if (/\bpeers\.(?!update\b)[a-z_.]+/i.test(cleaned)) {
+    if (context === 'trust' || /\bpeers\.update\b/i.test(cleaned)) {
       return desktopCopy(
-        'Muse 拒绝了该可信网络操作（HTTP 403）：当前账号或客户端未获此接口权限，请前往 Muse 网页端检查权限',
-        "Muse denied this Trusted Network action (HTTP 403): this account or client isn't permitted to use that endpoint. Check permissions in Muse web."
+        'Muse 拒绝了修改信任级别请求（HTTP 403）：当前账号或客户端未获此接口权限，请前往 Muse 网页端调整或检查权限',
+        "Muse denied changing the trust level (HTTP 403): this account or client isn't permitted to use that endpoint. Adjust it in Muse web or check permissions."
       )
     }
     return desktopCopy(
-      'Muse 拒绝了修改信任级别请求（HTTP 403）：当前账号或客户端未获此接口权限，请前往 Muse 网页端调整或检查权限',
-      "Muse denied changing the trust level (HTTP 403): this account or client isn't permitted to use that endpoint. Adjust it in Muse web or check permissions."
+      'Muse 拒绝了该可信网络操作（HTTP 403）：当前账号或客户端未获此接口权限，请前往 Muse 网页端检查权限',
+      "Muse denied this Trusted Network action (HTTP 403): this account or client isn't permitted to use that endpoint. Check permissions in Muse web."
     )
   }
+
+  const statusMatch = /\bHTTP\s*(\d{3})\b|\(\s*(\d{3})\s*\)/i.exec(cleaned)
+  const status =
+    (err as { status?: unknown } | null)?.status ??
+    (statusMatch ? Number(statusMatch[1] ?? statusMatch[2]) : undefined)
+  const payload = extractMuseErrorPayload(cleaned)
+  const isAuthError =
+    status === 401 ||
+    /\b(?:unauthorized|unauthenticated|signed_out)\b/i.test(payload?.code ?? '') ||
+    /not signed in|sign in to .* first|session (?:token )?expired|token expired|login required|authentication required/i.test(
+      payload?.message ?? (!payload ? cleaned : '')
+    )
+  if (isAuthError) {
+    const suffix = status === 401 ? desktopCopy('（HTTP 401）', ' (HTTP 401)') : ''
+    return desktopCopy('Muse 登录状态已失效{0}，请重新登录后重试', 'Muse session expired{0}. Sign in again and retry.', [suffix])
+  }
+
+  const detail = payload?.message || payload?.code
+  if (detail) {
+    const singleLine = detail.replace(/\s+/g, ' ').trim()
+    if (singleLine) return singleLine.length > 140 ? `${singleLine.slice(0, 140)}…` : singleLine
+  }
+
   const fallback = cleanSidebarError(cleaned)
   if (fallback) return fallback
+  if (context === 'refresh') return undefined
   const singleLine = cleaned.replace(/\s+/g, ' ').trim()
   return singleLine ? (singleLine.length > 140 ? `${singleLine.slice(0, 140)}…` : singleLine) : undefined
 }

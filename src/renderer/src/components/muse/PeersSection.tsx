@@ -23,12 +23,13 @@ import {
   trustChangeUnavailableHint,
   trustPresetLabel,
   type PeerContact,
+  type PeerErrorContext,
   type PeerInbox,
   type PeerInvite,
   type PeerRule
 } from '@/components/muse/peersModel'
 import { getBridge } from '@/lib/bridge'
-import { cleanSidebarError, isIncompatibleApiError, isOnlineAccountStatus } from '@/lib/sidebarCompat'
+import { isOnlineAccountStatus } from '@/lib/sidebarCompat'
 import { useBotStore } from '@/store/botStore'
 import { t } from '@/lib/i18n'
 
@@ -39,7 +40,7 @@ async function readPeers(accountId: string) {
   if (!st.supported) return null
   const ops = st.allowedOperations
   const [contacts, invites, inbox, requests, activities, grants] = await Promise.all([
-    can(ops, 'list_contacts') ? muse.rpc({ accountId, method: 'peers.list', params: {} }).then((res) => parseContacts(res, ops)).catch(() => []) : [],
+    can(ops, 'list_contacts') ? muse.rpc({ accountId, method: 'peers.list', params: {} }).then(parseContacts).catch(() => []) : [],
     can(ops, 'list_invitations') ? muse.rpc({ accountId, method: 'peers.invites.list', params: {} }).then(parseInvites).catch(() => []) : [],
     can(ops, 'list_invitations') || can(ops, 'accept_invitation')
       ? muse.rpc({ accountId, method: 'peers.inbox.list', params: {} }).then(parseInbox).catch(() => []) : [],
@@ -71,7 +72,7 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
   const connected = useBotStore((s) => isOnlineAccountStatus(s.accounts[accountId]?.status))
   const allAccounts = useBotStore((s) => s.accounts)
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string>()
+  const [error, setError] = useState<{ raw: unknown; context: PeerErrorContext }>()
   const [hint, setHint] = useState<string>()
   const [unavailable, setUnavailable] = useState(false)
   const [snapshot, setSnapshot] = useState<Awaited<ReturnType<typeof readPeers>>>(null)
@@ -85,6 +86,8 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
   const [sasCode, setSasCode] = useState<string>()
   const [confirmDisconnect, setConfirmDisconnect] = useState<string>()
   const [trustDenied, setTrustDenied] = useState(false)
+  const [trustBusy, setTrustBusy] = useState<ReadonlySet<string>>(new Set())
+  const trustBusyRef = useRef<Set<string>>(new Set())
 
   const otherMuseAccounts = Object.values(allAccounts).filter(
     (a) => a.platformId === 'meta-muse' && a.id !== accountId && a.status !== 'offline'
@@ -115,7 +118,7 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
     } catch (err) {
       if (!current()) return
       setSnapshot(null)
-      if (!isIncompatibleApiError(err)) setError(cleanSidebarError(err))
+      setError({ raw: err, context: 'refresh' })
       setUnavailable(true)
     } finally {
       if (current()) setLoading(false)
@@ -132,6 +135,7 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
   }, [connected, refresh])
 
   const run = async (key: string, fn: () => Promise<void>) => {
+    const isTrust = key.startsWith('trust:')
     setBusy(key)
     setError(undefined)
     setHint(undefined)
@@ -140,8 +144,8 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
       if (mounted.current) await refresh(true)
     } catch (err) {
       if (!mounted.current) return
-      if (key.startsWith('trust:') && isTrustPresetAclError(err)) setTrustDenied(true)
-      setError(describePeerActionError(err))
+      if (isTrust && isTrustPresetAclError(err)) setTrustDenied(true)
+      setError({ raw: err, context: isTrust ? 'trust' : 'action' })
     } finally {
       if (mounted.current) setBusy(undefined)
     }
@@ -264,6 +268,9 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
 
   const updateTrustPreset = (peer: PeerContact, preset: string) => {
     if (!canUpdatePeerTrust(peer) || preset === peer.trustPreset) return
+    if (trustBusyRef.current.has(peer.museId)) return
+    trustBusyRef.current.add(peer.museId)
+    setTrustBusy(new Set(trustBusyRef.current))
     void run(`trust:${peer.museId}`, async () => {
       const muse = getBridge()?.muse
       if (!muse?.rpc) return
@@ -273,6 +280,9 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
         params: { muse_id: peer.museId, trust_preset: preset }
       })
       setHint(t('Trust preset updated'))
+    }).finally(() => {
+      trustBusyRef.current.delete(peer.museId)
+      if (mounted.current) setTrustBusy(new Set(trustBusyRef.current))
     })
   }
 
@@ -368,6 +378,7 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
   const canUpdatePeerTrust = (peer: PeerContact) => !trustDenied && canPeerChangeTrust(peer, ops)
   const showTrustUnavailableHint =
     !canChangeTrust || contacts.some((peer) => !canUpdatePeerTrust(peer))
+  const errorMessage = error ? describePeerActionError(error.raw, error.context) : undefined
 
   return (
     <Section
@@ -375,7 +386,7 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
       count={contacts.length || undefined}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
-      {error && <p className="pb-1 text-[12px] text-status-error">{desktopNotice(error)}</p>}
+      {errorMessage && <p className="pb-1 text-[12px] text-status-error">{desktopNotice(errorMessage)}</p>}
       {hint && <p className="pb-1 text-[12px] text-ink-secondary">{desktopNotice(hint)}</p>}
       {sasCode && (
         <p className="mb-2 rounded-lg bg-sunken px-2.5 py-2 font-mono text-[13px] text-ink">{sasCode}</p>
@@ -409,7 +420,7 @@ function AccountPeersSection({ accountId }: { accountId: string }) {
                         size="xs"
                         variant="pill"
                         aria-label="Trust preset"
-                        disabled={!canUpdatePeerTrust(p) || busy === `trust:${p.museId}`}
+                        disabled={!canUpdatePeerTrust(p) || trustBusy.has(p.museId)}
                         value={p.trustPreset ?? ''}
                         placeholder={p.trustPreset ? trustPresetLabel(p.trustPreset) : desktopCopy('信任…', 'trust…')}
                         onValueChange={(next) => {
