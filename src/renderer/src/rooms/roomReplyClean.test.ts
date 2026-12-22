@@ -143,6 +143,31 @@ describe('cleanRoomReplyText', () => {
     expect(cleanRoomReplyText('a\n \nb')).toBe('a\n \nb')
   })
 
+  it('agrees with the full code-aware scanner on clean markdown fast-path inputs', () => {
+    const samples = [
+      [
+        '## Summary',
+        '',
+        'Compare a < b && c > d with <br>, <event-refs>, and `inline <tag />` code.',
+        '',
+        '```xml',
+        '<div />',
+        '',
+        'keep single blank line',
+        '```'
+      ].join('\n'),
+      'Unclosed fence\n```ts\nconst ok = 1 < 2\n\nstill code',
+      'Unclosed inline `span\n\nsecond paragraph with ~~strike~~',
+      '  \n\nLeading blank lines\n \nwhitespace-only interior line\n\n  '
+    ]
+    for (const sample of samples) {
+      expect(cleanRoomReplyText(sample)).toBe(sample.trim())
+      // A leading protocol tag forces the full scanner; stripping it must yield
+      // the exact same bytes as the no-tag fast path.
+      expect(cleanRoomReplyText(`<event-ref task_id="t1" event_id="e1" />\n${sample}`)).toBe(sample.trim())
+    }
+  })
+
   it('collapses CRLF even when split across stripped protocol tags', () => {
     expect(cleanRoomReplyText('a\r<event-ref id="1" />\nb')).toBe('a\nb')
     expect(cleanRoomReplyText('a\r\n\r<event-ref id="1" />\n\r\nb')).toBe('a\n\nb')
