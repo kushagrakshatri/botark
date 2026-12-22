@@ -25,8 +25,8 @@ import org.junit.Test
 class DesktopBridgeClientTest {
     @Test
     fun advertisesOrcaPlatformAndRoomCreateCapabilities() {
-        // The desktop only syncs Orca entries and advertises room creation / decisions to capable clients.
-        val expectedCaps = "caps=orca-platform-v1,room-create-v1,decisions-v1"
+        // The desktop only syncs Orca entries and advertises room creation / decisions / secret input to capable clients.
+        val expectedCaps = "caps=orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1"
         assertEquals(expectedCaps, DesktopBridgeClient.CAPS_QUERY)
         val bridge = bridgeResponding { 200 }
         assertEquals(

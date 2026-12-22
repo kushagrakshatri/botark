@@ -528,7 +528,7 @@ private fun SecretDecisionInputCard(
                 enabled = !busy,
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                 label = { Text(tr("${meta.name} 的值"), fontSize = 11.5.sp) },
                 textStyle = androidx.compose.ui.text.TextStyle(fontFamily = ArkMonoFamily, fontSize = 13.sp),
                 modifier = Modifier.fillMaxWidth()

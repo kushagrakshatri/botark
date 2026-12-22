@@ -164,8 +164,12 @@ describe('PR 3b hop limit and prompt', () => {
   it('bounds the transcript that goes into one prompt and keeps the newest text', () => {
     const net = network(['alice'])
     const roomId = net.room('alice', [])
-    for (let index = 0; index < 300; index += 1) net.hub('alice').send(roomId, `${index}:${'x'.repeat(1000)}`)
-    const prompt = net.hub('alice').promptMessages(roomId)
+    // promptMessages reads the in-memory tail; use the default debounced flush so 300
+    // sends do not force 300 synchronous fsyncs under parallel CI disk contention.
+    const hub = new RoomHub(net.dir('alice'), net.io('alice'))
+    scratch.push(() => hub.flush())
+    for (let index = 0; index < 300; index += 1) hub.send(roomId, `${index}:${'x'.repeat(1000)}`)
+    const prompt = hub.promptMessages(roomId)
     const bytes = prompt.reduce((sum, message) => sum + Buffer.byteLength(message.body, 'utf8'), 0)
     expect(bytes).toBeLessThanOrEqual(64 * 1024)
     expect(prompt.at(-1)?.body.startsWith('299:')).toBe(true)

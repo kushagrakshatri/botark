@@ -106,6 +106,26 @@ class UiTextTest {
     }
 
     @Test
+    fun dsBotSecretCardStringsTranslateToJapaneseAndKorean() {
+        assertEquals("すべての Bot", ja("所有 Bot"))
+        assertEquals("모든 Bot", ko("所有 Bot"))
+        assertEquals("Chief に NAS_PASSWORD の使用を許可しますか？", ja("允许 Chief 使用 NAS_PASSWORD？"))
+        assertEquals("Chief이(가) NAS_PASSWORD을(를) 사용하도록 허용할까요?", ko("允许 Chief 使用 NAS_PASSWORD？"))
+        assertEquals("Chief がキーを必要としています", ja("Chief 需要一个密钥"))
+        assertEquals("Chief에 키가 필요해요", ko("Chief 需要一个密钥"))
+        assertEquals("NAS_PASSWORD の値", ja("NAS_PASSWORD 的值"))
+        assertEquals("NAS_PASSWORD 값", ko("NAS_PASSWORD 的值"))
+        assertEquals("Chief のみ", ja("仅限 Chief"))
+        assertEquals("Chief만", ko("仅限 Chief"))
+        assertEquals("少なくとも 4 文字必要です。", ja("至少需要 4 个字符。"))
+        assertEquals("최소 4자 이상이어야 해요.", ko("至少需要 4 个字符。"))
+        assertEquals("1回だけ提供", ja("单次提供"))
+        assertEquals("한 번만 제공", ko("单次提供"))
+        assertEquals("ファイルに保存", ja("保存到文件"))
+        assertEquals("파일에 저장", ko("保存到文件"))
+    }
+
+    @Test
     fun detectAppLanguageMapsJapaneseAndKoreanTags() {
         assertEquals(AppLanguage.JA, detectAppLanguage(java.util.Locale.JAPAN))
         assertEquals(AppLanguage.KO, detectAppLanguage(java.util.Locale.KOREA))
