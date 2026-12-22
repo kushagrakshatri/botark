@@ -29,6 +29,11 @@ export const OUTBOX_COPY_KEYS = [
   'Paused: reload interrupted sending',
   'Paused: room stopped',
   'Paused: room round limit reached',
+  'Waiting for conversation: switch back to the original chat to send',
+  'Waiting for account: switch back to the original account to send',
+  'Queued follow-ups support up to {max} attachments. Remove some attachments or send directly when online.',
+  'Attachments are too large to queue (max {maxMb} MB total). Send directly when online or attach smaller files.',
+  'Could not queue follow-up: {reason}',
   'Notify when finished',
   'Watching this turn',
   '{name} finished',
@@ -52,6 +57,14 @@ export function outboxStatusLabel(status: OutboxItemStatus, tr: TFn): string {
     default:
       return tr('Queued')
   }
+}
+
+export type OutboxWaitReason = 'account' | 'conversation'
+
+export function outboxWaitReasonLabel(reason: OutboxWaitReason, tr: TFn): string {
+  return reason === 'account'
+    ? tr('Waiting for account: switch back to the original account to send')
+    : tr('Waiting for conversation: switch back to the original chat to send')
 }
 
 export function outboxPauseReasonLabel(reason: OutboxPauseReason, tr: TFn): string {

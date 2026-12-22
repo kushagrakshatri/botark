@@ -31,12 +31,16 @@ export const useWatchStore = create<WatchStoreState>()((set, get) => ({
 
   arm: (target, baseline) => {
     const key = watchKeyFor(target)
-    set((state) => ({
-      watches: {
-        ...state.watches,
-        [key]: { key, target, armedAt: Date.now(), ...baseline }
-      }
-    }))
+    set((state) => {
+      const next = Object.assign(Object.create(null), state.watches) as Record<string, WatchEntry>
+      Object.defineProperty(next, key, {
+        value: { key, target, armedAt: Date.now(), ...baseline },
+        writable: true,
+        enumerable: true,
+        configurable: true
+      })
+      return { watches: next }
+    })
   },
 
   toggle: (target, baseline) => {

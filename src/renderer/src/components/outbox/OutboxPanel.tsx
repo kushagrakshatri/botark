@@ -18,16 +18,20 @@ import type { OutboxItem, OutboxQueue } from '@shared/outbox'
 import { cn } from '@/lib/cn'
 import { useT, type TFn } from '@/lib/i18n'
 import { useRooms } from '@/rooms/roomStore'
+import { evaluateBotOutboxTargetMatch } from '@/services/outboxDispatcher'
+import { useBotStore } from '@/store/botStore'
 import { selectOutboxQueue, selectRoomOutboxQueues, useOutboxStore } from '@/store/outboxStore'
-import { outboxPauseReasonLabel, outboxStatusLabel } from './outboxCopy'
+import { outboxPauseReasonLabel, outboxStatusLabel, outboxWaitReasonLabel, type OutboxWaitReason } from './outboxCopy'
 
 export function OutboxQueueCard({
   queue,
   targetLabel,
+  waitReason,
   tr
 }: {
   queue: OutboxQueue
   targetLabel?: string
+  waitReason?: OutboxWaitReason | null
   tr: TFn
 }) {
   const update = useOutboxStore((s) => s.update)
@@ -150,12 +154,16 @@ export function OutboxQueueCard({
         </div>
       </div>
 
-      {paused && (
+      {paused ? (
         <p role="status" aria-live="polite" className="mt-1.5 text-[12px] text-amber-700 dark:text-amber-400">
           {outboxPauseReasonLabel(paused.reason, tr)}
           {paused.detail ? ` · ${paused.detail}` : ''}
         </p>
-      )}
+      ) : waitReason ? (
+        <p role="status" aria-live="polite" className="mt-1.5 text-[12px] text-ink-secondary">
+          {outboxWaitReasonLabel(waitReason, tr)}
+        </p>
+      ) : null}
 
       {expanded && (
         <ol className="mt-2 flex flex-col gap-1.5">
@@ -299,11 +307,20 @@ export function BotOutboxPanel({ botId, accountId }: { botId: string; accountId:
   const tr = useT()
   const key = `bot:${botId}:${accountId}`
   const queue = useOutboxStore(selectOutboxQueue(key))
+  const bot = useBotStore((s) => s.bots.find((candidate) => candidate.id === botId))
+  const epoch = useBotStore((s) =>
+    s.conversationEpochs && Object.hasOwn(s.conversationEpochs, botId) ? s.conversationEpochs[botId]! : 0
+  )
   if (!queue || queue.items.length === 0) return null
+  const head = queue.items[0]!
+  const match =
+    head.target.kind === 'bot'
+      ? evaluateBotOutboxTargetMatch(head.target, bot, epoch, useOutboxStore.getState().getDraftEpoch(head.id))
+      : ({ ok: true } as const)
   return (
     <div className="shrink-0 px-6 pt-2">
       <div className="mx-auto max-w-[860px] px-2">
-        <OutboxQueueCard queue={queue} tr={tr} />
+        <OutboxQueueCard queue={queue} waitReason={match.ok ? null : match.reason} tr={tr} />
       </div>
     </div>
   )

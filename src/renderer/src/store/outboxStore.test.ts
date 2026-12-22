@@ -54,7 +54,7 @@ describe('useOutboxStore', () => {
       available: true,
       hydrated: false,
       queues: {},
-      forceSendIds: {},
+      forceSendIds: new Set<string>(),
       error: null
     })
     vi.stubGlobal('window', {
@@ -110,15 +110,15 @@ describe('useOutboxStore', () => {
 
     await useOutboxStore.getState().sendNow('out_1')
     expect(requests[1]).toEqual({ op: 'sendNow', id: 'out_1' })
-    expect(useOutboxStore.getState().forceSendIds['out_1']).toBe(true)
+    expect(useOutboxStore.getState().isForceSend('out_1')).toBe(true)
 
     useOutboxStore.getState().clearForceSend('out_1')
-    expect(useOutboxStore.getState().forceSendIds['out_1']).toBeUndefined()
+    expect(useOutboxStore.getState().isForceSend('out_1')).toBe(false)
   })
 
   it('supports an in-memory fallback when the desktop bridge is unavailable', async () => {
     vi.stubGlobal('window', {})
-    useOutboxStore.setState({ available: false, hydrated: false, queues: {}, forceSendIds: {}, error: null })
+    useOutboxStore.setState({ available: false, hydrated: false, queues: {}, forceSendIds: new Set<string>(), error: null })
 
     await useOutboxStore.getState().enqueue({ id: 'web_1', target, text: 'Web queued' })
     await useOutboxStore.getState().enqueue({ id: 'web_2', target, text: 'Second' })

@@ -46,7 +46,7 @@ describe('outboxDispatcher', () => {
 
   beforeEach(() => {
     vi.stubGlobal('window', {})
-    useOutboxStore.setState({ available: false, hydrated: true, queues: {}, forceSendIds: {}, error: null })
+    useOutboxStore.setState({ available: false, hydrated: true, queues: {}, forceSendIds: new Set<string>(), error: null })
     useRooms.setState({ rooms: [], speakers: {}, liveReplies: {}, turnProgress: {}, errors: {}, roundLimitPauses: {} })
     useBotStore.setState({
       bots: [bot],

@@ -14,7 +14,25 @@ export const OUTBOX_MAX_ATTACHMENTS = 8
 export const OUTBOX_ATTACHMENT_NAME_MAX = 256
 export const OUTBOX_ATTACHMENT_MIME_MAX = 128
 export const OUTBOX_MAX_ATTACHMENT_BASE64_CHARS = 6 * 1024 * 1024
+export const OUTBOX_MAX_ATTACHMENT_APPROX_MB =
+  Math.floor(((OUTBOX_MAX_ATTACHMENT_BASE64_CHARS * 3) / 4 / (1024 * 1024)) * 10) / 10
 export const OUTBOX_MAX_ROUND_BUDGET = 24
+
+export type OutboxAttachmentLimitViolation = 'count' | 'size'
+
+/** Pre-flight check matching `validateOutboxAttachments` bounds so the Composer can warn before clearing a draft. */
+export function checkOutboxAttachmentLimits(
+  attachments: readonly { size: number; dataBase64?: string }[]
+): OutboxAttachmentLimitViolation | null {
+  if (attachments.length > OUTBOX_MAX_ATTACHMENTS) return 'count'
+  let totalBase64 = 0
+  for (const entry of attachments) {
+    totalBase64 +=
+      typeof entry.dataBase64 === 'string' ? entry.dataBase64.length : Math.ceil(Math.max(0, entry.size) / 3) * 4
+    if (totalBase64 > OUTBOX_MAX_ATTACHMENT_BASE64_CHARS) return 'size'
+  }
+  return null
+}
 
 export type OutboxItemStatus = 'queued' | 'sending' | 'paused' | 'error'
 
@@ -32,8 +50,10 @@ export type OutboxTarget =
       kind: 'bot'
       botId: string
       accountId: string
+      /** Undefined means a fresh draft (no allocated provider session yet); treated as a distinct conversation. */
       sessionId?: string
       agentId?: string
+      hermesSessionKey?: string
     }
   | {
       kind: 'room-member'
@@ -117,6 +137,7 @@ export type OutboxRequest =
   | { op: 'delete'; id: string }
   | { op: 'move'; id: string; direction: 'up' | 'down' }
   | { op: 'sendNow'; id: string }
+  | { op: 'rebindSession'; key: string; ids: string[]; sessionId: string }
   | { op: 'claim'; id: string }
   | { op: 'ack'; id: string }
   | { op: 'release'; id: string; outcome: OutboxReleaseOutcome; error?: string; reason?: OutboxPauseReason }
@@ -224,8 +245,10 @@ export function validateOutboxTarget(raw: unknown): ValidationResult<OutboxTarge
     if (!botId || !accountId) return { ok: false, error: 'Bot target requires botId and accountId' }
     const sessionId = raw['sessionId'] === undefined ? undefined : cleanIdentifier(raw['sessionId'])
     const agentId = raw['agentId'] === undefined ? undefined : cleanIdentifier(raw['agentId'])
+    const hermesSessionKey = raw['hermesSessionKey'] === undefined ? undefined : cleanIdentifier(raw['hermesSessionKey'])
     if (raw['sessionId'] !== undefined && !sessionId) return { ok: false, error: 'Invalid sessionId' }
     if (raw['agentId'] !== undefined && !agentId) return { ok: false, error: 'Invalid agentId' }
+    if (raw['hermesSessionKey'] !== undefined && !hermesSessionKey) return { ok: false, error: 'Invalid hermesSessionKey' }
     return {
       ok: true,
       value: {
@@ -233,7 +256,8 @@ export function validateOutboxTarget(raw: unknown): ValidationResult<OutboxTarge
         botId,
         accountId,
         ...(sessionId ? { sessionId } : {}),
-        ...(agentId ? { agentId } : {})
+        ...(agentId ? { agentId } : {}),
+        ...(hermesSessionKey ? { hermesSessionKey } : {})
       }
     }
   }
@@ -450,6 +474,13 @@ export function parseOutboxRequest(raw: unknown): OutboxRequest {
         throw new TypeError('Invalid move request')
       }
       return { op: 'move', id: raw['id'], direction: raw['direction'] }
+    }
+    case 'rebindSession': {
+      const key = cleanIdentifier(raw['key'], OUTBOX_TARGET_ID_MAX * 2 + 16)
+      const sessionId = cleanIdentifier(raw['sessionId'])
+      const ids = Array.isArray(raw['ids']) ? raw['ids'].filter(isValidOutboxId).slice(0, OUTBOX_MAX_PER_TARGET) : []
+      if (!key || !sessionId || ids.length === 0) throw new TypeError('Invalid rebindSession request')
+      return { op: 'rebindSession', key, ids, sessionId }
     }
     case 'release': {
       const outcome = raw['outcome']

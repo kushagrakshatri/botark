@@ -18,15 +18,19 @@ vi.hoisted(() => {
     keyCode: number
     isComposing: boolean
     shiftKey: boolean
+    ctrlKey: boolean
+    metaKey: boolean
     clipboardData?: { files: File[] }
 
-    constructor(type: string, init: { key?: string; keyCode?: number; isComposing?: boolean; shiftKey?: boolean; bubbles?: boolean; clipboardData?: { files: File[] } } = {}) {
+    constructor(type: string, init: { key?: string; keyCode?: number; isComposing?: boolean; shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; bubbles?: boolean; clipboardData?: { files: File[] } } = {}) {
       this.type = type
       this.bubbles = init.bubbles ?? true
       this.key = init.key ?? ''
       this.keyCode = init.keyCode ?? 0
       this.isComposing = init.isComposing ?? false
       this.shiftKey = init.shiftKey ?? false
+      this.ctrlKey = init.ctrlKey ?? false
+      this.metaKey = init.metaKey ?? false
       this.clipboardData = init.clipboardData
     }
 
@@ -333,6 +337,7 @@ describe('Composer interactions', () => {
     ;(container as unknown as Node).parentNode?.removeChild(container as unknown as Node)
     flushWorkspacePersistence()
     usePrefsStore.setState({ locale: originalLocale })
+    vi.unstubAllGlobals()
   })
 
   it('keeps the Stop generating button available while the user types a draft during streaming', async () => {
@@ -597,5 +602,112 @@ describe('Composer interactions', () => {
     await fire(findByLabel(container, 'Send message')!, 'click')
     expect(onSend).toHaveBeenCalledExactlyOnceWith('Actually supersede now', [])
     expect(onQueue).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves offline draft and 5 MB PNG when attachments exceed outbox size limits and shows an inline error', async () => {
+    const bot = makeBot('meta-muse')
+    const onSend = vi.fn()
+    const onQueue = vi.fn(async () => ({ ok: false, error: 'Attachments are too large to queue' }))
+    await act(async () => {
+      root.render(createElement(Composer, {
+        bot,
+        account: { ...makeAccount('meta-muse'), status: 'offline' },
+        onSend,
+        onQueue,
+        onConnect: vi.fn()
+      }))
+    })
+    const textarea = findByLabel(container, 'Message Muse')!
+    await typeInto(textarea, 'Analyze this large screenshot')
+    class InstantReader {
+      result: string | null = null
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      onabort: (() => void) | null = null
+      readAsDataURL() {
+        this.result = `data:image/png;base64,${'A'.repeat(7 * 1024 * 1024)}`
+        this.onload?.()
+      }
+    }
+    vi.stubGlobal('FileReader', InstantReader)
+    const largeFile = new File(['png'], 'large.png', { type: 'image/png' })
+    vi.spyOn(largeFile, 'size', 'get').mockReturnValue(5 * 1024 * 1024)
+    await fire(textarea, 'paste', {
+      clipboardData: { files: [largeFile] }
+    })
+    expect(container.textContent).toContain('large.png')
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).not.toContain('Reading attachment…'), { timeout: 5000 })
+    })
+
+    await fire(textarea, 'keydown', { key: 'Enter', keyCode: 13 })
+    expect(onSend).not.toHaveBeenCalled()
+    expect(textarea.value).toBe('Analyze this large screenshot')
+    expect(container.textContent).toContain('large.png')
+    expect(container.textContent).toMatch(/too large to queue/i)
+  })
+
+  it('preserves busy draft and 9 images on Ctrl+Enter when attachment count exceeds outbox limits', async () => {
+    const bot = makeBot('gemini-web')
+    const onQueue = vi.fn(async () => ({ ok: false, error: 'Too many attachments' }))
+    await act(async () => {
+      root.render(createElement(Composer, {
+        bot,
+        account: { ...makeAccount('gemini-web'), status: 'busy' },
+        typing: true,
+        busy: true,
+        onSend: vi.fn(),
+        onQueue,
+        onCancel: vi.fn(),
+        onConnect: vi.fn()
+      }))
+    })
+    const textarea = findByLabel(container, 'Message Gemini Web')!
+    await typeInto(textarea, 'Compare these nine screenshots')
+    const files = Array.from({ length: 9 }, (_, i) => new File(['png'], `shot-${i + 1}.png`, { type: 'image/png' }))
+    await fire(textarea, 'paste', { clipboardData: { files } })
+    expect(container.textContent).toContain('shot-9.png')
+
+    await fire(textarea, 'keydown', { key: 'Enter', keyCode: 13, ctrlKey: true })
+    expect(textarea.value).toBe('Compare these nine screenshots')
+    expect(container.textContent).toContain('shot-1.png')
+    expect(container.textContent).toContain('shot-9.png')
+    expect(container.textContent).toMatch(/up to 8 attachments/i)
+  })
+
+  it('keeps draft and attachments when onQueue rejects, clears error on edit, and only clears after confirmed enqueue', async () => {
+    const bot = makeBot('meta-muse')
+    const onQueue = vi
+      .fn<() => Promise<{ ok: boolean; error?: string }>>()
+      .mockResolvedValueOnce({ ok: false, error: 'Maximum of 50 queued follow-ups per target reached' })
+      .mockResolvedValueOnce({ ok: true })
+    await act(async () => {
+      root.render(createElement(Composer, {
+        bot,
+        account: { ...makeAccount('meta-muse'), status: 'offline' },
+        onSend: vi.fn(),
+        onQueue,
+        onConnect: vi.fn()
+      }))
+    })
+    const textarea = findByLabel(container, 'Message Muse')!
+    await typeInto(textarea, 'Keep my draft safe')
+    await fire(textarea, 'paste', {
+      clipboardData: { files: [new File(['hello'], 'small.txt', { type: 'text/plain' })] }
+    })
+
+    await fire(findByLabel(container, 'Queue follow-up')!, 'click')
+    expect(onQueue).toHaveBeenCalledTimes(1)
+    expect(textarea.value).toBe('Keep my draft safe')
+    expect(container.textContent).toContain('small.txt')
+    expect(container.textContent).toContain('Maximum of 50 queued follow-ups per target reached')
+
+    await typeInto(textarea, 'Keep my draft safe!')
+    expect(container.textContent).not.toContain('Maximum of 50 queued follow-ups per target reached')
+
+    await fire(findByLabel(container, 'Queue follow-up')!, 'click')
+    expect(onQueue).toHaveBeenCalledTimes(2)
+    expect(textarea.value).toBe('')
+    expect(container.textContent).not.toContain('small.txt')
   })
 })

@@ -212,6 +212,22 @@ export class OutboxStore {
     return cloneItem(next)
   }
 
+  rebindSession(key: string, ids: readonly string[], sessionId: string): void {
+    const queue = this.doc.queues.find((candidate) => candidate.key === key && candidate.target.kind === 'bot')
+    if (!queue) return
+    const idSet = new Set(ids)
+    const nowIso = this.nowIso()
+    let changed = false
+    queue.items = queue.items.map((item) => {
+      if (item.status === 'sending' || item.target.kind !== 'bot' || item.target.sessionId || !idSet.has(item.id)) {
+        return item
+      }
+      changed = true
+      return { ...item, target: { ...item.target, sessionId }, updatedAt: nowIso }
+    })
+    if (changed) this.persist()
+  }
+
   claim(id: string): OutboxItem | null {
     const found = this.findMutable(id)
     if (!found || found.index !== 0 || found.queue.paused || found.item.status !== 'queued') return null

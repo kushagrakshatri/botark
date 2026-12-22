@@ -131,6 +131,9 @@ export interface BotHubState {
   typing: Record<string, boolean>
   /** Per-account Muse agent.status phrase. */
   activity: Record<string, import('@/types').BotActivity>
+  /** Non-persisted per-bot conversation generation; bumped whenever the open session/draft is switched or reset. */
+  conversationEpochs: Record<string, number>
+  getConversationEpoch: (botId: string) => number
   selectedBotId: string | null
   collapsedGroups: Record<string, boolean>
   infoPanelOpen: boolean
@@ -427,10 +430,25 @@ export const useBotStore = create<BotHubState>()(
 
   // An account or session can be selected again while an earlier request for it is still pending.
   const sessionSelections = new Map<string, symbol>()
+  const nextConversationEpoch = (epochs: Record<string, number> | undefined, botId: string): Record<string, number> => ({
+    ...epochs,
+    [botId]: (epochs && Object.hasOwn(epochs, botId) ? epochs[botId]! : 0) + 1
+  })
   const markSessionSelection = (botId: string) => {
     const selection = Symbol()
     sessionSelections.set(botId, selection)
+    set((state) => ({ conversationEpochs: nextConversationEpoch(state.conversationEpochs, botId) }))
     return selection
+  }
+  const adoptAllocatedDraftSession = (
+    botId: string,
+    accountId: string,
+    previousSessionId: string | undefined,
+    sessionId: string | undefined
+  ) => {
+    if (previousSessionId || !sessionId) return
+    const epoch = get().getConversationEpoch(botId)
+    void useOutboxStore.getState().rebindDraftSession(botId, accountId, epoch, sessionId).catch(() => undefined)
   }
   const isCurrentSession = (bot: Bot, selection: symbol | undefined): boolean => {
     if (sessionSelections.get(bot.id) !== selection) return false
@@ -517,6 +535,7 @@ export const useBotStore = create<BotHubState>()(
     latestSessionBindingByBot.delete(bot.id)
     return {
       ...clearedTurn(state, bot),
+      conversationEpochs: nextConversationEpoch(state.conversationEpochs, bot.id),
       replyingTo: omitKey(state.replyingTo, bot.id),
       chatActionErrors: omitKey(state.chatActionErrors, bot.id)
     }
@@ -1072,7 +1091,11 @@ export const useBotStore = create<BotHubState>()(
       const loading = transcriptTransitions.get(botId)
       if (isCurrentSession(bot, selection) && (!loading || loading.sessionId !== bot.activeSessionId)) {
         trackActiveTurnSession(botId, message.accountId, sessionId)
-        if (sessionId !== bot.activeSessionId) patchBot(botId, () => ({ activeSessionId: sessionId }))
+        if (sessionId !== bot.activeSessionId) {
+          const previousSessionId = get().bots.find((b) => b.id === botId)?.activeSessionId
+          patchBot(botId, () => ({ activeSessionId: sessionId }))
+          adoptAllocatedDraftSession(botId, message.accountId, previousSessionId, sessionId)
+        }
       }
     }
 
@@ -1225,6 +1248,11 @@ export const useBotStore = create<BotHubState>()(
     ...seed,
     typing: {},
     activity: {},
+    conversationEpochs: {},
+    getConversationEpoch: (botId) => {
+      const epochs = get().conversationEpochs
+      return epochs && Object.hasOwn(epochs, botId) ? epochs[botId]! : 0
+    },
     selectedBotId: seed.bots[0]?.id ?? null,
     collapsedGroups: {},
     infoPanelOpen: true,
@@ -1701,19 +1729,23 @@ export const useBotStore = create<BotHubState>()(
       if (!current || current.delivery !== 'failed') return
       const latestBot = get().bots.find((b) => b.id === botId) ?? bot
       try {
-        await useOutboxStore.getState().enqueue({
-          id: createId('out'),
-          target: {
-            kind: 'bot',
-            botId,
-            accountId: latestBot.activeAccountId,
-            ...(latestBot.activeSessionId ? { sessionId: latestBot.activeSessionId } : {}),
-            ...(latestBot.selectedAgentId ? { agentId: latestBot.selectedAgentId } : {})
+        await useOutboxStore.getState().enqueue(
+          {
+            id: createId('out'),
+            target: {
+              kind: 'bot',
+              botId,
+              accountId: latestBot.activeAccountId,
+              ...(latestBot.activeSessionId ? { sessionId: latestBot.activeSessionId } : {}),
+              ...(latestBot.selectedAgentId ? { agentId: latestBot.selectedAgentId } : {}),
+              ...(latestBot.hermesSessionKey ? { hermesSessionKey: latestBot.hermesSessionKey } : {})
+            },
+            text: trimmed,
+            ...(attachments?.length ? { attachments } : {}),
+            ...(replyTarget ? { replyToId: replyTarget.entryId, replyQuote: replyTarget.quote } : {})
           },
-          text: trimmed,
-          ...(attachments?.length ? { attachments } : {}),
-          ...(replyTarget ? { replyToId: replyTarget.entryId, replyQuote: replyTarget.quote } : {})
-        })
+          { draftEpoch: get().getConversationEpoch(botId) }
+        )
         get().deleteMessages(botId, [messageId])
       } catch {
         /* leave the failed message bubble with its Retry action if persistence fails */
@@ -1843,7 +1875,8 @@ export const useBotStore = create<BotHubState>()(
       await deliver(botId, messageId, true)
     },
 
-    receiveMessage: (incoming) =>
+    receiveMessage: (incoming) => {
+      let adoptedDraft: { botId: string; accountId: string; previous: string | undefined; sessionId: string } | undefined
       set((state) => {
         const targetBot = getEventBot(state.bots, incoming.accountId, incoming.conversationId, incoming.sessionId)
         if (!targetBot) return state
@@ -1858,6 +1891,9 @@ export const useBotStore = create<BotHubState>()(
         const accounts = applySettleAccountBusy(liveAccounts, state.activity, state.typing, state.bots, incoming.accountId, botId)
         const adoptSession = incoming.sessionId && incoming.sessionId !== targetBot.activeSessionId &&
           hasActiveTurnSession(botId, incoming.accountId, incoming.sessionId)
+        if (adoptSession && !targetBot.activeSessionId && incoming.sessionId) {
+          adoptedDraft = { botId, accountId: incoming.accountId, previous: targetBot.activeSessionId, sessionId: incoming.sessionId }
+        }
         const bots = adoptSession
           ? state.bots.map((b) => b.id === botId ? { ...b, activeSessionId: incoming.sessionId } : b)
           : state.bots
@@ -1875,9 +1911,14 @@ export const useBotStore = create<BotHubState>()(
         }
         const next = withIncomingReply(state, targetBot, nextList, existingIdx < 0, accounts)
         return bots === state.bots ? next : { ...next, bots }
-      }),
+      })
+      if (adoptedDraft) {
+        adoptAllocatedDraftSession(adoptedDraft.botId, adoptedDraft.accountId, adoptedDraft.previous, adoptedDraft.sessionId)
+      }
+    },
 
-    applyMessageDelta: (messageId, conversationId, accountId, text, widgets, tools, media, richWidgets, sessionId) =>
+    applyMessageDelta: (messageId, conversationId, accountId, text, widgets, tools, media, richWidgets, sessionId) => {
+      let adoptedDraft: { botId: string; accountId: string; previous: string | undefined; sessionId: string } | undefined
       set((state) => {
         const targetBot = getEventBot(state.bots, accountId, conversationId, sessionId)
         if (!targetBot) return state
@@ -1888,6 +1929,9 @@ export const useBotStore = create<BotHubState>()(
         const liveAccounts = applyAccountLive(state.accounts, accountId, 'busy', ['offline', 'error'])
         const adoptSession = sessionId && sessionId !== targetBot.activeSessionId &&
           hasActiveTurnSession(botId, accountId, sessionId)
+        if (adoptSession && !targetBot.activeSessionId && sessionId) {
+          adoptedDraft = { botId, accountId, previous: targetBot.activeSessionId, sessionId }
+        }
         const bots = adoptSession
           ? state.bots.map((b) => b.id === botId ? { ...b, activeSessionId: sessionId } : b)
           : state.bots
@@ -1918,7 +1962,11 @@ export const useBotStore = create<BotHubState>()(
         }
         const next = withIncomingReply(state, targetBot, clearNoReplyFlag([...list, message], accountId), true, liveAccounts)
         return bots === state.bots ? next : { ...next, bots }
-      }),
+      })
+      if (adoptedDraft) {
+        adoptAllocatedDraftSession(adoptedDraft.botId, adoptedDraft.accountId, adoptedDraft.previous, adoptedDraft.sessionId)
+      }
+    },
 
     setTyping: (botIdOrAccountId, isTyping) =>
       set((state) => {

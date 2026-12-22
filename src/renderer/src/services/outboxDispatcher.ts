@@ -1,6 +1,6 @@
 import { adapterRegistry } from '@adapters/registry'
 import type { ConnectionStatus } from '@adapters/types'
-import { outboxMessageId, outboxQueueKey, type OutboxItem, type OutboxQueue } from '@shared/outbox'
+import { outboxMessageId, outboxQueueKey, type OutboxItem, type OutboxQueue, type OutboxTarget } from '@shared/outbox'
 import type { CollabRoom } from '@/rooms/model'
 import {
   deliverQueuedRoomMemberTurn,
@@ -22,11 +22,52 @@ export interface OutboxGateSnapshot {
   rooms: readonly CollabRoom[]
   isRoomRunning: (roomId: string) => boolean
   roomBusyKeys: ReadonlySet<string>
+  getConversationEpoch?: (botId: string) => number
+  getItemDraftEpoch?: (itemId: string) => number | undefined
 }
 
 export type OutboxGateResult =
   | { ready: true }
-  | { ready: false; reason: 'busy' | 'offline' | 'missing' | 'room-running'; detail: string }
+  | { ready: false; reason: 'busy' | 'offline' | 'missing' | 'room-running' | 'account' | 'conversation'; detail: string }
+
+export type BotOutboxTargetMatch = { ok: true } | { ok: false; reason: 'account' | 'conversation'; detail: string }
+
+/**
+ * Conversation-scoped match for a 1:1 queued follow-up. `undefined` sessionId
+ * (fresh draft / New Chat) is a distinct conversation state: only the exact
+ * same draft epoch may send while unallocated, and first-ACK session allocation
+ * explicitly rebinds that draft's queued items.
+ */
+export function evaluateBotOutboxTargetMatch(
+  target: Extract<OutboxTarget, { kind: 'bot' }>,
+  bot: Bot | undefined,
+  currentEpoch?: number,
+  itemEpoch?: number
+): BotOutboxTargetMatch {
+  if (!bot) return { ok: false, reason: 'conversation', detail: 'Target bot no longer exists' }
+  if (bot.activeAccountId !== target.accountId) {
+    return { ok: false, reason: 'account', detail: 'Bot is using a different account' }
+  }
+  if ((target.agentId ?? null) !== (bot.selectedAgentId ?? null)) {
+    return { ok: false, reason: 'conversation', detail: 'Bot is using a different agent' }
+  }
+  if ((target.hermesSessionKey ?? null) !== (bot.hermesSessionKey ?? null)) {
+    return { ok: false, reason: 'conversation', detail: 'Bot is in a different conversation' }
+  }
+  if ((target.sessionId ?? null) !== (bot.activeSessionId ?? null)) {
+    return { ok: false, reason: 'conversation', detail: 'Bot is in a different conversation' }
+  }
+  if (
+    !target.sessionId &&
+    !bot.activeSessionId &&
+    itemEpoch !== undefined &&
+    currentEpoch !== undefined &&
+    itemEpoch !== currentEpoch
+  ) {
+    return { ok: false, reason: 'conversation', detail: 'Bot is in a different draft conversation' }
+  }
+  return { ok: true }
+}
 
 function isConnected(status: ConnectionStatus | undefined): boolean {
   return status === 'online' || status === 'attention' || status === 'busy'
@@ -57,7 +98,9 @@ export function snapshotOutboxGate(): OutboxGateSnapshot {
     messages: bots.messages,
     rooms: useRooms.getState().rooms,
     isRoomRunning,
-    roomBusyKeys: getRoomBusyAccountKeys()
+    roomBusyKeys: getRoomBusyAccountKeys(),
+    getConversationEpoch: (botId) => bots.getConversationEpoch(botId),
+    getItemDraftEpoch: (itemId) => useOutboxStore.getState().getDraftEpoch(itemId)
   }
 }
 
@@ -68,17 +111,18 @@ export function evaluateOutboxTargetGate(
 ): OutboxGateResult {
   const target = item.target
   if (target.kind === 'bot') {
-    const { botId, accountId, sessionId } = target
+    const { botId, accountId } = target
     const bot = snapshot.bots.find((candidate) => candidate.id === botId)
     if (!bot) return { ready: false, reason: 'missing', detail: 'Target bot no longer exists' }
     const account = snapshot.accounts[accountId]
     if (!account) return { ready: false, reason: 'offline', detail: 'Bot has no connected account' }
-    if (bot.activeAccountId !== accountId) {
-      return { ready: false, reason: 'busy', detail: 'Bot is using a different account' }
-    }
-    if (sessionId && bot.activeSessionId && bot.activeSessionId !== sessionId) {
-      return { ready: false, reason: 'busy', detail: 'Bot is in a different conversation' }
-    }
+    const match = evaluateBotOutboxTargetMatch(
+      target,
+      bot,
+      snapshot.getConversationEpoch?.(botId),
+      snapshot.getItemDraftEpoch?.(item.id)
+    )
+    if (!match.ok) return { ready: false, reason: match.reason, detail: match.detail }
     const adapterStatus = adapterRegistry.get(bot.platformId)?.getStatus(accountId)
     const busyInRoom =
       snapshot.roomBusyKeys.has(accountId) ||
@@ -163,7 +207,8 @@ async function deliverClaimedItem(queueKey: string, claimed: OutboxItem, epoch: 
 
     // Main already reconciled in-flight items on renderer reload; ignore late zombie outcomes.
     if (epoch !== lifecycleEpoch) return false
-    const latestQueue = useOutboxStore.getState().queues[queueKey]
+    const queuesNow = useOutboxStore.getState().queues
+    const latestQueue = Object.hasOwn(queuesNow, queueKey) ? queuesNow[queueKey] : undefined
     if (outcome.accepted) {
       await useOutboxStore.getState().release(claimed.id, 'delivered')
       if (!outcome.ok && outcome.failureKind && outcome.failureKind !== 'superseded' && latestQueue && latestQueue.items.length > 1) {
@@ -219,7 +264,7 @@ async function runPumpPass(epoch: number): Promise<boolean> {
     const head = queue.items[0]
     if (!head || head.status !== 'queued' || inFlightItems.has(head.id)) continue
     const keyForHead = outboxQueueKey(head.target)
-    const force = Boolean(outbox.forceSendIds[head.id])
+    const force = outbox.isForceSend(head.id)
     const gate = evaluateOutboxTargetGate(head, snapshotOutboxGate(), force)
     if (!gate.ready) {
       if (gate.reason === 'missing') {
@@ -268,13 +313,24 @@ export async function pumpOutbox(): Promise<void> {
  */
 export async function reconcileInterruptedOutbox(): Promise<void> {
   const outbox = useOutboxStore.getState()
+  const botState = useBotStore.getState()
   for (const queue of Object.values(outbox.queues)) {
     if (queue.paused?.reason !== 'interrupted') continue
     for (const item of queue.items) {
-      if (item.target.kind !== 'bot') continue
-      const message = useBotStore
-        .getState()
-        .messages[item.target.botId]?.find((candidate) => candidate.id === outboxMessageId(item.id))
+      const target = item.target
+      if (target.kind !== 'bot') continue
+      const bot = botState.bots.find((candidate) => candidate.id === target.botId)
+      if (target.sessionId && bot?.activeSessionId !== target.sessionId) continue
+      if (target.hermesSessionKey && bot?.hermesSessionKey !== target.hermesSessionKey) continue
+      const message = botState.messages[target.botId]?.find(
+        (candidate) =>
+          candidate.id === outboxMessageId(item.id) &&
+          candidate.role === 'user' &&
+          candidate.accountId === target.accountId &&
+          candidate.text.trim() === item.text.trim() &&
+          (!target.agentId || candidate.agentId === target.agentId) &&
+          (candidate.attachments?.length ?? 0) === (item.attachments?.length ?? 0)
+      )
       if (
         message &&
         (message.delivery === 'sent' ||

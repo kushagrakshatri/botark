@@ -4,8 +4,10 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { outboxQueueKey, type OutboxTarget } from '@shared/outbox'
 import { translate } from '@/lib/i18n'
+import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import { useOutboxStore } from '@/store/outboxStore'
+import type { Bot } from '@/types'
 import { BotOutboxPanel, OutboxQueueCard, RoomOutboxPanel } from './OutboxPanel'
 
 vi.hoisted(() => {
@@ -251,7 +253,7 @@ describe('OutboxPanel UI', () => {
 
   beforeEach(async () => {
     usePrefsStore.setState({ locale: 'en' })
-    useOutboxStore.setState({ available: false, hydrated: true, queues: {}, forceSendIds: {}, error: null })
+    useOutboxStore.setState({ available: false, hydrated: true, queues: {}, forceSendIds: new Set<string>(), error: null })
     await useOutboxStore.getState().enqueue({ id: 'out_1', target, text: 'First follow-up' })
     await useOutboxStore.getState().enqueue({ id: 'out_2', target, text: 'Second follow-up' })
     container = document.createElement('div') as unknown as TestNode
@@ -332,7 +334,7 @@ describe('OutboxPanel UI', () => {
     await fire(findAllByLabel(container, 'Send now')[1]!, 'click')
     expect(useOutboxStore.getState().queues[key]?.paused).toBeUndefined()
     expect(useOutboxStore.getState().queues[key]?.items.map((i) => i.id)).toEqual(['out_1', 'out_2'])
-    expect(useOutboxStore.getState().forceSendIds['out_1']).toBe(true)
+    expect(useOutboxStore.getState().isForceSend('out_1')).toBe(true)
 
     // Delete tail item.
     await fire(findAllByLabel(container, 'Delete follow-up')[1]!, 'click')
@@ -354,5 +356,51 @@ describe('OutboxPanel UI', () => {
     }
     expect(container.textContent).toContain('@bot-2')
     expect(errorSpy.mock.calls.some((args) => String(args[0]).includes('#185'))).toBe(false)
+  })
+
+  it('surfaces localized waiting-for-conversation and waiting-for-account banners when the bot switches away', async () => {
+    const bot: Bot = {
+      id: 'bot-1',
+      name: 'Muse',
+      emoji: '',
+      description: '',
+      platformId: 'meta-muse',
+      groupId: 'g1',
+      accountIds: ['acc-1', 'acc-2'],
+      activeAccountId: 'acc-1',
+      activeSessionId: 'sess-1',
+      memory: [],
+      notes: '',
+      createdAt: 1,
+      unread: 0
+    }
+    useOutboxStore.setState({ available: false, hydrated: true, queues: {}, forceSendIds: new Set<string>(), error: null })
+    useBotStore.setState({ bots: [bot], conversationEpochs: {} })
+    const epoch = useBotStore.getState().getConversationEpoch(bot.id)
+    await act(async () => {
+      await useOutboxStore.getState().enqueue(
+        { id: 'out_sess1', target: { kind: 'bot', botId: 'bot-1', accountId: 'acc-1', sessionId: 'sess-1' }, text: 'For sess-1' },
+        { draftEpoch: epoch }
+      )
+    })
+
+    // Switch to New Chat (activeSessionId undefined).
+    useBotStore.setState((s) => ({ bots: [{ ...s.bots[0]!, activeSessionId: undefined }] }))
+    await act(async () => {
+      root.render(createElement(BotOutboxPanel, { botId: 'bot-1', accountId: 'acc-1' }))
+    })
+    expect(container.textContent).toContain('Waiting for conversation: switch back to the original chat to send')
+
+    // Switch back to sess-1 but on another account -> waiting for account.
+    await act(async () => {
+      useBotStore.setState((s) => ({ bots: [{ ...s.bots[0]!, activeSessionId: 'sess-1', activeAccountId: 'acc-2' }] }))
+    })
+    expect(container.textContent).toContain('Waiting for account: switch back to the original account to send')
+
+    // Restore original account + conversation -> banner clears.
+    await act(async () => {
+      useBotStore.setState({ bots: [bot] })
+    })
+    expect(container.textContent).not.toContain('Waiting for')
   })
 })

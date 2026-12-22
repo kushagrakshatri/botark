@@ -179,7 +179,7 @@ export function startTurnWatch(): () => void {
 
 export function toggleBotWatch(bot: Bot): boolean {
   const key = watchKeyFor({ kind: 'bot', botId: bot.id, accountId: bot.activeAccountId, name: bot.name })
-  if (useWatchStore.getState().watches[key]) {
+  if (Object.hasOwn(useWatchStore.getState().watches, key)) {
     useWatchStore.getState().disarm(key)
     return false
   }
@@ -189,7 +189,7 @@ export function toggleBotWatch(bot: Bot): boolean {
 
 export function toggleRoomWatch(room: CollabRoom): boolean {
   const key = watchKeyFor({ kind: 'room', roomId: room.id, name: room.title })
-  if (useWatchStore.getState().watches[key]) {
+  if (Object.hasOwn(useWatchStore.getState().watches, key)) {
     useWatchStore.getState().disarm(key)
     return false
   }

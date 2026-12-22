@@ -5,6 +5,12 @@ import { lazy, memo, Suspense, useCallback, useEffect, useRef } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import type { AttachmentMeta, PlatformId } from '@adapters/types'
 import { createId } from '@shared/id'
+import {
+  OUTBOX_MAX_ATTACHMENTS,
+  OUTBOX_MAX_ATTACHMENT_APPROX_MB,
+  checkOutboxAttachmentLimits,
+  validateOutboxEnqueueDraft
+} from '@shared/outbox'
 import { ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
 import { BotOutboxPanel } from '@/components/outbox/OutboxPanel'
 import { BotAvatar } from '@/components/ui/Avatar'
@@ -158,29 +164,57 @@ export function ChatArea() {
     [botId, sendMessage]
   )
   const onQueue = useCallback(
-    (text: string, attachments: AttachmentMeta[] = []) => {
-      const current = botId ? useBotStore.getState().bots.find((b) => b.id === botId) : undefined
-      if (!current || (!text.trim() && attachments.length === 0)) return
-      const replyTarget = useBotStore.getState().replyingTo[current.id]
-      void useOutboxStore
-        .getState()
-        .enqueue({
-          id: createId('out'),
-          target: {
-            kind: 'bot',
-            botId: current.id,
-            accountId: current.activeAccountId,
-            ...(current.activeSessionId ? { sessionId: current.activeSessionId } : {}),
-            ...(current.selectedAgentId ? { agentId: current.selectedAgentId } : {})
-          },
-          text,
-          ...(attachments.length > 0 ? { attachments } : {}),
-          ...(replyTarget ? { replyToId: replyTarget.entryId, replyQuote: replyTarget.quote } : {})
-        })
-        .then(() => {
-          useBotStore.getState().setReplyTarget(current.id, null)
-        })
-        .catch(() => undefined)
+    async (text: string, attachments: AttachmentMeta[] = []): Promise<{ ok: boolean; error?: string }> => {
+      const state = useBotStore.getState()
+      const current = botId ? state.bots.find((b) => b.id === botId) : undefined
+      if (!current || (!text.trim() && attachments.length === 0)) return { ok: false }
+      const violation = checkOutboxAttachmentLimits(attachments)
+      if (violation === 'count') {
+        return {
+          ok: false,
+          error: t(
+            'Queued follow-ups support up to {max} attachments. Remove some attachments or send directly when online.',
+            { max: OUTBOX_MAX_ATTACHMENTS }
+          )
+        }
+      }
+      if (violation === 'size') {
+        return {
+          ok: false,
+          error: t(
+            'Attachments are too large to queue (max {maxMb} MB total). Send directly when online or attach smaller files.',
+            { maxMb: OUTBOX_MAX_ATTACHMENT_APPROX_MB }
+          )
+        }
+      }
+      const replyTarget = state.replyingTo[current.id]
+      const validated = validateOutboxEnqueueDraft({
+        id: createId('out'),
+        target: {
+          kind: 'bot',
+          botId: current.id,
+          accountId: current.activeAccountId,
+          ...(current.activeSessionId ? { sessionId: current.activeSessionId } : {}),
+          ...(current.selectedAgentId ? { agentId: current.selectedAgentId } : {}),
+          ...(current.hermesSessionKey ? { hermesSessionKey: current.hermesSessionKey } : {})
+        },
+        text,
+        ...(attachments.length > 0 ? { attachments } : {}),
+        ...(replyTarget ? { replyToId: replyTarget.entryId, replyQuote: replyTarget.quote } : {})
+      })
+      if (!validated.ok) {
+        return { ok: false, error: t('Could not queue follow-up: {reason}', { reason: validated.error }) }
+      }
+      try {
+        await useOutboxStore
+          .getState()
+          .enqueue(validated.value, { draftEpoch: state.getConversationEpoch(current.id) })
+        useBotStore.getState().setReplyTarget(current.id, null)
+        return { ok: true }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        return { ok: false, error: t('Could not queue follow-up: {reason}', { reason }) }
+      }
     },
     [botId]
   )

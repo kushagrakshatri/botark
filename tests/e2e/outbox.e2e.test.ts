@@ -127,7 +127,7 @@ describe('E2E: queued follow-ups / mailbox & one-shot watch (#244)', () => {
       replyingTo: {}
     })
     useRooms.setState({ rooms: [], speakers: {}, liveReplies: {}, turnProgress: {}, errors: {}, roundLimitPauses: {} })
-    useOutboxStore.setState({ available: true, hydrated: false, queues: {}, forceSendIds: {}, error: null })
+    useOutboxStore.setState({ available: true, hydrated: false, queues: {}, forceSendIds: new Set<string>(), error: null })
     useWatchStore.setState({ watches: {} })
 
     vi.stubGlobal('window', { electron: electronHarness.buildRendererBridge() })
@@ -359,5 +359,51 @@ describe('E2E: queued follow-ups / mailbox & one-shot watch (#244)', () => {
     expect(MockNotification.instances[0]!.shown).toBe(true)
     expect(MockNotification.instances[0]!.options.body).toContain('Finished with')
     expect(MockNotification.instances[0]!.options.body).not.toContain('sk-proj-Secret123456')
+  })
+
+  it('hardens prototype-key ids and conversation gating over real main IPC', async () => {
+    const adapter = mockAdapter({ getStatus: () => 'online', sendMessage: async ({ onAccepted }) => { onAccepted?.('sess-alpha') } })
+    useBotStore.setState({ typing: { [alpha.id]: true } })
+    stopOutbox = startOutboxBridge()
+    await waitFor(() => useOutboxStore.getState().hydrated)
+
+    // 'toString' must not read Object.prototype.toString as a forced Send now.
+    await request({
+      op: 'enqueue',
+      draft: {
+        id: 'toString',
+        target: { kind: 'bot', botId: alpha.id, accountId: 'acc-alpha', sessionId: 'sess-alpha' },
+        text: 'Must wait for idle'
+      }
+    })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(adapter.sendMessage).not.toHaveBeenCalled()
+
+    // Switching to a New Chat (activeSessionId undefined) must hold sess-alpha's queued item even when idle.
+    useBotStore.setState((s) => ({
+      typing: {},
+      bots: s.bots.map((b) => (b.id === alpha.id ? { ...b, activeSessionId: undefined } : b))
+    }))
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(adapter.sendMessage).not.toHaveBeenCalled()
+
+    // Switching back to sess-alpha releases head-of-queue normally.
+    useBotStore.setState((s) => ({
+      bots: s.bots.map((b) => (b.id === alpha.id ? { ...b, activeSessionId: 'sess-alpha' } : b))
+    }))
+    await waitFor(() => !useOutboxStore.getState().queues['bot:bot-alpha:acc-alpha'])
+    expect(adapter.sendMessage).toHaveBeenCalledTimes(1)
+
+    // rebindSession IPC updates unallocated draft items atomically in outbox.json.
+    await request({
+      op: 'enqueue',
+      draft: { id: 'out_draft_ipc', target: { kind: 'bot', botId: alpha.id, accountId: 'acc-alpha' }, text: 'Draft item' }
+    })
+    useBotStore.setState((s) => ({
+      bots: s.bots.map((b) => (b.id === alpha.id ? { ...b, activeSessionId: undefined } : b))
+    }))
+    await request({ op: 'rebindSession', key: 'bot:bot-alpha:acc-alpha', ids: ['out_draft_ipc'], sessionId: 'sess-rebound' })
+    const disk = JSON.parse(readFileSync(join(electronHarness.userDataDir, 'outbox.json'), 'utf8'))
+    expect(disk.queues[0].items[0].target.sessionId).toBe('sess-rebound')
   })
 })

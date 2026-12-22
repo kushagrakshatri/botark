@@ -3,6 +3,7 @@ import { usePromptSlashMenu } from './PromptSlashMenu'
 import { WorkspaceTools } from '@/rooms/WorkspaceTools'
 import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react'
 import type { AttachmentMeta } from '@adapters/types'
+import { OUTBOX_MAX_ATTACHMENTS, OUTBOX_MAX_ATTACHMENT_APPROX_MB, checkOutboxAttachmentLimits } from '@shared/outbox'
 import { ArrowUp, CornerDownRight, FileText, Film, ListPlus, Loader2, LogIn, Music, Plus, PlugZap, Square, X } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
@@ -26,7 +27,10 @@ interface ComposerProps {
   typing?: boolean
   busy?: boolean
   onSend: (text: string, attachments: AttachmentMeta[]) => void
-  onQueue?: (text: string, attachments: AttachmentMeta[]) => void
+  onQueue?: (
+    text: string,
+    attachments: AttachmentMeta[]
+  ) => Promise<{ ok: boolean; error?: string } | void> | { ok: boolean; error?: string } | void
   onCancel?: () => void
   onConnect: (accountId: string) => void
   onMuseLogin?: (accountId: string) => void
@@ -201,10 +205,12 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
     if (!mountedRef.current || !key || !draftStore) return
     draftStore.set(key, { botId: bot.id, accountId: bot.activeAccountId }, { text: nextText, attachments: nextAttachments })
   }
+  const [queueError, setQueueError] = useState<string | null>(null)
   const updateText = (next: string) => {
     if (!mountedRef.current) return
     textRef.current = next
     setText(next)
+    setQueueError(null)
     persistDraft(next, attachmentsRef.current)
   }
   const platformIdRef = useRef(bot.platformId)
@@ -213,6 +219,7 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
     if (!mountedRef.current) return
     attachmentsRef.current = next
     setAttachments(next)
+    setQueueError(null)
     persistDraft(textRef.current, next)
   }, (): UnsupportedAttachmentReason | undefined => {
     const platformId = platformIdRef.current
@@ -242,6 +249,19 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
   const attachmentsReady = attachments.every((entry) => entry.status === 'ready')
   const canSend = connected && hasContent && attachmentsReady
   const canQueue = Boolean(onQueue) && hasContent && attachmentsReady
+  const queueLimitViolation =
+    attachments.length > 0 ? checkOutboxAttachmentLimits(attachments.map((entry) => entry.file)) : null
+  const queueLimitMessage =
+    queueLimitViolation === 'count'
+      ? t('Queued follow-ups support up to {max} attachments. Remove some attachments or send directly when online.', {
+          max: OUTBOX_MAX_ATTACHMENTS
+        })
+      : queueLimitViolation === 'size'
+        ? t(
+            'Attachments are too large to queue (max {maxMb} MB total). Send directly when online or attach smaller files.',
+            { maxMb: OUTBOX_MAX_ATTACHMENT_APPROX_MB }
+          )
+        : null
 
   // The palette asks for focus after jumping to a bot.
   useEffect(() => {
@@ -260,10 +280,27 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
 
   const prompts = usePromptSlashMenu(textareaRef, text, updateText, resize, bot.name)
 
-  const queueFollowUp = () => {
+  const queueFollowUp = async () => {
     const sendable = draft.forSend()
     if (!onQueue || !sendable || (!text.trim() && sendable.length === 0)) return
-    onQueue(text, sendable)
+    const currentViolation = checkOutboxAttachmentLimits(sendable)
+    if (currentViolation) {
+      setQueueError(queueLimitMessage)
+      return
+    }
+    setQueueError(null)
+    try {
+      const result = await onQueue(text, sendable)
+      if (result && result.ok === false) {
+        setQueueError(result.error ?? t('Could not queue follow-up: {reason}', { reason: 'Unknown error' }))
+        return
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      setQueueError(t('Could not queue follow-up: {reason}', { reason }))
+      return
+    }
+    if (!mountedRef.current) return
     updateText('')
     draft.clear()
     requestAnimationFrame(resize)
@@ -273,9 +310,10 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
     const sendable = draft.forSend()
     if (!sendable || (!text.trim() && sendable.length === 0)) return
     if (!connected) {
-      if (onQueue) queueFollowUp()
+      if (onQueue) void queueFollowUp()
       return
     }
+    setQueueError(null)
     onSend(text, sendable)
     updateText('')
     draft.clear()
@@ -293,7 +331,7 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
       if (canQueue) {
         event.preventDefault()
-        queueFollowUp()
+        void queueFollowUp()
       }
       return
     }
@@ -327,6 +365,19 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
             onAntigravityLogin={onAntigravityLogin ? () => onAntigravityLogin(account.id) : undefined}
             onCueLogin={onCueLogin ? () => onCueLogin(account.id) : undefined}
           />
+        )}
+        {queueError && (
+          <p
+            role="alert"
+            className="mb-2 rounded-xl border border-status-error/30 bg-status-error/5 px-3 py-1.5 text-[12.5px] text-status-error"
+          >
+            {queueError}
+          </p>
+        )}
+        {!queueError && onQueue && (!connected || isBusy) && queueLimitMessage && attachmentsReady && (
+          <p role="status" className="mb-2 px-1 text-[12px] text-ink-secondary">
+            {queueLimitMessage}
+          </p>
         )}
 
         <div
@@ -484,7 +535,7 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
             {onQueue && connected && isBusy && hasContent && (
               <button
                 type="button"
-                onClick={queueFollowUp}
+                onClick={() => void queueFollowUp()}
                 disabled={!canQueue}
                 aria-label={t('Queue follow-up')}
                 title={t('Queue follow-up')}
@@ -499,7 +550,7 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
             {!connected && onQueue ? (
               <button
                 type="button"
-                onClick={queueFollowUp}
+                onClick={() => void queueFollowUp()}
                 disabled={!canQueue}
                 aria-label={t('Queue follow-up')}
                 title={t('Queue follow-up')}

@@ -40,7 +40,7 @@ describe('botStore outbox integration', () => {
 
   beforeEach(() => {
     vi.stubGlobal('window', {})
-    useOutboxStore.setState({ available: false, hydrated: true, queues: {}, forceSendIds: {}, error: null })
+    useOutboxStore.setState({ available: false, hydrated: true, queues: {}, forceSendIds: new Set<string>(), error: null })
     useBotStore.setState({
       bots: [bot],
       accounts: { [account.id]: account },

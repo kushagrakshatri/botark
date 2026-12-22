@@ -77,6 +77,9 @@ export function registerOutboxIpc(getWindow: () => BrowserWindow | null): void {
       case 'sendNow':
         current.sendNow(request.id)
         return emitChanged(current)
+      case 'rebindSession':
+        current.rebindSession(request.key, request.ids, request.sessionId)
+        return emitChanged(current)
       case 'claim':
         current.claim(request.id)
         return emitChanged(current)

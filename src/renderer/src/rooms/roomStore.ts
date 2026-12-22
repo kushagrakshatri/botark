@@ -66,6 +66,8 @@ interface QueuedRoomTurn {
   member: RoomMember
   trigger: RoomMessage
   handoff?: RoomMessage
+  /** Present when continueRoom folded an outbox item in; released only once actually dispatched. */
+  outboxItemId?: string
 }
 
 interface SlackDestination {
@@ -470,6 +472,57 @@ function setError(id: string, error?: string) {
 
 function setRoundLimitPause(id: string, pause?: RoomRoundLimitPause) {
   useRooms.setState((s) => ({ roundLimitPauses: { ...s.roundLimitPauses, [id]: pause } }))
+}
+
+function mergeRoundLimitPause(id: string, next: RoomRoundLimitPause): RoomRoundLimitPause {
+  const prev = useRooms.getState().roundLimitPauses[id]
+  if (!prev) {
+    setRoundLimitPause(id, next)
+    return next
+  }
+  const seen = new Set<string>()
+  const pending: RoomQueuedTurnRef[] = []
+  for (const item of [...prev.pending, ...next.pending]) {
+    const key = JSON.stringify([item.botId, item.triggerId, item.handoffId ?? null])
+    if (seen.has(key)) continue
+    seen.add(key)
+    pending.push(item)
+  }
+  const pendingTool = next.pendingTool ?? prev.pendingTool
+  const merged: RoomRoundLimitPause = {
+    limit: Math.max(prev.limit, next.limit),
+    pending,
+    ...(pendingTool ? { pendingTool } : {})
+  }
+  setRoundLimitPause(id, merged)
+  return merged
+}
+
+function pauseRoomOutboxForRoundLimit(roomId: string): void {
+  const outbox = useOutboxStore.getState()
+  for (const queue of Object.values(outbox.queues)) {
+    if (queue.target.kind !== 'room-member' || queue.target.roomId !== roomId || queue.items.length === 0) continue
+    if (queue.paused && queue.paused.reason !== 'round-limit') continue
+    void outbox.pause(queue.key, 'round-limit').catch(() => undefined)
+  }
+}
+
+function formatRoundLimitError(roomId: string, limit: number, pending: readonly RoomQueuedTurnRef[]): string {
+  const room = roomById(roomId)
+  const names: string[] = []
+  const addName = (name?: string) => {
+    if (name && !names.includes(name)) names.push(name)
+  }
+  for (const item of pending) {
+    addName(room?.members.find((m) => m.botId === item.botId)?.name ?? item.botId)
+  }
+  for (const queue of Object.values(useOutboxStore.getState().queues)) {
+    const target = queue.target
+    if (target.kind !== 'room-member' || target.roomId !== roomId || queue.items.length === 0) continue
+    addName(room?.members.find((m) => m.botId === target.memberBotId)?.name)
+  }
+  const suffix = names.length ? `，待回复：${names.map((name) => '@' + name).join('、')}` : ''
+  return `已达 ${limit} 轮上限${suffix}`
 }
 
 function clearRoomSpeaker(state: RoomState, id: string, memberName: string) {
@@ -1265,6 +1318,8 @@ async function runRoomLoop(
   queue: QueuedRoomTurn[],
   options: {
     limitOverride?: number
+    /** Honest total room limit to report in the pause banner when limitOverride is a reserved slice. */
+    roundLimitLabel?: number
     pendingTool?: RoomRoundLimitPause['pendingTool']
     timeouts?: RoomRunTimeouts
     trackedBotId?: string
@@ -1298,8 +1353,10 @@ async function runRoomLoop(
       const coordinator = current.coordinatorId ? current.members.find((m) => m.botId === current.coordinatorId) : undefined
       const limit = effectiveLimit(current)
       if (turn >= limit) {
-        setRoundLimitPause(id, { limit, pending: snapshotQueue(queue) })
-        setError(id, `已达 ${limit} 轮上限，待回复：${queue.map(({ member }) => '@' + member.name).join('、')}`)
+        const displayLimit = options.roundLimitLabel ?? limit
+        const mergedPause = mergeRoundLimitPause(id, { limit: displayLimit, pending: snapshotQueue(queue) })
+        pauseRoomOutboxForRoundLimit(id)
+        setError(id, formatRoundLimitError(id, displayLimit, mergedPause.pending))
         break
       }
       const next = queue.shift()!
@@ -1315,6 +1372,8 @@ async function runRoomLoop(
       const postId = createId('post')
       let pending: ReturnType<typeof memberReply> | undefined
       let reply: Awaited<ReturnType<typeof memberReply>>
+      let claimedOutboxId: string | undefined
+      let outboxItemSettled = false
       try {
         const previous = pendingTurns.get(pendingKey)
         if (previous) {
@@ -1332,6 +1391,21 @@ async function runRoomLoop(
         if (!active) break
         const currentMember = active.members.find((m) => m.botId === member.botId)
         if (!currentMember) continue
+        if (next.outboxItemId) {
+          const claimed = await useOutboxStore.getState().claim(next.outboxItemId).catch(() => null)
+          signal.throwIfAborted()
+          if (!claimed) continue
+          claimedOutboxId = next.outboxItemId
+        }
+        const onTurnAccepted = () => {
+          if (claimedOutboxId && !outboxItemSettled) {
+            outboxItemSettled = true
+            const idToRelease = claimedOutboxId
+            void useOutboxStore.getState().ack(idToRelease).catch(() => undefined)
+            void useOutboxStore.getState().release(idToRelease, 'delivered').catch(() => undefined)
+          }
+          if (options.trackedBotId === member.botId) options.onTurnAccepted?.()
+        }
         pending = memberReply(
           active,
           currentMember,
@@ -1342,16 +1416,27 @@ async function runRoomLoop(
             prepMs: timeouts?.prepMs ?? ROOM_PREP_TIMEOUT_MS,
             turnMs: timeouts?.turnMs ?? ROOM_TURN_TIMEOUT_MS
           },
-          options.trackedBotId === member.botId && options.onTurnAccepted
-            ? { onAccepted: options.onTurnAccepted }
+          claimedOutboxId || (options.trackedBotId === member.botId && options.onTurnAccepted)
+            ? { onAccepted: onTurnAccepted }
             : undefined
         )
         pendingTurns.set(pendingKey, pending)
         reply = await pending
       } catch (error) {
-        signal.throwIfAborted()
+        if (signal.aborted) {
+          if (claimedOutboxId && !outboxItemSettled) {
+            outboxItemSettled = true
+            await useOutboxStore.getState().release(claimedOutboxId, 'stopped', { reason: 'room-stopped' }).catch(() => undefined)
+          }
+          signal.throwIfAborted()
+        }
         if (error instanceof RoomMemberUnavailableError) {
-          enqueueDeferredRoomTurn(id, member, next, Math.max(0, limit - turn))
+          if (claimedOutboxId && !outboxItemSettled) {
+            outboxItemSettled = true
+            await useOutboxStore.getState().release(claimedOutboxId, 'requeue').catch(() => undefined)
+          } else if (!next.outboxItemId) {
+            enqueueDeferredRoomTurn(id, member, next, Math.max(0, limit - turn))
+          }
           if (options.trackedBotId === member.botId) {
             options.onTurnSettled?.({
               ok: false,
@@ -1407,6 +1492,10 @@ async function runRoomLoop(
         continue
       } finally {
         if (pending && pendingTurns.get(pendingKey) === pending) pendingTurns.delete(pendingKey)
+        if (claimedOutboxId && !outboxItemSettled) {
+          outboxItemSettled = true
+          await useOutboxStore.getState().release(claimedOutboxId, 'requeue').catch(() => undefined)
+        }
       }
       if (options.trackedBotId === member.botId) {
         options.onTurnSettled?.({ ok: true, accepted: true })
@@ -1480,12 +1569,14 @@ async function runRoomLoop(
           continue
         }
         if (turn + 1 >= latestLimit) {
-          setRoundLimitPause(id, {
-            limit: latestLimit,
+          const displayLimit = options.roundLimitLabel ?? latestLimit
+          mergeRoundLimitPause(id, {
+            limit: displayLimit,
             pending: snapshotQueue(queue),
             pendingTool: { botId: member.botId, name: parsedTool.name, args: parsedTool.args, postId: post.id }
           })
-          setError(id, `已达 ${latestLimit} 轮上限，工具 ${parsedTool.name} 尚未执行。`)
+          pauseRoomOutboxForRoundLimit(id)
+          setError(id, `已达 ${displayLimit} 轮上限，工具 ${parsedTool.name} 尚未执行。`)
           break
         }
         const executed = await executeWorkspaceTool(
@@ -1530,8 +1621,13 @@ export async function continueRoom(id: string, extraRounds?: number): Promise<vo
   if (runs.has(id)) return
   const pause = useRooms.getState().roundLimitPauses[id]
   const outbox = useOutboxStore.getState()
+  // Only unpaused or round-limit-paused queues join a continuation; manual/room-stopped/auth queues stay held.
   const deferredQueues = Object.values(outbox.queues).filter(
-    (q) => q.target.kind === 'room-member' && q.target.roomId === id && q.items.length > 0
+    (q) =>
+      q.target.kind === 'room-member' &&
+      q.target.roomId === id &&
+      q.items.length > 0 &&
+      (!q.paused || q.paused.reason === 'round-limit')
   )
   if (!pause && deferredQueues.length === 0) return
   reconcileRooms(id)
@@ -1544,29 +1640,44 @@ export async function continueRoom(id: string, extraRounds?: number): Promise<vo
   const byId = new Map(room.messages.map((m) => [m.id, m]))
   const fallbackTrigger = room.messages.at(-1)
   const queue: QueuedRoomTurn[] = []
+  const turnRefKey = (botId: string, triggerId: string, handoffId?: string) =>
+    JSON.stringify([botId, triggerId, handoffId ?? null])
+  const outboxByRef = new Map<string, string>()
+  for (const deferred of deferredQueues) {
+    for (const item of deferred.items) {
+      if (item.status === 'sending' || item.target.kind !== 'room-member' || !item.roomTriggerId) continue
+      const ref = turnRefKey(item.target.memberBotId, item.roomTriggerId, item.roomHandoffId)
+      if (!outboxByRef.has(ref)) outboxByRef.set(ref, item.id)
+    }
+  }
+  const pairedOutboxIds = new Set<string>()
   for (const item of pause?.pending ?? []) {
     const member = room.members.find((m) => m.botId === item.botId)
     const trigger = byId.get(item.triggerId) ?? fallbackTrigger
     if (!member || !trigger) continue
     const handoff = item.handoffId ? byId.get(item.handoffId) : undefined
-    queue.push({ member, trigger, ...(handoff ? { handoff } : {}) })
+    const pairedId = outboxByRef.get(turnRefKey(item.botId, trigger.id, item.handoffId))
+    if (pairedId) pairedOutboxIds.add(pairedId)
+    queue.push({ member, trigger, ...(handoff ? { handoff } : {}), ...(pairedId ? { outboxItemId: pairedId } : {}) })
   }
   for (const deferred of deferredQueues) {
     const deferredTarget = deferred.target
     if (deferredTarget.kind !== 'room-member') continue
     const member = room.members.find((m) => m.botId === deferredTarget.memberBotId)
     if (!member) continue
+    if (deferred.paused?.reason === 'round-limit') {
+      await outbox.resume(deferred.key).catch(() => undefined)
+    }
     for (const item of deferred.items) {
-      if (item.status === 'sending') continue
+      if (item.status === 'sending' || pairedOutboxIds.has(item.id)) continue
       const baseTrigger = (item.roomTriggerId ? byId.get(item.roomTriggerId) : undefined) ?? fallbackTrigger
       const trigger = baseTrigger && item.text.trim() && item.text.trim() !== baseTrigger.text
         ? { ...baseTrigger, text: item.text.trim() }
         : baseTrigger ?? { id: item.id, author: 'User', text: item.text, createdAt: Date.now() }
       const handoff = item.roomHandoffId ? byId.get(item.roomHandoffId) : undefined
-      queue.push({ member, trigger, ...(handoff ? { handoff } : {}) })
-      await outbox.release(item.id, 'delivered').catch(() => undefined)
+      // Keep the item in the outbox until runRoomLoop actually claims & dispatches it.
+      queue.push({ member, trigger, ...(handoff ? { handoff } : {}), outboxItemId: item.id })
     }
-    await outbox.resume(deferred.key).catch(() => undefined)
   }
   const limitOverride = typeof extraRounds === 'number' && Number.isFinite(extraRounds)
     ? Math.max(1, Math.min(24, Math.round(extraRounds)))
@@ -1592,6 +1703,12 @@ export async function deliverQueuedRoomMemberTurn(
   if (isRoomMemberUnavailable(member)) {
     return { ok: false, accepted: false, error: `@${member.name} 正忙或已断开连接`, failureKind: 'busy-offline' }
   }
+  const existingPause = useRooms.getState().roundLimitPauses[roomId]
+  if (existingPause && (item.roomRoundBudget === undefined || item.roomRoundBudget > 0)) {
+    pauseRoomOutboxForRoundLimit(roomId)
+    setError(roomId, formatRoundLimitError(roomId, existingPause.limit, existingPause.pending))
+    return { ok: false, accepted: false, error: 'Room round limit reached', failureKind: 'adapter-error' }
+  }
   const byId = new Map(room.messages.map((m) => [m.id, m]))
   const baseTrigger = (item.roomTriggerId ? byId.get(item.roomTriggerId) : undefined) ?? room.messages.at(-1)
   const trigger = baseTrigger && item.text.trim() && item.text.trim() !== baseTrigger.text
@@ -1599,24 +1716,29 @@ export async function deliverQueuedRoomMemberTurn(
     : baseTrigger ?? { id: item.id, author: 'User', text: item.text, createdAt: Date.now() }
   const handoff = item.roomHandoffId ? byId.get(item.roomHandoffId) : undefined
   const budget = item.roomRoundBudget ?? room.limit
-  if (budget <= 0) {
-    setRoundLimitPause(roomId, {
+  if (existingPause || budget <= 0) {
+    const merged = mergeRoundLimitPause(roomId, {
       limit: room.limit,
       pending: [{ botId: member.botId, triggerId: trigger.id, ...(handoff ? { handoffId: handoff.id } : {}) }]
     })
-    setError(roomId, `已达 ${room.limit} 轮上限，待回复：@${member.name}`)
+    pauseRoomOutboxForRoundLimit(roomId)
+    setError(roomId, formatRoundLimitError(roomId, room.limit, merged.pending))
     return { ok: false, accepted: false, error: 'Room round limit reached', failureKind: 'adapter-error' }
   }
   const run = createRoomRun(roomId, roomSlackDestination(room))
   let settled: DeliverOutcome | undefined
   await runRoomLoop(roomId, run, [{ member, trigger, ...(handoff ? { handoff } : {}) }], {
     limitOverride: budget,
+    roundLimitLabel: room.limit,
     trackedBotId: member.botId,
     ...(hooks?.onAccepted ? { onTurnAccepted: hooks.onAccepted } : {}),
     onTurnSettled: (outcome) => {
       settled = outcome
     }
   })
+  if (useRooms.getState().roundLimitPauses[roomId]) {
+    pauseRoomOutboxForRoundLimit(roomId)
+  }
   if (settled) return settled
   return { ok: false, accepted: false, failureKind: 'stopped' }
 }

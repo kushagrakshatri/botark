@@ -24,15 +24,19 @@ export interface OutboxStoreState {
   hydrated: boolean
   queues: QueuesMap
   /** Ephemeral ids explicitly requested via Send now (bypasses busy gate once). */
-  forceSendIds: Record<string, boolean>
+  forceSendIds: ReadonlySet<string>
   error: string | null
   applyState: (view: OutboxStateView) => void
   refresh: () => Promise<void>
-  enqueue: (draft: OutboxEnqueueDraft) => Promise<OutboxItem | null>
+  enqueue: (draft: OutboxEnqueueDraft, meta?: { draftEpoch?: number }) => Promise<OutboxItem | null>
   update: (id: string, text: string, attachments?: OutboxAttachment[]) => Promise<void>
   remove: (id: string) => Promise<void>
   move: (id: string, direction: 'up' | 'down') => Promise<void>
   sendNow: (id: string) => Promise<void>
+  isForceSend: (id: string) => boolean
+  rebindDraftSession: (botId: string, accountId: string, expectedEpoch: number, sessionId: string) => Promise<void>
+  getDraftEpoch: (id: string) => number | undefined
+  resetDraftTrackingForTests: () => void
   claim: (id: string) => Promise<OutboxItem | null>
   ack: (id: string) => Promise<void>
   release: (id: string, outcome: OutboxReleaseOutcome, opts?: { error?: string; reason?: OutboxPauseReason }) => Promise<void>
@@ -44,6 +48,7 @@ export interface OutboxStoreState {
 }
 
 const roomQueuesCache = new WeakMap<QueuesMap, Map<string, readonly OutboxQueue[]>>()
+const draftEpochByItemId = new Map<string, number>()
 
 function roomQueuesFor(queues: QueuesMap, roomId: string): readonly OutboxQueue[] {
   let byRoom = roomQueuesCache.get(queues)
@@ -154,6 +159,18 @@ function applyMemoryRequest(request: OutboxRequest): OutboxStateView {
         found.queue.items.splice(found.index, 1)
         found.queue.items.unshift({ ...found.item, status: 'queued', lastError: undefined, updatedAt: nowIso })
         found.queue.paused = undefined
+      }
+      break
+    }
+    case 'rebindSession': {
+      const queue = queues.find((candidate) => candidate.key === request.key && candidate.target.kind === 'bot')
+      if (queue) {
+        const ids = new Set(request.ids)
+        queue.items = queue.items.map((item) =>
+          item.status !== 'sending' && item.target.kind === 'bot' && !item.target.sessionId && ids.has(item.id)
+            ? { ...item, target: { ...item.target, sessionId: request.sessionId }, updatedAt: nowIso }
+            : item
+        )
       }
       break
     }
@@ -276,8 +293,8 @@ export const useOutboxStore = create<OutboxStoreState>()((set, get) => {
   return {
     available: Boolean(getBridge()?.outbox),
     hydrated: false,
-    queues: {},
-    forceSendIds: {},
+    queues: Object.create(null) as QueuesMap,
+    forceSendIds: new Set<string>(),
     error: null,
 
     applyState: (view) => {
@@ -285,8 +302,10 @@ export const useOutboxStore = create<OutboxStoreState>()((set, get) => {
       if (!safe) return
       const prev = get().queues
       let sameCount = Object.keys(prev).length === safe.queues.length
-      const next: QueuesMap = {}
+      const next: QueuesMap = Object.create(null) as QueuesMap
+      const liveIds = new Set<string>()
       for (const queue of safe.queues) {
+        for (const item of queue.items) liveIds.add(item.id)
         const existing = Object.hasOwn(prev, queue.key) ? prev[queue.key] : undefined
         if (existing && sameJson(existing, queue)) {
           next[queue.key] = existing
@@ -294,6 +313,9 @@ export const useOutboxStore = create<OutboxStoreState>()((set, get) => {
           next[queue.key] = queue
           sameCount = false
         }
+      }
+      for (const id of draftEpochByItemId.keys()) {
+        if (!liveIds.has(id)) draftEpochByItemId.delete(id)
       }
       set({
         available: true,
@@ -310,10 +332,13 @@ export const useOutboxStore = create<OutboxStoreState>()((set, get) => {
       }
     },
 
-    enqueue: async (raw) => {
+    enqueue: async (raw, meta) => {
       const validated = validateOutboxEnqueueDraft(raw)
       if (!validated.ok) throw new Error(validated.error)
       const before = await mutate({ op: 'enqueue', draft: validated.value })
+      if (meta?.draftEpoch !== undefined) {
+        draftEpochByItemId.set(validated.value.id, meta.draftEpoch)
+      }
       for (const queue of before.queues) {
         const found = queue.items.find((item) => item.id === validated.value.id)
         if (found) return found
@@ -334,13 +359,38 @@ export const useOutboxStore = create<OutboxStoreState>()((set, get) => {
     },
 
     sendNow: async (id) => {
-      set((state) => ({ forceSendIds: { ...state.forceSendIds, [id]: true } }))
+      set((state) => ({ forceSendIds: new Set(state.forceSendIds).add(id) }))
       try {
         await mutate({ op: 'sendNow', id })
       } catch (error) {
         get().clearForceSend(id)
         throw error
       }
+    },
+
+    isForceSend: (id) => get().forceSendIds.has(id),
+
+    getDraftEpoch: (id) => draftEpochByItemId.get(id),
+
+    resetDraftTrackingForTests: () => {
+      draftEpochByItemId.clear()
+    },
+
+    rebindDraftSession: async (botId, accountId, expectedEpoch, sessionId) => {
+      const key = outboxQueueKey({ kind: 'bot', botId, accountId })
+      const queue = Object.hasOwn(get().queues, key) ? get().queues[key] : undefined
+      if (!queue) return
+      const ids = queue.items
+        .filter(
+          (item) =>
+            item.status !== 'sending' &&
+            item.target.kind === 'bot' &&
+            !item.target.sessionId &&
+            draftEpochByItemId.get(item.id) === expectedEpoch
+        )
+        .map((item) => item.id)
+      if (ids.length === 0) return
+      await mutate({ op: 'rebindSession', key, ids, sessionId })
     },
 
     claim: async (id) => {
@@ -384,9 +434,9 @@ export const useOutboxStore = create<OutboxStoreState>()((set, get) => {
 
     clearForceSend: (id) =>
       set((state) => {
-        if (!state.forceSendIds[id]) return state
-        const next = { ...state.forceSendIds }
-        delete next[id]
+        if (!state.forceSendIds.has(id)) return state
+        const next = new Set(state.forceSendIds)
+        next.delete(id)
         return { forceSendIds: next }
       })
   }
