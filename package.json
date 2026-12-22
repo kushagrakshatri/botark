@@ -59,7 +59,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@slack/socket-mode": "^3.2.0",
-    "@slack/web-api": "^8.8.0",
+    "@slack/web-api": "^8.10.0",
     "@types/ws": "^8.18.2",
     "electron-updater": "^6.8.11",
     "hash-wasm": "^4.13.0",
