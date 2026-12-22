@@ -206,6 +206,8 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
     draftStore.set(key, { botId: bot.id, accountId: bot.activeAccountId }, { text: nextText, attachments: nextAttachments })
   }
   const [queueError, setQueueError] = useState<string | null>(null)
+  const queueingRef = useRef(false)
+  const [queueing, setQueueing] = useState(false)
   const updateText = (next: string) => {
     if (!mountedRef.current) return
     textRef.current = next
@@ -247,8 +249,8 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
   const expanded = multiline || attachments.length > 0 || Boolean(replyTarget)
   const hasContent = text.trim().length > 0 || attachments.length > 0
   const attachmentsReady = attachments.every((entry) => entry.status === 'ready')
-  const canSend = connected && hasContent && attachmentsReady
-  const canQueue = Boolean(onQueue) && hasContent && attachmentsReady
+  const canSend = connected && !queueing && hasContent && attachmentsReady
+  const canQueue = Boolean(onQueue) && !queueing && hasContent && attachmentsReady
   const queueLimitViolation =
     attachments.length > 0 ? checkOutboxAttachmentLimits(attachments.map((entry) => entry.file)) : null
   const queueLimitMessage =
@@ -281,6 +283,7 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
   const prompts = usePromptSlashMenu(textareaRef, text, updateText, resize, bot.name)
 
   const queueFollowUp = async () => {
+    if (queueingRef.current) return
     const sendable = draft.forSend()
     if (!onQueue || !sendable || (!text.trim() && sendable.length === 0)) return
     const currentViolation = checkOutboxAttachmentLimits(sendable)
@@ -288,25 +291,50 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
       setQueueError(queueLimitMessage)
       return
     }
+    const submittedText = text
+    const submittedAttachmentIds = sendable.map((entry) => entry.id)
+    queueingRef.current = true
+    setQueueing(true)
     setQueueError(null)
+    let succeeded = false
     try {
-      const result = await onQueue(text, sendable)
+      const result = await onQueue(submittedText, sendable)
       if (result && result.ok === false) {
-        setQueueError(result.error ?? t('Could not queue follow-up: {reason}', { reason: 'Unknown error' }))
+        if (mountedRef.current) {
+          setQueueError(result.error ?? t('Could not queue follow-up: {reason}', { reason: 'Unknown error' }))
+        }
         return
       }
+      succeeded = true
     } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error)
-      setQueueError(t('Could not queue follow-up: {reason}', { reason }))
+      if (mountedRef.current) {
+        const reason = error instanceof Error ? error.message : String(error)
+        setQueueError(t('Could not queue follow-up: {reason}', { reason }))
+      }
+      return
+    } finally {
+      queueingRef.current = false
+      if (mountedRef.current) setQueueing(false)
+    }
+    if (!succeeded || !mountedRef.current) return
+    const currentIds = attachmentsRef.current.map((entry) => entry.file.id)
+    const attachmentsUnchanged =
+      currentIds.length === submittedAttachmentIds.length &&
+      currentIds.every((id, index) => id === submittedAttachmentIds[index])
+    if (textRef.current === submittedText && attachmentsUnchanged) {
+      updateText('')
+      draft.clear()
+      requestAnimationFrame(resize)
       return
     }
-    if (!mountedRef.current) return
-    updateText('')
-    draft.clear()
+    // Preserve anything typed or attached while the enqueue was in flight; only clear the submitted snapshot.
+    if (textRef.current === submittedText) updateText('')
+    for (const id of submittedAttachmentIds) draft.remove(id)
     requestAnimationFrame(resize)
   }
 
   const submit = () => {
+    if (queueingRef.current) return
     const sendable = draft.forSend()
     if (!sendable || (!text.trim() && sendable.length === 0)) return
     if (!connected) {

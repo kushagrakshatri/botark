@@ -80,7 +80,8 @@ function partializeWorkspace(state: BotHubState) {
     webSessionByBot: state.webSessionByBot,
     infoPanelOpen: state.infoPanelOpen,
     sidebarCollapsed: state.sidebarCollapsed,
-    sidebarWidth: state.sidebarWidth
+    sidebarWidth: state.sidebarWidth,
+    conversationEpochs: state.conversationEpochs
   }
 }
 
@@ -3823,6 +3824,7 @@ export const useBotStore = create<BotHubState>()(
         messages: fresh.messages,
         typing: {},
         activity: {},
+        conversationEpochs: {},
         hermesSessionErrors: {},
         chatActionErrors: {},
         replyingTo: {},
@@ -3844,8 +3846,18 @@ export const useBotStore = create<BotHubState>()(
     // Nothing is in flight after a restart; drop stale `sending`/`pending`.
     merge: (persisted, current) => {
       const restored = { ...current, ...sanitizePersisted((persisted ?? {}) as Partial<BotHubState>) }
+      const rawEpochs = restored.conversationEpochs
+      const conversationEpochs: Record<string, number> = {}
+      if (rawEpochs && typeof rawEpochs === 'object' && !Array.isArray(rawEpochs)) {
+        for (const [botId, value] of Object.entries(rawEpochs)) {
+          if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+            conversationEpochs[botId] = value
+          }
+        }
+      }
       return {
         ...restored,
+        conversationEpochs,
         webSessionOpen: restored.selectedBotId ? restored.webSessionByBot[restored.selectedBotId] === true : false
       }
     },

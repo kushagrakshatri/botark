@@ -326,4 +326,106 @@ describe('PR #262 review regressions (Findings 1, 4, 5)', () => {
     await reconcileInterruptedOutbox()
     expect(useOutboxStore.getState().queues['bot:bot-review:acc-new']).toBeUndefined()
   })
+
+  it('Item 3: dev:web memory fallback preserves rebindSession across first-ACK adoption for 2 queued draft items', async () => {
+    // window = {} (no Electron bridge) -> applyMemoryRequest path.
+    const bot = makeBot('meta-muse', undefined)
+    useBotStore.setState({ bots: [bot], accounts: { 'acc-1': makeAccount('acc-1', 'meta-muse') } })
+    const adapter = new HermesAdapter()
+    const sessionsSent: Array<string | undefined> = []
+    let finishFirst!: () => void
+    vi.spyOn(adapter, 'sendMessage').mockImplementation(async ({ onAccepted, sessionId, text }) => {
+      sessionsSent.push(sessionId)
+      if (text === 'Q1') {
+        onAccepted?.('sess-web')
+        await new Promise<void>((resolve) => {
+          finishFirst = resolve
+        })
+        return { messageId: 'm1', acceptedAt: 1, sessionId: 'sess-web' }
+      }
+      onAccepted?.(sessionId)
+      return { messageId: 'm2', acceptedAt: 1, sessionId }
+    })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue(adapter)
+    vi.spyOn(adapter, 'getStatus').mockReturnValue('online')
+
+    const epoch = useBotStore.getState().getConversationEpoch(bot.id)
+    await useOutboxStore.getState().enqueue(
+      { id: 'out_q1', target: { kind: 'bot', botId: bot.id, accountId: 'acc-1' }, text: 'Q1' },
+      { draftEpoch: epoch }
+    )
+    await useOutboxStore.getState().enqueue(
+      { id: 'out_q2', target: { kind: 'bot', botId: bot.id, accountId: 'acc-1' }, text: 'Q2' },
+      { draftEpoch: epoch }
+    )
+
+    const pump = pumpOutbox()
+    await vi.waitFor(() => expect(sessionsSent).toEqual([undefined]))
+    finishFirst!()
+    await pump
+
+    // q2's target.sessionId must NOT be reverted to undefined by q1's subsequent ack/applyState.
+    expect(sessionsSent).toEqual([undefined, 'sess-web'])
+    expect(useOutboxStore.getState().queues['bot:bot-review:acc-1']).toBeUndefined()
+  })
+
+  it('Item 4: draft-generation token survives full renderer reload and isolates pre-reload New Chat drafts', async () => {
+    const storage = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, String(v)) },
+      removeItem: (k: string) => { storage.delete(k) },
+      clear: () => { storage.clear() },
+      key: () => null,
+      length: 0
+    })
+    const bot = makeBot('gemini-web', undefined)
+    useBotStore.setState({ bots: [bot], accounts: { 'acc-1': makeAccount('acc-1', 'gemini-web') } })
+    const adapter = new HermesAdapter()
+    const send = vi.spyOn(adapter, 'sendMessage').mockResolvedValue({ messageId: 'm', acceptedAt: 1 })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue(adapter)
+    vi.spyOn(adapter, 'getStatus').mockReturnValue('online')
+
+    // Queue in Draft 1, then click New Chat (Draft 2, still activeSessionId undefined), then reload renderer.
+    const epoch1 = useBotStore.getState().getConversationEpoch(bot.id)
+    await useOutboxStore.getState().enqueue(
+      { id: 'out_reload_hold', target: { kind: 'bot', botId: bot.id, accountId: 'acc-1' }, text: 'Draft 1 item' },
+      { draftEpoch: epoch1 }
+    )
+    useBotStore.getState().startNewGeminiWebSession(bot.id)
+
+    // Simulate full renderer reload: persist + merge workspace state, JSON round-trip outbox, wipe memory-only tags.
+    const options = useBotStore.persist.getOptions()
+    const persistedWorkspace = JSON.parse(JSON.stringify(options.partialize!(useBotStore.getState())))
+    const persistedOutbox = JSON.parse(JSON.stringify({ queues: Object.values(useOutboxStore.getState().queues) }))
+    useOutboxStore.getState().resetDraftTrackingForTests()
+    useBotStore.setState(options.merge!(persistedWorkspace, useBotStore.getState()))
+    useOutboxStore.getState().applyState(persistedOutbox)
+    expect(useOutboxStore.getState().getDraftEpoch('out_reload_hold')).toBeDefined()
+
+    await pumpOutbox()
+    expect(send).not.toHaveBeenCalled()
+    const held = useOutboxStore.getState().queues['bot:bot-review:acc-1']!.items[0]!
+    expect(evaluateOutboxTargetGate(held, snapshotOutboxGate(), false)).toMatchObject({
+      ready: false,
+      reason: 'conversation'
+    })
+
+    // Conversely, reloading the SAME draft without New Chat preserves epoch equality and delivers normally.
+    useBotStore.setState({ bots: [bot], conversationEpochs: {} })
+    useOutboxStore.setState({ queues: {}, forceSendIds: new Set<string>(), error: null })
+    const epochSame = useBotStore.getState().getConversationEpoch(bot.id)
+    await useOutboxStore.getState().enqueue(
+      { id: 'out_reload_same', target: { kind: 'bot', botId: bot.id, accountId: 'acc-1' }, text: 'Same draft item' },
+      { draftEpoch: epochSame }
+    )
+    const sameWorkspace = JSON.parse(JSON.stringify(options.partialize!(useBotStore.getState())))
+    const sameOutbox = JSON.parse(JSON.stringify({ queues: Object.values(useOutboxStore.getState().queues) }))
+    useOutboxStore.getState().resetDraftTrackingForTests()
+    useBotStore.setState(options.merge!(sameWorkspace, useBotStore.getState()))
+    useOutboxStore.getState().applyState(sameOutbox)
+
+    await pumpOutbox()
+    expect(send).toHaveBeenCalledTimes(1)
+  })
 })

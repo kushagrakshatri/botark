@@ -84,6 +84,8 @@ export interface OutboxItem {
   roomHandoffId?: string
   /** Remaining room round budget reserved when this turn was deferred. */
   roomRoundBudget?: number
+  /** Persisted bot draft generation at enqueue time; isolates unallocated drafts across reloads. */
+  draftEpoch?: number
   status: OutboxItemStatus
   createdAt: string
   updatedAt: string
@@ -124,6 +126,7 @@ export interface OutboxEnqueueDraft {
   roomTriggerId?: string
   roomHandoffId?: string
   roomRoundBudget?: number
+  draftEpoch?: number
   paused?: boolean
 }
 
@@ -336,6 +339,13 @@ export function validateOutboxEnqueueDraft(raw: unknown): ValidationResult<Outbo
   if (raw['paused'] !== undefined && typeof raw['paused'] !== 'boolean') {
     return { ok: false, error: 'paused must be a boolean' }
   }
+  const rawDraftEpoch = raw['draftEpoch']
+  if (
+    rawDraftEpoch !== undefined &&
+    (typeof rawDraftEpoch !== 'number' || !Number.isSafeInteger(rawDraftEpoch) || rawDraftEpoch < 0)
+  ) {
+    return { ok: false, error: 'draftEpoch must be a non-negative integer' }
+  }
   return {
     ok: true,
     value: {
@@ -348,6 +358,7 @@ export function validateOutboxEnqueueDraft(raw: unknown): ValidationResult<Outbo
       ...(roomTriggerId ? { roomTriggerId } : {}),
       ...(roomHandoffId ? { roomHandoffId } : {}),
       ...(roomRoundBudget !== undefined ? { roomRoundBudget } : {}),
+      ...(rawDraftEpoch !== undefined ? { draftEpoch: rawDraftEpoch as number } : {}),
       ...(raw['paused'] !== undefined ? { paused: raw['paused'] as boolean } : {})
     }
   }

@@ -397,7 +397,7 @@ describe('E2E: queued follow-ups / mailbox & one-shot watch (#244)', () => {
     // rebindSession IPC updates unallocated draft items atomically in outbox.json.
     await request({
       op: 'enqueue',
-      draft: { id: 'out_draft_ipc', target: { kind: 'bot', botId: alpha.id, accountId: 'acc-alpha' }, text: 'Draft item' }
+      draft: { id: 'out_draft_ipc', target: { kind: 'bot', botId: alpha.id, accountId: 'acc-alpha' }, text: 'Draft item', draftEpoch: 3 }
     })
     useBotStore.setState((s) => ({
       bots: s.bots.map((b) => (b.id === alpha.id ? { ...b, activeSessionId: undefined } : b))
@@ -405,5 +405,6 @@ describe('E2E: queued follow-ups / mailbox & one-shot watch (#244)', () => {
     await request({ op: 'rebindSession', key: 'bot:bot-alpha:acc-alpha', ids: ['out_draft_ipc'], sessionId: 'sess-rebound' })
     const disk = JSON.parse(readFileSync(join(electronHarness.userDataDir, 'outbox.json'), 'utf8'))
     expect(disk.queues[0].items[0].target.sessionId).toBe('sess-rebound')
+    expect(disk.queues[0].items[0].draftEpoch).toBe(3)
   })
 })

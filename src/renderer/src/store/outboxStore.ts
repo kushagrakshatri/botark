@@ -267,11 +267,9 @@ function applyMemoryRequest(request: OutboxRequest): OutboxStateView {
 
 function dispatchRequest(request: OutboxRequest): Promise<OutboxStateView> {
   const bridge = getBridge()?.outbox
-  if (!bridge) return Promise.resolve(applyMemoryRequest(request))
-  const run = requestChain.then(
-    () => bridge.request(request),
-    () => bridge.request(request)
-  )
+  // Evaluate memory-mode mutations inside the serialized chain so each reads the state committed by the prior mutate.
+  const execute = () => (bridge ? bridge.request(request) : applyMemoryRequest(request))
+  const run = requestChain.then(execute, execute)
   requestChain = run.catch(() => undefined)
   return run
 }
@@ -305,7 +303,10 @@ export const useOutboxStore = create<OutboxStoreState>()((set, get) => {
       const next: QueuesMap = Object.create(null) as QueuesMap
       const liveIds = new Set<string>()
       for (const queue of safe.queues) {
-        for (const item of queue.items) liveIds.add(item.id)
+        for (const item of queue.items) {
+          liveIds.add(item.id)
+          if (item.draftEpoch !== undefined) draftEpochByItemId.set(item.id, item.draftEpoch)
+        }
         const existing = Object.hasOwn(prev, queue.key) ? prev[queue.key] : undefined
         if (existing && sameJson(existing, queue)) {
           next[queue.key] = existing
@@ -333,11 +334,15 @@ export const useOutboxStore = create<OutboxStoreState>()((set, get) => {
     },
 
     enqueue: async (raw, meta) => {
-      const validated = validateOutboxEnqueueDraft(raw)
+      const withEpoch =
+        meta?.draftEpoch !== undefined && raw.draftEpoch === undefined
+          ? { ...raw, draftEpoch: meta.draftEpoch }
+          : raw
+      const validated = validateOutboxEnqueueDraft(withEpoch)
       if (!validated.ok) throw new Error(validated.error)
       const before = await mutate({ op: 'enqueue', draft: validated.value })
-      if (meta?.draftEpoch !== undefined) {
-        draftEpochByItemId.set(validated.value.id, meta.draftEpoch)
+      if (validated.value.draftEpoch !== undefined) {
+        draftEpochByItemId.set(validated.value.id, validated.value.draftEpoch)
       }
       for (const queue of before.queues) {
         const found = queue.items.find((item) => item.id === validated.value.id)
@@ -386,7 +391,7 @@ export const useOutboxStore = create<OutboxStoreState>()((set, get) => {
             item.status !== 'sending' &&
             item.target.kind === 'bot' &&
             !item.target.sessionId &&
-            draftEpochByItemId.get(item.id) === expectedEpoch
+            (draftEpochByItemId.get(item.id) ?? item.draftEpoch) === expectedEpoch
         )
         .map((item) => item.id)
       if (ids.length === 0) return

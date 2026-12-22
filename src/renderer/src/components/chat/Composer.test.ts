@@ -710,4 +710,83 @@ describe('Composer interactions', () => {
     expect(textarea.value).toBe('')
     expect(container.textContent).not.toContain('small.txt')
   })
+
+  it('guards against duplicate enqueue on rapid Enter presses and double-click while onQueue is in flight', async () => {
+    const bot = makeBot('meta-muse')
+    let resolveFirst!: (value: { ok: boolean }) => void
+    const onQueue = vi.fn(
+      () =>
+        new Promise<{ ok: boolean }>((resolve) => {
+          resolveFirst = resolve
+        })
+    )
+    await act(async () => {
+      root.render(createElement(Composer, {
+        bot,
+        account: { ...makeAccount('meta-muse'), status: 'offline' },
+        onSend: vi.fn(),
+        onQueue,
+        onConnect: vi.fn()
+      }))
+    })
+    const textarea = findByLabel(container, 'Message Muse')!
+    await typeInto(textarea, 'Only queue me once')
+
+    await fire(textarea, 'keydown', { key: 'Enter', keyCode: 13 })
+    await fire(textarea, 'keydown', { key: 'Enter', keyCode: 13 })
+    const queueButton = findByLabel(container, 'Queue follow-up')!
+    expect(queueButton.disabled).toBe(true)
+    await fire(queueButton, 'click')
+    await fire(queueButton, 'click')
+    expect(onQueue).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      resolveFirst!({ ok: true })
+    })
+    expect(textarea.value).toBe('')
+    expect(findByLabel(container, 'Queue follow-up')!.disabled).toBe(true)
+  })
+
+  it('preserves text and new attachments typed while onQueue is in flight when the submitted snapshot resolves', async () => {
+    const bot = makeBot('meta-muse')
+    let resolveFirst!: (value: { ok: boolean }) => void
+    const onQueue = vi.fn(
+      () =>
+        new Promise<{ ok: boolean }>((resolve) => {
+          resolveFirst = resolve
+        })
+    )
+    await act(async () => {
+      root.render(createElement(Composer, {
+        bot,
+        account: { ...makeAccount('meta-muse'), status: 'offline' },
+        onSend: vi.fn(),
+        onQueue,
+        onConnect: vi.fn()
+      }))
+    })
+    const textarea = findByLabel(container, 'Message Muse')!
+    await typeInto(textarea, 'First queued message')
+    await fire(textarea, 'paste', {
+      clipboardData: { files: [new File(['one'], 'first.txt', { type: 'text/plain' })] }
+    })
+    expect(container.textContent).toContain('first.txt')
+
+    await fire(textarea, 'keydown', { key: 'Enter', keyCode: 13 })
+    expect(onQueue).toHaveBeenCalledTimes(1)
+
+    // User keeps typing the next draft and attaches a new file while the first enqueue is still awaiting IPC.
+    await typeInto(textarea, 'Second message being typed')
+    await fire(textarea, 'paste', {
+      clipboardData: { files: [new File(['two'], 'second.txt', { type: 'text/plain' })] }
+    })
+
+    await act(async () => {
+      resolveFirst!({ ok: true })
+    })
+
+    expect(textarea.value).toBe('Second message being typed')
+    expect(container.textContent).toContain('second.txt')
+    expect(container.textContent).not.toContain('first.txt')
+  })
 })

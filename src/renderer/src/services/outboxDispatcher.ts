@@ -120,7 +120,7 @@ export function evaluateOutboxTargetGate(
       target,
       bot,
       snapshot.getConversationEpoch?.(botId),
-      snapshot.getItemDraftEpoch?.(item.id)
+      snapshot.getItemDraftEpoch?.(item.id) ?? item.draftEpoch
     )
     if (!match.ok) return { ready: false, reason: match.reason, detail: match.detail }
     const adapterStatus = adapterRegistry.get(bot.platformId)?.getStatus(accountId)

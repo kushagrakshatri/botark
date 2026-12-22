@@ -315,7 +315,12 @@ export function BotOutboxPanel({ botId, accountId }: { botId: string; accountId:
   const head = queue.items[0]!
   const match =
     head.target.kind === 'bot'
-      ? evaluateBotOutboxTargetMatch(head.target, bot, epoch, useOutboxStore.getState().getDraftEpoch(head.id))
+      ? evaluateBotOutboxTargetMatch(
+          head.target,
+          bot,
+          epoch,
+          useOutboxStore.getState().getDraftEpoch(head.id) ?? head.draftEpoch
+        )
       : ({ ok: true } as const)
   return (
     <div className="shrink-0 px-6 pt-2">
