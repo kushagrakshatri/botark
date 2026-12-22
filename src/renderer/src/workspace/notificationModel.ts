@@ -181,3 +181,43 @@ export function buildScheduleRunNotificationPayload(input: {
     ...(input.target.kind === 'room' ? { roomId: input.target.id } : { botId: input.target.id })
   }
 }
+
+export function buildWatchNotificationPayload(input: {
+  watchKey: string
+  outcome: 'finished' | 'approval' | 'error'
+  target: { kind: 'bot' | 'room'; id: string; name: string }
+  preview?: string
+  detail?: string
+  tr: TFn
+}): DesktopNotificationPayload {
+  const name = notificationPreview(input.target.name, 80) || input.target.id
+  const isRoom = input.target.kind === 'room'
+  const title =
+    input.outcome === 'approval'
+      ? input.tr('{name} needs input', { name })
+      : input.outcome === 'error'
+        ? isRoom
+          ? input.tr('{room} stopped with an error', { room: name })
+          : input.tr('{name} turn failed', { name })
+        : isRoom
+          ? input.tr('{room} finished', { room: name })
+          : input.tr('{name} finished', { name })
+  const detail = notificationPreview(input.detail ?? '') || notificationPreview(input.preview ?? '')
+  const fallback =
+    input.outcome === 'approval'
+      ? input.tr('Approval needed to continue.')
+      : input.outcome === 'error'
+        ? input.tr('Review in Decision Inbox')
+        : isRoom
+          ? input.tr('Room run completed.')
+          : input.tr('Turn completed.')
+  const category = input.outcome === 'approval' ? 'approvals' : isRoom ? 'rooms' : 'replies'
+  return {
+    key: `watch:${input.watchKey}:${input.outcome}:${Date.now()}`,
+    category,
+    kind: 'watch',
+    title,
+    body: detail || fallback,
+    ...(isRoom ? { roomId: input.target.id } : { botId: input.target.id })
+  }
+}

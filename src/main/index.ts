@@ -35,6 +35,7 @@ import { autoStartMobileSyncServer, registerMobileSyncIpc, stopMobileSyncServer 
 import { registerPeerSyncIpc, stopPeerSync } from './peersync/ipc'
 import { registerTodayIpc } from './today/todayIpc'
 import { clearNotificationBadge, registerNotificationsIpc } from './notifications/notificationsIpc'
+import { notifyOutboxRendererUnavailable, registerOutboxIpc } from './outbox/outboxIpc'
 import {
   notifySchedulesRendererUnavailable,
   registerSchedulesIpc,
@@ -196,6 +197,7 @@ function createMainWindow(): BrowserWindow {
     if (win.webContents.isLoadingMainFrame()) {
       settingsRequests.rendererUnavailable()
       notifySchedulesRendererUnavailable()
+      notifyOutboxRendererUnavailable()
     }
   })
 
@@ -353,6 +355,7 @@ app.whenReady().then(async () => {
   }
   registerNotificationsIpc(() => mainWindow)
   registerSchedulesIpc(() => mainWindow)
+  registerOutboxIpc(() => mainWindow)
   startSchedules()
   mainWindow = createMainWindow()
   readyForDeepLinks = true

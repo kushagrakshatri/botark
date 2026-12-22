@@ -3,8 +3,10 @@ import { persist } from 'zustand/middleware'
 import { adapterRegistry } from '@adapters/registry'
 import { AdapterError, type ConnectionStatus, type IncomingMessage, type SendReceipt } from '@adapters/types'
 import { createId } from '@shared/id'
+import { classifyOutboxSendError, type OutboxItem } from '@shared/outbox'
 import { getBridge } from '@/lib/bridge'
-import { cancelPlatformTurn, useBotStore } from '@/store/botStore'
+import { cancelPlatformTurn, useBotStore, type DeliverOutcome } from '@/store/botStore'
+import { useOutboxStore } from '@/store/outboxStore'
 import { isSupersededTurnError, SEND_HARD_TIMEOUT_MS, SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout } from '@/store/delivery'
 import type { Bot } from '@/types'
 import {
@@ -365,6 +367,22 @@ export function isRoomRunning(id: string): boolean {
   return runs.has(id) || Boolean(useRooms.getState().speakers[id])
 }
 const activeAccounts = new Set<string>()
+
+export function getRoomBusyAccountKeys(): ReadonlySet<string> {
+  return activeAccounts
+}
+
+export function isRoomMemberUnavailable(member: RoomMember): boolean {
+  if (activeAccounts.has(turnLockKey(member)) || isAccountBusyInStore(member.accountId)) return true
+  const state = useBotStore.getState()
+  const account = state.accounts[member.accountId]
+  if (account?.pending) return true
+  const adapterStatus = adapterRegistry.get(member.platform)?.getStatus(member.accountId)
+  if (adapterStatus === 'busy' || account?.status === 'busy') return true
+  const adapterOffline = !adapterStatus || adapterStatus === 'offline' || adapterStatus === 'error'
+  const storeOffline = !account || account.status === 'offline' || account.status === 'error'
+  return adapterOffline && storeOffline
+}
 const roomById = (id: string) => useRooms.getState().rooms.find((r) => r.id === id)
 
 const forwardedSpontaneousRefs = new Set<string>()
@@ -437,6 +455,7 @@ export function stopRoom(id: string) {
   runs.delete(id)
   run?.controller.abort()
   run?.finish()
+  void useOutboxStore.getState().pauseRoom(id, 'room-stopped').catch(() => undefined)
   useRooms.setState((s) => ({
     speakers: { ...s.speakers, [id]: undefined },
     liveReplies: { ...s.liveReplies, [id]: undefined },
@@ -780,6 +799,14 @@ export class RoomTurnError extends Error {
   }
 }
 
+/** Target member is busy or temporarily disconnected before send; safe to enqueue without double-sending. */
+export class RoomMemberUnavailableError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'RoomMemberUnavailableError'
+  }
+}
+
 function abortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException('Aborted', 'AbortError')
 }
@@ -858,7 +885,8 @@ async function memberReply(
   trigger: RoomMessage,
   postId: string,
   signal: AbortSignal,
-  timeouts: { prepMs: number; turnMs: number } = { prepMs: ROOM_PREP_TIMEOUT_MS, turnMs: ROOM_TURN_TIMEOUT_MS }
+  timeouts: { prepMs: number; turnMs: number } = { prepMs: ROOM_PREP_TIMEOUT_MS, turnMs: ROOM_TURN_TIMEOUT_MS },
+  hooks?: { onAccepted?: () => void }
 ) {
   signal.throwIfAborted()
   const adapter = adapterRegistry.get(member.platform)
@@ -866,8 +894,11 @@ async function memberReply(
     .getState()
     .bots.find((b) => b.id === member.botId && b.accountIds.includes(member.accountId))
   const lockKey = turnLockKey(member)
-  if (!bot || !adapter || activeAccounts.has(lockKey)) {
+  if (!bot || !adapter) {
     throw new Error(`@${member.name} 正忙或已断开连接`)
+  }
+  if (activeAccounts.has(lockKey)) {
+    throw new RoomMemberUnavailableError(`@${member.name} 正忙或已断开连接`)
   }
   let status = adapter.getStatus(member.accountId)
   if (status !== 'online' && status !== 'attention') {
@@ -891,7 +922,7 @@ async function memberReply(
     }
   }
   if ((status !== 'online' && status !== 'attention') || activeAccounts.has(lockKey)) {
-    throw new Error(`@${member.name} 正忙或已断开连接`)
+    throw new RoomMemberUnavailableError(`@${member.name} 正忙或已断开连接`)
   }
   activeAccounts.add(lockKey)
   const conversationId = 'room-turn-' + createId('turn')
@@ -1055,12 +1086,18 @@ async function memberReply(
           agentId: member.agentId,
           hermesSessionKey,
           text: prompt,
-          onAccepted: () => { accepted = true },
+          onAccepted: () => {
+            accepted = true
+            hooks?.onAccepted?.()
+          },
           signal
         })
         .then(
           (res) => {
-            accepted = true
+            if (!accepted) {
+              accepted = true
+              hooks?.onAccepted?.()
+            }
             signal.removeEventListener('abort', onAbort)
             resolve(res)
           },
@@ -1207,6 +1244,21 @@ function enqueueToolResult(
   }
 }
 
+function enqueueDeferredRoomTurn(roomId: string, member: RoomMember, turn: QueuedRoomTurn, roundBudget: number): void {
+  const text = (turn.handoff?.text ?? turn.trigger.text).trim() || `@${member.name}`
+  void useOutboxStore
+    .getState()
+    .enqueue({
+      id: createId('out'),
+      target: { kind: 'room-member', roomId, memberBotId: member.botId, accountId: member.accountId },
+      text,
+      roomTriggerId: turn.trigger.id,
+      ...(turn.handoff ? { roomHandoffId: turn.handoff.id } : {}),
+      roomRoundBudget: roundBudget
+    })
+    .catch(() => undefined)
+}
+
 async function runRoomLoop(
   id: string,
   run: RoomRun,
@@ -1215,6 +1267,9 @@ async function runRoomLoop(
     limitOverride?: number
     pendingTool?: RoomRoundLimitPause['pendingTool']
     timeouts?: RoomRunTimeouts
+    trackedBotId?: string
+    onTurnAccepted?: () => void
+    onTurnSettled?: (outcome: DeliverOutcome) => void
   } = {}
 ): Promise<void> {
   const { signal } = run.controller
@@ -1277,15 +1332,44 @@ async function runRoomLoop(
         if (!active) break
         const currentMember = active.members.find((m) => m.botId === member.botId)
         if (!currentMember) continue
-        pending = memberReply(active, currentMember, next.trigger, postId, signal, {
-          prepMs: timeouts?.prepMs ?? ROOM_PREP_TIMEOUT_MS,
-          turnMs: timeouts?.turnMs ?? ROOM_TURN_TIMEOUT_MS
-        })
+        pending = memberReply(
+          active,
+          currentMember,
+          next.trigger,
+          postId,
+          signal,
+          {
+            prepMs: timeouts?.prepMs ?? ROOM_PREP_TIMEOUT_MS,
+            turnMs: timeouts?.turnMs ?? ROOM_TURN_TIMEOUT_MS
+          },
+          options.trackedBotId === member.botId && options.onTurnAccepted
+            ? { onAccepted: options.onTurnAccepted }
+            : undefined
+        )
         pendingTurns.set(pendingKey, pending)
         reply = await pending
       } catch (error) {
         signal.throwIfAborted()
+        if (error instanceof RoomMemberUnavailableError) {
+          enqueueDeferredRoomTurn(id, member, next, Math.max(0, limit - turn))
+          if (options.trackedBotId === member.botId) {
+            options.onTurnSettled?.({
+              ok: false,
+              accepted: false,
+              error: error.message,
+              failureKind: 'busy-offline'
+            })
+          }
+          useRooms.setState((s) => ({
+            speakers: clearRoomSpeaker(s, id, member.name),
+            liveReplies: { ...s.liveReplies, [id]: undefined }
+          }))
+          continue
+        }
         if (isSupersededTurnError(error)) {
+          if (options.trackedBotId === member.botId) {
+            options.onTurnSettled?.({ ok: false, accepted: true, failureKind: 'superseded' })
+          }
           useRooms.setState((s) => ({
             speakers: clearRoomSpeaker(s, id, member.name),
             liveReplies: { ...s.liveReplies, [id]: undefined }
@@ -1295,6 +1379,16 @@ async function runRoomLoop(
         failed.add(member.botId)
         const detail = error instanceof Error ? error.message : String(error)
         const delivered = error instanceof RoomTurnError && error.delivered
+        const failureKind = classifyOutboxSendError(error)
+        if (options.trackedBotId === member.botId) {
+          options.onTurnSettled?.({ ok: false, accepted: delivered, error: detail, failureKind })
+        }
+        if (failureKind !== 'busy-offline') {
+          void useOutboxStore
+            .getState()
+            .pauseRoom(id, failureKind === 'auth' ? 'auth' : 'adapter-error', detail)
+            .catch(() => undefined)
+        }
         const skipped = isCoordinator && queue.length
           ? `，待回复：${queue.map(({ member: queued }) => '@' + queued.name).join('、')}`
           : ''
@@ -1313,6 +1407,9 @@ async function runRoomLoop(
         continue
       } finally {
         if (pending && pendingTurns.get(pendingKey) === pending) pendingTurns.delete(pendingKey)
+      }
+      if (options.trackedBotId === member.botId) {
+        options.onTurnSettled?.({ ok: true, accepted: true })
       }
       signal.throwIfAborted()
       const latest = roomById(id)
@@ -1432,27 +1529,96 @@ async function runRoomLoop(
 export async function continueRoom(id: string, extraRounds?: number): Promise<void> {
   if (runs.has(id)) return
   const pause = useRooms.getState().roundLimitPauses[id]
-  if (!pause) return
+  const outbox = useOutboxStore.getState()
+  const deferredQueues = Object.values(outbox.queues).filter(
+    (q) => q.target.kind === 'room-member' && q.target.roomId === id && q.items.length > 0
+  )
+  if (!pause && deferredQueues.length === 0) return
   reconcileRooms(id)
   const room = roomById(id)
   if (!room) return
   stopRoom(id)
   setError(id)
+  setRoundLimitPause(id, undefined)
   const run = createRoomRun(id, roomSlackDestination(room))
   const byId = new Map(room.messages.map((m) => [m.id, m]))
   const fallbackTrigger = room.messages.at(-1)
   const queue: QueuedRoomTurn[] = []
-  for (const item of pause.pending) {
+  for (const item of pause?.pending ?? []) {
     const member = room.members.find((m) => m.botId === item.botId)
     const trigger = byId.get(item.triggerId) ?? fallbackTrigger
     if (!member || !trigger) continue
     const handoff = item.handoffId ? byId.get(item.handoffId) : undefined
     queue.push({ member, trigger, ...(handoff ? { handoff } : {}) })
   }
+  for (const deferred of deferredQueues) {
+    const deferredTarget = deferred.target
+    if (deferredTarget.kind !== 'room-member') continue
+    const member = room.members.find((m) => m.botId === deferredTarget.memberBotId)
+    if (!member) continue
+    for (const item of deferred.items) {
+      if (item.status === 'sending') continue
+      const baseTrigger = (item.roomTriggerId ? byId.get(item.roomTriggerId) : undefined) ?? fallbackTrigger
+      const trigger = baseTrigger && item.text.trim() && item.text.trim() !== baseTrigger.text
+        ? { ...baseTrigger, text: item.text.trim() }
+        : baseTrigger ?? { id: item.id, author: 'User', text: item.text, createdAt: Date.now() }
+      const handoff = item.roomHandoffId ? byId.get(item.roomHandoffId) : undefined
+      queue.push({ member, trigger, ...(handoff ? { handoff } : {}) })
+      await outbox.release(item.id, 'delivered').catch(() => undefined)
+    }
+    await outbox.resume(deferred.key).catch(() => undefined)
+  }
   const limitOverride = typeof extraRounds === 'number' && Number.isFinite(extraRounds)
     ? Math.max(1, Math.min(24, Math.round(extraRounds)))
     : undefined
-  await runRoomLoop(id, run, queue, { limitOverride, pendingTool: pause.pendingTool })
+  await runRoomLoop(id, run, queue, { limitOverride, pendingTool: pause?.pendingTool })
+}
+
+/** Deliver the head queued follow-up for a room member through the standard room loop & round budget. */
+export async function deliverQueuedRoomMemberTurn(
+  item: OutboxItem,
+  hooks?: { onAccepted?: () => void }
+): Promise<DeliverOutcome> {
+  const target = item.target
+  if (target.kind !== 'room-member') {
+    return { ok: false, accepted: false, error: 'Invalid room outbox target', failureKind: 'adapter-error' }
+  }
+  const roomId = target.roomId
+  if (runs.has(roomId)) return { ok: false, accepted: false, failureKind: 'busy-offline' }
+  const room = roomById(roomId)
+  if (!room) return { ok: false, accepted: false, error: 'Room no longer exists', failureKind: 'adapter-error' }
+  const member = room.members.find((m) => m.botId === target.memberBotId)
+  if (!member) return { ok: false, accepted: false, error: 'Room member no longer exists', failureKind: 'adapter-error' }
+  if (isRoomMemberUnavailable(member)) {
+    return { ok: false, accepted: false, error: `@${member.name} 正忙或已断开连接`, failureKind: 'busy-offline' }
+  }
+  const byId = new Map(room.messages.map((m) => [m.id, m]))
+  const baseTrigger = (item.roomTriggerId ? byId.get(item.roomTriggerId) : undefined) ?? room.messages.at(-1)
+  const trigger = baseTrigger && item.text.trim() && item.text.trim() !== baseTrigger.text
+    ? { ...baseTrigger, text: item.text.trim() }
+    : baseTrigger ?? { id: item.id, author: 'User', text: item.text, createdAt: Date.now() }
+  const handoff = item.roomHandoffId ? byId.get(item.roomHandoffId) : undefined
+  const budget = item.roomRoundBudget ?? room.limit
+  if (budget <= 0) {
+    setRoundLimitPause(roomId, {
+      limit: room.limit,
+      pending: [{ botId: member.botId, triggerId: trigger.id, ...(handoff ? { handoffId: handoff.id } : {}) }]
+    })
+    setError(roomId, `已达 ${room.limit} 轮上限，待回复：@${member.name}`)
+    return { ok: false, accepted: false, error: 'Room round limit reached', failureKind: 'adapter-error' }
+  }
+  const run = createRoomRun(roomId, roomSlackDestination(room))
+  let settled: DeliverOutcome | undefined
+  await runRoomLoop(roomId, run, [{ member, trigger, ...(handoff ? { handoff } : {}) }], {
+    limitOverride: budget,
+    trackedBotId: member.botId,
+    ...(hooks?.onAccepted ? { onTurnAccepted: hooks.onAccepted } : {}),
+    onTurnSettled: (outcome) => {
+      settled = outcome
+    }
+  })
+  if (settled) return settled
+  return { ok: false, accepted: false, failureKind: 'stopped' }
 }
 
 export async function submitBrief(
@@ -1473,6 +1639,7 @@ export async function submitBrief(
   const text = input.trim() || (references.length ? '请查看随附资料。' : '')
   if (!room || !text) return
   stopRoom(id)
+  void useOutboxStore.getState().clearRoom(id).catch(() => undefined)
   setError(id)
   const destination = slackDestination ?? roomSlackDestination(room)
   const run = createRoomRun(id, destination)

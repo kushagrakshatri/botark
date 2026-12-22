@@ -5,6 +5,8 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { getPlatform } from '@adapters/platforms'
 import {
   ArrowUp,
+  Bell,
+  BellRing,
   CalendarClock,
   Check,
   ChevronDown,
@@ -17,6 +19,7 @@ import {
   X
 } from 'lucide-react'
 import { TranscriptSearchBar, TranscriptSearchButton } from '@/components/chat/TranscriptSearchBar'
+import { RoomOutboxPanel } from '@/components/outbox/OutboxPanel'
 import { revealTranscriptRow } from '@/lib/transcriptFocus'
 import { focusRoomMessage, ROOM_FOCUS_EVENT, takeRoomMessageFocus } from './roomFocus'
 import { MarkdownText } from '@/components/chat/MarkdownText'
@@ -48,6 +51,8 @@ import { cn } from '@/lib/cn'
 import { useLocale, useT } from '@/lib/i18n'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useBotStore } from '@/store/botStore'
+import { selectIsWatched, useWatchStore } from '@/store/watchStore'
+import { toggleRoomWatch } from '@/services/turnWatch'
 import {
   isHumanRoomMessage,
   mentionStartPattern,
@@ -729,6 +734,7 @@ export function RoomView({ id }: { id: string }) {
   const visibleMessages = useMemo(() => visibleRoomMessages(room?.messages ?? []), [room?.messages])
 
   const bots = useBotStore((s) => s.bots)
+  const roomWatched = useWatchStore(selectIsWatched(`room:${id}`))
   const infoOpen = useBotStore((s) => s.infoPanelOpen)
   const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
   const selectBot = useBotStore((s) => s.selectBot)
@@ -931,6 +937,14 @@ export function RoomView({ id }: { id: string }) {
 
         {/* Quiet Icon-Only Right Actions */}
         <div className="no-drag flex min-w-0 flex-1 items-center justify-end gap-1">
+          <IconButton
+            label={roomWatched ? t('Watching this turn') : t('Notify when finished')}
+            active={roomWatched}
+            disabled={!speaker && !roomWatched}
+            onClick={() => toggleRoomWatch(room)}
+          >
+            {roomWatched ? <BellRing aria-hidden /> : <Bell aria-hidden />}
+          </IconButton>
           <TranscriptSearchButton />
           {room.messages.length > 0 && (
             <Menu>
@@ -1069,6 +1083,8 @@ export function RoomView({ id }: { id: string }) {
           </div>
         </div>
       )}
+
+      <RoomOutboxPanel roomId={id} />
 
       {/* Clean Grok Pill Composer */}
       <div className="shrink-0 px-6 pt-2 pb-5">

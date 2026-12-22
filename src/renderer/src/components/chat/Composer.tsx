@@ -3,7 +3,7 @@ import { usePromptSlashMenu } from './PromptSlashMenu'
 import { WorkspaceTools } from '@/rooms/WorkspaceTools'
 import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react'
 import type { AttachmentMeta } from '@adapters/types'
-import { ArrowUp, CornerDownRight, FileText, Film, Loader2, LogIn, Music, Plus, PlugZap, Square, X } from 'lucide-react'
+import { ArrowUp, CornerDownRight, FileText, Film, ListPlus, Loader2, LogIn, Music, Plus, PlugZap, Square, X } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { cn } from '@/lib/cn'
@@ -24,7 +24,9 @@ interface ComposerProps {
   bot: Bot
   account: BotAccount | undefined
   typing?: boolean
+  busy?: boolean
   onSend: (text: string, attachments: AttachmentMeta[]) => void
+  onQueue?: (text: string, attachments: AttachmentMeta[]) => void
   onCancel?: () => void
   onConnect: (accountId: string) => void
   onMuseLogin?: (accountId: string) => void
@@ -183,7 +185,7 @@ function ConnectionNotice({
   )
 }
 
-export function Composer({ bot, account, typing = false, onSend, onCancel, onConnect, onMuseLogin, onGrokLogin, onHarkLogin, onDotLogin, onAntigravityLogin, onCueLogin, hideNotice = false, draftKey, draftStore }: ComposerProps) {
+export function Composer({ bot, account, typing = false, busy, onSend, onQueue, onCancel, onConnect, onMuseLogin, onGrokLogin, onHarkLogin, onDotLogin, onAntigravityLogin, onCueLogin, hideNotice = false, draftKey, draftStore }: ComposerProps) {
   useDesktopLocale()
   const [text, setText] = useState(() => (draftKey ? draftStore?.get(draftKey)?.text : undefined) ?? '')
   const [attachments, setAttachments] = useState<DraftAttachment[]>(() =>
@@ -231,11 +233,15 @@ export function Composer({ bot, account, typing = false, onSend, onCancel, onCon
   const replyTarget = useBotStore((s) => s.replyingTo[bot.id])
   const setReplyTarget = useBotStore((s) => s.setReplyTarget)
 
-  const connected = account?.status === 'online' || account?.status === 'busy' || account?.status === 'attention'
+  const connected =
+    !account?.pending && (account?.status === 'online' || account?.status === 'busy' || account?.status === 'attention')
+  const isBusy = busy ?? typing
   const [multiline, setMultiline] = useState(false)
   const expanded = multiline || attachments.length > 0 || Boolean(replyTarget)
   const hasContent = text.trim().length > 0 || attachments.length > 0
-  const canSend = connected && hasContent && attachments.every((entry) => entry.status === 'ready')
+  const attachmentsReady = attachments.every((entry) => entry.status === 'ready')
+  const canSend = connected && hasContent && attachmentsReady
+  const canQueue = Boolean(onQueue) && hasContent && attachmentsReady
 
   // The palette asks for focus after jumping to a bot.
   useEffect(() => {
@@ -254,9 +260,22 @@ export function Composer({ bot, account, typing = false, onSend, onCancel, onCon
 
   const prompts = usePromptSlashMenu(textareaRef, text, updateText, resize, bot.name)
 
+  const queueFollowUp = () => {
+    const sendable = draft.forSend()
+    if (!onQueue || !sendable || (!text.trim() && sendable.length === 0)) return
+    onQueue(text, sendable)
+    updateText('')
+    draft.clear()
+    requestAnimationFrame(resize)
+  }
+
   const submit = () => {
     const sendable = draft.forSend()
-    if (!connected || !sendable || (!text.trim() && sendable.length === 0)) return
+    if (!sendable || (!text.trim() && sendable.length === 0)) return
+    if (!connected) {
+      if (onQueue) queueFollowUp()
+      return
+    }
     onSend(text, sendable)
     updateText('')
     draft.clear()
@@ -271,6 +290,13 @@ export function Composer({ bot, account, typing = false, onSend, onCancel, onCon
       return
     }
     // Respect IME composition (e.g. Chinese/Japanese input) before sending.
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
+      if (canQueue) {
+        event.preventDefault()
+        queueFollowUp()
+      }
+      return
+    }
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault()
       submit()
@@ -455,20 +481,51 @@ export function Composer({ bot, account, typing = false, onSend, onCancel, onCon
               aria-label={`Message ${bot.name}`}
               className="block max-h-[200px] min-h-8 flex-1 resize-none bg-transparent px-1 py-[5px] text-[14px] leading-[22px] text-ink outline-none placeholder:text-ink-muted"
             />
-            {(!typing || !onCancel || hasContent) && (
+            {onQueue && connected && isBusy && hasContent && (
               <button
                 type="button"
-                onClick={submit}
-                disabled={!canSend}
-                aria-label={t('Send message')}
-                title={t('Send (Enter)')}
+                onClick={queueFollowUp}
+                disabled={!canQueue}
+                aria-label={t('Queue follow-up')}
+                title={t('Queue follow-up')}
                 className={cn(
-                  'press-icon grid size-8 shrink-0 place-items-center rounded-full',
-                  canSend ? 'bg-accent-600 text-white hover:bg-accent-700' : 'bg-hover text-ink-faint'
+                  'press-icon grid size-8 shrink-0 place-items-center rounded-full border border-accent-600/30 bg-accent-50 text-accent-600 hover:bg-accent-100',
+                  !canQueue && 'opacity-40'
                 )}
               >
-                <ArrowUp className="size-4" strokeWidth={2.25} />
+                <ListPlus className="size-4" strokeWidth={2.1} />
               </button>
+            )}
+            {!connected && onQueue ? (
+              <button
+                type="button"
+                onClick={queueFollowUp}
+                disabled={!canQueue}
+                aria-label={t('Queue follow-up')}
+                title={t('Queue follow-up')}
+                className={cn(
+                  'press-icon grid size-8 shrink-0 place-items-center rounded-full',
+                  canQueue ? 'bg-accent-600 text-white hover:bg-accent-700' : 'bg-hover text-ink-faint'
+                )}
+              >
+                <ListPlus className="size-4" strokeWidth={2.1} />
+              </button>
+            ) : (
+              (!typing || !onCancel || hasContent) && (
+                <button
+                  type="button"
+                  onClick={submit}
+                  disabled={!canSend}
+                  aria-label={t('Send message')}
+                  title={t('Send (Enter)')}
+                  className={cn(
+                    'press-icon grid size-8 shrink-0 place-items-center rounded-full',
+                    canSend ? 'bg-accent-600 text-white hover:bg-accent-700' : 'bg-hover text-ink-faint'
+                  )}
+                >
+                  <ArrowUp className="size-4" strokeWidth={2.25} />
+                </button>
+              )
             )}
             {typing && onCancel && (
               <button

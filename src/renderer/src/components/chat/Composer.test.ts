@@ -546,4 +546,56 @@ describe('Composer interactions', () => {
     expect(textarea.value).toBe('')
     expect(container.textContent).not.toContain('strict.png')
   })
+
+  it('queues follow-ups on Enter when the account is offline instead of dropping the draft', async () => {
+    const bot = makeBot('meta-muse')
+    const onSend = vi.fn()
+    const onQueue = vi.fn()
+    await act(async () => {
+      root.render(createElement(Composer, {
+        bot,
+        account: { ...makeAccount('meta-muse'), status: 'offline' },
+        onSend,
+        onQueue,
+        onConnect: vi.fn()
+      }))
+    })
+    const textarea = findByLabel(container, 'Message Muse')!
+    await typeInto(textarea, 'Send this once reconnected')
+    expect(findByLabel(container, 'Send message')).toBeUndefined()
+
+    await fire(textarea, 'keydown', { key: 'Enter', keyCode: 13 })
+    expect(onSend).not.toHaveBeenCalled()
+    expect(onQueue).toHaveBeenCalledExactlyOnceWith('Send this once reconnected', [])
+    expect(textarea.value).toBe('')
+  })
+
+  it('keeps primary Send for intentional Muse supersede while offering an explicit Queue follow-up when busy', async () => {
+    const bot = makeBot('meta-muse')
+    const onSend = vi.fn()
+    const onQueue = vi.fn()
+    await act(async () => {
+      root.render(createElement(Composer, {
+        bot,
+        account: { ...makeAccount('meta-muse'), status: 'busy' },
+        typing: true,
+        busy: true,
+        onSend,
+        onQueue,
+        onCancel: vi.fn(),
+        onConnect: vi.fn()
+      }))
+    })
+    const textarea = findByLabel(container, 'Message Muse')!
+    await typeInto(textarea, 'Hold for after this turn')
+
+    await fire(findByLabel(container, 'Queue follow-up')!, 'click')
+    expect(onQueue).toHaveBeenCalledExactlyOnceWith('Hold for after this turn', [])
+    expect(onSend).not.toHaveBeenCalled()
+
+    await typeInto(textarea, 'Actually supersede now')
+    await fire(findByLabel(container, 'Send message')!, 'click')
+    expect(onSend).toHaveBeenCalledExactlyOnceWith('Actually supersede now', [])
+    expect(onQueue).toHaveBeenCalledTimes(1)
+  })
 })

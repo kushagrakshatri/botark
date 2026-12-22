@@ -609,6 +609,10 @@ class ElectronHarness {
         onChanged: subChannel('botark:schedules:changed'),
         onDispatch: subChannel('botark:schedules:dispatch')
       },
+      outbox: {
+        request: (req: unknown) => this.invokeIpc('botark:outbox', req),
+        onChanged: subChannel('botark:outbox:changed')
+      },
       cue: {
         openLogin: (req: unknown) => this.invokeIpc('bothub:cue:open-login', req),
         cancelLogin: (accountId: string) => this.invokeIpc('bothub:cue:cancel-login', accountId),

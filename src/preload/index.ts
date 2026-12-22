@@ -15,6 +15,12 @@ import {
   type NotificationsRequest
 } from '@shared/notifications'
 import {
+  OUTBOX_CHANNEL,
+  OUTBOX_CHANGED_CHANNEL,
+  type OutboxRequest,
+  type OutboxStateView
+} from '@shared/outbox'
+import {
   SCHEDULES_CHANNEL,
   SCHEDULES_CHANGED_CHANNEL,
   SCHEDULES_DISPATCH_CHANNEL,
@@ -395,6 +401,14 @@ const bridge: BotHubBridge = {
       const handler = (_event: unknown, state: NotificationState) => listener(state)
       ipcRenderer.on(NOTIFICATIONS_STATE_CHANGED_CHANNEL, handler)
       return () => { ipcRenderer.removeListener(NOTIFICATIONS_STATE_CHANGED_CHANNEL, handler) }
+    }
+  },
+  outbox: {
+    request: (request: OutboxRequest) => ipcRenderer.invoke(OUTBOX_CHANNEL, request),
+    onChanged: (listener) => {
+      const handler = (_event: unknown, state: OutboxStateView) => listener(state)
+      ipcRenderer.on(OUTBOX_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(OUTBOX_CHANGED_CHANNEL, handler) }
     }
   },
   schedules: {

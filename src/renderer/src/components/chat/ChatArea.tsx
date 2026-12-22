@@ -4,7 +4,9 @@ import { MuseBrowserCard } from '../muse/MuseBrowserCard'
 import { lazy, memo, Suspense, useCallback, useEffect, useRef } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import type { AttachmentMeta, PlatformId } from '@adapters/types'
+import { createId } from '@shared/id'
 import { ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
+import { BotOutboxPanel } from '@/components/outbox/OutboxPanel'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { getPlatformInspector } from '@/components/info/platformInspector'
@@ -13,6 +15,7 @@ const OnboardingStage = lazy(() =>
 )
 import { getBotAccounts } from '@/lib/selectors'
 import { useBotStore } from '@/store/botStore'
+import { useOutboxStore } from '@/store/outboxStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 import { ChatHeader } from './ChatHeader'
 import { Composer } from './Composer'
@@ -115,6 +118,7 @@ export function ChatArea() {
   const accounts = useBotStore(useShallow((s) => bot ? getBotAccounts(bot, s.accounts) : NO_ACCOUNTS))
   const messages = useBotStore((s) => (s.selectedBotId ? s.messages[s.selectedBotId] : undefined) ?? NO_MESSAGES)
   const typing = useBotStore((s) => (s.selectedBotId ? s.typing[s.selectedBotId] === true : false))
+  const activity = useBotStore((s) => (bot ? s.activity[bot.activeAccountId] : undefined))
   const sendMessage = useBotStore((s) => s.sendMessage)
   const retryMessage = useBotStore((s) => s.retryMessage)
   const cancelGeneration = useBotStore((s) => s.cancelGeneration)
@@ -152,6 +156,33 @@ export function ChatArea() {
       if (botId) void sendMessage(botId, text, attachments)
     },
     [botId, sendMessage]
+  )
+  const onQueue = useCallback(
+    (text: string, attachments: AttachmentMeta[] = []) => {
+      const current = botId ? useBotStore.getState().bots.find((b) => b.id === botId) : undefined
+      if (!current || (!text.trim() && attachments.length === 0)) return
+      const replyTarget = useBotStore.getState().replyingTo[current.id]
+      void useOutboxStore
+        .getState()
+        .enqueue({
+          id: createId('out'),
+          target: {
+            kind: 'bot',
+            botId: current.id,
+            accountId: current.activeAccountId,
+            ...(current.activeSessionId ? { sessionId: current.activeSessionId } : {}),
+            ...(current.selectedAgentId ? { agentId: current.selectedAgentId } : {})
+          },
+          text,
+          ...(attachments.length > 0 ? { attachments } : {}),
+          ...(replyTarget ? { replyToId: replyTarget.entryId, replyQuote: replyTarget.quote } : {})
+        })
+        .then(() => {
+          useBotStore.getState().setReplyTarget(current.id, null)
+        })
+        .catch(() => undefined)
+    },
+    [botId]
   )
   const onRetry = useCallback(
     (messageId: string) => {
@@ -297,6 +328,7 @@ export function ChatArea() {
           </>
         )}
         <div className={showWebSession && activeAccount ? 'hidden' : 'contents'}>
+          <BotOutboxPanel botId={bot.id} accountId={bot.activeAccountId} />
           <ChatComposer
             key={draftTarget.instanceKey}
             draftKey={draftTarget.draftKey}
@@ -304,7 +336,9 @@ export function ChatArea() {
             bot={bot}
             account={activeAccount}
             typing={typing}
+            busy={typing || Boolean(activity?.busy) || activeAccount?.status === 'busy'}
             onSend={onSend}
+            onQueue={onQueue}
             onCancel={onCancel}
             onConnect={onConnect}
             onMuseLogin={onMuseLogin}
