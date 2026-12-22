@@ -854,7 +854,8 @@ export class MobileSyncServer {
     if (!('pending' in evaluated)) return evaluated
     const pendingDecision = evaluated.pending
     const input = pendingDecision.secretInput
-    const isSecretFill = optionId === 'fill'
+    const isSecretReplace = optionId === 'replace'
+    const isSecretFill = optionId === 'fill' || isSecretReplace
     if (secretValue !== undefined || secretScope !== undefined || isSecretFill) {
       if (!input) {
         return { ok: false, status: 400, code: 'invalid_request', message: 'This decision does not accept a secret value' }
@@ -862,23 +863,26 @@ export class MobileSyncServer {
       if (!negotiated.has(MOBILE_SYNC_SECRET_INPUT_CAPABILITY)) {
         return { ok: false, status: 400, code: 'unavailable', message: 'Update the mobile app to submit secrets securely' }
       }
-      if (!isSecretFill || input.kind !== 'fill') {
-        return { ok: false, status: 400, code: 'invalid_request', message: 'Secret value is only valid for fill submissions' }
+      const validSecretOption = isSecretReplace
+        ? input.kind === 'allow' && input.delivery === 'vault'
+        : optionId === 'fill' && input.kind === 'fill'
+      if (!validSecretOption) {
+        return { ok: false, status: 400, code: 'invalid_request', message: 'Secret value is only valid for fill or replace submissions' }
       }
       if (secretValue === undefined) {
         return { ok: false, status: 400, code: 'invalid_request', message: 'Secret value is required' }
       }
-      if (secretScope !== undefined && !input.allowsScope) {
+      if (secretScope !== undefined && (isSecretReplace || !input.allowsScope)) {
         return { ok: false, status: 400, code: 'invalid_request', message: 'This secret request does not accept a scope' }
       }
     }
-    if (input && optionId !== 'cancel' && optionId !== input.kind) {
+    if (input && optionId !== 'cancel' && optionId !== input.kind && !(input.kind === 'allow' && isSecretReplace)) {
       return { ok: false, status: 400, code: 'invalid_option', message: 'Option is not valid for this secret request' }
     }
     if (input?.locked && optionId !== 'cancel') {
       return { ok: false, status: 503, code: 'unavailable', message: 'The DS Bot secrets store is locked' }
     }
-    if (input?.readOnly && optionId !== 'cancel') {
+    if (input?.readOnly) {
       return { ok: false, status: 503, code: 'unavailable', message: 'DS Bot is currently read-only' }
     }
     const dispatch = this.options.onDecideDecision
@@ -1526,6 +1530,14 @@ export class MobileSyncServer {
           // Orca only for `?caps=orca-platform-v1`; no caps (older builds)
           // is the safe filtered default.
           const caps = parseCapabilities(searchParams.get('caps'))
+          const headerCaps = req.headers['x-botark-capabilities']
+          if (typeof headerCaps === 'string') {
+            for (const cap of parseCapabilities(headerCaps)) caps.add(cap)
+          }
+          this.recordDeviceCapabilities(device.deviceId, {
+            supportsDecisions: caps.has(MOBILE_SYNC_DECISIONS_CAPABILITY),
+            supportsSecretInput: caps.has(MOBILE_SYNC_SECRET_INPUT_CAPABILITY)
+          })
           const serverCaps = serverCapabilitiesForMobileClient({
             supportsRoomCreate: caps.has(MOBILE_SYNC_ROOM_CREATE_CAPABILITY),
             supportsDecisions: caps.has(MOBILE_SYNC_DECISIONS_CAPABILITY),

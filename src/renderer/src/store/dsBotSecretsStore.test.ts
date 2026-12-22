@@ -354,6 +354,18 @@ describe('dsBotSecretDecisionSource & Decision Inbox coalescing', () => {
       const lastCall = bridgeMocks.secretWrite.mock.calls.at(-1)![0] as DsBotSecretWriteRequest
       expect(lastCall.op).toBe('fill')
       expect(lastCall).not.toHaveProperty('scope')
+
+      const replaceAllow = await handle({
+        decisionId: 'ds-bot-secret:acc-1:req-allow',
+        accountId: 'acc-1',
+        approvalId: 'req-allow',
+        optionId: 'replace',
+        secretValue: CANARY
+      })
+      expect(replaceAllow.ok).toBe(true)
+      const replaceCall = bridgeMocks.secretWrite.mock.calls.at(-1)![0] as DsBotSecretWriteRequest
+      expect(replaceCall).toMatchObject({ accountId: 'acc-1', op: 'fill', requestId: 'req-allow', value: CANARY })
+      expect(replaceCall).not.toHaveProperty('scope')
     } finally {
       stop()
     }

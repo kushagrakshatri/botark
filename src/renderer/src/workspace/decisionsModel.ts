@@ -103,7 +103,12 @@ export interface DecisionSource {
   list?(): Promise<DecisionItem[]> | DecisionItem[]
   decide(item: DecisionItem, optionId: string): Promise<DecisionDecideOutcome>
   /** Write-only secret submission for sources that accept a masked value. */
-  submitInput?(item: DecisionItem, value: string, scope?: 'all' | 'bot'): Promise<DecisionDecideOutcome>
+  submitInput?(
+    item: DecisionItem,
+    value: string,
+    scope?: 'all' | 'bot',
+    optionId?: 'fill' | 'replace'
+  ): Promise<DecisionDecideOutcome>
 }
 
 export interface DecisionSourceRegistry {
@@ -112,7 +117,13 @@ export interface DecisionSourceRegistry {
   list(): Promise<DecisionItem[]>
   sourceFor(item: DecisionItem): DecisionSource | undefined
   decide(item: DecisionItem, optionId: string, now?: number): Promise<DecisionDecideOutcome>
-  submitInput(item: DecisionItem, value: string, scope?: 'all' | 'bot', now?: number): Promise<DecisionDecideOutcome>
+  submitInput(
+    item: DecisionItem,
+    value: string,
+    scope?: 'all' | 'bot',
+    optionId?: 'fill' | 'replace',
+    now?: number
+  ): Promise<DecisionDecideOutcome>
 }
 
 export const DECISION_RESOLVED_FEEDBACK_MS = 2_500
@@ -689,7 +700,7 @@ export function createDecisionSourceRegistry(initial: readonly DecisionSource[] 
       }
       return source.decide(item, optionId)
     },
-    async submitInput(item, value, scope, now = Date.now()) {
+    async submitInput(item, value, scope, optionId: 'fill' | 'replace' = 'fill', now = Date.now()) {
       if (isDecisionExpired(item, now)) {
         return { ok: false, code: 'decision_expired', message: 'This decision has expired' }
       }
@@ -699,11 +710,17 @@ export function createDecisionSourceRegistry(initial: readonly DecisionSource[] 
       if (!item.secretInput || typeof value !== 'string' || value.trim().length < item.secretInput.minLength) {
         return { ok: false, code: 'invalid_option', message: 'A valid secret value is required' }
       }
+      if (optionId === 'replace' && item.secretInput.kind !== 'allow') {
+        return { ok: false, code: 'invalid_option', message: 'Replace is only valid for allow requests' }
+      }
+      if (optionId === 'fill' && item.secretInput.kind !== 'fill') {
+        return { ok: false, code: 'invalid_option', message: 'Fill is only valid for fill requests' }
+      }
       const source = sources.find((candidate) => candidate.matches(item) && typeof candidate.submitInput === 'function')
       if (!source?.submitInput) {
         return { ok: false, code: 'unavailable', message: 'This decision source cannot accept secret input' }
       }
-      return source.submitInput(item, value, scope)
+      return source.submitInput(item, value, scope, optionId)
     }
   }
 }

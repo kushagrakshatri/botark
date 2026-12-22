@@ -434,7 +434,7 @@ private fun SecretDecisionInputCard(
     var replacing by remember(decision.id) { mutableStateOf(false) }
     var localSubmitting by remember(decision.id) { mutableStateOf(false) }
     val busy = isBusy || localSubmitting
-    val canWrite = supportsSecretInput && meta.locked != true && meta.readOnly != true
+    val canWrite = supportsSecretInput && meta.canFillOrAllow
     val filling = (meta.kind == "fill" || replacing) && canWrite
     val ready = canWrite && draft.trim().length >= meta.minLength.coerceAtLeast(1)
     val title = if (meta.kind == "allow") {
@@ -447,7 +447,11 @@ private fun SecretDecisionInputCard(
         "file" -> tr("保存到 24 小时后自动删除的私有临时文件。${meta.botName} 只能拿到文件路径。")
         else -> tr("${meta.botName} 永远看不到明文。密钥会直接送入 DS Bot 保险库。")
     }
-    val fillOption = decision.options.firstOrNull { it.id == "fill" }
+    val fillOption = if (meta.kind == "allow") {
+        decision.options.firstOrNull { it.id == "replace" }
+    } else {
+        decision.options.firstOrNull { it.id == "fill" }
+    }
     val cancelOption = decision.options.firstOrNull { it.id == "cancel" }
     val allowOption = decision.options.firstOrNull { it.id == "allow" }
     val submitLabel = when (meta.delivery) {
@@ -604,7 +608,7 @@ private fun SecretDecisionInputCard(
             if (cancelOption != null) {
                 DecisionOptionPill(
                     option = cancelOption,
-                    enabled = !busy && canWrite,
+                    enabled = !busy && meta.canCancel,
                     showSpinner = false,
                     palette = palette,
                     onClick = {

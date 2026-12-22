@@ -485,6 +485,8 @@ public struct SyncedDecisionSecretInput: Codable, Equatable, Sendable {
         self.locked = locked
         self.readOnly = readOnly
     }
+    public var canFillOrAllow: Bool { locked != true && readOnly != true }
+    public var canCancel: Bool { readOnly != true }
 }
 
 public struct SyncedDecision: Codable, Identifiable, Equatable, Sendable {

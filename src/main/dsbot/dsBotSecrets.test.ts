@@ -274,4 +274,27 @@ describe('dsBotSecrets protocol mapping & security boundaries', () => {
     expect(weird.ok).toBe(false)
     expect(weird.message).not.toContain('eyJhbGciOiJIUzI1NiJ9')
   })
+
+  it('redacts partial reflections of a 16,384-char secret in <50ms without O(N^2) substring materialization', () => {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    let bigSecret = ''
+    let seed = 0x12345678
+    for (let i = 0; i < 16_384; i += 1) {
+      seed ^= seed << 13
+      seed ^= seed >>> 17
+      seed ^= seed << 5
+      bigSecret += alphabet[(seed >>> 0) % alphabet.length]
+    }
+    const slice = bigSecret.slice(8_000, 8_060)
+    const hostError = `Upstream rejected key fragment "${slice}" and full ${bigSecret}`
+
+    const started = performance.now()
+    const out = redactDsBotSecretText(hostError, [bigSecret])
+    const elapsed = performance.now() - started
+
+    expect(elapsed).toBeLessThan(50)
+    expect(out).not.toContain(slice)
+    expect(out).not.toContain(bigSecret.slice(0, 100))
+    expect(out).toContain('[secret]')
+  })
 })

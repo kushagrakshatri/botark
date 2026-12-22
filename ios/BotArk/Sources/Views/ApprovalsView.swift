@@ -368,7 +368,7 @@ private struct SecretInputDecisionCard: View {
 
     private var meta: SyncedDecisionSecretInput { decision.secretInput! }
     private var isBusy: Bool { localSubmitting || store.decidingDecisionIds.contains(decision.id) }
-    private var canWrite: Bool { store.supportsSecretInput && meta.locked != true && meta.readOnly != true }
+    private var canWrite: Bool { store.supportsSecretInput && meta.canFillOrAllow }
     private var filling: Bool { (meta.kind == "fill" || replacing) && canWrite }
     private var trimmedCount: Int { draft.trimmingCharacters(in: .whitespacesAndNewlines).count }
     private var ready: Bool { canWrite && trimmedCount >= max(1, meta.minLength) }
@@ -513,7 +513,7 @@ private struct SecretInputDecisionCard: View {
                 Spacer()
                 if let cancelOption = decision.options.first(where: { $0.id == "cancel" }) {
                     Button(String(localized: "Cancel")) {
-                        guard !isBusy, canWrite else { return }
+                        guard !isBusy, meta.canCancel else { return }
                         draft = ""
                         Task { await store.decideDecision(decision, option: cancelOption) }
                     }
@@ -523,7 +523,7 @@ private struct SecretInputDecisionCard: View {
                     .padding(.vertical, 6)
                     .background(ArkTheme.rose.opacity(0.10), in: Capsule())
                     .buttonStyle(.plain)
-                    .disabled(isBusy || !canWrite)
+                    .disabled(isBusy || !meta.canCancel)
                 }
                 if filling {
                     Button {
@@ -571,7 +571,10 @@ private struct SecretInputDecisionCard: View {
 
     private func submitSecret() {
         guard ready, canWrite, !isBusy else { return }
-        guard let fillOption = decision.options.first(where: { $0.id == "fill" }) else { return }
+        let fillOption = meta.kind == "allow"
+            ? decision.options.first(where: { $0.id == "replace" })
+            : decision.options.first(where: { $0.id == "fill" })
+        guard let fillOption else { return }
         let valueToSend = draft
         let scopeToSend = meta.allowsScope ? scope : nil
         localSubmitting = true

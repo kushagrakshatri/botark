@@ -92,6 +92,7 @@ export function mapDsBotSecretRequestToDecision(
       request.kind === 'allow'
         ? [
             { id: 'allow', label: tr('Allow'), style: 'primary' },
+            { id: 'replace', label: tr('Replace value'), style: 'default' },
             { id: 'cancel', label: tr('Cancel'), style: 'danger' }
           ]
         : [
@@ -99,7 +100,9 @@ export function mapDsBotSecretRequestToDecision(
             { id: 'cancel', label: tr('Cancel'), style: 'danger' }
           ],
     optionRoutes: {
-      ...(request.kind === 'allow' ? { allow: { decision: 'allow' } } : { fill: { decision: 'fill' } }),
+      ...(request.kind === 'allow'
+        ? { allow: { decision: 'allow' }, replace: { decision: 'replace' } }
+        : { fill: { decision: 'fill' } }),
       cancel: { decision: 'cancel' }
     },
     secretInput: {
@@ -184,22 +187,27 @@ export function createDsBotSecretDecisionSource(): DecisionSource {
       }
       return { ok: false, code: 'invalid_option', message: 'Option is not valid for this secret request' }
     },
-    async submitInput(item, value, scope): Promise<DecisionDecideOutcome> {
+    async submitInput(item, value, scope, optionId: 'fill' | 'replace' = 'fill'): Promise<DecisionDecideOutcome> {
       const requestId = item.secretInput?.requestId ?? item.approvalId
       if (!requestId || !item.secretInput) {
         return { ok: false, code: 'unknown_decision', message: 'Secret request ID is missing' }
       }
-      if (item.secretInput.kind !== 'fill') {
-        return { ok: false, code: 'invalid_option', message: 'Secret value is only valid for fill submissions' }
+      const validKind =
+        optionId === 'replace'
+          ? item.secretInput.kind === 'allow' && item.secretInput.delivery === 'vault'
+          : item.secretInput.kind === 'fill'
+      if (!validKind) {
+        return { ok: false, code: 'invalid_option', message: 'Secret value is only valid for fill or replace submissions' }
       }
       if (item.secretInput.locked || item.secretInput.readOnly) {
         return { ok: false, code: 'unavailable', message: 'DS Bot cannot accept secret writes right now' }
       }
-      const effectiveScope = item.secretInput.allowsScope ? (scope === 'bot' ? 'bot' : 'all') : undefined
+      const effectiveScope =
+        optionId === 'fill' && item.secretInput.allowsScope ? (scope === 'bot' ? 'bot' : 'all') : undefined
       const res = await useDsBotSecretsStore
         .getState()
         .fill(item.accountId, requestId, value, effectiveScope)
-      return toOutcome(requestId, res, 'fill')
+      return toOutcome(requestId, res, optionId)
     }
   }
 }

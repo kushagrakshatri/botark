@@ -259,9 +259,78 @@ function addEncodedVariants(needles: Set<string>, rawCandidate: string): void {
   }
 }
 
+/**
+ * Scans `text` for partial reflections of `secret` using a fixed-size rolling hash window.
+ * Never materializes substrings of the secret: O(|secret|) hash entries and O(|secret| + |text|) time.
+ */
+function redactPartialSecretReflections(text: string, secret: string): string {
+  if (secret.length < 8 || text.length < 8) return text
+  const windowLen = Math.min(12, secret.length)
+  const BASE = 131
+  let basePow = 1
+  for (let i = 1; i < windowLen; i += 1) basePow = Math.imul(basePow, BASE)
+
+  const hashes = new Set<number>()
+  let secretHash = 0
+  for (let i = 0; i < windowLen; i += 1) secretHash = Math.imul(secretHash, BASE) + secret.charCodeAt(i)
+  hashes.add(secretHash)
+  for (let i = windowLen; i < secret.length; i += 1) {
+    secretHash =
+      Math.imul(secretHash - Math.imul(secret.charCodeAt(i - windowLen), basePow), BASE) +
+      secret.charCodeAt(i)
+    hashes.add(secretHash)
+  }
+
+  if (text.length < windowLen) return text
+  let out = ''
+  let copiedUpTo = 0
+  let textHash = 0
+  for (let i = 0; i < windowLen; i += 1) textHash = Math.imul(textHash, BASE) + text.charCodeAt(i)
+
+  let pos = 0
+  let hashReady = true
+  while (pos + windowLen <= text.length) {
+    if (!hashReady) {
+      textHash = 0
+      for (let k = pos; k < pos + windowLen; k += 1) textHash = Math.imul(textHash, BASE) + text.charCodeAt(k)
+      hashReady = true
+    } else if (pos > 0) {
+      textHash =
+        Math.imul(textHash - Math.imul(text.charCodeAt(pos - 1), basePow), BASE) +
+        text.charCodeAt(pos + windowLen - 1)
+    }
+    if (hashes.has(textHash)) {
+      const candidate = text.slice(pos, pos + windowLen)
+      const secretIdx = secret.indexOf(candidate)
+      if (secretIdx >= 0) {
+        let start = pos
+        let sLeft = secretIdx
+        while (start > copiedUpTo && sLeft > 0 && text.charCodeAt(start - 1) === secret.charCodeAt(sLeft - 1)) {
+          start -= 1
+          sLeft -= 1
+        }
+        let end = pos + windowLen
+        let sRight = secretIdx + windowLen
+        while (end < text.length && sRight < secret.length && text.charCodeAt(end) === secret.charCodeAt(sRight)) {
+          end += 1
+          sRight += 1
+        }
+        out += `${text.slice(copiedUpTo, start)}[secret]`
+        copiedUpTo = end
+        pos = end
+        hashReady = false
+        continue
+      }
+    }
+    pos += 1
+  }
+  return copiedUpTo === 0 ? text : out + text.slice(copiedUpTo)
+}
+
 /** Replaces every variant of a submitted secret so upstream errors cannot echo it back. */
 export function redactDsBotSecretText(text: string, secrets: readonly (string | undefined)[]): string {
   const needles = new Set<string>()
+  const partialSources: string[] = []
   for (const raw of secrets) {
     if (typeof raw !== 'string' || raw.length < 3) continue
     const lf = raw.replace(/\r\n?/g, '\n')
@@ -272,21 +341,15 @@ export function redactDsBotSecretText(text: string, secrets: readonly (string | 
       addEncodedVariants(needles, candidate)
     }
     const cleanTrimmed = toWellFormedSafe(trimmed)
-    // Catch partial host reflections (half the secret or >= 8 chars) without matching short prose words.
-    if (cleanTrimmed.length >= 10) {
-      const minChunk = Math.max(8, Math.floor(cleanTrimmed.length / 2))
-      for (let len = cleanTrimmed.length; len >= minChunk; len -= 1) {
-        for (let start = 0; start + len <= cleanTrimmed.length; start += 1) {
-          const part = cleanTrimmed.slice(start, start + len)
-          if (part.trim().length >= 6) needles.add(part)
-        }
-      }
-    }
+    if (cleanTrimmed.length >= 8) partialSources.push(cleanTrimmed)
   }
   const ordered = [...needles].filter(Boolean).sort((a, b) => b.length - a.length)
-  let out = toWellFormedSafe(text)
+  let out = toWellFormedSafe(text).slice(0, 4_096)
   for (const needle of ordered) {
     if (out.includes(needle)) out = out.split(needle).join('[secret]')
+  }
+  for (const secret of partialSources) {
+    out = redactPartialSecretReflections(out, secret)
   }
   return out
 }

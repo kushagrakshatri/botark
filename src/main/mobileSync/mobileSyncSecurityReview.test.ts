@@ -49,6 +49,7 @@ function makeSnapshot(): MobileWorkspaceSnapshot {
       status: 'pending',
       options: [
         { id: 'allow', label: 'Allow', style: 'primary', decision: 'allow' },
+        { id: 'replace', label: 'Replace value', style: 'default', decision: 'replace' },
         { id: 'cancel', label: 'Cancel', style: 'danger', decision: 'cancel' }
       ],
       secretInput: {
@@ -226,6 +227,30 @@ describe('MobileSyncServer security review regressions (findings 1 & 2)', () => 
       expect(refScopeAll.status).toBe(400)
 
       expect(commands).toHaveLength(0)
+
+      // Explicit replace option on an allow card is accepted (preserving scope; scope widening rejected).
+      const replaceWithScope = await postDecide(phone.base, phone.deviceToken, 'ds-bot-secret:acc_ds:req_allow', {
+        optionId: 'replace',
+        secretValue: SECRET_A,
+        secretScope: 'all'
+      })
+      expect(replaceWithScope.status).toBe(400)
+      expect(commands).toHaveLength(0)
+
+      const replaceOk = await postDecide(phone.base, phone.deviceToken, 'ds-bot-secret:acc_ds:req_allow', {
+        optionId: 'replace',
+        secretValue: SECRET_A,
+        clientRequestId: 'replace_req_1'
+      })
+      expect(replaceOk.status).toBe(200)
+      expect(commands).toHaveLength(1)
+      expect(commands[0]).toMatchObject({
+        decisionId: 'ds-bot-secret:acc_ds:req_allow',
+        approvalId: 'req_allow',
+        optionId: 'replace',
+        secretValue: SECRET_A
+      })
+      expect(commands[0]!.secretScope).toBeUndefined()
     } finally {
       await server.stop()
     }
@@ -316,6 +341,64 @@ describe('MobileSyncServer security review regressions (findings 1 & 2)', () => 
       expect(await second.json()).toMatchObject({ ok: false, code: 'duplicate_request' })
     } finally {
       await server.stop()
+    }
+  })
+
+  it('preserves negotiated capabilities across desktop restart when a paired phone fetches HTTP /snapshot first', async () => {
+    const commands: MobileDecisionDecideCommand[] = []
+    const server1 = new MobileSyncServer({ defaultPort: 0 })
+    let deviceToken = ''
+    try {
+      const paired = await pair(server1, 'orca-platform-v1,decisions-v1,secret-input-v1')
+      deviceToken = paired.deviceToken
+    } finally {
+      await server1.stop()
+    }
+
+    // Fresh server instance (e.g. desktop restart): deviceNegotiatedCaps starts empty.
+    const server2 = new MobileSyncServer({
+      defaultPort: 0,
+      onDecideDecision: async (cmd) => {
+        commands.push(cmd)
+        return { ok: true, decisionId: cmd.decisionId, optionId: cmd.optionId, status: 'resolved' }
+      }
+    })
+    // Simulate persisted device store from server1 by injecting a fresh server with the same in-memory device
+    // but cleared capability cache.
+    const internal = server2 as unknown as {
+      devices: Map<string, unknown>
+      latestSnapshot: MobileWorkspaceSnapshot
+    }
+    const srcDevices = (server1 as unknown as { devices: Map<string, unknown> }).devices
+    for (const [id, rec] of srcDevices) internal.devices.set(id, rec)
+
+    try {
+      await server2.start()
+      internal.latestSnapshot = makeSnapshot()
+      const base = `http://127.0.0.1:${server2.getState().port}`
+
+      // Before /snapshot: fail-closed 400 because no capabilities negotiated on this server yet.
+      const beforeSnap = await postDecide(base, deviceToken, 'ds-bot-secret:acc_ds:req_fill', {
+        optionId: 'fill',
+        secretValue: SECRET_A
+      })
+      expect(beforeSnap.status).toBe(400)
+
+      // Phone reconnects over HTTP /snapshot first (advertising caps), before WS reconnects.
+      const snapRes = await fetch(`${base}/api/mobile/v1/snapshot?caps=orca-platform-v1,decisions-v1,secret-input-v1`, {
+        headers: { authorization: `Bearer ${deviceToken}` }
+      })
+      expect(snapRes.status).toBe(200)
+
+      const afterSnap = await postDecide(base, deviceToken, 'ds-bot-secret:acc_ds:req_fill', {
+        optionId: 'fill',
+        secretValue: SECRET_A,
+        secretScope: 'bot'
+      })
+      expect(afterSnap.status).toBe(200)
+      expect(commands).toHaveLength(1)
+    } finally {
+      await server2.stop()
     }
   })
 })

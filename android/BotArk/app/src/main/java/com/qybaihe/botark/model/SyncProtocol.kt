@@ -279,7 +279,14 @@ data class SyncedDecisionSecretInput(
     val allowsScope: Boolean = false,
     val locked: Boolean? = null,
     val readOnly: Boolean? = null
-)
+) {
+    /** Locked vaults still allow Cancel; only fill/allow/replace require an unlocked writable store. */
+    val canFillOrAllow: Boolean
+        get() = locked != true && readOnly != true
+
+    val canCancel: Boolean
+        get() = readOnly != true
+}
 
 @Serializable
 data class SyncedDecision(

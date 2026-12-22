@@ -51,7 +51,12 @@ import { DsBotSecretCard } from '@/components/dsbot/DsBotSecretCard'
 export interface DecisionInboxProps {
   items: readonly DecisionItem[]
   onDecide: (item: DecisionItem, optionId: string) => Promise<DecisionDecideOutcome>
-  onSubmitInput?: (item: DecisionItem, value: string, scope?: DsBotSecretScopeChoice) => Promise<DecisionDecideOutcome>
+  onSubmitInput?: (
+    item: DecisionItem,
+    value: string,
+    scope?: DsBotSecretScopeChoice,
+    optionId?: 'fill' | 'replace'
+  ) => Promise<DecisionDecideOutcome>
   onOpen?: (item: DecisionItem) => void
   sourceName?: (item: DecisionItem) => string | undefined
   /** Hide the section header when embedding inside an existing "Needs you" column. */
@@ -114,6 +119,8 @@ function localizeOptionLabel(item: DecisionItem, option: DecisionOption): string
       return t('Allow')
     case 'fill':
       return t('Save')
+    case 'replace':
+      return t('Replace value')
     case 'cancel':
       return decisionCopy('decisions.option.cancel')
     default:
@@ -234,7 +241,12 @@ function DsBotDecisionCardWithBots(props: {
   now: number
   sourceLabel?: string
   onChoose: (item: DecisionItem, optionId: string) => void
-  onSubmitInput?: (item: DecisionItem, value: string, scope: DsBotSecretScopeChoice) => Promise<{ ok: boolean; message?: string }>
+  onSubmitInput?: (
+    item: DecisionItem,
+    value: string,
+    scope: DsBotSecretScopeChoice,
+    optionId: 'fill' | 'replace'
+  ) => Promise<{ ok: boolean; message?: string }>
   onOpen?: (item: DecisionItem) => void
 }) {
   const bots = useBotStore((s) => s.bots)
@@ -255,7 +267,12 @@ function DsBotDecisionCard({
   sourceLabel?: string
   bots: readonly import('@/types').Bot[]
   onChoose: (item: DecisionItem, optionId: string) => void
-  onSubmitInput?: (item: DecisionItem, value: string, scope: DsBotSecretScopeChoice) => Promise<{ ok: boolean; message?: string }>
+  onSubmitInput?: (
+    item: DecisionItem,
+    value: string,
+    scope: DsBotSecretScopeChoice,
+    optionId: 'fill' | 'replace'
+  ) => Promise<{ ok: boolean; message?: string }>
   onOpen?: (item: DecisionItem) => void
 }) {
   useDesktopLocale()
@@ -270,13 +287,14 @@ function DsBotDecisionCard({
   const title = localizeDecisionTitle(item)
   const canJump = Boolean(onOpen && item.botId)
 
+  const settledOptionId = feedback?.optionId ?? item.resolvedOptionId
   const status: DsBotSecretRequestView['status'] =
     effectiveStatus === 'expired'
       ? 'expired'
       : effectiveStatus === 'resolved'
-        ? (feedback?.optionId ?? item.resolvedOptionId) === 'cancel'
+        ? settledOptionId === 'cancel'
           ? 'canceled'
-          : meta.kind === 'allow' && (feedback?.optionId ?? item.resolvedOptionId) !== 'fill'
+          : meta.kind === 'allow' && settledOptionId !== 'fill' && settledOptionId !== 'replace'
             ? 'allowed'
             : 'saved'
         : 'pending'
@@ -330,7 +348,7 @@ function DsBotDecisionCard({
         bots={bots}
         onFill={async (val, scope) =>
           onSubmitInput
-            ? onSubmitInput(item, val, scope)
+            ? onSubmitInput(item, val, scope, meta.kind === 'allow' ? 'replace' : 'fill')
             : { ok: false, message: 'Secret input unavailable' }
         }
         onFillReference={async (ref, scope) => fillReference(item.accountId, meta.requestId, ref, scope)}
@@ -353,7 +371,12 @@ export const DecisionCard = memo(function DecisionCard({
   now: number
   sourceLabel?: string
   onChoose: (item: DecisionItem, optionId: string) => void
-  onSubmitInput?: (item: DecisionItem, value: string, scope: DsBotSecretScopeChoice) => Promise<{ ok: boolean; message?: string }>
+  onSubmitInput?: (
+    item: DecisionItem,
+    value: string,
+    scope: DsBotSecretScopeChoice,
+    optionId: 'fill' | 'replace'
+  ) => Promise<{ ok: boolean; message?: string }>
   onOpen?: (item: DecisionItem) => void
 }) {
   useDesktopLocale()
@@ -568,13 +591,17 @@ export function DecisionInbox({
   )
 
   const handleSubmitInput = useCallback(
-    async (item: DecisionItem, value: string, scope: DsBotSecretScopeChoice): Promise<DecisionDecideOutcome> => {
+    async (
+      item: DecisionItem,
+      value: string,
+      scope: DsBotSecretScopeChoice,
+      optionId: 'fill' | 'replace' = 'fill'
+    ): Promise<DecisionDecideOutcome> => {
       const at = Date.now()
       if (!onSubmitInput) return { ok: false, code: 'unavailable', message: 'Secret input unavailable' }
       if (!canBeginDecision(stateRef.current, item, at)) {
         return { ok: false, code: 'already_resolved', message: 'This decision is already being resolved' }
       }
-      const optionId = 'fill'
       const next = reduceDecisionInboxState(stateRef.current, { type: 'begin', id: item.id, optionId, at })
       if (next === stateRef.current) {
         return { ok: false, code: 'already_resolved', message: 'This decision is already being resolved' }
@@ -583,7 +610,7 @@ export function DecisionInbox({
       dispatch({ type: 'begin', id: item.id, optionId, at })
 
       const outcome = await Promise.resolve()
-        .then(() => onSubmitInput(item, value, scope))
+        .then(() => onSubmitInput(item, value, scope, optionId))
         .catch((error: unknown): DecisionDecideOutcome => ({
           ok: false,
           code: 'failed',
@@ -651,7 +678,12 @@ export interface WorkspaceDecisionInboxProps {
   approvals?: readonly WorkspaceApprovalEntry[]
   decisions?: readonly DecisionItem[]
   onDecide?: (item: DecisionItem, optionId: string) => Promise<DecisionDecideOutcome>
-  onSubmitInput?: (item: DecisionItem, value: string, scope?: DsBotSecretScopeChoice) => Promise<DecisionDecideOutcome>
+  onSubmitInput?: (
+    item: DecisionItem,
+    value: string,
+    scope?: DsBotSecretScopeChoice,
+    optionId?: 'fill' | 'replace'
+  ) => Promise<DecisionDecideOutcome>
   onOpen?: (item: DecisionItem) => void
   extraSources?: readonly DecisionSource[]
   onExternalItemsChange?: (items: readonly DecisionItem[]) => void
@@ -809,8 +841,8 @@ export function WorkspaceDecisionInbox({
   )
 
   const defaultSubmitInput = useCallback(
-    async (item: DecisionItem, value: string, scope?: DsBotSecretScopeChoice) => {
-      const outcome = await registry.submitInput(item, value, scope)
+    async (item: DecisionItem, value: string, scope?: DsBotSecretScopeChoice, optionId?: 'fill' | 'replace') => {
+      const outcome = await registry.submitInput(item, value, scope, optionId)
       if (shouldPullExternal && (outcome.ok || outcome.code === 'already_resolved')) {
         const remaining = await registry.list()
         applyExternalItems(remaining)

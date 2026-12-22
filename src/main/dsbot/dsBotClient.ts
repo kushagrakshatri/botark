@@ -1814,7 +1814,9 @@ export async function writeDsBotSecret(req: DsBotSecretWriteRequest): Promise<Ds
         payload = { requestId }
       } else {
         endpoint = 'secret-set'
-        const scope = target.delivery === 'vault' ? { scope: req.scope === 'bot' ? 'bot' : 'all' } : {}
+        // Replacing on an allow card preserves the existing saved scope upstream.
+        const scope =
+          target.delivery === 'vault' && target.kind === 'fill' ? { scope: req.scope === 'bot' ? 'bot' : 'all' } : {}
         payload =
           validatedReference !== undefined
             ? { requestId, reference: validatedReference, ...scope }

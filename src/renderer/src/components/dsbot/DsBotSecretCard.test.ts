@@ -512,7 +512,42 @@ describe('DsBotSecretCard UI', () => {
     )
     await typeInto(findInput(container), CANARY)
     expect(findButton(container, 'Save').disabled).toBe(true)
+    expect(findButton(container, 'Cancel').disabled).toBe(false)
     expect(container.textContent).toContain('secrets store is locked')
+  })
+
+  it('supports Replace value on kind=allow cards inside DecisionInbox via an explicit replace submission', async () => {
+    const item = mapDsBotSecretRequestToDecision(
+      makeRequest({ kind: 'allow' }),
+      {
+        accountId: 'acc-1',
+        supported: true,
+        readOnly: false,
+        locked: false,
+        secretShellMode: 'env',
+        requests: [],
+        secrets: [{ name: 'NAS_PASSWORD', scope: ['other'] }],
+        updatedAtMs: 1
+      },
+      [],
+      2_000
+    )!
+    expect(item.options.map((o) => o.id)).toContain('replace')
+
+    const onSubmitInput = vi.fn(async () => ({ ok: true as const, status: 'resolved' as const, optionId: 'replace' }))
+    await render(
+      createElement(DecisionInbox, {
+        items: [item],
+        now: 3_000,
+        onDecide: vi.fn(async () => ({ ok: true as const, status: 'resolved' as const, optionId: 'allow' })),
+        onSubmitInput
+      })
+    )
+    await fire(findButton(container, 'Replace value'), 'click')
+    await typeInto(findInput(container), CANARY)
+    await fire(findButton(container, 'Save'), 'click')
+    expect(onSubmitInput).toHaveBeenCalledTimes(1)
+    expect(onSubmitInput).toHaveBeenCalledWith(item, CANARY, 'all', 'replace')
   })
 
   it('renders localized labels in all 6 locales', async () => {
@@ -564,7 +599,7 @@ describe('DsBotSecretCard UI', () => {
       await new Promise((resolve) => setTimeout(resolve, 0))
     })
     expect(onSubmitInput).toHaveBeenCalledTimes(1)
-    expect(onSubmitInput).toHaveBeenCalledWith(item, CANARY, 'all')
+    expect(onSubmitInput).toHaveBeenCalledWith(item, CANARY, 'all', 'fill')
 
     await act(async () => {
       resolveSubmit({ ok: true, status: 'resolved', optionId: 'fill' })

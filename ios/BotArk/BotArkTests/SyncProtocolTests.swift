@@ -815,5 +815,17 @@ final class SyncProtocolTests: XCTestCase {
         store.connectionState = .offline(hostName: "Mac")
         XCTAssertFalse(store.supportsSecretInput)
         store.wipeAllLocalData()
+
+        let lockedMeta = decision.secretInput!
+        lockedMeta = SyncedDecisionSecretInput(
+            requestId: lockedMeta.requestId, name: lockedMeta.name, kind: lockedMeta.kind,
+            delivery: lockedMeta.delivery, botName: lockedMeta.botName,
+            minLength: lockedMeta.minLength, allowsScope: lockedMeta.allowsScope,
+            locked: true, readOnly: false
+        )
+        XCTAssertTrue(lockedMeta.canCancel)
+        XCTAssertFalse(lockedMeta.canFillOrAllow)
+        XCTAssertTrue(decision.secretInput!.canFillOrAllow)
+        XCTAssertFalse(decision.secretInput!.canCancel)
     }
 }

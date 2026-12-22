@@ -625,6 +625,12 @@ class SyncProtocolTest {
         )
         assertTrue(withEcho.supportsSecretInput)
         assertFalse(withEcho.copy(connectionState = BridgeConnectionState.Offline("Mac")).supportsSecretInput)
+
+        val lockedMeta = decision.secretInput!!.copy(locked = true, readOnly = false)
+        assertTrue(lockedMeta.canCancel)
+        assertFalse(lockedMeta.canFillOrAllow)
+        val readOnlyMeta = decision.secretInput!!.copy(locked = false, readOnly = true)
+        assertFalse(readOnlyMeta.canCancel)
     }
 
     private fun jsonError(code: String): DecideDecisionApiResponse =
