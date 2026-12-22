@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { cleanRoomReplyText } from './model'
+import { canFastPathCleanRoomReplyText, cleanRoomReplyText } from './model'
 
 describe('cleanRoomReplyText', () => {
   it('strips event-ref and Elicitation tags from prose', () => {
@@ -143,6 +143,24 @@ describe('cleanRoomReplyText', () => {
     expect(cleanRoomReplyText('a\n \nb')).toBe('a\n \nb')
   })
 
+  it('gates the fast path on protocol tag candidates, CR, and 3+ newline runs', () => {
+    expect(canFastPathCleanRoomReplyText('')).toBe(true)
+    expect(canFastPathCleanRoomReplyText('## Plain\n\nMarkdown with `code`, <br>, <event-refs>, and a < b')).toBe(true)
+    expect(canFastPathCleanRoomReplyText('```xml\n<div />\n\nkeep single blank line\n```')).toBe(true)
+    expect(canFastPathCleanRoomReplyText('a\n \nb')).toBe(true)
+
+    expect(canFastPathCleanRoomReplyText('Done.<event-ref task_id="t1" event_id="e1" />')).toBe(false)
+    expect(canFastPathCleanRoomReplyText('<Elicitation label="A"/>')).toBe(false)
+    expect(canFastPathCleanRoomReplyText('<elicitationsgroup message="Next"></ELICITATIONSGROUP>')).toBe(false)
+    expect(canFastPathCleanRoomReplyText('start <event-ref task_id="x"')).toBe(false)
+    // Lexical pre-check: candidates or blank-line runs inside code defer to the scanner.
+    expect(canFastPathCleanRoomReplyText('```xml\n<event-ref id="2" />\n```')).toBe(false)
+    expect(canFastPathCleanRoomReplyText('```\na\n\n\nb\n```')).toBe(false)
+    expect(canFastPathCleanRoomReplyText('a\rb')).toBe(false)
+    expect(canFastPathCleanRoomReplyText('a\r\nb')).toBe(false)
+    expect(canFastPathCleanRoomReplyText('a\n\n\nb')).toBe(false)
+  })
+
   it('agrees with the full code-aware scanner on clean markdown fast-path inputs', () => {
     const samples = [
       [
@@ -161,10 +179,13 @@ describe('cleanRoomReplyText', () => {
       '  \n\nLeading blank lines\n \nwhitespace-only interior line\n\n  '
     ]
     for (const sample of samples) {
+      expect(canFastPathCleanRoomReplyText(sample)).toBe(true)
       expect(cleanRoomReplyText(sample)).toBe(sample.trim())
       // A leading protocol tag forces the full scanner; stripping it must yield
       // the exact same bytes as the no-tag fast path.
-      expect(cleanRoomReplyText(`<event-ref task_id="t1" event_id="e1" />\n${sample}`)).toBe(sample.trim())
+      const scanned = `<event-ref task_id="t1" event_id="e1" />\n${sample}`
+      expect(canFastPathCleanRoomReplyText(scanned)).toBe(false)
+      expect(cleanRoomReplyText(scanned)).toBe(sample.trim())
     }
   })
 

@@ -632,6 +632,17 @@ function indexOfAsciiCI(text: string, needle: string, from: number): number {
 }
 
 /**
+ * True when `raw` has no protocol-tag candidate, no CR, and no 3+ newline run,
+ * so `cleanRoomReplyText` can return `raw.trim()` directly without scanning
+ * code spans and fences. Tag candidates or blank-line runs inside code
+ * conservatively return false so the code-aware scanner can verify context.
+ */
+export function canFastPathCleanRoomReplyText(raw: string): boolean {
+  return raw.length === 0 ||
+    (!PROTOCOL_TAG_CANDIDATE_RE.test(raw) && !raw.includes('\r') && !raw.includes('\n\n\n'))
+}
+
+/**
  * Cleans one room reply bubble for display: strips protocol-only tags
  * (<event-ref>, <Elicitation>, <ElicitationsGroup>) and collapses runs of 3+
  * newlines to one blank line. Fenced code blocks and inline code spans are
@@ -645,14 +656,11 @@ function indexOfAsciiCI(text: string, needle: string, from: number): number {
  * delta and froze the renderer on large unclosed tags).
  *
  * publishLiveReply calls this on the full accumulated buffer on every stream
- * delta, so text with no protocol-tag candidate, no CR, and no 3+ newline run
- * returns raw.trim() directly instead of rebuilding every character.
+ * delta, so inputs accepted by `canFastPathCleanRoomReplyText` return
+ * raw.trim() directly instead of rebuilding every character.
  */
 export function cleanRoomReplyText(raw: string): string {
-  if (
-    raw.length === 0 ||
-    (!PROTOCOL_TAG_CANDIDATE_RE.test(raw) && !raw.includes('\r') && !raw.includes('\n\n\n'))
-  ) {
+  if (canFastPathCleanRoomReplyText(raw)) {
     return raw.trim()
   }
   const n = raw.length

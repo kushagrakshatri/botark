@@ -421,7 +421,7 @@ describe('Collaboration room Muse completion and live preview (#237)', () => {
     expect(posts[0]!.text).not.toContain('<event-ref')
   })
 
-  it('cleans 300 live-preview stream deltas of a growing 35 KB markdown reply via the linear fast path', async () => {
+  it('cleans 300 live-preview stream deltas of a growing 35 KB markdown reply byte-for-byte via the fast path', async () => {
     const parts: string[] = []
     for (let i = 0; i < 80; i++) {
       parts.push(
@@ -464,52 +464,25 @@ describe('Collaboration room Muse completion and live preview (#237)', () => {
     }
 
     const frames = 300
-    const slices = Array.from({ length: frames }, (_, i) => full.slice(0, Math.ceil((full.length * (i + 1)) / frames)))
-    const expected = slices.map((s) => s.trim())
-    const emitDeltas = () => {
-      const outputs: Array<string | undefined> = []
-      const start = performance.now()
-      for (const text of slices) {
-        emitMuseStream({
-          type: 'stream', accountId: send.accountId, conversationId: send.conversationId,
-          sessionId: 'sess_muse', messageId: 'muse_native_live', text, done: false
-        })
-        outputs.push(useRooms.getState().liveReplies[room.id]?.text)
-      }
-      return { ms: performance.now() - start, outputs }
-    }
-    // Same-process reference: one native scan for cleaning triggers over the exact
-    // same accumulated buffers. Runner speed and CPU contention stretch this
-    // baseline and the streaming loop together, unlike an absolute ms ceiling.
-    const scanBaseline = () => {
-      let hits = 0
-      const start = performance.now()
-      for (const text of slices) {
-        if (/[<\r]|\n\n\n/.test(text)) hits++
-      }
-      return { ms: performance.now() - start, hits }
+    const expected: string[] = []
+    const outputs: Array<string | undefined> = []
+    for (let i = 1; i <= frames; i++) {
+      const text = full.slice(0, Math.ceil((full.length * i) / frames))
+      expect(roomModel.canFastPathCleanRoomReplyText(text)).toBe(true)
+      expected.push(text.trim())
+      emitMuseStream({
+        type: 'stream', accountId: send.accountId, conversationId: send.conversationId,
+        sessionId: 'sess_muse', messageId: 'muse_native_live', text, done: false
+      })
+      outputs.push(useRooms.getState().liveReplies[room.id]?.text)
     }
 
-    const rounds = 5
-    const streamTimes: number[] = []
-    const baselineTimes: number[] = []
-    for (let round = 0; round < rounds; round++) {
-      const baseline = scanBaseline()
-      expect(baseline.hits).toBe(0)
-      const streamed = emitDeltas()
-      expect(streamed.outputs).toEqual(expected)
-      baselineTimes.push(baseline.ms)
-      streamTimes.push(streamed.ms)
-    }
-
+    expect(outputs).toEqual(expected)
     expect(useRooms.getState().liveReplies[room.id]?.text).toBe(full)
-    expect(cleanSpy).toHaveBeenCalledTimes(20 + frames * rounds)
-    const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!
-    // Median of 5 interleaved rounds discards isolated scheduler/GC pauses. The
-    // native fast path stays at ~2x baseline even under 4x CPU contention, whereas
-    // the pre-fast-path loop rebuilt ~4.7 MB one char at a time at ~30x baseline.
-    // Strict wall-clock timings live in scripts/bench/room-reply-clean.bench.test.ts.
-    expect(median(streamTimes)).toBeLessThan(median(baselineTimes) * 8)
+    expect(cleanSpy).toHaveBeenCalledTimes(20 + frames)
+    // Production-mode timing budgets live in scripts/bench/room-reply-clean.bench.test.ts
+    // (run by scripts/bench/compare.mjs); wall-clock or ratio budgets flake under
+    // parallel Vitest workers on shared CI runners, so unit tests stay deterministic.
 
     stopRoom(room.id)
     pending.resolve({ messageId: 'out_1', acceptedAt: Date.now(), sessionId: 'sess_muse' })
