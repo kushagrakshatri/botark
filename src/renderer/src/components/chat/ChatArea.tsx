@@ -354,7 +354,7 @@ export function ChatArea() {
           <div role="alert" className="mx-6 my-2 flex items-center justify-between gap-3 text-[13px] text-status-error">
             <p className="min-w-0 flex-1">
               {museNewSessionError
-                ? formatMuseNewSessionError(desktopNotice(museNewSessionError))
+                ? formatMuseNewSessionError(museNewSessionError)
                 : desktopNotice(chatActionError)}
             </p>
             {museNewSessionError && bot.platformId === 'meta-muse' && (

@@ -11,7 +11,7 @@ import { getEventBot } from '@/services/sessionEvents'
 import { disambiguateGrokBotName, grokNamesForOtherAccounts, materializeAccounts, newCueBotName, syncedCueBotName, uniqueGroupName } from './botNaming'
 import { groupChatSidebarBots, workspaceSidebarBots } from '@/lib/sidebarSections'
 import { usePrefsStore } from './prefsStore'
-import { cancelPlatformTurn, flushWorkspacePersistence, poolAccountIds, PROXY_POOL_PLATFORMS, proxyPoolArgsForAccounts, uniqueBotName, useBotStore } from './botStore'
+import { cancelPlatformTurn, flushWorkspacePersistence, formatMuseNewSessionError, poolAccountIds, PROXY_POOL_PLATFORMS, proxyPoolArgsForAccounts, uniqueBotName, useBotStore } from './botStore'
 import { SEND_HARD_TIMEOUT_MS, SEND_STILL_PENDING_TEXT, SEND_TIMEOUT_TEXT } from './delivery'
 import {
   antigravityHistory, cueHistory, dotHistory, grokHistory, harkHistory, hermesHistory, mergeHydratedMessages, orcaHistory,
@@ -935,13 +935,24 @@ describe('session navigation', () => {
   })
 
   it.each([
-    ['lifecycle rejection', () => Promise.reject(new Error("Error invoking remote method 'bothub:muse:sessions:start': Error: invalid session origin or lifecycle")), 'invalid session origin or lifecycle'],
-    ['null session id', () => Promise.resolve({ sessionId: null }), 'Muse returned no session ID'],
-    ['blank session id', () => Promise.resolve({ sessionId: '   ' }), 'Muse returned no session ID'],
-    ['missing bridge', undefined, 'Muse connection unavailable']
+    [
+      'lifecycle rejection',
+      () => Promise.reject(new Error("Error invoking remote method 'bothub:muse:sessions:start': Error: invalid session origin or lifecycle")),
+      'invalid session origin or lifecycle',
+      { kind: 'provider', raw: "Error invoking remote method 'bothub:muse:sessions:start': Error: invalid session origin or lifecycle" }
+    ],
+    [
+      'JSON error payload',
+      () => Promise.reject(new Error('Error invoking remote method \'bothub:muse:sessions:start\': Error: session.start: HTTP 400 {"ok":false,"error":{"code":"invalid_session","message":"invalid session origin or lifecycle"}}')),
+      'invalid session origin or lifecycle',
+      { kind: 'provider', raw: 'Error invoking remote method \'bothub:muse:sessions:start\': Error: session.start: HTTP 400 {"ok":false,"error":{"code":"invalid_session","message":"invalid session origin or lifecycle"}}' }
+    ],
+    ['null session id', () => Promise.resolve({ sessionId: null }), 'Muse returned no session ID', { kind: 'no-session-id' }],
+    ['blank session id', () => Promise.resolve({ sessionId: '   ' }), 'Muse returned no session ID', { kind: 'no-session-id' }],
+    ['missing bridge', undefined, 'Muse connection unavailable', { kind: 'unavailable' }]
   ] as const)(
     'keeps the current Muse conversation and surfaces an actionable error when session.start fails (%s) (#294)',
-    async (_label, startSession, expectedReason) => {
+    async (_label, startSession, expectedReason, expectedDescriptor) => {
       const account = connected('meta-muse')
       const previous = [chatMessage('kept')]
       useBotStore.setState({
@@ -960,7 +971,7 @@ describe('session navigation', () => {
       expect(store().conversationEpochs[bot.id]).toBe(3)
       expect(store().chatActionErrors[bot.id]).toContain(expectedReason)
       expect(store().chatActionErrors[bot.id]).toContain('Your current chat is still open.')
-      expect(store().museNewSessionErrors[bot.id]).toBe(expectedReason)
+      expect(store().museNewSessionErrors[bot.id]).toEqual(expectedDescriptor)
 
       await store().sendMessage(bot.id, '几点了')
       expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess-existing' }))
@@ -1044,6 +1055,94 @@ describe('session navigation', () => {
     expect(store().bots[0]?.activeSessionId).toBe('bound-after-failed-new-chat')
     expect(store().chatActionErrors[bot.id]).toContain('invalid session origin or lifecycle')
   })
+
+  it('deduplicates overlapping startNewMuseSession calls so two rejections preserve the original draft ACK binding (#294 review)', async () => {
+    const account = connected('meta-muse')
+    const pendingStart = deferred<{ sessionId: string | null }>()
+    const startSession = vi.fn().mockReturnValue(pendingStart.promise)
+    vi.stubGlobal('window', { electron: { muse: { startSession } } })
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: undefined }],
+      accounts: { [account.id]: account },
+      messages: { [bot.id]: [] }
+    })
+    const sendMessage = vi.fn(async (msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+      msg.onAccepted?.('draft-ack-session')
+      return { messageId: 'mm_out', acceptedAt: 1, sessionId: 'draft-ack-session' }
+    })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+    const sending = store().sendMessage(bot.id, 'first')
+    const first = store().startNewMuseSession(bot.id)
+    const second = store().startNewMuseSession(bot.id)
+    expect(startSession).toHaveBeenCalledTimes(1)
+
+    pendingStart.reject(new Error('invalid session origin or lifecycle'))
+    await Promise.all([first, second])
+    await sending
+    expect(store().bots[0]?.activeSessionId).toBe('draft-ack-session')
+
+    startSession.mockResolvedValueOnce({ sessionId: 'fresh-after-retry' })
+    await store().startNewMuseSession(bot.id)
+    expect(startSession).toHaveBeenCalledTimes(2)
+    expect(store().bots[0]?.activeSessionId).toBe('fresh-after-retry')
+  })
+
+  it('clears the Muse new-chat banner on signOutAccount and ignores a pending session.start disposed mid-flight (#294 review)', async () => {
+    const account = connected('meta-muse')
+    const pendingStart = deferred<{ sessionId: string | null }>()
+    const startSession = vi.fn()
+      .mockRejectedValueOnce(new Error('invalid session origin or lifecycle'))
+      .mockReturnValueOnce(pendingStart.promise)
+      .mockReturnValueOnce(pendingStart.promise)
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue(undefined)
+    vi.stubGlobal('window', {
+      electron: { muse: { startSession, signOut: vi.fn().mockResolvedValue(undefined), setProxy: vi.fn().mockResolvedValue({ mode: 'direct', hasPassword: false }) } }
+    })
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: 'sess-existing' }],
+      accounts: { [account.id]: account },
+      messages: { [bot.id]: [chatMessage('kept')] }
+    })
+
+    // Repro A: visible Retry banner is cleared on sign-out.
+    await store().startNewMuseSession(bot.id)
+    expect(store().museNewSessionErrors[bot.id]).toBeDefined()
+    await store().signOutAccount(account.id)
+    expect(store().museNewSessionErrors[bot.id]).toBeUndefined()
+    expect(store().chatActionErrors[bot.id]).toBeUndefined()
+
+    // Repro B: late rejection (and late resolve) from a disposed account is ignored.
+    useBotStore.setState((s) => ({ accounts: { ...s.accounts, [account.id]: { ...account, status: 'online' } } }))
+    const rejectedFlight = store().startNewMuseSession(bot.id)
+    await store().signOutAccount(account.id)
+    pendingStart.reject(new Error('Muse account disposed'))
+    await rejectedFlight
+    expect(store().museNewSessionErrors[bot.id]).toBeUndefined()
+    expect(store().chatActionErrors[bot.id]).toBeUndefined()
+    expect(store().bots[0]?.activeSessionId).toBe('sess-existing')
+  })
+
+  it('re-localizes client-side Muse new-session failure reasons when the locale changes (#294 review)', async () => {
+    const account = connected('meta-muse')
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: 'sess-existing' }],
+      accounts: { [account.id]: account },
+      messages: { [bot.id]: [chatMessage('kept')] }
+    })
+    vi.stubGlobal('window', { electron: { muse: { startSession: async () => ({ sessionId: null }) } } })
+    usePrefsStore.getState().setLocale('en')
+    await store().startNewMuseSession(bot.id)
+
+    const descriptor = store().museNewSessionErrors[bot.id]!
+    usePrefsStore.getState().setLocale('zh')
+    expect(formatMuseNewSessionError(descriptor)).toContain('Muse 未返回会话 ID')
+    expect(formatMuseNewSessionError(descriptor)).toContain('无法新建会话')
+    usePrefsStore.getState().setLocale('ja')
+    expect(formatMuseNewSessionError(descriptor)).toContain('Muse からセッション ID が返されませんでした')
+    expect(formatMuseNewSessionError(descriptor)).toContain('新しい会話を開始できませんでした')
+  })
+
 
   it('collapses a truncated local Muse reply into the fuller hydrated reply from the same turn (#255)', () => {
     const now = Date.now()

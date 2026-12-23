@@ -65,8 +65,12 @@ export function InspectorProtocolCard({
         <>
           <button
             type="button"
-            onClick={() => void startNewMuseSession(bot.id)}
-            className="press inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-[12px] font-medium text-ink hover:bg-hover"
+            disabled={busyAction}
+            onClick={() => {
+              setBusyAction(true)
+              void startNewMuseSession(bot.id).finally(() => setBusyAction(false))
+            }}
+            className="press inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-[12px] font-medium text-ink hover:bg-hover disabled:opacity-50"
           >
             <MessageSquarePlus className="size-3.5 text-ink-secondary" aria-hidden />
             {t('New session')}

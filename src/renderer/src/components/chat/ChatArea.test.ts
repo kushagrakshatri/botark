@@ -644,4 +644,41 @@ describe('ChatArea composer draft lifecycle', () => {
       win.electron = previousElectron
     }
   })
+
+  it('unwraps Muse JSON errors and re-localizes client-side failure reasons on locale switch (#294 review)', async () => {
+    const startSession = vi.fn()
+      .mockRejectedValueOnce(new Error('Error invoking remote method \'bothub:muse:sessions:start\': Error: session.start: HTTP 400 {"ok":false,"error":{"code":"invalid_session","message":"invalid session origin or lifecycle"}}'))
+      .mockResolvedValueOnce({ sessionId: null })
+    const win = window as unknown as { electron?: unknown }
+    const previousElectron = win.electron
+    win.electron = { muse: { startSession } }
+    try {
+      mountBot('meta-muse', 'sess_existing')
+      await act(async () => {
+        root.render(createElement(ChatArea))
+      })
+      const alertText = () => allNodes(container).find((n) => n.attributes?.['role'] === 'alert')?.textContent ?? ''
+
+      await act(async () => {
+        await useBotStore.getState().startNewMuseSession('bot_meta-muse')
+      })
+      expect(alertText()).toContain('invalid session origin or lifecycle')
+      expect(alertText()).not.toContain('"ok":false')
+      expect(alertText()).not.toContain('Error invoking remote method')
+
+      await act(async () => {
+        await useBotStore.getState().startNewMuseSession('bot_meta-muse')
+      })
+      expect(alertText()).toContain('Muse returned no session ID')
+
+      await act(async () => {
+        usePrefsStore.setState({ locale: 'zh' })
+      })
+      expect(alertText()).toContain('Muse 未返回会话 ID')
+      expect(alertText()).toContain('无法新建会话')
+      expect(alertText()).not.toContain('Muse returned no session ID')
+    } finally {
+      win.electron = previousElectron
+    }
+  })
 })
