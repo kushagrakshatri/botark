@@ -480,12 +480,13 @@ export const useBotStore = create<BotHubState>()(
 
   // An account or session can be selected again while an earlier request for it is still pending.
   const sessionSelections = new Map<string, symbol>()
-  const museNewSessionInFlight = new Map<string, Promise<void>>()
+  const museNewSessionInFlight = new Map<string, { selection: symbol; promise: Promise<void> }>()
   const nextConversationEpoch = (epochs: Record<string, number> | undefined, botId: string): Record<string, number> => ({
     ...epochs,
     [botId]: (epochs && Object.hasOwn(epochs, botId) ? epochs[botId]! : 0) + 1
   })
   const markSessionSelection = (botId: string) => {
+    museNewSessionInFlight.delete(botId)
     const selection = Symbol()
     sessionSelections.set(botId, selection)
     set((state) => ({ conversationEpochs: nextConversationEpoch(state.conversationEpochs, botId) }))
@@ -523,8 +524,11 @@ export const useBotStore = create<BotHubState>()(
   let credentialCleanup: Promise<void> | undefined
   const invalidateAccount = (id: string) => {
     accountGenerations.set(id, Symbol())
-    const affected = new Set(get().bots.filter((b) => b.accountIds.includes(id)).map((b) => b.id))
-    for (const botId of affected) sessionSelections.set(botId, Symbol())
+    const affected = new Set(get().bots.filter((b) => b.activeAccountId === id).map((b) => b.id))
+    for (const botId of affected) {
+      museNewSessionInFlight.delete(botId)
+      sessionSelections.set(botId, Symbol())
+    }
     if (!affected.size) return
     set((state) => {
       let chatActionErrors = state.chatActionErrors
@@ -2302,8 +2306,9 @@ export const useBotStore = create<BotHubState>()(
     },
 
     startNewMuseSession: (botId) => {
-      const inFlight = museNewSessionInFlight.get(botId)
-      if (inFlight) return inFlight
+      const cached = museNewSessionInFlight.get(botId)
+      if (cached && sessionSelections.get(botId) === cached.selection) return cached.promise
+      const selection = Symbol()
       const run = (async () => {
         const bot = get().bots.find((b) => b.id === botId)
         if (!bot || bot.platformId !== 'meta-muse') return
@@ -2311,7 +2316,6 @@ export const useBotStore = create<BotHubState>()(
         // Reserve ordering without bumping conversationEpoch: if session.start fails we stay
         // in the current conversation, so draft outbox items and in-flight ACK binding stay valid.
         const previousSelection = sessionSelections.get(botId)
-        const selection = Symbol()
         sessionSelections.set(botId, selection)
         setChatActionError(botId)
         const failStart = (error: MuseNewSessionError) => {
@@ -2340,9 +2344,9 @@ export const useBotStore = create<BotHubState>()(
           failStart({ kind: 'provider', raw })
         }
       })().finally(() => {
-        if (museNewSessionInFlight.get(botId) === run) museNewSessionInFlight.delete(botId)
+        if (museNewSessionInFlight.get(botId)?.promise === run) museNewSessionInFlight.delete(botId)
       })
-      museNewSessionInFlight.set(botId, run)
+      museNewSessionInFlight.set(botId, { selection, promise: run })
       return run
     },
 
@@ -4060,6 +4064,7 @@ export const useBotStore = create<BotHubState>()(
       await electronBridge()?.gemini?.clearHistory('*')
       const fresh = createSeed()
       sessionSelections.clear()
+      museNewSessionInFlight.clear()
       pendingHarkSelections.clear()
       transcriptTransitions.clear()
       historyRefreshCoordinator.clear()
