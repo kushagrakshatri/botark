@@ -2,6 +2,28 @@
 
 All notable changes to **BotArk** (formerly BotHub) are documented in this file.
 
+## [0.26.0] - 2026-12-23
+
+### Added
+
+- **Doubao (Volcengine Ark / 豆包 API Key) adapter & PeerSync isolated dispatch** (#281, refs #276): adds Doubao API Key accounts with OS-vault-encrypted credentials and requests restricted to the official `https://ark.cn-beijing.volces.com/api/v3/chat/completions` endpoint (redirects refused, custom `baseUrl` rejected, bounded responses, timeouts and abort support). Supports console-activated Ark model selection with a 404 model-activation hint, streamed 1:1 chat, and an opt-in PeerSync `isolatedRun` path alongside Gemini and Qwen that sends a single quoted user message with no history, tools, system instruction, or attachments and disables `thinking` to fit the 120s isolated dispatch budget. Includes connect form, Settings tab, inspector, session list, and copy across all 6 locales.
+- **PeerSync invite copy, live expiry & clipboard detection** (#280, refs #263): unifies the pairing dialog and Settings → Peer Sync invite card with the QR code, a copy button, and a live expiry countdown that replaces expired invites with a create-new prompt instead of leaving a stale QR on screen. Offers prefill from the clipboard only when the pairing dialog opens or regains focus while open and the entire clipboard is a single unexpired invite from another peer (no polling or storage; main-process token validation, SAS, and mutual accept unchanged), localized across all 6 locales.
+
+### Fixed
+
+- **Mobile sync >1 MiB WebSocket snapshots & reconnect backoff (iOS, Android & desktop)** (#293, fixes #292): stops iOS `URLSessionWebSocketTask` from dropping >1 MiB snapshots (`EMSGSIZE` / close 1009) by moving WebSockets onto a dedicated `URLSession` (`maximumMessageSize = 64 MiB`, 7-day resource timeout instead of the 60s HTTP session limit) with 15s app-level pings and a 45s no-inbound-frames watchdog. Adds an honest `.syncing` state on HTTP snapshot success and enters `.connected` only after the WebSocket handshake opens, resets jittered 3–30s exponential backoff only after ≥30s of stable WebSocket connectivity, surfaces redacted disconnect diagnostics, sanitizes lone UTF-16 surrogate escapes (`\ud800`–`\udfff`) in desktop mobile-sync WS/HTTP JSON, and aligns Android's dedicated OkHttp WebSocket client, `Syncing` state, and `viewModelScope` state updates.
+- **Qwen/Doubao settings routing, localized diagnostics, SSE `[DONE]` settling & PeerSync invite card edge cases** (#291): routes the sidebar Settings gear for Qwen and Doubao bots to their account tabs instead of falling back to Muse, localizes Doubao/Qwen client and store diagnostics across all locales, terminates Doubao/Qwen SSE streams immediately on `data: [DONE]`, suppresses the self-invite clipboard banner by `peerId` even for rotated or parameter-reordered self-invites, and prevents one-frame expired flashes and late copy-feedback races when rotating invites.
+- **PeerSync IPv6 link-local exclusion & per-address bind fault tolerance** (#290, fixes #282): excludes bare `fe80::/10` IPv6 link-local addresses from PeerSync host discovery, binding, advertising, and dialing (fixing macOS `EADDRNOTAVAIL` startup failures on `en0`, `utun*`, `awdl0`, and `llw0` while preserving LAN IPv4, Tailscale CGNAT, and IPv6 ULA discovery and backward-compatible parsing of older invite hints), and binds candidate listener hosts independently so a single failing interface no longer aborts PeerSync startup when at least one address binds.
+
+### Dependencies
+
+- **Runtime & UI dependency updates** (#285, #289, #286, #287): bumps `@slack/web-api` 8.8.0 → 8.10.0 (#285), `lucide-react` 1.83.0 → 1.94.0 (#289), `@radix-ui/react-dialog` 1.3.1 → 1.3.6 (#286), and `@types/react` 19.3.0 → 19.3.4 (#287).
+
+### CI & Build
+
+- **Android CI & release GitHub Actions** (#284, #283): bumps `actions/setup-java` 4 → 6 (#284) and `gradle/actions` 4 → 6 (#283) in `ci.yml` and `release.yml`.
+- **Regression & mobile reconnect coverage** (#280, #281, #290, #291, #293): adds unit and native mobile suites covering Doubao isolated dispatch, PeerSync invite clipboard/expiry and per-address listener bind failures, Qwen/Doubao settings and SSE settling, lone-surrogate mobile-sync JSON sanitization, and >1 MiB WebSocket snapshot delivery and reconnect backoff across desktop, iOS, and Android.
+
 ## [0.25.0] - 2026-12-22
 
 ### Added
