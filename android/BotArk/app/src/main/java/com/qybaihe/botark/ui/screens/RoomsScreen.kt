@@ -172,9 +172,9 @@ fun RoomsScreen(
                 )
                 Spacer(Modifier.width(8.dp))
                 LivingPulseDot(
-                    color = if (state.connectionState.isBridgeConnected) palette.emerald else Color.Gray,
+                    color = if (state.connectionState.isBridgeConnected) palette.emerald else if (state.connectionState.isDesktopReachable) palette.amber else Color.Gray,
                     size = 6.dp,
-                    animated = state.connectionState.isBridgeConnected
+                    animated = state.connectionState.isDesktopReachable
                 )
                 Spacer(Modifier.weight(1f))
                 if (state.canCreateRooms) {
@@ -425,7 +425,7 @@ fun RoomChatScreen(
         return
     }
 
-    val canSend = state.connectionState.isBridgeConnected
+    val canSend = state.connectionState.isDesktopReachable
     var draft by remember(roomId) { mutableStateOf("") }
     var showInspector by remember(roomId) { mutableStateOf(false) }
     var showTasks by remember(roomId) { mutableStateOf(false) }
@@ -477,6 +477,8 @@ fun RoomChatScreen(
                     room.running && room.turn != null -> tr("第 ${room.turn}/${room.turnLimit} 轮 · ${room.members.size} 位成员")
                     state.connectionState is BridgeConnectionState.Connected ->
                         tr("${(state.connectionState as BridgeConnectionState.Connected).hostName} · ${room.members.size} 位成员")
+                    state.connectionState is BridgeConnectionState.Syncing ->
+                        tr("${(state.connectionState as BridgeConnectionState.Syncing).hostName} · 同步中 · ${room.members.size} 位成员")
                     else -> tr("离线 · ${room.members.size} 位成员")
                 }
                 Text(text = subtitle, fontSize = 10.5.sp, fontFamily = ArkSansFamily, color = palette.textSecondary)

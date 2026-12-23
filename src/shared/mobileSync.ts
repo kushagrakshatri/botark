@@ -1175,3 +1175,18 @@ export function parsePairingUri(raw: string): PairingUriParts | null {
     return null
   }
 }
+
+/**
+ * `JSON.stringify` emits lone UTF-16 surrogates as `\ud800`–`\udfff`, which is
+ * valid wire UTF-8 but rejected by Apple `JSONDecoder` ("Missing low code point
+ * in surrogate pair"). Replace only odd-backslash surrogate escapes with
+ * `\ufffd`, keeping valid pairs (emitted literally) and escaped `\\ud800` text.
+ */
+export function sanitizeMobileSyncJson(json: string): string {
+  if (!json.includes('\\u')) return json
+  return json.replace(/\\+u[dD][89a-fA-F][0-9a-fA-F]{2}/g, (match) => {
+    const backslashes = match.match(/^\\+/)![0].length
+    if (backslashes % 2 === 0) return match
+    return `${'\\'.repeat(backslashes - 1)}\\ufffd`
+  })
+}

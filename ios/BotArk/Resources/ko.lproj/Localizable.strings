@@ -3,6 +3,7 @@
 "%@ Needs Security Approval" = "%@ 보안 승인 필요";
 "%@ · Desktop Bridge" = "%@ · 데스크톱 브리지";
 "%@ · Offline" = "%@ · 오프라인";
+"%@ · Syncing" = "%@ · 동기화 중";
 "%lld Approvals" = "승인 %lld건";
 "A desktop connection is required to send photos or videos." = "사진이나 동영상을 보내려면 데스크톱 연결이 필요해요.";
 "AES-256-GCM decryption failed. Check the decryption key." = "AES-256-GCM 복호화에 실패했어요. 복호화 키를 확인해 주세요.";
@@ -124,6 +125,7 @@
 "Streaming Request Failed" = "스트리밍 요청에 실패했어요";
 "Sync" = "동기화";
 "Syncing image from workspace…" = "작업 공간에서 이미지 동기화 중…";
+"Syncing with %@ · Live updates reconnecting" = "%@과(와) 동기화 중 · 실시간 업데이트 재연결 중";
 "Syncing video…" = "동영상 동기화 중…";
 "Tap to Play Video" = "탭해서 동영상 재생";
 "The AES-256 key must be 32 bytes (received %lld)." = "AES-256 키는 32바이트여야 해요(받은 길이 %lld).";
@@ -162,6 +164,7 @@
 "Mention Member" = "멤버 멘션";
 "Message room · @ to mention…" = "대화방에 메시지 · @로 멘션…";
 "Offline · %lld members" = "오프라인 · 멤버 %lld명";
+"%@ · Syncing · %lld members" = "%@ · 동기화 중 · 멤버 %lld명";
 "Queued" = "대기 중";
 "Room Removed" = "대화방을 제거했어요";
 "Rooms" = "대화방";

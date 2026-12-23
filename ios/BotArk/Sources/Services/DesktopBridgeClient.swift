@@ -1,5 +1,110 @@
 import Foundation
+import OSLog
 import UIKit
+
+public struct WebSocketDisconnectDiagnostic: Equatable, Sendable {
+    public let closeCode: Int
+    public let errorDomain: String?
+    public let errorCode: Int?
+    public let summary: String
+
+    public init(closeCode: Int, errorDomain: String?, errorCode: Int?, summary: String) {
+        self.closeCode = closeCode
+        self.errorDomain = errorDomain
+        self.errorCode = errorCode
+        self.summary = summary
+    }
+
+    /// Builds a surface-safe diagnostic from WS close state + error without exposing
+    /// `NSError.userInfo` URLs (which contain the bearer token and LAN IP) or paths.
+    public static func describe(
+        closeCode: URLSessionWebSocketTask.CloseCode,
+        closeReason: Data?,
+        error: Error?
+    ) -> WebSocketDisconnectDiagnostic {
+        let rawClose = closeCode.rawValue
+        let nsError = error as NSError?
+        let domain = nsError?.domain
+        let code = nsError?.code
+        var parts: [String] = ["close=\(rawClose)\(Self.closeCodeLabel(rawClose))"]
+        if let domain, let code {
+            parts.append("\(domain) code=\(code)")
+        }
+        if let detail = Self.safeErrorDetail(domain: domain, code: code, closeReason: closeReason) {
+            parts.append(detail)
+        }
+        return WebSocketDisconnectDiagnostic(
+            closeCode: rawClose,
+            errorDomain: domain,
+            errorCode: code,
+            summary: parts.joined(separator: " · ")
+        )
+    }
+
+    private static func closeCodeLabel(_ code: Int) -> String {
+        switch code {
+        case 1000: return " (normal)"
+        case 1001: return " (going away)"
+        case 1002: return " (protocol error)"
+        case 1006: return " (abnormal)"
+        case 1007: return " (invalid payload)"
+        case 1008: return " (policy violation)"
+        case 1009: return " (message too big)"
+        case 1011: return " (server error)"
+        case 1012: return " (service restart)"
+        case 1013: return " (try again later)"
+        case 4001: return " (revoked)"
+        default: return ""
+        }
+    }
+
+    private static func safeErrorDetail(domain: String?, code: Int?, closeReason: Data?) -> String? {
+        if let closeReason, let reason = String(data: closeReason, encoding: .utf8),
+           reason == "Revoked" || reason == "client_disconnect" {
+            return reason
+        }
+        if domain == NSPOSIXErrorDomain, let code {
+            return String(cString: strerror(Int32(code)))
+        }
+        if domain == NSURLErrorDomain, let code {
+            let urlError = URLError.Code(rawValue: code)
+            switch urlError {
+            case .timedOut: return "Request timed out"
+            case .cannotConnectToHost: return "Cannot connect to host"
+            case .cannotFindHost: return "Cannot find host"
+            case .networkConnectionLost: return "Network connection lost"
+            case .notConnectedToInternet: return "Not connected to internet"
+            case .badServerResponse: return "Bad server response"
+            case .cancelled: return "Cancelled"
+            default: return "URL error \(code)"
+            }
+        }
+        return nil
+    }
+}
+
+/// Forwards handshake / close delegate callbacks to the owning `DesktopBridgeClient` actor.
+final class DesktopBridgeWebSocketDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    var onOpen: (@Sendable (URLSessionWebSocketTask) -> Void)?
+    var onClose: (@Sendable (URLSessionWebSocketTask, URLSessionWebSocketTask.CloseCode, Data?) -> Void)?
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
+        onOpen?(webSocketTask)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        onClose?(webSocketTask, closeCode, reason)
+    }
+}
 
 public enum DesktopBridgeError: LocalizedError {
     case noReachableHost([String])
@@ -37,17 +142,83 @@ public actor DesktopBridgeClient {
     public static let decisionsCapability = "decisions-v1"
     public static let secretInputCapability = "secret-input-v1"
 
-    private let session: URLSession
-    private var wsTask: URLSessionWebSocketTask?
-    private var receiveTask: Task<Void, Never>?
-    private var pingTask: Task<Void, Never>?
+    /// Well above the desktop's largest inline-media snapshot frame (`MAX_WS_BUFFERED_BYTES` is 16 MiB,
+    /// and an 8 MiB inline video base64-encodes to ~10.7 MiB). Apple's 1 MiB default kills large snapshots with EMSGSIZE.
+    public static let maxWebSocketMessageSize = 64 * 1024 * 1024
+    /// Aligned with the desktop heartbeat (`HEARTBEAT_INTERVAL_MS = 15_000` from #210).
+    public static let webSocketPingInterval: TimeInterval = 15
+    /// Drop a silently dead socket after 3 missed ping/pong cycles so reconnect can proceed.
+    public static let webSocketLivenessTimeout: TimeInterval = 45
 
-    public init() {
+    private static let logger = Logger(subsystem: "com.qybaihe.botark.ios", category: "DesktopBridge")
+
+    static func makeHttpSessionConfiguration() -> URLSessionConfiguration {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 60
         cfg.waitsForConnectivity = false
-        self.session = URLSession(configuration: cfg)
+        return cfg
+    }
+
+    static func makeWebSocketSessionConfiguration() -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 15
+        // Long-lived sockets must not inherit the 60s HTTP resource timeout; default is 7 days.
+        cfg.timeoutIntervalForResource = 7 * 24 * 60 * 60
+        cfg.waitsForConnectivity = false
+        return cfg
+    }
+
+    private let session: URLSession
+    private let wsSession: URLSession
+    private let wsDelegate: DesktopBridgeWebSocketDelegate
+    private let pingInterval: TimeInterval
+    private let livenessTimeout: TimeInterval
+    private var wsTask: URLSessionWebSocketTask?
+    private var wsGeneration: UInt64 = 0
+    private var lastActivityAt = Date()
+    private var receivedAnyFrame = false
+    private var didNotifyOpen = false
+    private var lastCloseDiagnostic: (code: URLSessionWebSocketTask.CloseCode, reason: Data?)?
+    private var closeContinuation: CheckedContinuation<Void, Never>?
+    private var receiveTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+
+    public convenience init() {
+        let delegate = DesktopBridgeWebSocketDelegate()
+        self.init(
+            session: URLSession(configuration: Self.makeHttpSessionConfiguration()),
+            wsSession: URLSession(
+                configuration: Self.makeWebSocketSessionConfiguration(),
+                delegate: delegate,
+                delegateQueue: nil
+            ),
+            wsDelegate: delegate
+        )
+    }
+
+    internal init(
+        session: URLSession,
+        wsSession: URLSession,
+        wsDelegate: DesktopBridgeWebSocketDelegate = DesktopBridgeWebSocketDelegate(),
+        pingInterval: TimeInterval = DesktopBridgeClient.webSocketPingInterval,
+        livenessTimeout: TimeInterval = DesktopBridgeClient.webSocketLivenessTimeout
+    ) {
+        self.session = session
+        self.wsSession = wsSession
+        self.wsDelegate = wsDelegate
+        self.pingInterval = pingInterval
+        self.livenessTimeout = livenessTimeout
+    }
+
+    internal var usesDedicatedWebSocketSession: Bool {
+        session !== wsSession
+    }
+
+    internal func makeWebSocketTask(url: URL) -> URLSessionWebSocketTask {
+        let task = wsSession.webSocketTask(with: url)
+        task.maximumMessageSize = Self.maxWebSocketMessageSize
+        return task
     }
 
     /// Probes all advertised LAN / Tailscale IP candidates in parallel and returns the fastest responsive host.
@@ -350,23 +521,49 @@ public actor DesktopBridgeClient {
     }
 
     /// Opens an authenticated live WebSocket stream to BotArk Desktop.
+    /// `onOpen` fires once the HTTP 101 WebSocket handshake completes.
+    /// `onEvent` receives every decoded envelope (including `pong` keepalives).
+    /// `onDisconnect` receives a redacted diagnostic when the stream terminates.
     public func connectWebSocket(
         desktop: PairedDesktopInfo,
+        onOpen: (@Sendable () -> Void)? = nil,
         onEvent: @escaping @Sendable (MobileWsEnvelope) -> Void,
-        onDisconnect: @escaping @Sendable (Error?) -> Void
+        onDisconnect: @escaping @Sendable (WebSocketDisconnectDiagnostic) -> Void
     ) {
         disconnectWebSocket()
         guard let tokenParam = desktop.deviceToken.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: "ws://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/ws?token=\(tokenParam)&caps=\(Self.syncCapabilities)") else {
-            onDisconnect(DesktopBridgeError.invalidResponse("Bad WS URL"))
+            onDisconnect(WebSocketDisconnectDiagnostic(
+                closeCode: URLSessionWebSocketTask.CloseCode.invalid.rawValue,
+                errorDomain: nil,
+                errorCode: nil,
+                summary: "close=0 · Invalid WebSocket URL"
+            ))
             return
         }
 
-        let task = session.webSocketTask(with: url)
+        wsGeneration &+= 1
+        let generation = wsGeneration
+        let task = makeWebSocketTask(url: url)
         self.wsTask = task
+        self.lastActivityAt = Date()
+        self.receivedAnyFrame = false
+        self.didNotifyOpen = false
+        self.lastCloseDiagnostic = nil
+
+        wsDelegate.onOpen = { [weak self] openedTask in
+            Task {
+                await self?.handleWebSocketOpen(openedTask, generation: generation, onOpen: onOpen)
+            }
+        }
+        wsDelegate.onClose = { [weak self] closedTask, closeCode, reason in
+            Task {
+                await self?.recordWebSocketClose(closedTask, generation: generation, closeCode: closeCode, reason: reason)
+            }
+        }
         task.resume()
 
-        self.receiveTask = Task {
+        self.receiveTask = Task { [weak self] in
             let decoder = JSONDecoder()
             while !Task.isCancelled {
                 do {
@@ -377,35 +574,151 @@ public actor DesktopBridgeClient {
                     case .data(let d): rawData = d
                     @unknown default: rawData = nil
                     }
-                    if let rawData, let env = try? decoder.decode(MobileWsEnvelope.self, from: rawData) {
-                        if env.type != "pong" {
+                    guard let self, await self.isCurrentWebSocket(task, generation: generation) else { break }
+                    await self.noteWebSocketActivity()
+                    if let rawData {
+                        do {
+                            let env = try decoder.decode(MobileWsEnvelope.self, from: rawData)
                             onEvent(env)
+                        } catch {
+                            Self.logger.warning("WebSocket frame decode failed (\(rawData.count, privacy: .public) bytes, \((error as NSError).code, privacy: .public))")
                         }
                     }
                 } catch {
-                    if !Task.isCancelled {
-                        onDisconnect(error)
+                    if !Task.isCancelled,
+                       let self,
+                       await self.isCurrentWebSocket(task, generation: generation) {
+                        let diagnostic = await self.finishWebSocket(task, generation: generation, error: error)
+                        if let diagnostic {
+                            Self.logger.warning("WebSocket disconnected: \(diagnostic.summary, privacy: .public)")
+                            onDisconnect(diagnostic)
+                        }
                     }
                     break
                 }
             }
         }
 
-        self.pingTask = Task {
+        let pingEvery = self.pingInterval
+        let livenessLimit = self.livenessTimeout
+        self.pingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 20_000_000_000)
-                guard !Task.isCancelled else { break }
-                try? await task.send(.string("{\"type\":\"ping\"}"))
+                let nanos = UInt64(max(0.05, pingEvery) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanos)
+                guard !Task.isCancelled, let self,
+                      await self.isCurrentWebSocket(task, generation: generation) else { break }
+                if await self.hasWebSocketTimedOut(livenessLimit) {
+                    let diagnostic = await self.expireStaleWebSocket(task, generation: generation)
+                    if let diagnostic {
+                        Self.logger.warning("WebSocket liveness timeout: \(diagnostic.summary, privacy: .public)")
+                        onDisconnect(diagnostic)
+                    }
+                    break
+                }
+                do {
+                    try await task.send(.string("{\"type\":\"ping\"}"))
+                } catch {
+                    break
+                }
             }
         }
     }
 
     public func disconnectWebSocket() {
+        wsGeneration &+= 1
+        wsDelegate.onOpen = nil
+        wsDelegate.onClose = nil
         receiveTask?.cancel()
         receiveTask = nil
         pingTask?.cancel()
         pingTask = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
+        lastCloseDiagnostic = nil
+        closeContinuation?.resume()
+        closeContinuation = nil
+    }
+
+    private func isCurrentWebSocket(_ task: URLSessionWebSocketTask, generation: UInt64) -> Bool {
+        wsTask === task && wsGeneration == generation
+    }
+
+    private func noteWebSocketActivity() {
+        lastActivityAt = Date()
+        receivedAnyFrame = true
+    }
+
+    private func hasWebSocketTimedOut(_ limit: TimeInterval) -> Bool {
+        Date().timeIntervalSince(lastActivityAt) > limit
+    }
+
+    private func handleWebSocketOpen(
+        _ task: URLSessionWebSocketTask,
+        generation: UInt64,
+        onOpen: (@Sendable () -> Void)?
+    ) {
+        guard isCurrentWebSocket(task, generation: generation), !didNotifyOpen else { return }
+        didNotifyOpen = true
+        lastActivityAt = Date()
+        onOpen?()
+    }
+
+    private func recordWebSocketClose(
+        _ task: URLSessionWebSocketTask,
+        generation: UInt64,
+        closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        guard isCurrentWebSocket(task, generation: generation) else { return }
+        lastCloseDiagnostic = (closeCode, reason)
+        closeContinuation?.resume()
+        closeContinuation = nil
+    }
+
+    private func finishWebSocket(
+        _ task: URLSessionWebSocketTask,
+        generation: UInt64,
+        error: Error?
+    ) async -> WebSocketDisconnectDiagnostic? {
+        guard isCurrentWebSocket(task, generation: generation) else { return nil }
+        // CFNetwork often throws ENOTCONN from receive() just before delivering
+        // didCloseWith; give the delegate a brief window so the peer's close code/reason is preserved.
+        if lastCloseDiagnostic == nil && task.closeCode == .invalid {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                closeContinuation = continuation
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    await self?.resumeCloseWaiter(task, generation: generation)
+                }
+            }
+        }
+        guard isCurrentWebSocket(task, generation: generation) else { return nil }
+        wsGeneration &+= 1
+        pingTask?.cancel()
+        pingTask = nil
+        wsTask = nil
+        closeContinuation?.resume()
+        closeContinuation = nil
+        let code = lastCloseDiagnostic?.code ?? task.closeCode
+        let reason = lastCloseDiagnostic?.reason ?? task.closeReason
+        return WebSocketDisconnectDiagnostic.describe(closeCode: code, closeReason: reason, error: error)
+    }
+
+    private func resumeCloseWaiter(_ task: URLSessionWebSocketTask, generation: UInt64) {
+        guard isCurrentWebSocket(task, generation: generation) else { return }
+        closeContinuation?.resume()
+        closeContinuation = nil
+    }
+
+    private func expireStaleWebSocket(
+        _ task: URLSessionWebSocketTask,
+        generation: UInt64
+    ) async -> WebSocketDisconnectDiagnostic? {
+        let timeoutError = NSError(domain: NSURLErrorDomain, code: URLError.timedOut.rawValue)
+        let diagnostic = await finishWebSocket(task, generation: generation, error: timeoutError)
+        receiveTask?.cancel()
+        receiveTask = nil
+        task.cancel(with: .goingAway, reason: nil)
+        return diagnostic
     }
 }

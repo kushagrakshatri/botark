@@ -695,9 +695,14 @@ data class PendingApprovalItem(
 sealed interface BridgeConnectionState {
     data object Unpaired : BridgeConnectionState
     data object Connecting : BridgeConnectionState
+    /** HTTP snapshot succeeded, but the live WebSocket handshake is still pending or reconnecting. */
+    data class Syncing(val hostName: String, val activeHost: String) : BridgeConnectionState
     data class Connected(val hostName: String, val activeHost: String) : BridgeConnectionState
     data class Offline(val hostName: String) : BridgeConnectionState
 
     val isBridgeConnected: Boolean
         get() = this is Connected
+
+    val isDesktopReachable: Boolean
+        get() = this is Connected || this is Syncing
 }

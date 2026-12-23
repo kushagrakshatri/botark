@@ -281,11 +281,12 @@ private fun InlineConnectionChip(
     val palette = ArkColors.current
     val dotColor = when (state.connectionState) {
         is BridgeConnectionState.Connected -> palette.emerald
-        is BridgeConnectionState.Connecting -> palette.amber
+        is BridgeConnectionState.Connecting, is BridgeConnectionState.Syncing -> palette.amber
         else -> if (state.hasStandaloneBots) palette.emerald else palette.textTertiary
     }
     val label = when (val cs = state.connectionState) {
         is BridgeConnectionState.Connected -> cs.hostName
+        is BridgeConnectionState.Syncing -> tr("${cs.hostName} · 同步中")
         is BridgeConnectionState.Connecting -> tr("连接中")
         is BridgeConnectionState.Offline -> if (state.hasStandaloneBots) tr("独立运行") else tr("${cs.hostName} 离线")
         is BridgeConnectionState.Unpaired -> if (state.hasStandaloneBots) tr("独立运行") else tr("未配对")
@@ -310,7 +311,7 @@ private fun InlineConnectionChip(
         LivingPulseDot(
             color = dotColor,
             size = 6.dp,
-            animated = state.connectionState.isBridgeConnected
+            animated = state.connectionState.isDesktopReachable
         )
         Text(
             text = label,

@@ -148,7 +148,7 @@ fun ChatScreen(
     val botApprovals = state.pendingApprovals.filter { it.accountId == bot.activeAccountId }
     val isTyping = state.typingByBotId[bot.id] == true
     val canSend = state.canSend(bot)
-    val canAttach = state.connectionState.isBridgeConnected
+    val canAttach = state.connectionState.isDesktopReachable
     val botStatus = state.status(bot)
     var draft by remember { mutableStateOf("") }
     var pendingAttachments by remember(botId) { mutableStateOf<List<MobileOutboundAttachment>>(emptyList()) }

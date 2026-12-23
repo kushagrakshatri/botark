@@ -3,6 +3,7 @@
 "%@ Needs Security Approval" = "%@ Needs Security Approval";
 "%@ · Desktop Bridge" = "%@ · Desktop Bridge";
 "%@ · Offline" = "%@ · Offline";
+"%@ · Syncing" = "%@ · Syncing";
 "%lld Approvals" = "%lld Approvals";
 "A desktop connection is required to send photos or videos." = "A desktop connection is required to send photos or videos.";
 "AES-256-GCM decryption failed. Check the decryption key." = "AES-256-GCM decryption failed. Check the decryption key.";
@@ -124,6 +125,7 @@
 "Streaming Request Failed" = "Streaming Request Failed";
 "Sync" = "Sync";
 "Syncing image from workspace…" = "Syncing image from workspace…";
+"Syncing with %@ · Live updates reconnecting" = "Syncing with %@ · Live updates reconnecting";
 "Syncing video…" = "Syncing video…";
 "Tap to Play Video" = "Tap to Play Video";
 "The AES-256 key must be 32 bytes (received %lld)." = "The AES-256 key must be 32 bytes (received %lld).";
@@ -162,6 +164,7 @@
 "Mention Member" = "Mention Member";
 "Message room · @ to mention…" = "Message room · @ to mention…";
 "Offline · %lld members" = "Offline · %lld members";
+"%@ · Syncing · %lld members" = "%@ · Syncing · %lld members";
 "Queued" = "Queued";
 "Room Removed" = "Room Removed";
 "Rooms" = "Rooms";

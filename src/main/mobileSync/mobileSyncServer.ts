@@ -22,6 +22,7 @@ import {
   MOBILE_SYNC_ROOM_CREATE_CAPABILITY,
   MOBILE_SYNC_SECRET_INPUT_CAPABILITY,
   MOBILE_SYNC_SNAPSHOT_PATCH_CAPABILITY,
+  sanitizeMobileSyncJson,
   serverCapabilitiesForMobileClient,
   stripDecisionsFromApprovalList,
   stripDecisionsFromMobileSnapshot,
@@ -217,7 +218,7 @@ export function discoverReachableLanHosts(): string[] {
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
-  const body = JSON.stringify(payload)
+  const body = sanitizeMobileSyncJson(JSON.stringify(payload))
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store'
@@ -1331,7 +1332,7 @@ export class MobileSyncServer {
 
   private sendWs(ws: WebSocket, frame: OutboundFrame): void {
     if (ws.readyState !== WebSocket.OPEN) return
-    const bytes = (frame.bytes ??= Buffer.from(frame.text, 'utf8'))
+    const bytes = (frame.bytes ??= Buffer.from(sanitizeMobileSyncJson(frame.text), 'utf8'))
     // A snapshot can include large inline files. Allow one large frame while
     // the write queue is empty and enforce the cap on subsequent queued data.
     const queued = ws.bufferedAmount

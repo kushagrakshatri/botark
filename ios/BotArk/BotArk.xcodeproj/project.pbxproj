@@ -10,6 +10,7 @@
 		5A946DAD022645259F6F5301 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 5A946DAD022645259F6F5302 /* InfoPlist.strings */; };
 		5A946DAD022645259F6F5311 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 5A946DAD022645259F6F5312 /* Localizable.strings */; };
 		0DB9B3C5B66B7B8C7493110C /* SyncProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 063FAFCB0FC48429332792E7 /* SyncProtocolTests.swift */; };
+		7A292001B66B7B8C74931101 /* DesktopBridgeReconnectTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A292002B66B7B8C74931102 /* DesktopBridgeReconnectTests.swift */; };
 		19A641BF12E3005FD8CC3291 /* SyncCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3FA2D59707EA72BF86B1743 /* SyncCrypto.swift */; };
 		31836BB72159C6351E402046 /* SyncProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BED8010708C71AD4DDBD184 /* SyncProtocol.swift */; };
 		4C7ACF35171F48BB1F1DF925 /* DirectHermesClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5789E36DE6128E8D47A28888 /* DirectHermesClient.swift */; };
@@ -53,6 +54,7 @@
 		5A946DAD022645259F6F5314 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = zh-Hans; path = zh-Hans.lproj/Localizable.strings; sourceTree = "<group>"; };
 		5A946DAD022645259F6F5315 /* ko */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ko; path = ko.lproj/Localizable.strings; sourceTree = "<group>"; };
 		063FAFCB0FC48429332792E7 /* SyncProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncProtocolTests.swift; sourceTree = "<group>"; };
+		7A292002B66B7B8C74931102 /* DesktopBridgeReconnectTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopBridgeReconnectTests.swift; sourceTree = "<group>"; };
 		0D421E4D33505238D2C84C35 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
 		11B3C531B4746FC539D17EC1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		164A36EA8BBC5C07274FF168 /* BotArkTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = BotArkTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -169,6 +171,7 @@
 			isa = PBXGroup;
 			children = (
 				063FAFCB0FC48429332792E7 /* SyncProtocolTests.swift */,
+				7A292002B66B7B8C74931102 /* DesktopBridgeReconnectTests.swift */,
 			);
 			path = BotArkTests;
 			sourceTree = "<group>";
@@ -301,6 +304,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				0DB9B3C5B66B7B8C7493110C /* SyncProtocolTests.swift in Sources */,
+				7A292001B66B7B8C74931101 /* DesktopBridgeReconnectTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

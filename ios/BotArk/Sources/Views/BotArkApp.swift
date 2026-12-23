@@ -24,7 +24,7 @@ struct BotArkApp: App {
                 }
                 #endif
                 .onChange(of: scenePhase) { _, newPhase in
-                    if newPhase == .active, store.pairedDesktop != nil, !store.connectionState.isBridgeConnected {
+                    if newPhase == .active, store.pairedDesktop != nil, !store.connectionState.isDesktopReachable {
                         Task {
                             await store.reconnectDesktop()
                         }

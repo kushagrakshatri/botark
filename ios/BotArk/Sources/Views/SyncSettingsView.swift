@@ -71,6 +71,15 @@ struct SyncSettingsView: View {
         }
     }
 
+    private var bridgeStatusLabel: String {
+        switch store.connectionState {
+        case .connected: return "LIVE BRIDGE"
+        case .syncing: return "SYNCING · WS RECONNECTING"
+        case .connecting: return "CONNECTING"
+        case .offline, .unpaired: return "OFFLINE"
+        }
+    }
+
     private func sectionLabel(_ text: String) -> some View {
         Text(text)
             .font(ArkFont.semibold(11.5))
@@ -94,13 +103,13 @@ struct SyncSettingsView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 LivingPulseDot(
-                                    color: store.connectionState.isBridgeConnected ? ArkTheme.emerald : .gray,
+                                    color: store.connectionState.isBridgeConnected ? ArkTheme.emerald : (store.connectionState.isDesktopReachable ? ArkTheme.amber : .gray),
                                     size: 6.5,
-                                    animated: store.connectionState.isBridgeConnected
+                                    animated: store.connectionState.isDesktopReachable
                                 )
-                                Text(store.connectionState.isBridgeConnected ? "LIVE BRIDGE" : "OFFLINE")
+                                Text(bridgeStatusLabel)
                                     .font(ArkFont.mono(10))
-                                    .foregroundStyle(store.connectionState.isBridgeConnected ? ArkTheme.emerald : Color.white.opacity(0.55))
+                                    .foregroundStyle(store.connectionState.isBridgeConnected ? ArkTheme.emerald : (store.connectionState.isDesktopReachable ? ArkTheme.amber : Color.white.opacity(0.55)))
                             }
 
                             Text(desktop.hostName)
@@ -111,6 +120,13 @@ struct SyncSettingsView: View {
                             Text("\(desktop.activeHost):\(String(desktop.port)) · \(desktop.fingerprint)")
                                 .font(ArkFont.mono(11))
                                 .foregroundStyle(Color.white.opacity(0.62))
+
+                            if let diagnostic = store.lastDisconnectDiagnostic, !store.connectionState.isBridgeConnected {
+                                Text(diagnostic)
+                                    .font(ArkFont.mono(10))
+                                    .foregroundStyle(ArkTheme.amber.opacity(0.9))
+                                    .lineLimit(2)
+                            }
                         }
 
                         Spacer()

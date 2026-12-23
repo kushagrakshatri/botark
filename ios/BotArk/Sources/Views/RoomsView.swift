@@ -68,9 +68,9 @@ struct RoomsView: View {
                         .tracking(-0.4)
 
                     LivingPulseDot(
-                        color: store.connectionState.isBridgeConnected ? ArkTheme.emerald : .gray,
+                        color: store.connectionState.isBridgeConnected ? ArkTheme.emerald : (store.connectionState.isDesktopReachable ? ArkTheme.amber : .gray),
                         size: 6,
-                        animated: store.connectionState.isBridgeConnected
+                        animated: store.connectionState.isDesktopReachable
                     )
 
                     Spacer()
@@ -655,10 +655,14 @@ struct RoomChatView: View {
         if room.running, let turn = room.turn {
             return String.localizedStringWithFormat(String(localized: "Turn %lld/%lld · %lld members"), turn, room.turnLimit, room.members.count)
         }
-        if case .connected(let host, _) = store.connectionState {
+        switch store.connectionState {
+        case .connected(let host, _):
             return String.localizedStringWithFormat(String(localized: "%@ · %lld members"), host, room.members.count)
+        case .syncing(let host, _):
+            return String.localizedStringWithFormat(String(localized: "%@ · Syncing · %lld members"), host, room.members.count)
+        default:
+            return String.localizedStringWithFormat(String(localized: "Offline · %lld members"), room.members.count)
         }
-        return String.localizedStringWithFormat(String(localized: "Offline · %lld members"), room.members.count)
     }
 
     private func scrollToBottom(proxy: ScrollViewProxy, room: SyncedRoom) {

@@ -1,6 +1,7 @@
 package com.qybaihe.botark.ui.screens
 
 import com.qybaihe.botark.tr
+import com.qybaihe.botark.model.BridgeConnectionState
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -161,20 +162,27 @@ fun SyncSettingsScreen(
                 val desktop = state.pairedDesktop
                 if (desktop != null) {
                     val online = state.connectionState.isBridgeConnected
+                    val reachable = state.connectionState.isDesktopReachable
+                    val statusLabel = when (state.connectionState) {
+                        is BridgeConnectionState.Connected -> "LIVE BRIDGE"
+                        is BridgeConnectionState.Syncing -> "SYNCING · WS RECONNECTING"
+                        is BridgeConnectionState.Connecting -> "CONNECTING"
+                        else -> "OFFLINE"
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         Row(verticalAlignment = Alignment.Top, modifier = Modifier.fillMaxWidth()) {
                             Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                     LivingPulseDot(
-                                        color = if (online) palette.emerald else Color.Gray,
+                                        color = if (online) palette.emerald else if (reachable) palette.amber else Color.Gray,
                                         size = 6.5.dp,
-                                        animated = online
+                                        animated = reachable
                                     )
                                     Text(
-                                        text = if (online) "LIVE BRIDGE" else "OFFLINE",
+                                        text = statusLabel,
                                         fontSize = 10.sp,
                                         fontFamily = ArkMonoFamily,
-                                        color = if (online) palette.emerald else Color.White.copy(alpha = 0.55f)
+                                        color = if (online) palette.emerald else if (reachable) palette.amber else Color.White.copy(alpha = 0.55f)
                                     )
                                 }
                                 Text(
@@ -193,6 +201,16 @@ fun SyncSettingsScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (!online && state.lastDisconnectDiagnostic != null) {
+                                    Text(
+                                        text = state.lastDisconnectDiagnostic,
+                                        fontSize = 10.sp,
+                                        fontFamily = ArkMonoFamily,
+                                        color = palette.amber.copy(alpha = 0.9f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
 
                             Text(

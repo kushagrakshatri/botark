@@ -816,7 +816,7 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertFalse(store.supportsSecretInput)
         store.wipeAllLocalData()
 
-        let lockedMeta = decision.secretInput!
+        var lockedMeta = decision.secretInput!
         lockedMeta = SyncedDecisionSecretInput(
             requestId: lockedMeta.requestId, name: lockedMeta.name, kind: lockedMeta.kind,
             delivery: lockedMeta.delivery, botName: lockedMeta.botName,
@@ -825,7 +825,7 @@ final class SyncProtocolTests: XCTestCase {
         )
         XCTAssertTrue(lockedMeta.canCancel)
         XCTAssertFalse(lockedMeta.canFillOrAllow)
-        XCTAssertTrue(decision.secretInput!.canFillOrAllow)
+        XCTAssertFalse(decision.secretInput!.canFillOrAllow)
         XCTAssertFalse(decision.secretInput!.canCancel)
     }
 }

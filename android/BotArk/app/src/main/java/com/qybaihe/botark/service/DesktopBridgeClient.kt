@@ -88,6 +88,33 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
          *   when the desktop echoes `decisions-v1`; older desktops use legacy approvals.
          */
         const val CAPS_QUERY = "caps=orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1"
+        const val WS_PING_INTERVAL_SECONDS = 15L
+
+        /** Surface-safe close summary: never includes URLs, tokens, or LAN IPs from exception messages. */
+        internal fun describeWebSocketDisconnect(
+            closeCode: Int,
+            closeReason: String? = null,
+            error: Throwable? = null,
+            httpStatus: Int? = null
+        ): String {
+            val label = when (closeCode) {
+                1000 -> " (normal)"
+                1001 -> " (going away)"
+                1002 -> " (protocol error)"
+                1006 -> " (abnormal)"
+                1007 -> " (invalid payload)"
+                1008 -> " (policy violation)"
+                1009 -> " (message too big)"
+                1011 -> " (server error)"
+                4001 -> " (revoked)"
+                else -> ""
+            }
+            val parts = mutableListOf("close=$closeCode$label")
+            if (httpStatus != null) parts.add("HTTP $httpStatus")
+            if (error != null) parts.add(error.javaClass.simpleName)
+            if (closeReason == "Revoked" || closeReason == "client_disconnect") parts.add(closeReason)
+            return parts.joinToString(" · ")
+        }
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -96,6 +123,13 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
     private val probeClient = OkHttpClient.Builder()
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
         .readTimeout(2500, TimeUnit.MILLISECONDS)
+        .build()
+
+    // Dedicated WS client: HTTP readTimeout(30s) must never kill an idle live socket,
+    // and 15s protocol pings align with the desktop heartbeat (#210).
+    internal val wsClient: OkHttpClient = client.newBuilder()
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(WS_PING_INTERVAL_SECONDS, TimeUnit.SECONDS)
         .build()
 
     @Volatile
@@ -361,30 +395,48 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
 
     fun connectWebSocket(
         desktop: PairedDesktopInfo,
+        onOpen: () -> Unit = {},
         onEvent: (MobileWsEnvelope) -> Unit,
-        onDisconnect: () -> Unit
+        onDisconnect: (String) -> Unit
     ) {
         disconnectWebSocket()
         val req = Request.Builder()
             .url(webSocketUrl(desktop))
             .build()
-        activeSocket = client.newWebSocket(req, object : WebSocketListener() {
+        activeSocket = wsClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (activeSocket === webSocket) {
+                    onOpen()
+                }
+            }
+
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (activeSocket !== webSocket) return
                 runCatching { json.decodeFromString<MobileWsEnvelope>(text) }
                     .onSuccess(onEvent)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (activeSocket === webSocket) {
                     activeSocket = null
-                    onDisconnect()
+                    onDisconnect(describeWebSocketDisconnect(closeCode = code, closeReason = reason))
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (activeSocket === webSocket) {
                     activeSocket = null
-                    onDisconnect()
+                    onDisconnect(
+                        describeWebSocketDisconnect(
+                            closeCode = 1006,
+                            error = t,
+                            httpStatus = response?.code
+                        )
+                    )
                 }
             }
         })
