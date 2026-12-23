@@ -24,6 +24,7 @@ export function assertPeerSyncDesktopWindow(event: IpcMainInvokeEvent): void {
 
 function idleState(): PeerSyncStateView {
   return {
+    peerId: null,
     running: false,
     disabledReason,
     port: null,

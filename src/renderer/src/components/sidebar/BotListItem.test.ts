@@ -649,6 +649,7 @@ describe('sidebar overlay lock and inline rename', () => {
       unread: 2
     }
     peerMock.state = {
+      peerId: 'peer-local',
       running: true,
       disabledReason: null,
       port: 1,
@@ -755,6 +756,7 @@ describe('sidebar overlay lock and inline rename', () => {
     }
     ;(globalThis.window as unknown as { electron?: unknown }).electron = { peerSync: sync }
     peerMock.state = {
+      peerId: 'peer-local',
       running: true,
       disabledReason: null,
       port: 1,
@@ -834,6 +836,7 @@ describe('sidebar overlay lock and inline rename', () => {
     }
     ;(globalThis.window as unknown as { electron?: unknown }).electron = { peerSync: sync }
     peerMock.state = {
+      peerId: 'peer-local',
       running: true,
       disabledReason: null,
       port: 1,
@@ -956,6 +959,7 @@ describe('sidebar overlay lock and inline rename', () => {
       bots: []
     })
     peerMock.state = {
+      peerId: 'peer-local',
       running: true,
       disabledReason: null,
       port: 1,

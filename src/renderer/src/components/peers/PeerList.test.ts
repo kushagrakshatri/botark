@@ -8,6 +8,7 @@ import { usePrefsStore } from '@/store/prefsStore'
 import { PeerList } from './PeerList'
 
 const basePeerState: PeerSyncStateView = {
+  peerId: 'peer-local',
   running: true,
   disabledReason: null,
   port: 1,

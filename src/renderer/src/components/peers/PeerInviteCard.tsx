@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
@@ -14,21 +14,25 @@ interface PeerInviteCardProps {
 /** This desktop's invite: QR, copy button, and time left. An expired invite is hidden, not shown as usable. */
 export function PeerInviteCard({ token, expiresAt, className }: PeerInviteCardProps) {
   const tr = useT()
-  const [qr, setQr] = useState('')
-  const [secondsLeft, setSecondsLeft] = useState(() => inviteSecondsLeft(expiresAt))
-  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const [qrResult, setQrResult] = useState<{ token: string; url: string } | null>(null)
+  const [clock, setClock] = useState(() => ({ expiresAt, now: Date.now() }))
+  const [copyFeedback, setCopyFeedback] = useState<{ token: string; state: 'copied' | 'failed' } | null>(null)
+  const copyAttempt = useRef(0)
+  const qr = qrResult?.token === token ? qrResult.url : ''
+  const secondsLeft = inviteSecondsLeft(expiresAt, clock.expiresAt === expiresAt ? clock.now : Date.now())
+  const copyState = copyFeedback?.token === token ? copyFeedback.state : 'idle'
 
   useEffect(() => {
     let cancelled = false
-    setQr('')
-    setCopyState('idle')
+    copyAttempt.current++
+    setCopyFeedback(null)
     void QRCode.toDataURL(token, {
       errorCorrectionLevel: 'M',
       margin: 1,
       width: 220,
       color: { dark: '#0f172a', light: '#ffffff' }
     }).then((url) => {
-      if (!cancelled) setQr(url)
+      if (!cancelled) setQrResult({ token, url })
     }).catch(() => undefined)
     return () => {
       cancelled = true
@@ -37,9 +41,9 @@ export function PeerInviteCard({ token, expiresAt, className }: PeerInviteCardPr
 
   useEffect(() => {
     const tick = () => {
-      const left = inviteSecondsLeft(expiresAt)
-      setSecondsLeft(left)
-      if (left === 0) clearInterval(timer)
+      const now = Date.now()
+      setClock({ expiresAt, now })
+      if (inviteSecondsLeft(expiresAt, now) === 0) clearInterval(timer)
     }
     const timer = setInterval(tick, 1000)
     tick()
@@ -48,7 +52,7 @@ export function PeerInviteCard({ token, expiresAt, className }: PeerInviteCardPr
 
   useEffect(() => {
     if (copyState !== 'copied') return
-    const timer = setTimeout(() => setCopyState('idle'), 1600)
+    const timer = setTimeout(() => setCopyFeedback(null), 1600)
     return () => clearTimeout(timer)
   }, [copyState])
 
@@ -57,10 +61,11 @@ export function PeerInviteCard({ token, expiresAt, className }: PeerInviteCardPr
   }
 
   const copy = () => {
+    const attempt = ++copyAttempt.current
     const written = navigator.clipboard?.writeText(token) ?? Promise.reject(new Error('Clipboard unavailable'))
     void written.then(
-      () => setCopyState('copied'),
-      () => setCopyState('failed')
+      () => { if (copyAttempt.current === attempt) setCopyFeedback({ token, state: 'copied' }) },
+      () => { if (copyAttempt.current === attempt) setCopyFeedback({ token, state: 'failed' }) }
     )
   }
 

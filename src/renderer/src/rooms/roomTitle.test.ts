@@ -449,6 +449,7 @@ describe('coordinator room title localization', () => {
     })
     usePeerSyncState.setState({
       state: {
+        peerId: 'peer-local',
         running: true,
         disabledReason: null,
         port: 1,

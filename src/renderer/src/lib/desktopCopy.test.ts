@@ -157,4 +157,60 @@ describe('desktop localization', () => {
     expect(desktopPair('已加密保存：{0}', 'Saved encrypted: {0}', ['API_KEY'])).toBe('암호화해 저장함: API_KEY')
     expect(unknown()).toBe('Untranslated hint "demo"')
   })
+
+  it('localizes Doubao and Qwen diagnostics while keeping Chinese hints for zh', () => {
+    const cases = [
+      ['Doubao 网络请求失败，请检查账号代理', 'proxy'],
+      ['Doubao HTTP 404：请先在火山方舟控制台开通所选模型', 'Volcengine Ark'],
+      ['Doubao 会话正在生成回复', 'already generating'],
+      ['Doubao 连接超时（45 秒未响应），请检查网络或账号代理', '45 seconds'],
+      ['Doubao 流式响应超时（长时间未收到数据），请重试', 'timed out'],
+      ['Doubao 未返回可用的文本回复', 'usable text reply'],
+      ['无法解密 Doubao 凭据', 'decrypt Doubao'],
+      ['请输入 Doubao API Key', 'Doubao API Key'],
+      ['所选 Doubao 模型不可用', 'selected Doubao model'],
+      ['Qwen 网络请求失败，请检查账号代理', 'proxy'],
+      ['Qwen 会话正在生成回复', 'already generating'],
+      ['Qwen 连接超时（45 秒未响应），请检查网络或账号代理', '45 seconds'],
+      ['Qwen 流式响应超时（长时间未收到数据），请重试', 'timed out'],
+      ['Qwen 未返回可用的文本回复', 'usable text reply'],
+      ['无法解密 Qwen 凭据', 'decrypt Qwen'],
+      ['请为此 Qwen 区域输入 API Key', 'Qwen region'],
+      ['所选 Qwen 模型不可用', 'selected Qwen model']
+    ] as const
+
+    for (const [zh, hint] of cases) {
+      usePrefsStore.getState().setLocale('zh')
+      expect(desktopNotice(zh)).toBe(zh)
+      usePrefsStore.getState().setLocale('en')
+      const en = desktopNotice(zh)
+      expect(en, zh).not.toMatch(/\p{Script=Han}/u)
+      expect(en, zh).toContain(hint)
+      expect(desktopNotice(`Error invoking remote method 'botark:doubao:verify': Error: ${zh}`)).toBe(en)
+      for (const locale of ['ja', 'es', 'ko', 'ca'] as const) {
+        usePrefsStore.getState().setLocale(locale)
+        const localized = desktopNotice(zh)
+        expect(localized, `${locale}: ${zh}`).not.toBe(zh)
+        expect(localized, `${locale}: ${zh}`).not.toBe(en)
+      }
+    }
+  })
+
+  it('localizes non-CJK Doubao and Qwen HTTP status diagnostics', () => {
+    for (const provider of ['Doubao', 'Qwen']) {
+      const raw = `${provider} HTTP 401`
+      usePrefsStore.getState().setLocale('zh')
+      expect(desktopNotice(raw)).toBe(raw)
+      usePrefsStore.getState().setLocale('en')
+      const en = desktopNotice(raw)
+      expect(en).toContain(provider)
+      expect(en).toContain('401')
+      expect(en).not.toBe(raw)
+      usePrefsStore.getState().setLocale('ja')
+      const ja = desktopNotice(raw)
+      expect(ja).toContain(provider)
+      expect(ja).toContain('401')
+      expect(ja).not.toBe(en)
+    }
+  })
 })

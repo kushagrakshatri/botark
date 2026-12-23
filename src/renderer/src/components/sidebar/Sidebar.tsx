@@ -15,6 +15,7 @@ import { cn } from '@/lib/cn'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useBotStore } from '@/store/botStore'
 import { WorkspaceNavButton } from '@/components/sidebar/WorkspaceNavButton'
+import { defaultSettingsTabForPlatform } from '@/components/settings/settingsTabs'
 import { BotList } from './BotList'
 import { PeerList } from '@/components/peers/PeerList'
 
@@ -44,28 +45,7 @@ export function Sidebar({ onAddBot }: SidebarProps) {
   )
   const unseenGuide = !onboardingOpen && !hasSeenOnboarding()
 
-  const defaultSettingsTab =
-    selectedPlatformId === 'dot'
-      ? 'dot-accounts'
-      : selectedPlatformId === 'grok'
-        ? 'grok-accounts'
-        : selectedPlatformId === 'hark'
-          ? 'hark-accounts'
-          : selectedPlatformId === 'gemini' ? 'gemini-accounts'
-          : selectedPlatformId === 'gemini-web' ? 'gemini-web-accounts'
-          : selectedPlatformId === 'hermes'
-            ? 'hermes-accounts'
-            : selectedPlatformId === 'antigravity'
-              ? 'antigravity-accounts'
-              : selectedPlatformId === 'cue'
-                ? 'cue-accounts'
-                : selectedPlatformId === 'ds-bot'
-                  ? 'ds-bot-accounts'
-                  : selectedPlatformId === 'orca'
-                    ? 'orca-accounts'
-                    : selectedPlatformId === 'today'
-                      ? 'today-accounts'
-                      : 'muse-accounts'
+  const defaultSettingsTab = defaultSettingsTabForPlatform(selectedPlatformId)
 
   // Typing while the sidebar has focus starts a search.
   const typeToSearch = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -117,7 +97,7 @@ export function Sidebar({ onAddBot }: SidebarProps) {
             round
             active={settingsOpen}
             label={tr("Settings & accounts")}
-            onClick={() => setSettingsOpen(!settingsOpen)}
+            onClick={() => setSettingsOpen(!settingsOpen, settingsOpen ? undefined : defaultSettingsTab)}
           >
             <Settings />
           </IconButton>

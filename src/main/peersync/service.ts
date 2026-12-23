@@ -262,6 +262,7 @@ export class PeerSyncService {
     })
     const rooms = this.rooms.snapshot()
     return {
+      peerId: this.options.identity.peerId,
       running: this.running,
       disabledReason: null,
       port: this.port,

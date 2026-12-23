@@ -221,9 +221,10 @@ export async function streamChat(
       const parser = new SseParser()
       const decoder = new TextDecoder()
       let size = 0
+      let streamDone = false
       resetIdle()
       try {
-        while (true) {
+        while (!streamDone) {
           signal.throwIfAborted()
           const chunk = await reader.read()
           if (chunk.done) break
@@ -231,7 +232,11 @@ export async function streamChat(
           if (size > QWEN_MAX_RESPONSE_BYTES) throw new Error('Qwen response is too large')
           resetIdle()
           for (const frame of parser.frames(decoder.decode(chunk.value, { stream: true }))) {
-            if (!frame.data || frame.data === '[DONE]') continue
+            if (!frame.data) continue
+            if (frame.data === '[DONE]') {
+              streamDone = true
+              break
+            }
             const payload = JSON.parse(frame.data) as {
               choices?: Array<{ delta?: { content?: string } }>
               usage?: QwenUsage
@@ -241,10 +246,17 @@ export async function streamChat(
             emit({ ...ids, type: 'progress', text })
           }
         }
-        for (const frame of [...parser.feed(decoder.decode()), ...parser.flush()]) {
-          if (!frame.data || frame.data === '[DONE]') continue
-          const payload = JSON.parse(frame.data) as { choices?: Array<{ delta?: { content?: string } }> }
-          text += payload.choices?.[0]?.delta?.content ?? ''
+        if (!streamDone) {
+          for (const frame of [...parser.feed(decoder.decode()), ...parser.flush()]) {
+            if (!frame.data) continue
+            if (frame.data === '[DONE]') break
+            const payload = JSON.parse(frame.data) as {
+              choices?: Array<{ delta?: { content?: string } }>
+              usage?: QwenUsage
+            }
+            text += payload.choices?.[0]?.delta?.content ?? ''
+            if (payload.usage) usage = payload.usage
+          }
         }
         signal.throwIfAborted()
       } catch (error) {

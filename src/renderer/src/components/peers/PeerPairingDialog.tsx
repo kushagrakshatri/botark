@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/Button'
 import { getBridge } from '@/lib/bridge'
 import { useT } from '@/lib/i18n'
-import { findPeerInvite } from '@/lib/peerInvite'
+import { findPeerInviteAsync } from '@/lib/peerInvite'
 import { usePeerSelection } from '@/services/peerSelection'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
 import { PeerInviteCard } from './PeerInviteCard'
@@ -18,6 +18,7 @@ export function PeerPairingDialog() {
   const [busy, setBusy] = useState(false)
   const [clipboardInvite, setClipboardInvite] = useState<string | null>(null)
   const ownToken = state?.inviteToken
+  const ownPeerId = state?.peerId
 
   // Offer an invite that is already on the clipboard. It only fills the box: Pair stays a separate click,
   // and any other clipboard text is dropped here.
@@ -29,7 +30,10 @@ export function PeerPairingDialog() {
     let cancelled = false
     const check = () => {
       void navigator.clipboard?.readText().then(
-        (text) => { if (!cancelled) setClipboardInvite(findPeerInvite(text, Date.now(), ownToken)) },
+        async (text) => {
+          const invite = await findPeerInviteAsync(text, { now: Date.now(), ownToken, ownPeerId })
+          if (!cancelled) setClipboardInvite(invite)
+        },
         () => { if (!cancelled) setClipboardInvite(null) }
       )
     }
@@ -39,7 +43,7 @@ export function PeerPairingDialog() {
       cancelled = true
       window.removeEventListener('focus', check)
     }
-  }, [open, ownToken])
+  }, [open, ownToken, ownPeerId])
 
   if (!open) return null
   const sync = getBridge()?.peerSync

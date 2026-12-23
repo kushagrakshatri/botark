@@ -37,3 +37,7 @@ export function isBotConnectionsTab(tab: SettingsTab): boolean {
 export function platformSettingsEntryForTab(tab: SettingsTab): PlatformSettingsEntry | undefined {
   return PLATFORM_SETTINGS_ENTRIES.find((entry) => entry.tab === tab)
 }
+
+export function defaultSettingsTabForPlatform(platformId: PlatformId | undefined): SettingsTab {
+  return PLATFORM_SETTINGS_ENTRIES.find((entry) => entry.id === platformId)?.tab ?? 'muse-accounts'
+}

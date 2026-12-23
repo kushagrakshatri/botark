@@ -89,6 +89,12 @@ export function desktopNotice(value: string | null | undefined): string | null |
       'Gemini request failed (HTTP {0}). Wait a bit and try again.'
     return template.replace('{0}', geminiHttp[1])
   }
+  const providerHttp = /^(Doubao|Qwen) HTTP (\d{3})\b/i.exec(diagnostic.trim())
+  if (providerHttp) {
+    const template = englishDictionary(noticeLocale, '{0} request failed (HTTP {1}). Check your API Key, model, and region, then try again.') ??
+      '{0} request failed (HTTP {1}). Check your API Key, model, and region, then try again.'
+    return fillSlots(template, [providerHttp[1], providerHttp[2]])
+  }
   // Electron net/fetch failures surface as "ERR_FAILED (-2) loading 'https://…'" strings
   // (usually wrapped in "Error invoking remote method …"), even when they have no CJK text.
   const loadFailure = /^ERR_[A-Z_]+(?:\s*\(-?\d+\))?\s+loading ['"]([^'"]+)['"]/i.exec(diagnostic.trim())

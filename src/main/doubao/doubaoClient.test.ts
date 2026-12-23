@@ -51,6 +51,51 @@ describe('Doubao Ark client', () => {
     expect(JSON.parse(String(fetch.mock.calls[0]?.[2]?.body))).not.toHaveProperty('thinking')
   })
 
+  it('settles at [DONE] without waiting for EOF or the idle timeout', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const cancel = vi.fn()
+      const frames = [
+        'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n',
+        'data: [DONE]\n\n',
+        'data: {"choices":[{"delta":{"content":"ignored"}}]}\n\n'
+      ].join('')
+      fetch.mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(frames))
+        },
+        cancel
+      })))
+      let settled = false
+      const run = streamChat({ accountId: 'a', conversationId: 'c', requestId: 'r-done', text: 'hi' }, () => undefined)
+        .finally(() => { settled = true })
+      await vi.advanceTimersByTimeAsync(1_000)
+      const settledEarly = settled
+      await vi.advanceTimersByTimeAsync(120_000)
+      await run.catch(() => undefined)
+      expect(settledEarly).toBe(true)
+      await expect(run).resolves.toMatchObject({ message: { text: 'hello' } })
+      expect(cancel).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('still resolves on [DONE] when reader.cancel rejects', async () => {
+    const cancel = vi.fn(() => Promise.reject(new Error('cancel failed')))
+    const frames = 'data: {"choices":[{"delta":{"content":"done"}}]}\n\ndata: [DONE]\n\n'
+    fetch.mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(frames))
+      },
+      cancel
+    })))
+    await expect(
+      streamChat({ accountId: 'a', conversationId: 'c', requestId: 'r-cancel', text: 'hi' }, () => undefined)
+    ).resolves.toMatchObject({ message: { text: 'done' } })
+    expect(cancel).toHaveBeenCalledOnce()
+  })
+
   it('sends an isolated run as one user message with no tools, system prompt, history, or attachments', async () => {
     const session = store.createSession('a', 'keep')
     store.appendTurn('a', session.id, [

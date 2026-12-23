@@ -38,6 +38,7 @@ const room: PeerRoom = {
 
 function makeState(overrides: Partial<PeerSyncStateView> = {}): PeerSyncStateView {
   return {
+    peerId: 'p1',
     running: true,
     disabledReason: null,
     port: 1,

@@ -121,6 +121,8 @@ export interface PeerRoomView {
 }
 
 export interface PeerSyncStateView {
+  /** This desktop's own PeerSync identity fingerprint, or null when no identity is available. */
+  peerId: string | null
   running: boolean
   /** Set when the OS keychain cannot hold the identity. PeerSync stays off. */
   disabledReason: string | null

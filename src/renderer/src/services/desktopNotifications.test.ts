@@ -57,6 +57,7 @@ function makePeerSyncState(roomIds: readonly string[]): PeerSyncStateView {
     bots: []
   }))
   return {
+    peerId: 'peer-local',
     running: true,
     disabledReason: null,
     port: 1,

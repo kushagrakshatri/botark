@@ -187,4 +187,19 @@ describe('PeerSync listener bind fault tolerance (#282)', () => {
     await expect(service.start()).rejects.toThrow(PeerSyncError)
     expect(httpState.servers).toHaveLength(0)
   })
+
+  it('exposes this desktop\'s stable peerId across invite rotation and stop', async () => {
+    const service = boot(['192.168.1.23'])
+    const ownPeerId = service.getState().peerId
+    expect(ownPeerId).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    await service.start()
+    const first = service.rotateInvite()
+    const rotated = service.rotateInvite()
+    expect(first.inviteToken).not.toBe(rotated.inviteToken)
+    expect(decodeInvite(first.inviteToken!).peerId).toBe(ownPeerId)
+    expect(decodeInvite(rotated.inviteToken!).peerId).toBe(ownPeerId)
+    expect(rotated.peerId).toBe(ownPeerId)
+    await service.stop()
+    expect(service.getState().peerId).toBe(ownPeerId)
+  })
 })
