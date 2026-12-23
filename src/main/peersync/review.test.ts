@@ -266,7 +266,7 @@ describe('review regressions', () => {
     expect(reloaded.transcript(peer)).toHaveLength(1)
   })
 
-  it('aborts an in-flight dial on stop, times out a stalled connect, and rolls back a partial bind', async () => {
+  it('aborts an in-flight dial on stop, times out a stalled connect, and cleans up failed binds', async () => {
     const hung = createServer()
     extras.push(hung)
     const hungPort = await listen(hung, 0, '127.0.0.1')
@@ -305,7 +305,20 @@ describe('review regressions', () => {
       allowLoopback: true
     })
     running.push(partial)
-    await expect(partial.start()).rejects.toMatchObject({ code: 'EADDRINUSE' })
+    const partialState = await partial.start()
+    expect(partialState.running).toBe(true)
+    expect(partialState.hosts).toEqual(['127.0.0.1'])
+    await partial.stop()
+    const allFailed = new PeerSyncService({
+      directory: partialDir,
+      identity: partialIdentity,
+      bindHosts: ['127.0.0.1', '127.0.0.1'],
+      port: hungPort,
+      allowLoopback: true
+    })
+    running.push(allFailed)
+    await expect(allFailed.start()).rejects.toMatchObject({ code: 'EADDRINUSE' })
+    expect(allFailed.getState()).toMatchObject({ running: false, port: null, hosts: [] })
     const again = new PeerSyncService({
       directory: partialDir,
       identity: partialIdentity,

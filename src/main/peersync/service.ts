@@ -349,8 +349,9 @@ export class PeerSyncService {
       perMessageDeflate: false,
       skipUTF8Validation: true
     })
+    const boundHosts: string[] = []
     let port = requested
-    let assigned = false
+    let firstBindError: unknown = null
     try {
       for (const host of hosts) {
         const server = createServer((_req, res) => {
@@ -358,10 +359,22 @@ export class PeerSyncService {
           res.end()
         })
         server.on('upgrade', (req, socket, head) => this.onUpgrade(req, socket, head))
-        this.http.push(server)
-        // Later hosts share the port the first bind actually received, including a second 127.0.0.1.
-        port = await listen(server, assigned ? port : requested, host)
-        assigned = true
+        const targetPort = boundHosts.length > 0 ? port : requested
+        try {
+          // Later hosts share the port the first successful bind actually received.
+          port = await listen(server, targetPort, host)
+          this.http.push(server)
+          boundHosts.push(host)
+        } catch (error) {
+          server.removeAllListeners()
+          server.close()
+          if (firstBindError === null) firstBindError = error
+          console.warn(`[peersync] skipping bind ${host}:${targetPort}`, error instanceof Error ? error.message : error)
+        }
+      }
+      if (boundHosts.length === 0) {
+        if (firstBindError !== null) throw firstBindError
+        throw new PeerSyncError('dial', 'PeerSync found no LAN or Tailscale address to bind')
       }
     } catch (error) {
       await this.closeListeners()
@@ -376,8 +389,8 @@ export class PeerSyncService {
       await this.closeListeners()
       return this.getState()
     }
-    this.port = hosts.length > 0 ? port : null
-    this.hosts = hosts
+    this.port = port
+    this.hosts = boundHosts
     this.running = true
     this.dispatchAbort = new AbortController()
     await this.enqueueRelay(() => this.syncRelay())

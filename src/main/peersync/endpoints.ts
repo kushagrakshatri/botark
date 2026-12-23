@@ -13,7 +13,10 @@
  * Cloud metadata addresses are denied even when they sit inside an otherwise
  * allowed range: the whole `169.254.0.0/16` link-local block (including
  * `169.254.169.254`), Alibaba `100.100.100.200` inside `100.64.0.0/10`, and
- * AWS `fd00:ec2::254` inside IPv6 ULA. IPv6 `fe80::/10` stays allowed.
+ * AWS `fd00:ec2::254` inside IPv6 ULA. Bare IPv6 `fe80::/10` hints stay
+ * parseable so older invites, handshakes, and peer stores still load, but
+ * `assertDialableAddress` rejects them so link-local is never discovered,
+ * bound, advertised, or dialed; scoped `%zone` addresses are always rejected.
  *
  * PR 2b's dialer must not connect to a stored hint directly. Resolve the host,
  * reject the endpoint unless every answer passes this same allowlist and
@@ -180,10 +183,12 @@ function parseIpv6(host: string): number[] | null {
 }
 
 function isPrivateOrTailscaleIpv6(hextets: number[]): boolean {
-  const first = hextets[0]!
-  const ula = (first & 0xfe00) === 0xfc00
-  const linkLocal = (first & 0xffc0) === 0xfe80
-  return ula || linkLocal
+  const ula = (hextets[0]! & 0xfe00) === 0xfc00
+  return ula || isIpv6LinkLocal(hextets)
+}
+
+function isIpv6LinkLocal(hextets: number[]): boolean {
+  return (hextets[0]! & 0xffc0) === 0xfe80
 }
 
 /** Compress an 8-hextet address the way URL does, so the stored hint is stable. */
@@ -241,8 +246,9 @@ export function parsePeerEndpoint(raw: string): ParsedPeerEndpoint {
  * Accept a dial target that is already an IP. Hostnames are rejected here so
  * the caller connects to a verified address instead of a name that can rebind.
  * Loopback is rejected unless `allowLoopback` is set for tests. `0.0.0.0`,
- * public addresses, `169.254.0.0/16`, `100.100.100.200`, `fd00:ec2::254`,
- * IPv4-mapped IPv6, and NAT64 are always rejected.
+ * public addresses, `169.254.0.0/16`, IPv6 link-local `fe80::/10` (bare or
+ * scoped), `100.100.100.200`, `fd00:ec2::254`, IPv4-mapped IPv6, and NAT64
+ * are always rejected.
  */
 export function assertDialableAddress(address: string, options?: { allowLoopback?: boolean }): string {
   if (typeof address !== 'string' || address.length === 0 || address.length > MAX_ENDPOINT_LENGTH) {
@@ -288,6 +294,9 @@ export function assertDialableAddress(address: string, options?: { allowLoopback
   if (isIpv6Loopback(hextets)) {
     if (options?.allowLoopback) return '::1'
     throw new PeerSyncError('dial', 'Loopback addresses are not allowed')
+  }
+  if (isIpv6LinkLocal(hextets)) {
+    throw new PeerSyncError('dial', 'Link-local addresses are not allowed')
   }
   if (isCloudMetadataIpv6(hextets)) {
     throw new PeerSyncError('dial', 'Cloud metadata addresses are not allowed')

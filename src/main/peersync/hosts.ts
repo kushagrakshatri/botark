@@ -1,6 +1,8 @@
 /**
  * LAN and Tailscale addresses safe to bind and to put in an invite.
- * Loopback is never returned. There is no `0.0.0.0` fallback.
+ * Loopback and IPv6 link-local (`fe80::/10`) are never returned: bare
+ * link-local addresses cannot be bound on macOS or dialed without a zone.
+ * There is no `0.0.0.0` fallback.
  */
 import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
 import { assertDialableAddress } from './endpoints'
