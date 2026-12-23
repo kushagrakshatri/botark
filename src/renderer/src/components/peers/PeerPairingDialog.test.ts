@@ -301,14 +301,18 @@ describe('PeerPairingDialog clipboard invite banner', () => {
 
     await act(async () => {
       root.render(createElement(PeerPairingDialog))
+      await new Promise((resolve) => setTimeout(resolve, 0))
     })
     expect(container.textContent).not.toContain('Invite found on the clipboard')
 
     peerMock.clipboard = otherToken
     await act(async () => {
       for (const listener of peerMock.focusListeners) listener()
+      await new Promise((resolve) => setTimeout(resolve, 0))
     })
-    expect(container.textContent).toContain('Invite found on the clipboard')
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain('Invite found on the clipboard')
+    })
 
     const useButton = allNodes(container).find((node) => node.nodeName === 'BUTTON' && node.textContent.trim() === 'Use invite')!
     await act(async () => {

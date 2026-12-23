@@ -233,7 +233,7 @@ export async function streamChat(
           resetIdle()
           for (const frame of parser.frames(decoder.decode(chunk.value, { stream: true }))) {
             if (!frame.data) continue
-            if (frame.data === '[DONE]') {
+            if (frame.data.trim() === '[DONE]') {
               streamDone = true
               break
             }
@@ -249,7 +249,7 @@ export async function streamChat(
         if (!streamDone) {
           for (const frame of [...parser.feed(decoder.decode()), ...parser.flush()]) {
             if (!frame.data) continue
-            if (frame.data === '[DONE]') break
+            if (frame.data.trim() === '[DONE]') break
             const payload = JSON.parse(frame.data) as {
               choices?: Array<{ delta?: { content?: string } }>
               usage?: QwenUsage
