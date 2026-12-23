@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SwiftUI
 import UserNotifications
 
 public enum BridgeConnectionState: Equatable {
@@ -198,7 +199,9 @@ public final class BotArkStore {
     private let directHermes = DirectHermesClient()
     private var backoff: ReconnectBackoffPolicy
     private var reconnectTask: Task<Void, Never>?
+    private var reconnectInFlight = false
     private var liveSocketTask: Task<Void, Never>?
+    private var liveSocketHandshakeInFlight = false
     private var stabilityTask: Task<Void, Never>?
     private var liveSocketGeneration: UInt64 = 0
     private var activeDirectTasks: [String: Task<Void, Never>] = [:]
@@ -335,6 +338,24 @@ public final class BotArkStore {
         return directCredential(for: bot) != nil
     }
 
+    /// Photo/video attachments are sent over HTTP, so they stay available while `.syncing`.
+    public var canAttachPhotos: Bool {
+        connectionState.isDesktopReachable
+    }
+
+    /// On foreground, cancel any pending WS reconnect backoff (including while `.syncing`)
+    /// and reconnect immediately, coalescing if HTTP reconnect or WS handshake is already in flight.
+    internal func handleScenePhase(_ phase: ScenePhase) {
+        guard phase == .active,
+              pairedDesktop != nil,
+              !connectionState.isBridgeConnected,
+              !reconnectInFlight,
+              !liveSocketHandshakeInFlight else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        Task { await reconnectDesktop() }
+    }
+
     public func transportSummary(for bot: SyncedBot) -> String {
         if bot.isStandaloneWeb {
             return String(localized: "Direct Connection from This Device")
@@ -392,6 +413,8 @@ public final class BotArkStore {
             connectionState = .unpaired
             return
         }
+        reconnectInFlight = true
+        defer { reconnectInFlight = false }
         if !connectionState.isDesktopReachable {
             connectionState = .connecting
         }
@@ -435,8 +458,10 @@ public final class BotArkStore {
     public func unpairDesktop() {
         reconnectTask?.cancel()
         reconnectTask = nil
+        reconnectInFlight = false
         liveSocketTask?.cancel()
         liveSocketTask = nil
+        liveSocketHandshakeInFlight = false
         stabilityTask?.cancel()
         stabilityTask = nil
         liveSocketGeneration &+= 1
@@ -1038,6 +1063,7 @@ public final class BotArkStore {
         stabilityTask = nil
         liveSocketGeneration &+= 1
         let generation = liveSocketGeneration
+        liveSocketHandshakeInFlight = true
         backoff.markDisconnected()
         liveSocketTask = Task { @MainActor [weak self] in
             guard let self,
@@ -1063,6 +1089,7 @@ public final class BotArkStore {
                         guard let self,
                               self.liveSocketGeneration == generation,
                               let current = self.pairedDesktop else { return }
+                        self.liveSocketHandshakeInFlight = false
                         self.stabilityTask?.cancel()
                         self.stabilityTask = nil
                         self.backoff.markDisconnected()
@@ -1080,6 +1107,7 @@ public final class BotArkStore {
         guard liveSocketGeneration == generation,
               let current = pairedDesktop,
               current.deviceId == desktop.deviceId else { return }
+        liveSocketHandshakeInFlight = false
         backoff.markHandshakeOpened()
         lastDisconnectDiagnostic = nil
         connectionState = .connected(hostName: current.hostName, activeHost: current.activeHost)

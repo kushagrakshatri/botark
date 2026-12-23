@@ -12,6 +12,8 @@ private actor MockDesktopBridge: DesktopBridgeServing {
     }
 
     var snapshotShouldFail = false
+    var probeDelayNanos: UInt64 = 0
+    var probeCount = 0
     var sockets: [SocketCallbacks] = []
     var fetchCount = 0
 
@@ -22,7 +24,11 @@ private actor MockDesktopBridge: DesktopBridgeServing {
     }
 
     func probeBestHost(hosts: [String], port: Int) async -> String? {
-        hosts.first
+        probeCount += 1
+        if probeDelayNanos > 0 {
+            try? await Task.sleep(nanoseconds: probeDelayNanos)
+        }
+        return hosts.first
     }
 
     func fetchSnapshotState(
@@ -87,6 +93,10 @@ private actor MockDesktopBridge: DesktopBridgeServing {
     }
 
     func disconnectWebSocket() async {}
+
+    func setProbeDelay(_ nanos: UInt64) {
+        probeDelayNanos = nanos
+    }
 }
 
 final class DesktopBridgeReconnectTests: XCTestCase {
@@ -372,7 +382,214 @@ final class DesktopBridgeReconnectTests: XCTestCase {
         XCTAssertEqual(reportedDiagnostic?.summary.contains("live-secret-token"), false)
     }
 
+    func testSlowInitialSnapshotTransferUsesInitialFrameTimeoutInsteadOfSteadyStateLiveness() async throws {
+        XCTAssertGreaterThanOrEqual(DesktopBridgeClient.webSocketLivenessTimeout, 90)
+        XCTAssertGreaterThanOrEqual(DesktopBridgeClient.webSocketInitialFrameTimeout, 120)
+
+        let snapshotJson = """
+        {"type":"snapshot","snapshot":{"version":1,"updatedAtMs":1,"hostName":"Mac","selectedBotId":null,"groups":[],"bots":[],"accounts":{},"messages":{"b1":[{"id":"m1","botId":"b1","accountId":"a1","role":"bot","text":"\(String(repeating: "S", count: 200_000))","createdAt":1}]},"approvals":{}}}
+        """
+        let server = try MiniWebSocketServer(
+            textPayload: Data(snapshotJson.utf8),
+            closeCode: 1000,
+            closeReason: "",
+            // 40 chunks x 40ms = ~1.6s total: longer than steady-state livenessTimeout (0.4s),
+            // shorter than initialFrameTimeout (2.5s), with bytes actively arriving throughout.
+            mode: .slowSnapshot(chunkSize: max(1, (snapshotJson.utf8.count + 10) / 40), chunkDelay: 0.04)
+        )
+        defer { server.stop() }
+        let port = try server.start()
+
+        let delegate = DesktopBridgeWebSocketDelegate()
+        let client = DesktopBridgeClient(
+            session: URLSession(configuration: DesktopBridgeClient.makeHttpSessionConfiguration()),
+            wsSession: URLSession(
+                configuration: DesktopBridgeClient.makeWebSocketSessionConfiguration(),
+                delegate: delegate,
+                delegateQueue: nil
+            ),
+            wsDelegate: delegate,
+            pingInterval: 0.1,
+            livenessTimeout: 0.4,
+            initialFrameTimeout: 2.5
+        )
+        let received = expectation(description: "slow initial snapshot delivered")
+        let prematureDrop = expectation(description: "no watchdog timeout during active transfer")
+        prematureDrop.isInverted = true
+        let closed = expectation(description: "clean server close after transfer")
+        let lock = NSLock()
+        var prematureDiagnostic: WebSocketDisconnectDiagnostic?
+
+        var desktop = Self.makeDesktop()
+        desktop.port = Int(port.rawValue)
+        var receivedLength = 0
+        await client.connectWebSocket(
+            desktop: desktop,
+            onEvent: { env in
+                if env.type == "snapshot" {
+                    receivedLength = env.snapshot?.messages["b1"]?.first?.text.count ?? 0
+                    received.fulfill()
+                }
+            },
+            onDisconnect: { diagnostic in
+                lock.lock()
+                let hadPremature = prematureDiagnostic != nil
+                if prematureDiagnostic == nil && diagnostic.errorCode == URLError.timedOut.rawValue {
+                    prematureDiagnostic = diagnostic
+                }
+                lock.unlock()
+                if !hadPremature && diagnostic.errorCode == URLError.timedOut.rawValue {
+                    prematureDrop.fulfill()
+                } else {
+                    closed.fulfill()
+                }
+            }
+        )
+
+        await fulfillment(of: [received, closed, prematureDrop], timeout: 6.0)
+        await client.disconnectWebSocket()
+        lock.lock()
+        let timedOut = prematureDiagnostic
+        lock.unlock()
+        XCTAssertNil(timedOut, "Slow initial snapshot transfer must not trip liveness watchdog: \(String(describing: timedOut?.summary))")
+        XCTAssertEqual(receivedLength, 200_000)
+    }
+
+    func testPingSendFailureWhileReceiveIsBlockedTriggersDisconnectOnce() async throws {
+        let server = try MiniWebSocketServer(
+            textPayload: Data(),
+            closeCode: 1000,
+            closeReason: "",
+            mode: .handshakeOnly
+        )
+        defer { server.stop() }
+        let port = try server.start()
+
+        let delegate = DesktopBridgeWebSocketDelegate()
+        let client = DesktopBridgeClient(
+            session: URLSession(configuration: DesktopBridgeClient.makeHttpSessionConfiguration()),
+            wsSession: URLSession(
+                configuration: DesktopBridgeClient.makeWebSocketSessionConfiguration(),
+                delegate: delegate,
+                delegateQueue: nil
+            ),
+            wsDelegate: delegate,
+            pingInterval: 0.08,
+            livenessTimeout: 10,
+            initialFrameTimeout: 10,
+            pingSender: { _ in
+                throw NSError(domain: NSPOSIXErrorDomain, code: 57)
+            }
+        )
+        let opened = expectation(description: "handshake opened")
+        let disconnected = expectation(description: "ping failure surfaced via onDisconnect")
+        let lock = NSLock()
+        var diagnostics: [WebSocketDisconnectDiagnostic] = []
+
+        var desktop = Self.makeDesktop()
+        desktop.port = Int(port.rawValue)
+        await client.connectWebSocket(
+            desktop: desktop,
+            onOpen: { opened.fulfill() },
+            onEvent: { _ in },
+            onDisconnect: { diagnostic in
+                lock.lock()
+                diagnostics.append(diagnostic)
+                let count = diagnostics.count
+                lock.unlock()
+                if count == 1 { disconnected.fulfill() }
+            }
+        )
+
+        await fulfillment(of: [opened, disconnected], timeout: 3.0)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        await client.disconnectWebSocket()
+
+        lock.lock()
+        let recorded = diagnostics
+        lock.unlock()
+        XCTAssertEqual(recorded.count, 1, "onDisconnect must fire exactly once on ping send failure")
+        XCTAssertEqual(recorded.first?.errorDomain, NSPOSIXErrorDomain)
+        XCTAssertEqual(recorded.first?.errorCode, 57)
+    }
+
     @MainActor
+    func testSyncingStateAllowsPhotoAttachmentsOverHttp() {
+        XCTAssertTrue(BridgeConnectionState.syncing(hostName: "Mac", activeHost: "192.168.1.2").isDesktopReachable)
+        let store = BotArkStore(bridge: MockDesktopBridge(), autoConnect: false)
+        store.wipeAllLocalData()
+        defer { store.wipeAllLocalData() }
+
+        store.connectionState = .syncing(hostName: "Mac", activeHost: "192.168.1.2")
+        XCTAssertTrue(store.canAttachPhotos, "Photo attachment uses HTTP send and must stay enabled while Syncing")
+        store.connectionState = .connected(hostName: "Mac", activeHost: "192.168.1.2")
+        XCTAssertTrue(store.canAttachPhotos)
+        store.connectionState = .offline(hostName: "Mac")
+        XCTAssertFalse(store.canAttachPhotos)
+    }
+
+    @MainActor
+    func testForegroundWhileSyncingCancelsBackoffAndReconnectsWithoutDuplicateLoops() async throws {
+        let mock = MockDesktopBridge()
+        let store = BotArkStore(
+            bridge: mock,
+            autoConnect: false,
+            backoff: ReconnectBackoffPolicy(baseDelay: 30, maxDelay: 30, randomUnit: { 0.5 })
+        )
+        store.wipeAllLocalData()
+        store.pairedDesktop = Self.makeDesktop()
+        defer { store.wipeAllLocalData() }
+
+        await store.reconnectDesktop()
+        let first = try await waitForSocket(mock, index: 0)
+        first.onOpen?()
+        try await drainMainActor()
+        first.onDisconnect(WebSocketDisconnectDiagnostic(closeCode: 1006, errorDomain: nil, errorCode: nil, summary: "close=1006"))
+        try await drainMainActor()
+        XCTAssertEqual(store.connectionState, .syncing(hostName: "Test Mac", activeHost: "127.0.0.1"))
+        XCTAssertTrue(store.hasPendingReconnect)
+        XCTAssertEqual(store.reconnectAttempt, 1)
+
+        // Foregrounding while Syncing + backing off must cancel the 30s sleep and reconnect immediately.
+        let start = Date()
+        store.handleScenePhase(.active)
+        let second = try await waitForSocket(mock, index: 1)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0, "Foreground must not wait out 30s WS backoff")
+        XCTAssertFalse(store.hasPendingReconnect)
+
+        // Repeated foreground transitions while the WS handshake is in flight must not spawn duplicates.
+        store.handleScenePhase(.active)
+        store.handleScenePhase(.active)
+        try await drainMainActor()
+        let socketCount = await mock.sockets.count
+        XCTAssertEqual(socketCount, 2)
+
+        second.onOpen?()
+        try await drainMainActor()
+        XCTAssertTrue(store.connectionState.isBridgeConnected)
+
+        // Already live: foregrounding must be a no-op.
+        store.handleScenePhase(.active)
+        try await drainMainActor()
+        let finalSocketCount = await mock.sockets.count
+        XCTAssertEqual(finalSocketCount, 2)
+
+        // Offline with a pending backoff also reconnects immediately on foreground,
+        // and repeated .active events while HTTP probing is in flight coalesce.
+        store.connectionState = .offline(hostName: "Test Mac")
+        store.unpairDesktop()
+        store.pairedDesktop = Self.makeDesktop()
+        await mock.setProbeDelay(200_000_000)
+        store.handleScenePhase(.active)
+        store.handleScenePhase(.active)
+        store.handleScenePhase(.active)
+        let third = try await waitForSocket(mock, index: 2)
+        try await drainMainActor()
+        let coalescedSocketCount = await mock.sockets.count
+        XCTAssertEqual(coalescedSocketCount, 3)
+        third.onDisconnect(WebSocketDisconnectDiagnostic(closeCode: 1006, errorDomain: nil, errorCode: nil, summary: "close=1006"))
+    }
+
     private static func makeDesktop() -> PairedDesktopInfo {
         PairedDesktopInfo(
             deviceId: "ios_test",
@@ -414,18 +631,31 @@ private extension Array {
 
 /// Minimal loopback RFC 6455 server exercising real `URLSessionWebSocketTask` framing in XCTest.
 private final class MiniWebSocketServer: @unchecked Sendable {
+    enum Mode {
+        case snapshotThenClose
+        case slowSnapshot(chunkSize: Int, chunkDelay: TimeInterval)
+        case handshakeOnly
+    }
+
     private let listener: NWListener
     private let queue = DispatchQueue(label: "MiniWebSocketServer")
     private let textPayload: Data
     private let closeCode: UInt16
     private let closeReason: String
+    private let mode: Mode
     private var connection: NWConnection?
 
-    init(textPayload: Data, closeCode: UInt16, closeReason: String) throws {
+    init(
+        textPayload: Data,
+        closeCode: UInt16,
+        closeReason: String,
+        mode: Mode = .snapshotThenClose
+    ) throws {
         self.listener = try NWListener(using: .tcp, on: .any)
         self.textPayload = textPayload
         self.closeCode = closeCode
         self.closeReason = closeReason
+        self.mode = mode
     }
 
     func start() throws -> NWEndpoint.Port {
@@ -480,7 +710,15 @@ private final class MiniWebSocketServer: @unchecked Sendable {
                 let accept = Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString()
                 let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
                 conn.send(content: Data(response.utf8), completion: .contentProcessed { [weak self] _ in
-                    self?.sendSnapshotThenClose(conn)
+                    guard let self else { return }
+                    switch self.mode {
+                    case .snapshotThenClose:
+                        self.sendSnapshotThenClose(conn)
+                    case .slowSnapshot(let chunkSize, let chunkDelay):
+                        self.sendSnapshotSlowly(conn, chunkSize: chunkSize, chunkDelay: chunkDelay)
+                    case .handshakeOnly:
+                        break
+                    }
                 })
             } else if !isComplete {
                 self.readUpgradeRequest(conn, buffer: accumulated)
@@ -488,23 +726,64 @@ private final class MiniWebSocketServer: @unchecked Sendable {
         }
     }
 
-    private func sendSnapshotThenClose(_ conn: NWConnection) {
-        var frame = Data([0x81, 127])
-        var length = UInt64(textPayload.count).bigEndian
-        withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
+    private func textFrame() -> Data {
+        var frame = Data([0x81])
+        let count = textPayload.count
+        if count <= 125 {
+            frame.append(UInt8(count))
+        } else if count <= 65_535 {
+            frame.append(126)
+            var length = UInt16(count).bigEndian
+            withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
+        } else {
+            frame.append(127)
+            var length = UInt64(count).bigEndian
+            withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
+        }
         frame.append(textPayload)
-        conn.send(content: frame, completion: .contentProcessed { [weak self] _ in
-            guard let self else { return }
-            let reason = Data(self.closeReason.utf8)
-            var closeFrame = Data([0x88, UInt8(2 + reason.count), UInt8(self.closeCode >> 8), UInt8(self.closeCode & 0xff)])
-            closeFrame.append(reason)
-            self.queue.asyncAfter(deadline: .now() + 0.1) {
-                conn.send(content: closeFrame, completion: .contentProcessed { _ in
-                    self.queue.asyncAfter(deadline: .now() + 0.2) {
-                        conn.cancel()
-                    }
-                })
+        return frame
+    }
+
+    private func sendSnapshotSlowly(_ conn: NWConnection, chunkSize: Int, chunkDelay: TimeInterval) {
+        let frame = textFrame()
+        let step = max(1, chunkSize)
+        var chunks: [Data] = []
+        var offset = 0
+        while offset < frame.count {
+            let end = min(frame.count, offset + step)
+            chunks.append(frame.subdata(in: offset..<end))
+            offset = end
+        }
+        func sendNext(_ index: Int) {
+            guard index < chunks.count else {
+                self.sendClose(conn)
+                return
             }
+            conn.send(content: chunks[index], completion: .contentProcessed { _ in
+                self.queue.asyncAfter(deadline: .now() + chunkDelay) {
+                    sendNext(index + 1)
+                }
+            })
+        }
+        sendNext(0)
+    }
+
+    private func sendSnapshotThenClose(_ conn: NWConnection) {
+        conn.send(content: textFrame(), completion: .contentProcessed { [weak self] _ in
+            self?.sendClose(conn)
         })
+    }
+
+    private func sendClose(_ conn: NWConnection) {
+        let reason = Data(closeReason.utf8)
+        var closeFrame = Data([0x88, UInt8(2 + reason.count), UInt8(closeCode >> 8), UInt8(closeCode & 0xff)])
+        closeFrame.append(reason)
+        queue.asyncAfter(deadline: .now() + 0.1) {
+            conn.send(content: closeFrame, completion: .contentProcessed { _ in
+                self.queue.asyncAfter(deadline: .now() + 0.2) {
+                    conn.cancel()
+                }
+            })
+        }
     }
 }

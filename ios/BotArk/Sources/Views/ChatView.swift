@@ -98,7 +98,7 @@ struct ChatView: View {
     private func studioCanvas(for bot: SyncedBot) -> some View {
         let isTyping = store.typingByBotId[bot.id] == true
         let canSend = store.canSend(to: bot)
-        let canAttach = store.connectionState.isBridgeConnected
+        let canAttach = store.canAttachPhotos
 
         return VStack(spacing: 0) {
             // Custom minimal studio header
