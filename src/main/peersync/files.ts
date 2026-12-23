@@ -5,7 +5,7 @@
  */
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { writeJsonAtomic } from '../jsonFile'
+import { writeJsonAtomic, writeTextAtomic } from '../jsonFile'
 import { PeerSyncError } from './errors'
 import { quarantineCorruptFile } from './quarantine'
 import { ROSTER_OUTBOX_PER_PEER } from './limits'
@@ -52,9 +52,12 @@ export class PeerFiles {
   /** Legacy v1 file: ids that were not stored per peer. */
   private legacySeen: string[] = []
   private outbox: OutboxItem[] = []
-  private readonly inflight = new Set<string>()
+  private readonly outboxByPeer = new Map<string, OutboxItem[]>()
+  private outboxRemoved = 0
+  private outboxBodyCache: { removed: number; length: number; body: string } | null = null
+  private readonly inflight = new Map<string, Set<string>>()
   /** Sent once without an ack. Skipped until everything sendable behind it has had a turn. */
-  private readonly deferred = new Set<string>()
+  private readonly deferred = new Map<string, Set<string>>()
   private sessions: Record<string, SessionNote> = {}
   private readonly transcripts = new Map<string, PeerTranscriptEntry[]>()
   private readonly dirtyTranscripts = new Set<string>()
@@ -62,6 +65,12 @@ export class PeerFiles {
   private readonly pendingIds = new Set<string>()
   private seenDirty = false
   private transcriptTimer: ReturnType<typeof setTimeout> | null = null
+  private sessionRevisionCounter = 0
+
+  /** Increments when session acceptance or negotiated capabilities change. */
+  get sessionRevision(): number {
+    return this.sessionRevisionCounter
+  }
 
   constructor(directory: string, options?: PeerFilesOptions) {
     this.onDurable = options?.onDurable
@@ -72,6 +81,7 @@ export class PeerFiles {
     this.transcriptDir = join(directory, 'transcripts')
     this.loadSeen()
     this.outbox = readOutbox(this.outboxPath)
+    for (const item of this.outbox) this.pushPeerOutbox(item)
     this.sessions = readSessions(this.sessionPath)
     this.loadTranscripts()
   }
@@ -157,12 +167,19 @@ export class PeerFiles {
   }
 
   enqueue(item: OutboxItem, perPeer = 32): void {
-    if (this.outbox.some((entry) => entry.peerId === item.peerId && entry.id === item.id)) return
+    const queued = this.outboxByPeer.get(item.peerId)
+    if (queued?.some((entry) => entry.id === item.id)) return
     const roster = item.channel === 'room-roster'
     const cap = roster ? ROSTER_OUTBOX_PER_PEER : perPeer
-    const count = this.outbox.filter((entry) => entry.peerId === item.peerId && (entry.channel === 'room-roster') === roster).length
+    let count = 0
+    if (queued) {
+      for (const entry of queued) {
+        if ((entry.channel === 'room-roster') === roster) count += 1
+      }
+    }
     if (count >= cap) throw new PeerSyncError('outbox-full', 'PeerSync outbox is full')
     this.outbox.push(item)
+    this.pushPeerOutbox(item)
     this.persistOutbox()
   }
 
@@ -172,26 +189,27 @@ export class PeerFiles {
    * DMs stay in order, and so do rosters and human messages of one room.
    */
   nextOutbox(peerId: string): OutboxItem | null {
-    const queued = this.outbox.filter((item) => item.peerId === peerId)
-    const next = this.pickOutbox(queued)
+    const queued = this.outboxByPeer.get(peerId)
+    if (!queued || queued.length === 0) return null
+    const sent = this.inflight.get(peerId)
+    const next = this.pickOutbox(queued, sent, this.deferred.get(peerId))
     if (next) return next
     // Everything left has already timed out once. Start over from the oldest.
-    if (queued.some((item) => this.inflight.has(this.inflightKey(peerId, item.id)))) return null
+    if (sent && queued.some((item) => sent.has(item.id))) return null
     this.clearDeferred(peerId)
-    return this.pickOutbox(queued)
+    return this.pickOutbox(queued, sent, undefined)
   }
 
-  private pickOutbox(queued: readonly OutboxItem[]): OutboxItem | null {
-    const blocked = new Set<string>()
+  private pickOutbox(queued: readonly OutboxItem[], sent: ReadonlySet<string> | undefined, deferred: ReadonlySet<string> | undefined): OutboxItem | null {
+    let blocked: Set<string> | null = null
     for (const item of queued) {
-      const key = this.inflightKey(item.peerId, item.id)
-      if (this.inflight.has(key)) continue
-      if (this.deferred.has(key)) {
-        const lane = laneOf(item)
-        if (lane.ordered) blocked.add(lane.name)
+      if (sent?.has(item.id)) continue
+      const meta = deferred?.has(item.id) || blocked !== null ? outboxMeta(item) : null
+      if (deferred?.has(item.id)) {
+        if (meta!.ordered) (blocked ??= new Set()).add(meta!.laneName)
         continue
       }
-      if (blocked.size > 0 && blocked.has(laneOf(item).name)) continue
+      if (blocked !== null && blocked.has(meta!.laneName)) continue
       return item
     }
     return null
@@ -199,20 +217,26 @@ export class PeerFiles {
 
   /** A sent frame got no ack in time. It stays queued and lets other lanes go first. */
   deferInflight(peerId: string, id: string): void {
-    const key = this.inflightKey(peerId, id)
-    this.inflight.delete(key)
-    this.deferred.add(key)
+    this.inflight.get(peerId)?.delete(id)
+    let set = this.deferred.get(peerId)
+    if (!set) {
+      set = new Set()
+      this.deferred.set(peerId, set)
+    }
+    set.add(id)
   }
 
   private clearDeferred(peerId: string): void {
-    const prefix = `${peerId}\0`
-    for (const key of this.deferred) {
-      if (key.startsWith(prefix)) this.deferred.delete(key)
-    }
+    this.deferred.delete(peerId)
   }
 
   markInflight(peerId: string, id: string): void {
-    this.inflight.add(this.inflightKey(peerId, id))
+    let set = this.inflight.get(peerId)
+    if (!set) {
+      set = new Set()
+      this.inflight.set(peerId, set)
+    }
+    set.add(id)
   }
 
   clearInflight(peerId?: string): void {
@@ -221,30 +245,40 @@ export class PeerFiles {
       this.deferred.clear()
       return
     }
-    this.clearDeferred(peerId)
-    const prefix = `${peerId}\0`
-    for (const key of this.inflight) {
-      if (key.startsWith(prefix)) this.inflight.delete(key)
-    }
+    this.deferred.delete(peerId)
+    this.inflight.delete(peerId)
   }
 
   /** Remove one queued frame only when both the peer and the id match. */
   acknowledge(peerId: string, id: string): OutboxItem | null {
-    this.inflight.delete(this.inflightKey(peerId, id))
-    this.deferred.delete(this.inflightKey(peerId, id))
-    const found = this.outbox.find((item) => item.peerId === peerId && item.id === id) ?? null
-    if (!found) return null
-    this.outbox = this.outbox.filter((item) => item !== found)
+    this.inflight.get(peerId)?.delete(id)
+    this.deferred.get(peerId)?.delete(id)
+    const queued = this.outboxByPeer.get(peerId)
+    const peerIndex = queued ? queued.findIndex((item) => item.id === id) : -1
+    if (peerIndex < 0 || !queued) return null
+    const found = queued[peerIndex]!
+    queued.splice(peerIndex, 1)
+    if (queued.length === 0) this.outboxByPeer.delete(peerId)
+    const index = this.outbox.indexOf(found)
+    if (index >= 0) this.outbox.splice(index, 1)
+    this.outboxRemoved += 1
     this.persistOutbox()
     return found
+  }
+
+  /** O(peer queue) check used by retry timers without cloning the whole outbox. */
+  hasQueued(peerId: string, id: string): boolean {
+    return this.outboxByPeer.get(peerId)?.some((item) => item.id === id) === true
   }
 
   /** Roster epochs for one room still queued for a peer. */
   queuedRosterEpochs(peerId: string, roomId: string): Set<number> {
     const epochs = new Set<number>()
-    for (const item of this.outbox) {
-      if (item.peerId !== peerId || item.channel !== 'room-roster') continue
-      const ref = roomRef(item.body)
+    const queued = this.outboxByPeer.get(peerId)
+    if (!queued) return epochs
+    for (const item of queued) {
+      if (item.channel !== 'room-roster') continue
+      const ref = outboxMeta(item).roomRef
       if (ref && ref.roomId === roomId) epochs.add(ref.epoch)
     }
     return epochs
@@ -257,28 +291,46 @@ export class PeerFiles {
    */
   enqueueRosterInOrder(item: OutboxItem): void {
     if (item.channel !== 'room-roster') throw new PeerSyncError('store-corrupt', 'Only roster frames can be slotted')
-    const ref = roomRef(item.body)
+    const ref = outboxMeta(item).roomRef
     if (!ref) throw new PeerSyncError('store-corrupt', 'Roster frame has no room reference')
-    if (this.outbox.some((entry) => entry.peerId === item.peerId && entry.id === item.id)) return
-    const count = this.outbox.filter((entry) => entry.peerId === item.peerId && entry.channel === 'room-roster').length
-    if (count >= ROSTER_OUTBOX_PER_PEER) throw new PeerSyncError('outbox-full', 'PeerSync outbox is full')
-    const index = this.outbox.findIndex((entry) => {
-      if (entry.peerId !== item.peerId || (entry.channel !== 'room' && entry.channel !== 'room-roster')) return false
-      const other = roomRef(entry.body)
+    const queued = this.outboxByPeer.get(item.peerId)
+    if (queued?.some((entry) => entry.id === item.id)) return
+    const precedes = (entry: OutboxItem): boolean => {
+      if (entry.channel !== 'room' && entry.channel !== 'room-roster') return false
+      const other = outboxMeta(entry).roomRef
       if (!other || other.roomId !== ref.roomId) return false
       return entry.channel === 'room-roster' ? other.epoch > ref.epoch : other.epoch >= ref.epoch
-    })
-    if (index < 0) this.outbox.push(item)
-    else this.outbox.splice(index, 0, item)
+    }
+    let count = 0
+    if (queued) {
+      for (const entry of queued) {
+        if (entry.channel === 'room-roster') count += 1
+      }
+    }
+    if (count >= ROSTER_OUTBOX_PER_PEER) throw new PeerSyncError('outbox-full', 'PeerSync outbox is full')
+    if (!queued) {
+      this.outbox.push(item)
+      this.pushPeerOutbox(item)
+    } else {
+      const target = queued.find(precedes)
+      if (!target) {
+        this.outbox.push(item)
+        queued.push(item)
+      } else {
+        this.outbox.splice(this.outbox.indexOf(target), 0, item)
+        queued.splice(queued.indexOf(target), 0, item)
+        this.outboxRemoved += 1
+      }
+    }
     this.persistOutbox()
   }
 
   /** Drop every queued DM for a revoked or declined peer. */
   dropPeer(peerId: string): void {
     this.clearInflight(peerId)
-    const next = this.outbox.filter((item) => item.peerId !== peerId)
-    if (next.length === this.outbox.length) return
-    this.outbox = next
+    if (!this.outboxByPeer.delete(peerId)) return
+    this.outbox = this.outbox.filter((item) => item.peerId !== peerId)
+    this.outboxRemoved += 1
     this.persistOutbox()
   }
 
@@ -287,11 +339,16 @@ export class PeerFiles {
   }
 
   hasInflight(peerId: string): boolean {
-    const prefix = `${peerId}\0`
-    for (const key of this.inflight) {
-      if (key.startsWith(prefix)) return true
+    return (this.inflight.get(peerId)?.size ?? 0) > 0
+  }
+
+  private pushPeerOutbox(item: OutboxItem): void {
+    let queued = this.outboxByPeer.get(item.peerId)
+    if (!queued) {
+      queued = []
+      this.outboxByPeer.set(item.peerId, queued)
     }
-    return false
+    queued.push(item)
   }
 
   setSas(peerId: string, sas: string): void {
@@ -327,10 +384,6 @@ export class PeerFiles {
   caps(peerId: string): readonly string[] | null {
     const caps = this.sessions[peerId]?.caps
     return caps ? [...caps] : null
-  }
-
-  private inflightKey(peerId: string, id: string): string {
-    return `${peerId}\0${id}`
   }
 
   private pendingKey(peerId: string, id: string): string {
@@ -434,11 +487,32 @@ export class PeerFiles {
   }
 
   private persistOutbox(): void {
-    writeJsonAtomic(this.outboxPath, { version: 1, items: this.outbox }, 0o600)
+    const length = this.outbox.length
+    const cached = this.outboxBodyCache
+    let body: string
+    if (cached && cached.removed === this.outboxRemoved && length >= cached.length) {
+      const tail: string[] = []
+      for (let index = cached.length; index < length; index += 1) {
+        tail.push(outboxMeta(this.outbox[index]!).json)
+      }
+      body = cached.body + (cached.length > 0 && tail.length > 0 ? ',\n    ' : '') + tail.join(',\n    ')
+    } else {
+      const fragments = new Array<string>(length)
+      for (let index = 0; index < length; index += 1) {
+        fragments[index] = outboxMeta(this.outbox[index]!).json
+      }
+      body = fragments.join(',\n    ')
+    }
+    this.outboxBodyCache = { removed: this.outboxRemoved, length, body }
+    const payload = length === 0
+      ? '{\n  "version": 1,\n  "items": []\n}'
+      : '{\n  "version": 1,\n  "items": [\n    ' + body + '\n  ]\n}'
+    writeTextAtomic(this.outboxPath, payload, 0o600)
   }
 
   private persistSessions(): void {
     writeJsonAtomic(this.sessionPath, { version: 1, peers: this.sessions }, 0o600)
+    this.sessionRevisionCounter += 1
   }
 }
 
@@ -551,27 +625,73 @@ function isRecord(raw: unknown): raw is Record<string, unknown> {
   return Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw)
 }
 
-/** Room id and epoch of a queued room frame, or null for anything else. */
-function roomRef(body: string): { roomId: string; epoch: number } | null {
-  try {
-    const parsed = JSON.parse(body) as { roomId?: unknown; epoch?: unknown }
-    if (typeof parsed.roomId !== 'string' || typeof parsed.epoch !== 'number') return null
-    return { roomId: parsed.roomId, epoch: parsed.epoch }
-  } catch {
-    return null
-  }
+interface OutboxMeta {
+  id: string
+  peerId: string
+  body: string
+  createdAt: number
+  channel: OutboxItem['channel']
+  laneName: string
+  ordered: boolean
+  roomRef: { roomId: string; epoch: number } | null
+  json: string
 }
 
+const outboxMetaCache = new WeakMap<OutboxItem, OutboxMeta>()
+
 /**
- * Frames in one lane are sent in order. Bot frames belong to their room but
- * nothing depends on them, so an unacked one does not block the lane.
+ * Memoized lane ordering, room reference, and pretty-printed JSON fragment for
+ * an outbox row. Field checks guard against a caller mutating a row in place.
  */
-function laneOf(item: OutboxItem): { name: string; ordered: boolean } {
-  if (item.channel === undefined) return { name: 'dm', ordered: true }
-  try {
-    const parsed = JSON.parse(item.body) as { type?: unknown; roomId?: unknown; certId?: unknown }
-    return { name: `room:${String(parsed.roomId)}`, ordered: parsed.type !== 'bot.cert' && parsed.certId === undefined }
-  } catch {
-    return { name: 'room:', ordered: false }
+function outboxMeta(item: OutboxItem): OutboxMeta {
+  const proto: unknown = Object.getPrototypeOf(item)
+  if (proto === Object.prototype || proto === null) {
+    const cached = outboxMetaCache.get(item)
+    if (
+      cached
+      && cached.id === item.id
+      && cached.peerId === item.peerId
+      && cached.body === item.body
+      && cached.createdAt === item.createdAt
+      && cached.channel === item.channel
+    ) {
+      return cached
+    }
   }
+  let laneName = 'dm'
+  let ordered = true
+  let ref: { roomId: string; epoch: number } | null = null
+  if (item.channel !== undefined) {
+    type ParsedFrame = { type?: unknown; roomId?: unknown; epoch?: unknown; certId?: unknown }
+    let parsed: ParsedFrame | null = null
+    let failed = false
+    try {
+      parsed = JSON.parse(item.body) as ParsedFrame | null
+    } catch {
+      failed = true
+    }
+    if (failed || parsed === null) {
+      laneName = 'room:'
+      ordered = false
+    } else {
+      laneName = `room:${String(parsed.roomId)}`
+      ordered = parsed.type !== 'bot.cert' && parsed.certId === undefined
+      if (typeof parsed.roomId === 'string' && typeof parsed.epoch === 'number') {
+        ref = { roomId: parsed.roomId, epoch: parsed.epoch }
+      }
+    }
+  }
+  const meta: OutboxMeta = {
+    id: item.id,
+    peerId: item.peerId,
+    body: item.body,
+    createdAt: item.createdAt,
+    channel: item.channel,
+    laneName,
+    ordered,
+    roomRef: ref,
+    json: JSON.stringify(item, null, 2).replace(/\n/g, '\n    ')
+  }
+  if (proto === Object.prototype || proto === null) outboxMetaCache.set(item, meta)
+  return meta
 }

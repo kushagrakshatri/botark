@@ -5,7 +5,7 @@
  */
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { writeJsonAtomic } from '../jsonFile'
+import { writeJsonAtomic, writeTextAtomic } from '../jsonFile'
 import { PeerSyncError } from './errors'
 import { quarantineCorruptFile } from './quarantine'
 import {
@@ -17,6 +17,8 @@ import {
 } from './room'
 
 const SEEN_MAX = 8192
+/** Amortizes FIFO compaction; `seen` still evicts immediately at `SEEN_MAX`. */
+const SEEN_SLACK = 256
 const MESSAGE_MAX = 2000
 /** IPC tail. Matches the DM transcript window. */
 export const VIEW_MAX = 200
@@ -142,7 +144,7 @@ export class RoomStore {
     }
     for (const roomId of rooms) {
       const room = this.rooms.get(roomId)
-      if (room) writeJsonAtomic(roomPath(this.dir, roomId), { version: 1, room }, 0o600)
+      if (room) writeTextAtomic(roomPath(this.dir, roomId), serializeRoomFile(room), 0o600)
     }
     this.dirty.clear()
     if (writeSeen) {
@@ -161,9 +163,13 @@ export class RoomStore {
     if (seenId && !this.seen.has(seenId)) {
       this.seen.add(seenId)
       this.seenOrder.push(seenId)
-      if (this.seenOrder.length > SEEN_MAX) {
-        const dropped = this.seenOrder.splice(0, this.seenOrder.length - SEEN_MAX)
-        for (const id of dropped) this.seen.delete(id)
+      if (this.seen.size > SEEN_MAX) {
+        const start = this.seenOrder.length - this.seen.size
+        const dropCount = this.seen.size - SEEN_MAX
+        for (let index = 0; index < dropCount; index += 1) this.seen.delete(this.seenOrder[start + index]!)
+      }
+      if (this.seenOrder.length > SEEN_MAX + SEEN_SLACK) {
+        this.seenOrder.splice(0, this.seenOrder.length - SEEN_MAX)
       }
       this.seenDirty = true
       if (!critical) this.pendingIds.add(seenId)
@@ -182,7 +188,8 @@ export class RoomStore {
   }
 
   private persistSeen(): void {
-    writeJsonAtomic(this.seenPath, { version: 1, ids: [...this.seenOrder] }, 0o600)
+    const ids = this.seenOrder.length > SEEN_MAX ? this.seenOrder.slice(-SEEN_MAX) : this.seenOrder
+    writeJsonAtomic(this.seenPath, { version: 1, ids }, 0o600)
   }
 
   private loadSeen(): void {
@@ -449,7 +456,17 @@ function parseConflict(raw: unknown): StoredConflict | null {
 }
 
 function assertRoom(room: StoredRoom): void {
-  if (room.messages.length > MESSAGE_MAX) room.messages.splice(0, room.messages.length - MESSAGE_MAX)
+  if (room.messages.length > MESSAGE_MAX) {
+    room.messages.splice(0, room.messages.length - MESSAGE_MAX)
+  }
+  let ascending = true
+  for (let index = 1; index < room.epochs.length; index += 1) {
+    if (room.epochs[index - 1]!.epoch >= room.epochs[index]!.epoch) {
+      ascending = false
+      break
+    }
+  }
+  if (ascending) return
   const epochs = [...room.epochs].sort((a, b) => a.epoch - b.epoch)
   const seenEpochs = new Set<number>()
   for (const epoch of epochs) {
@@ -459,6 +476,151 @@ function assertRoom(room: StoredRoom): void {
     seenEpochs.add(epoch.epoch)
   }
   room.epochs = epochs
+}
+
+const ROOM_KEYS_WITH_HOP = [
+  'roomId',
+  'anchorEpoch',
+  'joinedEpoch',
+  'lamport',
+  'botHop',
+  'muted',
+  'archived',
+  'left',
+  'conflict',
+  'rosterAck',
+  'epochs',
+  'messages'
+] as const
+const ROOM_KEYS_WITHOUT_HOP = ROOM_KEYS_WITH_HOP.filter((key) => key !== 'botHop')
+
+interface CachedRoomMessages {
+  array: StoredRoomMessage[]
+  refs: StoredRoomMessage[]
+  fragments: string[]
+  head: number
+  json: string
+  depth: number
+}
+
+const MESSAGES_OPEN = '[\n      '
+const MESSAGES_SEP = ',\n      '
+const MESSAGES_CLOSE = '\n    ]'
+/** Rebuild from fragments periodically so V8 concatenation ropes stay shallow. */
+const MESSAGES_MAX_DEPTH = 64
+
+const roomMessagesJson = new WeakMap<StoredRoom, CachedRoomMessages>()
+
+/**
+ * Byte-for-byte identical to `JSON.stringify({ version: 1, room }, null, 2)`.
+ * Reuses cached message fragments so roster-only saves and small appends do not
+ * re-serialize all 2,000 transcript rows. Falls back to `JSON.stringify` if a
+ * room ever carries non-canonical keys or prototypes.
+ */
+function serializeRoomFile(room: StoredRoom): string {
+  if (!hasCanonicalRoomShape(room)) return JSON.stringify({ version: 1, room }, null, 2)
+  const head = JSON.stringify({
+    roomId: room.roomId,
+    anchorEpoch: room.anchorEpoch,
+    joinedEpoch: room.joinedEpoch,
+    lamport: room.lamport,
+    ...(room.botHop !== undefined ? { botHop: room.botHop } : {}),
+    muted: room.muted,
+    archived: room.archived,
+    left: room.left,
+    conflict: room.conflict,
+    rosterAck: room.rosterAck
+  }, null, 2)
+  const epochs = JSON.stringify(room.epochs, null, 2).replace(/\n/g, '\n    ')
+  return '{\n  "version": 1,\n  "room": {\n  '
+    + head.slice(2, -2).replace(/\n/g, '\n  ')
+    + ',\n    "epochs": '
+    + epochs
+    + ',\n    "messages": '
+    + serializeRoomMessages(room)
+    + '\n  }\n}'
+}
+
+function messageFragment(message: StoredRoomMessage): string {
+  return JSON.stringify(message, null, 2).replace(/\n/g, '\n      ')
+}
+
+function serializeRoomMessages(room: StoredRoom): string {
+  const messages = room.messages
+  const length = messages.length
+  const cached = roomMessagesJson.get(room)
+  if (!cached || cached.array !== messages) {
+    return rebuildRoomMessages(room, 0, length)
+  }
+  const prevLength = cached.fragments.length - cached.head
+  const first = length > 0 ? messages[0] : undefined
+  const last = length > 0 ? messages[length - 1] : undefined
+  if (
+    length === prevLength
+    && (length === 0 || (first === cached.refs[cached.head] && last === cached.refs[cached.fragments.length - 1]))
+  ) {
+    return cached.json
+  }
+  const minLength = Math.min(prevLength, length)
+  let removed = 0
+  while (removed < minLength && cached.refs[cached.head + removed] !== first) removed += 1
+  const kept = prevLength - removed
+  const appended = length - kept
+  const tailMatches = appended === 0
+    ? last === cached.refs[cached.fragments.length - 1]
+    : messages[kept - 1] === cached.refs[cached.fragments.length - 1]
+  if (
+    removed >= prevLength
+    || appended < 0
+    || kept <= 0
+    || !tailMatches
+    || cached.depth >= MESSAGES_MAX_DEPTH
+  ) {
+    return rebuildRoomMessages(room, 0, length)
+  }
+  let cut = MESSAGES_OPEN.length
+  for (let index = 0; index < removed; index += 1) {
+    cut += cached.fragments[cached.head + index]!.length + MESSAGES_SEP.length
+  }
+  const middle = cached.json.slice(cut, cached.json.length - MESSAGES_CLOSE.length)
+  const tail: string[] = new Array(appended)
+  for (let index = 0; index < appended; index += 1) {
+    const message = messages[kept + index]!
+    cached.refs.push(message)
+    tail[index] = messageFragment(message)
+  }
+  if (appended > 0) {
+    for (const fragment of tail) cached.fragments.push(fragment)
+  }
+  cached.head += removed
+  cached.json = MESSAGES_OPEN + middle + (appended > 0 ? MESSAGES_SEP + tail.join(MESSAGES_SEP) : '') + MESSAGES_CLOSE
+  cached.depth += 1
+  if (cached.head >= 1024) {
+    cached.refs = cached.refs.slice(cached.head)
+    cached.fragments = cached.fragments.slice(cached.head)
+    cached.head = 0
+  }
+  return cached.json
+}
+
+function rebuildRoomMessages(room: StoredRoom, from: number, to: number): string {
+  const refs = room.messages.slice(from, to)
+  const fragments = refs.map(messageFragment)
+  const json = fragments.length === 0 ? '[]' : MESSAGES_OPEN + fragments.join(MESSAGES_SEP) + MESSAGES_CLOSE
+  roomMessagesJson.set(room, { array: room.messages, refs, fragments, head: 0, json, depth: 0 })
+  return json
+}
+
+function hasCanonicalRoomShape(room: StoredRoom): boolean {
+  const proto: unknown = Object.getPrototypeOf(room)
+  if (proto !== Object.prototype && proto !== null) return false
+  const expected = room.botHop !== undefined ? ROOM_KEYS_WITH_HOP : ROOM_KEYS_WITHOUT_HOP
+  const keys = Object.keys(room)
+  if (keys.length !== expected.length) return false
+  for (let index = 0; index < expected.length; index += 1) {
+    if (keys[index] !== expected[index]) return false
+  }
+  return Array.isArray(room.epochs) && Array.isArray(room.messages)
 }
 
 function readJson(path: string): unknown {

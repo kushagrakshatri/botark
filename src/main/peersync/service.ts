@@ -233,6 +233,7 @@ export class PeerSyncService {
         this.flush(peerId)
       },
       queuedRosterEpochs: (peerId, roomId) => this.files.queuedRosterEpochs(peerId, roomId),
+      directoryRevision: () => this.store.revision + this.files.sessionRevision,
       enqueueRosterInOrder: (peerId, frame) => {
         if (frame.type !== 'room.roster') throw new PeerSyncError('room-invalid', 'Only roster frames can be slotted')
         const body = Buffer.from(encodeFrame(frame)).toString('utf8')
@@ -573,7 +574,7 @@ export class PeerSyncService {
   }
 
   attachBot(roomId: string, displayName: string, accountId: string, platformId: string = DEFAULT_ISOLATED_PLATFORM): { certId: string; botRef: string; admitted: boolean } {
-    const view = this.rooms.snapshot().rooms.find((room) => room.roomId === roomId)
+    const view = this.rooms.roomView(roomId)
     if (!view || view.left || view.conflict) throw new PeerSyncError('room-forbidden', 'That room cannot take a bot')
     this.rooms.assertBotSlot(roomId, this.options.identity.peerId)
     const issued = this.certs.issue({
@@ -614,7 +615,7 @@ export class PeerSyncService {
     }
     const unsupported = isolatedAdapterReason(local.platformId)
     if (unsupported) throw new PeerSyncError('unsupported', unsupported)
-    const view = this.rooms.snapshot().rooms.find((room) => room.roomId === roomId)
+    const view = this.rooms.roomView(roomId)
     if (!view || view.left || view.conflict) throw new PeerSyncError('room-forbidden', 'That room cannot dispatch')
     if (!view.bots.some((bot) => bot.certId === certId)) throw new PeerSyncError('room-forbidden', 'Bot is not on the roster')
     const inflightKey = `${roomId}\0${certId}`
@@ -1411,7 +1412,7 @@ export class PeerSyncService {
     const delay = link?.via === 'relay' ? 1000 : 200
     const timer = setTimeout(() => {
       this.timers.delete(timer)
-      if (!this.files.listOutbox().some((item) => item.peerId === peerId && item.id === id)) return
+      if (!this.files.hasQueued(peerId, id)) return
       this.files.deferInflight(peerId, id)
       this.pump(peerId)
     }, delay)

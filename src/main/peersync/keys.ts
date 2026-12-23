@@ -94,6 +94,13 @@ export function assertX25519PublicKey(publicKey: Uint8Array): void {
 }
 
 /**
+ * Bounded FIFO of canonical Ed25519 encodings that already passed decompression
+ * and the torsion check. Sized for 256 peers plus 256 room bot certificates.
+ */
+const ED25519_VALIDATED_MAX = 512
+const validatedEd25519Keys = new Set<string>()
+
+/**
  * Accept a canonical 32-byte Ed25519 public key.
  * Decompresses y with RFC 8032 §5.1.3 and rejects small-order points.
  */
@@ -101,6 +108,8 @@ export function assertEd25519PublicKey(publicKey: Uint8Array): void {
   if (!(publicKey instanceof Uint8Array) || publicKey.byteLength !== 32) {
     throw new PeerSyncError('public-key', 'Ed25519 public key must be 32 bytes')
   }
+  const encoded = Buffer.from(publicKey.buffer, publicKey.byteOffset, 32).toString('base64url')
+  if (validatedEd25519Keys.has(encoded)) return
   const signBit = (publicKey[31]! & 0x80) !== 0
   const y = littleEndianCoordinate(publicKey, true)
   if (y >= CURVE25519_P) {
@@ -110,6 +119,11 @@ export function assertEd25519PublicKey(publicKey: Uint8Array): void {
   if (isSmallOrderEdwardsPoint(point.x, point.y)) {
     throw new PeerSyncError('public-key', 'Ed25519 public key is a small-order point')
   }
+  if (validatedEd25519Keys.size >= ED25519_VALIDATED_MAX) {
+    const oldest = validatedEd25519Keys.values().next().value
+    if (oldest !== undefined) validatedEd25519Keys.delete(oldest)
+  }
+  validatedEd25519Keys.add(encoded)
 }
 
 function field(value: bigint): bigint {
@@ -183,26 +197,29 @@ function decompressEdwards25519(y: bigint, signBit: boolean): { x: bigint; y: bi
   return { x, y }
 }
 
-/** Three doublings: the torsion subgroup is exactly the points with 8P = identity. */
+/**
+ * Three projective doublings: the torsion subgroup is exactly the points with
+ * 8P = (0 : 1 : 1). The a = -1, non-square d addition law is complete, so Z
+ * stays non-zero and no modular inversion is needed.
+ */
 function isSmallOrderEdwardsPoint(x: bigint, y: bigint): boolean {
   let px = x
   let py = y
+  let pz = 1n
   for (let step = 0; step < 3; step += 1) {
-    const doubled = edwardsDouble(px, py)
-    px = doubled.x
-    py = doubled.y
+    const sum = field(px + py)
+    const b = field(sum * sum)
+    const c = field(px * px)
+    const d = field(py * py)
+    const e = field(c + d)
+    const f = field(d - c)
+    const g = field(field(2n * field(pz * pz)) - f)
+    const h = field(b - e)
+    px = field(h * g)
+    py = field(e * f)
+    pz = field(f * g)
   }
-  return px === 0n && py === 1n
-}
-
-function edwardsDouble(x: bigint, y: bigint): { x: bigint; y: bigint } {
-  const x2 = field(x * x)
-  const y2 = field(y * y)
-  const dxy = field(EDWARDS25519_D * field(x2 * y2))
-  return {
-    x: field(field(2n * x * y) * fieldInverse(field(1n + dxy))),
-    y: field(field(y2 + x2) * fieldInverse(field(1n - dxy)))
-  }
+  return px === 0n && field(py - pz) === 0n
 }
 
 function privateKeyObject(prefix: Buffer, scalar: Uint8Array, type: 'x25519' | 'ed25519'): KeyObject {

@@ -16,7 +16,11 @@ function isTransientRenameError(error: unknown): boolean {
  * tracking a file snapshot do not have to serialize the payload twice.
  */
 export function writeJsonAtomic(path: string, data: unknown, mode = 0o600): string {
-  const payload = JSON.stringify(data, null, 2)
+  return writeTextAtomic(path, JSON.stringify(data, null, 2), mode)
+}
+
+/** Atomic mode-0600 write for callers that already hold the exact serialized JSON text. */
+export function writeTextAtomic(path: string, payload: string, mode = 0o600): string {
   mkdirSync(dirname(path), { recursive: true })
   const tmp = `${path}.${randomUUID()}.tmp`
   try {

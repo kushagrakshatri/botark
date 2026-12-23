@@ -103,6 +103,12 @@ export class PeerStore {
   private peers = new Map<string, PeerRecord>()
   /** Exact file text last loaded or written. Null when the file was absent. */
   private snapshot: string | null = null
+  private revisionCounter = 0
+
+  /** Increments on every committed peer add, verify, endpoint update, revoke, or remove. */
+  get revision(): number {
+    return this.revisionCounter
+  }
 
   constructor(directory: string, options?: PeerStoreOptions) {
     if (typeof directory !== 'string' || directory.trim() === '') {
@@ -388,6 +394,7 @@ export class PeerStore {
         .sort((a, b) => compareText(a.peerId, b.peerId))
     }
     this.snapshot = writeJsonAtomic(this.path, payload, 0o600)
+    this.revisionCounter += 1
   }
 
   private load(): void {

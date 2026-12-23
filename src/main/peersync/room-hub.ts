@@ -11,7 +11,7 @@ import { BOT_HOP_LIMIT } from './bot-guardrails'
 import { hasLoneSurrogate, isBotFrame, MAX_REVOKED_CERT_IDS, type PeerFrame } from './envelope'
 import type { PeerRoomMessageView, PeerRoomView } from '@shared/peerSync'
 import { PeerSyncError } from './errors'
-import { VIEW_MAX, RoomStore, type StoredEpoch, type StoredRoom } from './room-store'
+import { VIEW_MAX, RoomStore, type StoredEpoch, type StoredRoom, type StoredRoomMessage } from './room-store'
 import {
   ROOM_PARTICIPANT_CAP,
   ZERO_PREV_HASH,
@@ -65,6 +65,11 @@ export interface RoomIo {
    * later epoch, so a resync never lands behind a message that needs it.
    */
   enqueueRosterInOrder?: (peerId: string, frame: PeerFrame) => void
+  /**
+   * Monotonic revision of peer labels, revocation, acceptance, and room caps.
+   * When omitted, room member/link metadata is rebuilt on every snapshot.
+   */
+  directoryRevision?: () => number
 }
 
 export interface RoomIngest {
@@ -87,9 +92,29 @@ export interface RoomHubOptions {
   onDurable?: () => void
 }
 
+interface CachedRoomSnapshot {
+  directoryRevision: number
+  epoch: StoredEpoch
+  joinedEpoch: number
+  muted: boolean
+  archived: boolean
+  left: boolean
+  conflict: StoredRoom['conflict']
+  messagesArray: StoredRoomMessage[]
+  messagesLength: number
+  firstMessage: StoredRoomMessage | undefined
+  lastMessage: StoredRoomMessage | undefined
+  view: PeerRoomView
+  transcript: PeerRoomMessageView[]
+}
+
+/** Stored messages are never edited after append, so their IPC views are immutable. */
+const messageViews = new WeakMap<StoredRoomMessage, PeerRoomMessageView>()
+
 export class RoomHub {
   private readonly store: RoomStore
   private readonly needsResync = new Set<string>()
+  private readonly roomCache = new Map<string, CachedRoomSnapshot>()
 
   constructor(directory: string, private readonly io: RoomIo, options?: RoomHubOptions) {
     this.store = new RoomStore(directory, options)
@@ -107,51 +132,99 @@ export class RoomHub {
   snapshot(): { rooms: PeerRoomView[]; transcripts: Record<string, PeerRoomMessageView[]> } {
     const rooms: PeerRoomView[] = []
     const transcripts: Record<string, PeerRoomMessageView[]> = {}
-    for (const room of this.store.list()) {
-      const current = currentEpoch(room)
-      const self = current.roster.members.find((member) => member.peerId === this.io.selfId)
-      const admin = adminOf(current.roster)
-      rooms.push({
-        roomId: room.roomId,
-        title: current.roster.title,
-        epoch: current.epoch,
-        joinedEpoch: room.joinedEpoch,
-        role: self?.role ?? 'member',
-        muted: room.muted,
-        archived: room.archived,
-        left: room.left || !self,
-        adminRevoked: this.io.isRevoked(admin.peerId),
-        conflict: room.conflict ? { epoch: room.conflict.epoch } : null,
-        members: current.roster.members.map((member) => ({
-          peerId: member.peerId,
-          role: member.role,
-          joinedEpoch: member.joinedEpoch,
-          label: this.io.label(member.peerId),
-          linked: member.peerId === this.io.selfId || this.canDeliver(member.peerId)
-        })),
-        bots: current.roster.bots.map((bot) => ({
-          botRef: bot.botRef,
-          ownerPeerId: bot.ownerPeerId,
-          displayName: bot.displayName,
-          certId: bot.certId
-        }))
-      })
-      const ordered = [...room.messages].sort(compareRoomOrder).slice(-VIEW_MAX)
-      transcripts[room.roomId] = ordered.map((message) => ({
-        id: message.id,
-        roomId: message.roomId,
-        epoch: message.epoch,
-        lamport: message.lamport,
-        from: message.from,
-        body: message.body,
-        at: message.at,
-        direction: message.direction,
-        ...(message.certId ? { certId: message.certId } : {}),
-        ...(message.botName ? { botName: message.botName } : {})
-      }))
+    const directoryRevision = this.io.directoryRevision?.() ?? -1
+    const stored = this.store.list()
+    for (const room of stored) {
+      const cached = this.snapshotRoom(room, directoryRevision)
+      rooms.push(cached.view)
+      transcripts[room.roomId] = cached.transcript
+    }
+    if (this.roomCache.size > stored.length) {
+      for (const roomId of this.roomCache.keys()) {
+        if (!this.store.get(roomId)) this.roomCache.delete(roomId)
+      }
     }
     rooms.sort((a, b) => compareText(a.title, b.title) || compareText(a.roomId, b.roomId))
     return { rooms, transcripts }
+  }
+
+  /** Single-room view without sorting or copying other rooms' transcripts. */
+  roomView(roomId: string): PeerRoomView | null {
+    const room = this.store.get(roomId)
+    if (!room) return null
+    return this.snapshotRoom(room, this.io.directoryRevision?.() ?? -1).view
+  }
+
+  private snapshotRoom(room: StoredRoom, directoryRevision: number): CachedRoomSnapshot {
+    const current = currentEpoch(room)
+    const messagesLength = room.messages.length
+    const firstMessage = messagesLength > 0 ? room.messages[0] : undefined
+    const lastMessage = messagesLength > 0 ? room.messages[messagesLength - 1] : undefined
+    const cached = this.roomCache.get(room.roomId)
+    const sameTranscript = cached !== undefined
+      && cached.messagesArray === room.messages
+      && cached.messagesLength === messagesLength
+      && cached.firstMessage === firstMessage
+      && cached.lastMessage === lastMessage
+    const sameMetadata = cached !== undefined
+      && directoryRevision >= 0
+      && cached.directoryRevision === directoryRevision
+      && cached.epoch === current
+      && cached.joinedEpoch === room.joinedEpoch
+      && cached.muted === room.muted
+      && cached.archived === room.archived
+      && cached.left === room.left
+      && cached.conflict === room.conflict
+    if (cached && sameTranscript && sameMetadata) return cached
+    const transcript = sameTranscript ? cached.transcript : transcriptWindow(room.messages)
+    const view = sameMetadata ? cached.view : this.buildRoomView(room, current)
+    const next: CachedRoomSnapshot = {
+      directoryRevision,
+      epoch: current,
+      joinedEpoch: room.joinedEpoch,
+      muted: room.muted,
+      archived: room.archived,
+      left: room.left,
+      conflict: room.conflict,
+      messagesArray: room.messages,
+      messagesLength,
+      firstMessage,
+      lastMessage,
+      view,
+      transcript
+    }
+    this.roomCache.set(room.roomId, next)
+    return next
+  }
+
+  private buildRoomView(room: StoredRoom, current: StoredEpoch): PeerRoomView {
+    const self = current.roster.members.find((member) => member.peerId === this.io.selfId)
+    const admin = adminOf(current.roster)
+    return {
+      roomId: room.roomId,
+      title: current.roster.title,
+      epoch: current.epoch,
+      joinedEpoch: room.joinedEpoch,
+      role: self?.role ?? 'member',
+      muted: room.muted,
+      archived: room.archived,
+      left: room.left || !self,
+      adminRevoked: this.io.isRevoked(admin.peerId),
+      conflict: room.conflict ? { epoch: room.conflict.epoch } : null,
+      members: current.roster.members.map((member) => ({
+        peerId: member.peerId,
+        role: member.role,
+        joinedEpoch: member.joinedEpoch,
+        label: this.io.label(member.peerId),
+        linked: member.peerId === this.io.selfId || this.canDeliver(member.peerId)
+      })),
+      bots: current.roster.bots.map((bot) => ({
+        botRef: bot.botRef,
+        ownerPeerId: bot.ownerPeerId,
+        displayName: bot.displayName,
+        certId: bot.certId
+      }))
+    }
   }
 
   create(title: string): string {
@@ -1037,9 +1110,11 @@ export class RoomHub {
   /** Newest visible messages for this room only, oldest first, within `PROMPT_BYTES`. */
   promptMessages(roomId: string): { roomId: string; from: string; body: string }[] {
     const room = this.requireRoom(roomId)
+    const ordered = this.snapshotRoom(room, this.io.directoryRevision?.() ?? -1).transcript
     const kept: { roomId: string; from: string; body: string }[] = []
     let bytes = 0
-    for (const message of [...room.messages].sort(compareRoomOrder).slice(-VIEW_MAX).reverse()) {
+    for (let index = ordered.length - 1; index >= 0; index -= 1) {
+      const message = ordered[index]!
       bytes += Buffer.byteLength(message.body, 'utf8')
       if (bytes > PROMPT_BYTES) break
       kept.push({ roomId: room.roomId, from: message.from, body: message.body })
@@ -1231,6 +1306,51 @@ function sealEpoch(roster: RoomRoster, sig: string, signerPeerId: string, signer
 
 function currentEpoch(room: StoredRoom): StoredEpoch {
   return room.epochs[room.epochs.length - 1]!
+}
+
+/**
+ * Newest `VIEW_MAX` messages in `(lamport, from, id)` order. Steady-state
+ * appends are already ordered, so a linear boundary check avoids copying and
+ * sorting the full 2,000-message transcript; out-of-order arrival falls back
+ * to the exact full sort.
+ */
+function transcriptWindow(messages: readonly StoredRoomMessage[]): PeerRoomMessageView[] {
+  const length = messages.length
+  if (length === 0) return []
+  const start = Math.max(0, length - VIEW_MAX)
+  const firstTail = messages[start]!
+  let ordered = true
+  for (let index = 0; index < start && ordered; index += 1) {
+    if (compareRoomOrder(messages[index]!, firstTail) > 0) ordered = false
+  }
+  for (let index = start + 1; index < length && ordered; index += 1) {
+    if (compareRoomOrder(messages[index - 1]!, messages[index]!) > 0) ordered = false
+  }
+  if (ordered) {
+    const views: PeerRoomMessageView[] = new Array(length - start)
+    for (let index = start; index < length; index += 1) views[index - start] = messageView(messages[index]!)
+    return views
+  }
+  return [...messages].sort(compareRoomOrder).slice(-VIEW_MAX).map(messageView)
+}
+
+function messageView(message: StoredRoomMessage): PeerRoomMessageView {
+  const cached = messageViews.get(message)
+  if (cached) return cached
+  const view: PeerRoomMessageView = {
+    id: message.id,
+    roomId: message.roomId,
+    epoch: message.epoch,
+    lamport: message.lamport,
+    from: message.from,
+    body: message.body,
+    at: message.at,
+    direction: message.direction,
+    ...(message.certId ? { certId: message.certId } : {}),
+    ...(message.botName ? { botName: message.botName } : {})
+  }
+  messageViews.set(message, view)
+  return view
 }
 
 function rosterOf(frame: Extract<PeerFrame, { type: 'room.roster' }>): RoomRoster {
