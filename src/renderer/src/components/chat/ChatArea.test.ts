@@ -594,4 +594,54 @@ describe('ChatArea composer draft lifecycle', () => {
     })
     expect(findByLabel(container, 'Message Antigravity')!.value).toBe('Draft for A')
   })
+
+  it('shows a localized alert with Retry when Muse new-session creation fails and recovers on Retry (#294)', async () => {
+    const startSession = vi.fn()
+      .mockRejectedValueOnce(new Error("Error invoking remote method 'bothub:muse:sessions:start': Error: invalid session origin or lifecycle"))
+      .mockResolvedValueOnce({ sessionId: 'sess_new' })
+    const win = window as unknown as { electron?: unknown }
+    const previousElectron = win.electron
+    win.electron = { muse: { startSession } }
+    try {
+      mountBot('meta-muse', 'sess_existing')
+      await act(async () => {
+        root.render(createElement(ChatArea))
+      })
+
+      await act(async () => {
+        await useBotStore.getState().startNewMuseSession('bot_meta-muse')
+      })
+      expect(useBotStore.getState().bots[0]?.activeSessionId).toBe('sess_existing')
+      expect(useBotStore.getState().messages['bot_meta-muse']?.map((m) => m.text)).toEqual(['Hi'])
+
+      const alertText = () => allNodes(container).find((n) => n.attributes?.['role'] === 'alert')?.textContent ?? ''
+      expect(alertText()).toContain('invalid session origin or lifecycle')
+      expect(alertText()).toContain('Your current chat is still open.')
+
+      await act(async () => {
+        usePrefsStore.setState({ locale: 'zh' })
+      })
+      expect(alertText()).toContain('无法新建会话')
+      expect(alertText()).toContain('当前对话保持不变')
+      const retryZh = allNodes(container).find((n) => n.nodeName === 'BUTTON' && n.textContent === '重试')
+      expect(retryZh).toBeDefined()
+
+      await act(async () => {
+        usePrefsStore.setState({ locale: 'en' })
+      })
+      const retryButton = allNodes(container).find((n) => n.nodeName === 'BUTTON' && n.textContent === 'Retry')!
+      expect(retryButton).toBeDefined()
+      await act(async () => {
+        retryButton.dispatchEvent(new Event('click', { bubbles: true }))
+        await Promise.resolve()
+      })
+
+      expect(startSession).toHaveBeenCalledTimes(2)
+      expect(useBotStore.getState().bots[0]?.activeSessionId).toBe('sess_new')
+      expect(useBotStore.getState().messages['bot_meta-muse']).toEqual([])
+      expect(alertText()).toBe('')
+    } finally {
+      win.electron = previousElectron
+    }
+  })
 })

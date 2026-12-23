@@ -535,6 +535,7 @@ export const JA: Record<string, string> = {
   "Could not save template.": "テンプレートを保存できませんでした。",
   "Could not save the Gemini Web Google account index. Please try again.": "Gemini Web の Google アカウントインデックスを保存できませんでした。再試行してください。",
   "Could not start a new conversation. {reason}": "新しい会話を開始できませんでした。 {reason}",
+  "Your current chat is still open. Retry to create a separate conversation, or choose one from the session list.": "現在の会話はそのまま残っています。再試行して別の会話を作成するか、セッション一覧から選んでください。",
   "Could not verify Hermes API Server connection": "Hermes API Server への接続を確認できませんでした",
   "Could not verify that {file} is empty": "{file} が空であることを確認できませんでした",
   "Could not verify your Antigravity session. Check the credentials and try again.": "Antigravity セッションを確認できませんでした。認証情報を確認して再試行してください。",

@@ -1,7 +1,7 @@
 import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { HarkBrowserCard } from '../hark/HarkBrowserCard'
 import { MuseBrowserCard } from '../muse/MuseBrowserCard'
-import { lazy, memo, Suspense, useCallback, useEffect, useRef } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import type { AttachmentMeta, PlatformId } from '@adapters/types'
 import { createId } from '@shared/id'
@@ -20,7 +20,7 @@ const OnboardingStage = lazy(() =>
   import('@/components/onboarding/OnboardingGuide').then(({ OnboardingStage }) => ({ default: OnboardingStage }))
 )
 import { getBotAccounts } from '@/lib/selectors'
-import { useBotStore } from '@/store/botStore'
+import { formatMuseNewSessionError, useBotStore } from '@/store/botStore'
 import { useDsBotSecretsStore } from '@/store/dsBotSecretsStore'
 import { useOutboxStore } from '@/store/outboxStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
@@ -121,9 +121,11 @@ function ConversationIntro({
 }
 
 export function ChatArea() {
+  useDesktopLocale()
   const bot = useBotStore((s) => s.bots.find((b) => b.id === s.selectedBotId))
   const sessionError = useBotStore((s) => s.selectedBotId ? s.hermesSessionErrors[s.selectedBotId] : undefined)
   const chatActionError = useBotStore((s) => s.selectedBotId ? s.chatActionErrors[s.selectedBotId] : undefined)
+  const museNewSessionError = useBotStore((s) => s.selectedBotId ? s.museNewSessionErrors[s.selectedBotId] : undefined)
   const accounts = useBotStore(useShallow((s) => bot ? getBotAccounts(bot, s.accounts) : NO_ACCOUNTS))
   const messages = useBotStore((s) => (s.selectedBotId ? s.messages[s.selectedBotId] : undefined) ?? NO_MESSAGES)
   const typing = useBotStore((s) => (s.selectedBotId ? s.typing[s.selectedBotId] === true : false))
@@ -236,6 +238,13 @@ export function ChatArea() {
     },
     [botId, retryMessage]
   )
+  const startNewMuseSession = useBotStore((s) => s.startNewMuseSession)
+  const [retryingNewSession, setRetryingNewSession] = useState(false)
+  const onRetryNewSession = useCallback(() => {
+    if (!botId) return
+    setRetryingNewSession(true)
+    void startNewMuseSession(botId).finally(() => setRetryingNewSession(false))
+  }, [botId, startNewMuseSession])
   const onCancel = useCallback(() => {
     if (botId) void cancelGeneration(botId).catch((error: unknown) => console.error('[bothub] Could not stop generation', error))
   }, [botId, cancelGeneration])
@@ -341,7 +350,20 @@ export function ChatArea() {
             {t('Could not start a new conversation. {reason}', { reason: sessionError })}
           </p>
         )}
-        {chatActionError && <p role="alert" className="mx-6 my-2 text-[13px] text-status-error">{chatActionError}</p>}
+        {chatActionError && (
+          <div role="alert" className="mx-6 my-2 flex items-center justify-between gap-3 text-[13px] text-status-error">
+            <p className="min-w-0 flex-1">
+              {museNewSessionError
+                ? formatMuseNewSessionError(desktopNotice(museNewSessionError))
+                : desktopNotice(chatActionError)}
+            </p>
+            {museNewSessionError && bot.platformId === 'meta-muse' && (
+              <Button size="sm" variant="secondary" disabled={retryingNewSession} onClick={onRetryNewSession}>
+                {t('Retry')}
+              </Button>
+            )}
+          </div>
+        )}
         {showWebSession && activeAccount ? (
           <ChatWebSession key={`${bot.id}:${activeAccount.id}`} bot={bot} account={activeAccount} />
         ) : (

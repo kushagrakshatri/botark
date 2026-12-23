@@ -819,7 +819,7 @@ describe('session navigation', () => {
     usePrefsStore.getState().setLocale('en')
     useBotStore.setState({
       bots: [bot], messages: {}, accounts: {}, replyingTo: {}, typing: {}, activity: {},
-      chatActionErrors: {}, hermesSessionErrors: {}, selectedBotId: bot.id
+      chatActionErrors: {}, museNewSessionErrors: {}, conversationEpochs: {}, hermesSessionErrors: {}, selectedBotId: bot.id
     })
   })
 
@@ -935,29 +935,114 @@ describe('session navigation', () => {
   })
 
   it.each([
-    () => Promise.reject(new Error("Error invoking remote method 'bothub:muse:sessions:start': Error: invalid session origin or lifecycle")),
-    () => Promise.resolve({ sessionId: null }),
-    () => Promise.resolve({ sessionId: '   ' })
-  ])('falls back to a fresh local Muse draft when session.start fails or returns no ID (#255)', async (startSession) => {
-    const account = connected('meta-muse')
-    const previous = [chatMessage('kept')]
-    useBotStore.setState({
-      bots: [{ ...bot, platformId: 'meta-muse' }],
-      accounts: { [account.id]: account },
-      messages: { [bot.id]: previous }
-    })
-    const sendMessage = vi.fn(async () => ({ messageId: 'mm_out', acceptedAt: 1, sessionId: 'allocated-by-stream' }))
-    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
-    vi.stubGlobal('window', { electron: { muse: { startSession } } })
+    ['lifecycle rejection', () => Promise.reject(new Error("Error invoking remote method 'bothub:muse:sessions:start': Error: invalid session origin or lifecycle")), 'invalid session origin or lifecycle'],
+    ['null session id', () => Promise.resolve({ sessionId: null }), 'Muse returned no session ID'],
+    ['blank session id', () => Promise.resolve({ sessionId: '   ' }), 'Muse returned no session ID'],
+    ['missing bridge', undefined, 'Muse connection unavailable']
+  ] as const)(
+    'keeps the current Muse conversation and surfaces an actionable error when session.start fails (%s) (#294)',
+    async (_label, startSession, expectedReason) => {
+      const account = connected('meta-muse')
+      const previous = [chatMessage('kept')]
+      useBotStore.setState({
+        bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: 'sess-existing' }],
+        accounts: { [account.id]: account },
+        messages: { [bot.id]: previous },
+        conversationEpochs: { [bot.id]: 3 }
+      })
+      const sendMessage = vi.fn(async () => ({ messageId: 'mm_out', acceptedAt: 1, sessionId: 'sess-existing' }))
+      vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+      vi.stubGlobal('window', { electron: { muse: startSession ? { startSession } : {} } })
 
-    await store().startNewMuseSession(bot.id)
-    expect(store().bots[0]?.activeSessionId).toBeUndefined()
-    expect(store().messages[bot.id]).toEqual([])
-    expect(store().chatActionErrors[bot.id]).toBeUndefined()
+      await store().startNewMuseSession(bot.id)
+      expect(store().bots[0]?.activeSessionId).toBe('sess-existing')
+      expect(store().messages[bot.id]).toEqual(previous)
+      expect(store().conversationEpochs[bot.id]).toBe(3)
+      expect(store().chatActionErrors[bot.id]).toContain(expectedReason)
+      expect(store().chatActionErrors[bot.id]).toContain('Your current chat is still open.')
+      expect(store().museNewSessionErrors[bot.id]).toBe(expectedReason)
+
+      await store().sendMessage(bot.id, '几点了')
+      expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess-existing' }))
+      expect(store().bots[0]?.activeSessionId).toBe('sess-existing')
+    }
+  )
+
+  it('still lets an implicit first send on an unallocated Muse bot allocate its session from ACK (#255)', async () => {
+    const account = connected('meta-muse')
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: undefined }],
+      accounts: { [account.id]: account },
+      messages: { [bot.id]: [] }
+    })
+    const sendMessage = vi.fn(async (msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+      msg.onAccepted?.('allocated-by-stream')
+      return { messageId: 'mm_out', acceptedAt: 1, sessionId: 'allocated-by-stream' }
+    })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
 
     await store().sendMessage(bot.id, '几点了')
     expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ sessionId: undefined }))
     expect(store().bots[0]?.activeSessionId).toBe('allocated-by-stream')
+    expect(store().chatActionErrors[bot.id]).toBeUndefined()
+  })
+
+  it('does not bump the draft epoch or strand queued follow-ups when startNewMuseSession fails (#294 / #262)', async () => {
+    const { evaluateBotOutboxTargetMatch } = await import('@/services/outboxDispatcher')
+    const account = connected('meta-muse')
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: undefined }],
+      accounts: { [account.id]: account },
+      messages: { [bot.id]: [] },
+      conversationEpochs: { [bot.id]: 7 }
+    })
+    vi.stubGlobal('window', {
+      electron: { muse: { startSession: vi.fn().mockRejectedValue(new Error('invalid session origin or lifecycle')) } }
+    })
+
+    await store().startNewMuseSession(bot.id)
+    expect(store().conversationEpochs[bot.id]).toBe(7)
+    const match = evaluateBotOutboxTargetMatch(
+      { kind: 'bot', botId: bot.id, accountId: account.id },
+      store().bots[0],
+      store().getConversationEpoch(bot.id),
+      7
+    )
+    expect(match.ok).toBe(true)
+  })
+
+  it('ignores a stale session.start failure after switching sessions and keeps in-flight ACK binding on failure (#294)', async () => {
+    const account = connected('meta-muse')
+    const slowStart = deferred<{ sessionId: string | null }>()
+    const startSession = vi.fn()
+      .mockReturnValueOnce(slowStart.promise)
+      .mockRejectedValueOnce(new Error('invalid session origin or lifecycle'))
+    const loadSessionHistory = vi.fn().mockResolvedValue([row('fresh')])
+    vi.stubGlobal('window', { electron: { muse: { startSession, loadSessionHistory } } })
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: undefined }],
+      accounts: { [account.id]: account },
+      messages: { [bot.id]: [] }
+    })
+    const sendMessage = vi.fn(async (msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+      msg.onAccepted?.('bound-after-failed-new-chat')
+      return { messageId: 'mm_out', acceptedAt: 1, sessionId: 'bound-after-failed-new-chat' }
+    })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+    const staleNewChat = store().startNewMuseSession(bot.id)
+    await store().switchMuseSession(bot.id, 'session-b')
+    slowStart.reject(new Error('invalid session origin or lifecycle'))
+    await staleNewChat
+    expect(store().bots[0]?.activeSessionId).toBe('session-b')
+    expect(store().chatActionErrors[bot.id]).toBeUndefined()
+
+    useBotStore.setState((s) => ({ bots: s.bots.map((b) => (b.id === bot.id ? { ...b, activeSessionId: undefined } : b)) }))
+    const sending = store().sendMessage(bot.id, 'second')
+    await store().startNewMuseSession(bot.id)
+    await sending
+    expect(store().bots[0]?.activeSessionId).toBe('bound-after-failed-new-chat')
+    expect(store().chatActionErrors[bot.id]).toContain('invalid session origin or lifecycle')
   })
 
   it('collapses a truncated local Muse reply into the fuller hydrated reply from the same turn (#255)', () => {

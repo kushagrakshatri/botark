@@ -535,6 +535,7 @@ export const ES: Record<string, string> = {
   "Could not save template.": "No se pudo guardar la plantilla.",
   "Could not save the Gemini Web Google account index. Please try again.": "No se pudo guardar el índice de cuentas de Google de Gemini Web. Inténtalo de nuevo.",
   "Could not start a new conversation. {reason}": "No se pudo iniciar una nueva conversación. {reason}",
+  "Your current chat is still open. Retry to create a separate conversation, or choose one from the session list.": "La conversación actual sigue abierta. Reintenta para crear una conversación independiente o elige una de la lista de sesiones.",
   "Could not verify Hermes API Server connection": "No se pudo verificar la conexión con el servidor de API de Hermes",
   "Could not verify that {file} is empty": "No se pudo verificar que {file} esté vacío",
   "Could not verify your Antigravity session. Check the credentials and try again.": "No se pudo verificar tu sesión de Antigravity. Comprueba las credenciales e inténtalo de nuevo.",

@@ -537,6 +537,7 @@ export const KO: Record<string, string> = {
   "Could not save template.": "템플릿을 저장하지 못했어요.",
   "Could not save the Gemini Web Google account index. Please try again.": "Gemini Web Google 계정 인덱스를 저장하지 못했어요. 다시 시도해 주세요.",
   "Could not start a new conversation. {reason}": "새 대화를 시작하지 못했어요. {reason}",
+  "Your current chat is still open. Retry to create a separate conversation, or choose one from the session list.": "현재 대화는 그대로 유지됩니다. 다시 시도해 별도 대화를 만들거나 세션 목록에서 대화를 선택하세요.",
   "Could not verify Hermes API Server connection": "Hermes API 서버 연결을 확인하지 못했어요",
   "Could not verify that {file} is empty": "{file}이(가) 비어 있는지 확인하지 못했어요",
   "Could not verify your Antigravity session. Check the credentials and try again.": "Antigravity 세션을 확인하지 못했어요. 자격 증명을 확인하고 다시 시도해 주세요.",

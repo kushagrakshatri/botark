@@ -568,6 +568,7 @@ export const CA: Record<string, string> = {
   "Could not save template.": "No s'ha pogut desar la plantilla.",
   "Could not save the Gemini Web Google account index. Please try again.": "No s’ha pogut desar l'índex de comptes de Google de Gemini Web. Torneu-ho a provar.",
   "Could not start a new conversation. {reason}": "No s’ha pogut iniciar una nova conversa. {reason}",
+  "Your current chat is still open. Retry to create a separate conversation, or choose one from the session list.": "La conversa actual continua oberta. Torna-ho a provar per crear una conversa independent o tria’n una de la llista de sessions.",
   "Could not verify Hermes API Server connection": "No s’ha pogut verificar la connexió amb el servidor d'API d'Hermes",
   "Could not verify that {file} is empty": "No s’ha pogut verificar que {file} estigui buit",
   "Could not verify your Antigravity session. Check the credentials and try again.": "No s’ha pogut verificar la sessió d'Antigravity. Comproveu les credencials i torneu-ho a provar.",
