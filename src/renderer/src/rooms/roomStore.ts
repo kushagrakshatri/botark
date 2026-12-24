@@ -393,6 +393,9 @@ export interface RoomRunLifecycleEvent {
   summary?: string
 }
 
+/** Only plain tool identifiers may surface in `list_active_runs[].lastSummary`, never arbitrary bot prose. */
+const SAFE_ROOM_TOOL_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/
+
 let roomRunObserver: ((event: RoomRunLifecycleEvent) => void) | undefined
 
 /** Observe local room-turn lifecycle transitions (used by the Dispatch MCP Active Runs bridge). */
@@ -1428,7 +1431,7 @@ async function executeWorkspaceTool(
     roomId: id,
     phase: 'waiting_tool',
     botId: member.botId,
-    summary: toolName ? `Tool: ${toolName}` : 'Running tool'
+    summary: toolName && SAFE_ROOM_TOOL_NAME_RE.test(toolName) ? `Tool: ${toolName}` : 'Running tool'
   })
   try {
     signal.throwIfAborted()

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { utf8ByteLength } from '@shared/transcriptExport'
+import { toWellFormedText, utf8ByteLength } from '@shared/transcriptExport'
 import type { DispatchRoomMessageSnapshot, DispatchRoomSnapshot } from '@shared/dispatchMcp'
 import {
   buildRoomMessagesPage,
@@ -49,6 +49,15 @@ describe('dispatchRooms pagination & argument bounds', () => {
     expect(full.messages).toHaveLength(3)
     expect(full.hasMore).toBe(false)
     expect(full.nextBefore).toBeUndefined()
+  })
+
+  it('still returns a cursor when every scanned row is excluded and older rows remain', () => {
+    const toolRows = Array.from({ length: 400 }, (_, i) => msg(`tool-${i + 1}`, `[TOOL]{"name":"read","args":{"i":${i}}}`))
+    const page = buildRoomMessagesPage({ roomId: 'room-1', messages: toolRows, hasMore: true }, { limit: 20 })
+    expect(page.messages).toEqual([])
+    expect(page.hasMore).toBe(true)
+    expect(page.nextBefore).toBe('tool-1')
+    expect(page.truncated).toBe(false)
   })
 
   it('backfills excluded rows from the scan window so pages stay full', () => {
@@ -137,6 +146,26 @@ describe('dispatchRooms sanitization & redaction', () => {
     const cleaned = sanitizeRoomMessageText('z'.repeat(10_000))
     expect(cleaned.length).toBe(DISPATCH_ROOM_MESSAGE_MAX_CHARS + 1)
     expect(cleaned.endsWith('…')).toBe(true)
+  })
+
+  it('never splits a surrogate pair when truncating message text, room names, or member names', () => {
+    const boundaryBody = `${'a'.repeat(DISPATCH_ROOM_MESSAGE_MAX_CHARS - 1)}😀`
+    const cleaned = sanitizeRoomMessageText(boundaryBody)
+    expect(toWellFormedText(cleaned)).toBe(cleaned)
+    expect(cleaned.endsWith('\uFFFD…')).toBe(true)
+
+    const boundaryName = `${'n'.repeat(119)}😀`
+    const view = toPublicRoomView({
+      roomId: 'room-1',
+      name: boundaryName,
+      mode: 'auto',
+      messageCount: 1,
+      members: [{ botId: 'b1', name: boundaryName, platformId: 'grok', online: true, accountId: 'acc-1' }]
+    })
+    expect(toWellFormedText(view.name)).toBe(view.name)
+    expect(view.name.endsWith('\uFFFD…')).toBe(true)
+    expect(toWellFormedText(view.members[0]!.name)).toBe(view.members[0]!.name)
+    expect(view.members[0]!.name.endsWith('\uFFFD…')).toBe(true)
   })
 
   it('returns only whitelisted public fields for messages', () => {

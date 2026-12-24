@@ -181,15 +181,28 @@ export function sanitizeRoomMessagesSnapshot(raw: unknown): DispatchRoomMessages
   return { roomId: (raw['roomId'] as string).trim(), messages, hasMore: raw['hasMore'] === true }
 }
 
-function isMainFrameSender(event: { sender: WebContents; senderFrame?: unknown }): boolean {
-  const contents = event.sender
-  if (!contents || contents.isDestroyed?.()) return false
-  return !event.senderFrame || event.senderFrame === contents.mainFrame
-}
+let ownerProvider: (() => BrowserWindow | null) | undefined
 
+/** Primary desktop window `WebContents` (the only renderer trusted to report runs or answer runtime queries). */
 function findRendererContents(): WebContents | undefined {
+  if (ownerProvider) {
+    const win = ownerProvider()
+    if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return undefined
+    return win.webContents
+  }
   const windows = typeof BrowserWindow.getAllWindows === 'function' ? BrowserWindow.getAllWindows() : []
   return windows.find((win) => !win.isDestroyed() && !win.webContents.isDestroyed())?.webContents
+}
+
+/**
+ * Require the primary desktop window's own main frame (mirrors `dispatchIpc.ts` / `outboxIpc.ts`):
+ * rejects other windows/webviews, subframes, and events with a missing `senderFrame`.
+ */
+function isMainFrameSender(event: { sender: WebContents; senderFrame?: unknown }): boolean {
+  const primary = findRendererContents()
+  const contents = event.sender
+  if (!primary || !contents || contents !== primary || contents.isDestroyed?.()) return false
+  return Boolean(event.senderFrame) && event.senderFrame === contents.mainFrame
 }
 
 function attachCleanup(contents: WebContents): void {
@@ -206,6 +219,8 @@ function attachCleanup(contents: WebContents): void {
   }
   contents.once?.('destroyed', onGone)
   contents.on?.('did-start-loading', () => {
+    // Subframe loads (e.g. blob: PDF iframes with `plugins: true`) must not purge live runs.
+    if (contents.isLoadingMainFrame?.() === false) return
     // A main-frame reload drops every renderer-side run; purge so nothing leaks as phantom active runs.
     registrySingleton?.clearOwner(contents.id)
   })
@@ -284,7 +299,8 @@ export async function stopRendererRun(
 }
 
 /** Register main-side IPC listeners for renderer run events and runtime responses (idempotent). */
-export function registerDispatchRuntimeIpc(): void {
+export function registerDispatchRuntimeIpc(owner?: () => BrowserWindow | null): void {
+  if (owner) ownerProvider = owner
   if (registered || typeof ipcMain.on !== 'function') return
   registered = true
 
@@ -308,6 +324,7 @@ export function registerDispatchRuntimeIpc(): void {
 
   ipcMain.on(DISPATCH_MCP_RUNTIME_RESULT_CHANNEL, (event, requestId: unknown, response: unknown) => {
     if (typeof requestId !== 'string') return
+    if (!isMainFrameSender(event)) return
     const pending = pendingRequests.get(requestId)
     if (!pending || pending.contents !== event.sender) return
     if (!isRecord(response) || response['op'] !== pending.op || typeof response['ok'] !== 'boolean') {

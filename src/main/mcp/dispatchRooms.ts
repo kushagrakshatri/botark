@@ -54,7 +54,8 @@ function cleanInline(raw: unknown, fallback: string, maxChars: number): string {
     .replace(/\s+/g, ' ')
     .trim()
   if (!cleaned) return fallback
-  return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars)}…`
+  // Re-apply `toWellFormedText` after slicing so truncation never splits a surrogate pair.
+  return cleaned.length <= maxChars ? cleaned : toWellFormedText(`${cleaned.slice(0, maxChars)}…`)
 }
 
 /**
@@ -71,7 +72,8 @@ export function sanitizeRoomMessageText(raw: string, maxChars = DISPATCH_ROOM_ME
   const withoutUnsafe = sanitizeUntrustedText(withoutInline).replace(/\r\n?/g, '\n')
   const redacted = redactDispatchSecrets(withoutUnsafe)
   if (redacted.length <= maxChars) return redacted
-  return `${redacted.slice(0, maxChars)}…`
+  // Re-apply `toWellFormedText` after slicing so truncation never splits a surrogate pair.
+  return toWellFormedText(`${redacted.slice(0, maxChars)}…`)
 }
 
 /**
@@ -182,7 +184,10 @@ export function buildRoomMessagesPage(
 
   const olderFilteredOut = visible.length > byCount.length
   const hasMore = snapshot.hasMore || olderFilteredOut || droppedForBudget
-  const nextBefore = hasMore && kept.length > 0 ? kept[0]!.id : undefined
+  // When every scanned row was excluded (e.g. 400 `[TOOL]` rows), fall back to the oldest
+  // scanned id so `hasMore: true` always comes with a usable cursor for the next page.
+  const oldestScannedId = snapshot.messages.find((raw) => raw && isValidDispatchRoomId(raw.id))?.id.trim()
+  const nextBefore = hasMore ? (kept.length > 0 ? kept[0]!.id : oldestScannedId) : undefined
   return {
     messages: kept,
     hasMore,

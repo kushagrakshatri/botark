@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { app } from 'electron'
 import { DISPATCH_OPERATION_CATEGORIES, type DispatchAuditEntry } from '@shared/dispatchMcp'
+import { toWellFormedText } from '@shared/transcriptExport'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
 
 export const DISPATCH_AUDIT_FILE = 'botark-dispatch-audit.json'
@@ -62,7 +63,8 @@ export function redactDispatchSummary(raw: string, maxChars = DISPATCH_AUDIT_SUM
       .trim()
   )
   if (redacted.length <= maxChars) return redacted
-  return `${redacted.slice(0, maxChars)}…`
+  // Re-apply `toWellFormedText` after slicing so truncation never splits a surrogate pair.
+  return toWellFormedText(`${redacted.slice(0, maxChars)}…`)
 }
 
 export type DispatchAuditInput = Omit<DispatchAuditEntry, 'id' | 'timestampMs'>

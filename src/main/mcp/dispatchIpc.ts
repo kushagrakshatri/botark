@@ -876,7 +876,7 @@ function sanitizeNewTokenLabel(raw: unknown): string {
 
 export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void {
   currentOwner = owner
-  registerDispatchRuntimeIpc()
+  registerDispatchRuntimeIpc(owner)
   if (registered) return
   registered = true
 

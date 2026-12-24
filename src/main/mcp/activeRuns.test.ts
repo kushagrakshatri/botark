@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { DispatchAgentTarget } from '@shared/dispatchMcp'
+import { toWellFormedText } from '@shared/transcriptExport'
 import {
   ACTIVE_RUN_STUCK_THRESHOLD_MS,
   ACTIVE_RUN_SUMMARY_MAX_CHARS,
@@ -156,6 +157,19 @@ describe('ActiveRunsRegistry', () => {
     expect(redacted).not.toContain('\u0007')
     expect(redacted).toContain('[REDACTED]')
     expect(sanitizeActiveRunSummary('x'.repeat(500), 'streaming').length).toBeLessThanOrEqual(ACTIVE_RUN_SUMMARY_MAX_CHARS + 1)
+  })
+
+  it('never splits a surrogate pair when truncating run labels or summaries', () => {
+    const registry = new ActiveRunsRegistry({ now: () => 1 })
+    const view = registry.upsert(
+      botRun('bot:emoji', { botName: `${'n'.repeat(119)}😀`, lastSummary: `${'s'.repeat(119)}😀` })
+    )
+    expect(toWellFormedText(view!.botName)).toBe(view!.botName)
+    expect(view?.botName.endsWith('\uFFFD')).toBe(true)
+    expect(toWellFormedText(view!.lastSummary)).toBe(view!.lastSummary)
+    expect(view?.lastSummary.endsWith('\uFFFD…')).toBe(true)
+    const serialized = JSON.stringify(view)
+    expect(toWellFormedText(serialized)).toBe(serialized)
   })
 
   it('rejects malformed upserts without throwing', () => {

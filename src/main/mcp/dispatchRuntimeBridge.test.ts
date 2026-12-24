@@ -39,6 +39,7 @@ import {
 class FakeWebContents extends EventEmitter {
   readonly mainFrame = { id: 1 }
   destroyed = false
+  loadingMainFrame = true
   sent: Array<{ channel: string; requestId: string; request: DispatchRendererRuntimeRequest }> = []
   autoRespond?: (request: DispatchRendererRuntimeRequest) => DispatchRendererRuntimeResponse
 
@@ -48,6 +49,10 @@ class FakeWebContents extends EventEmitter {
 
   isDestroyed(): boolean {
     return this.destroyed
+  }
+
+  isLoadingMainFrame(): boolean {
+    return this.loadingMainFrame
   }
 
   send(channel: string, requestId: string, request: DispatchRendererRuntimeRequest): void {
@@ -167,6 +172,52 @@ describe('dispatchRuntimeBridge IPC', () => {
     emitRunEvent(contents, { op: 'end', runId: 'bot:b1' })
     expect(registry.get('bot:b1')).toBeUndefined()
     expect(registry.size).toBe(1)
+  })
+
+  it('rejects undefined-frame, non-primary-window, and destroyed-primary senders', () => {
+    const registry = getActiveRunsRegistry()
+    const payload = {
+      op: 'upsert',
+      run: { runId: 'bot:forged', kind: 'bot', botId: 'f', botName: 'Forged', platformId: 'grok', phase: 'streaming' }
+    }
+
+    // Missing senderFrame must not be treated as main frame.
+    mocks.listeners.get(DISPATCH_MCP_RUN_EVENT_CHANNEL)?.({ sender: contents, senderFrame: undefined }, payload)
+    expect(registry.get('bot:forged')).toBeUndefined()
+
+    // A second, non-primary window must not be able to report runs.
+    const secondary = new FakeWebContents(77)
+    mocks.windows.push({ isDestroyed: () => secondary.destroyed, webContents: secondary })
+    emitRunEvent(secondary, payload)
+    expect(registry.get('bot:forged')).toBeUndefined()
+
+    // A destroyed primary window rejects senders too.
+    const original = contents
+    original.destroyed = true
+    emitRunEvent(original, payload)
+    expect(registry.get('bot:forged')).toBeUndefined()
+
+    // The live primary window main frame is accepted.
+    original.destroyed = false
+    emitRunEvent(original, payload)
+    expect(registry.get('bot:forged')?.botName).toBe('Forged')
+  })
+
+  it('ignores subframe loads (e.g. blob: PDF iframes) and purges only on main-frame loads', () => {
+    const registry = getActiveRunsRegistry()
+    emitRunEvent(contents, {
+      op: 'upsert',
+      run: { runId: 'room:pdf', kind: 'room', botId: 'b1', botName: 'Bot', platformId: 'grok', roomId: 'pdf', phase: 'streaming' }
+    })
+    expect(registry.size).toBe(1)
+
+    contents.loadingMainFrame = false
+    contents.emit('did-start-loading')
+    expect(registry.size).toBe(1)
+
+    contents.loadingMainFrame = true
+    contents.emit('did-start-loading')
+    expect(registry.size).toBe(0)
   })
 
   it('purges renderer-owned runs when the WebContents reloads or is destroyed', () => {

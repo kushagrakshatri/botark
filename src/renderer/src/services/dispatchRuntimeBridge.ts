@@ -399,6 +399,33 @@ export function createDispatchRunTracker(deps: DispatchRunTrackerDeps): Dispatch
   }
 }
 
+/** In-flight direct `deliver()` calls per bot, maintained by the delivery observer while the bridge runs. */
+const activeDeliveryCounts = new Map<string, number>()
+
+function noteDeliveryStart(botId: string): void {
+  activeDeliveryCounts.set(botId, (activeDeliveryCounts.get(botId) ?? 0) + 1)
+}
+
+function noteDeliveryEnd(botId: string): void {
+  const next = (activeDeliveryCounts.get(botId) ?? 0) - 1
+  if (next > 0) activeDeliveryCounts.set(botId, next)
+  else activeDeliveryCounts.delete(botId)
+}
+
+/** True while a bot is delivering a message, streaming a reply, or blocked on approval. */
+export function isBotRunActive(botId: string): boolean {
+  if ((activeDeliveryCounts.get(botId) ?? 0) > 0) return true
+  const state = useBotStore.getState()
+  const bot = state.bots.find((candidate) => candidate.id === botId)
+  if (!bot) return false
+  const account = state.accounts[bot.activeAccountId]
+  return (
+    state.typing[bot.id] === true ||
+    state.activity[bot.activeAccountId]?.busy === true ||
+    account?.status === 'attention'
+  )
+}
+
 /** Handle a main-process runtime request against the live renderer stores. */
 export async function handleDispatchRuntimeRequest(
   request: DispatchRendererRuntimeRequest
@@ -427,7 +454,9 @@ export async function handleDispatchRuntimeRequest(
     const botId = request.botId?.trim()
     const state = useBotStore.getState()
     const bot = botId ? state.bots.find((candidate) => candidate.id === botId) : undefined
-    if (!bot) return { op: 'stop_run', ok: true, stopped: false }
+    // Mirror the room branch: an already-idle bot is a clean no-op so we never call
+    // `cancelGeneration` (which would also pause the bot's outbox queue).
+    if (!bot || !isBotRunActive(bot.id)) return { op: 'stop_run', ok: true, stopped: false }
     await state.cancelGeneration(bot.id)
     return { op: 'stop_run', ok: true, stopped: true }
   }
@@ -462,7 +491,11 @@ export function startDispatchRuntimeBridge(): () => void {
   })
 
   setRoomRunObserver((event) => tracker.onRoomEvent(event))
-  setBotDeliveryObserver((event) => tracker.onBotDeliveryEvent(event))
+  setBotDeliveryObserver((event) => {
+    if (event.type === 'start') noteDeliveryStart(event.botId)
+    else if (event.type === 'end') noteDeliveryEnd(event.botId)
+    tracker.onBotDeliveryEvent(event)
+  })
   const unsubscribeBots = useBotStore.subscribe((state, prev) => {
     if (
       state.bots !== prev.bots ||
@@ -485,6 +518,7 @@ export function startDispatchRuntimeBridge(): () => void {
     unsubscribeBots()
     setRoomRunObserver(undefined)
     setBotDeliveryObserver(undefined)
+    activeDeliveryCounts.clear()
     tracker.flushEnd()
   }
 }

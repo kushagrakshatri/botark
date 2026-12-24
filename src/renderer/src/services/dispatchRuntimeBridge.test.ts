@@ -1,9 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DispatchRunLifecycleEvent } from '@shared/dispatchMcp'
 import type { CollabRoom } from '@/rooms/model'
+import { useRooms } from '@/rooms/roomStore'
+import { useBotStore } from '@/store/botStore'
 import type { Bot, BotAccount } from '@/types'
 import {
   createDispatchRunTracker,
+  handleDispatchRuntimeRequest,
   projectRoomMessagesPage,
   projectRoomSnapshots
 } from './dispatchRuntimeBridge'
@@ -246,5 +249,48 @@ describe('createDispatchRunTracker', () => {
     tracker.flushEnd()
     expect(events.at(-1)).toEqual({ op: 'end', runId: 'bot:bot-a' })
     expect(tracker.size).toBe(0)
+  })
+})
+
+describe('handleDispatchRuntimeRequest stop_run liveness', () => {
+  const snapshot = {
+    bots: useBotStore.getState().bots,
+    accounts: useBotStore.getState().accounts,
+    typing: useBotStore.getState().typing,
+    activity: useBotStore.getState().activity,
+    cancelGeneration: useBotStore.getState().cancelGeneration,
+    rooms: useRooms.getState().rooms,
+    speakers: useRooms.getState().speakers
+  }
+
+  afterEach(() => {
+    useBotStore.setState(snapshot)
+    useRooms.setState({ rooms: snapshot.rooms, speakers: snapshot.speakers })
+  })
+
+  it('is a clean no-op for an already-idle bot and cancels only a running bot', async () => {
+    const cancelGeneration = vi.fn(async () => undefined)
+    useBotStore.setState({
+      bots: [makeBot()],
+      accounts: ACCOUNTS,
+      typing: {},
+      activity: {},
+      cancelGeneration
+    })
+
+    const idle = await handleDispatchRuntimeRequest({ op: 'stop_run', runId: 'bot:bot-a', kind: 'bot', botId: 'bot-a' })
+    expect(idle).toEqual({ op: 'stop_run', ok: true, stopped: false })
+    expect(cancelGeneration).not.toHaveBeenCalled()
+
+    useBotStore.setState({ typing: { 'bot-a': true } })
+    const active = await handleDispatchRuntimeRequest({ op: 'stop_run', runId: 'bot:bot-a', kind: 'bot', botId: 'bot-a' })
+    expect(active).toEqual({ op: 'stop_run', ok: true, stopped: true })
+    expect(cancelGeneration).toHaveBeenCalledExactlyOnceWith('bot-a')
+  })
+
+  it('is a clean no-op for a room that is not running', async () => {
+    useRooms.setState({ rooms: [makeRoom()], speakers: {} })
+    const idle = await handleDispatchRuntimeRequest({ op: 'stop_run', runId: 'room:room-1', kind: 'room', roomId: 'room-1' })
+    expect(idle).toEqual({ op: 'stop_run', ok: true, stopped: false })
   })
 })

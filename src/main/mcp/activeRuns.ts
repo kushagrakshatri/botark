@@ -1,5 +1,6 @@
 import type { DispatchAgentTarget, DispatchActiveRunKind, DispatchActiveRunPhase } from '@shared/dispatchMcp'
 import { DISPATCH_ACTIVE_RUN_PHASES } from '@shared/dispatchMcp'
+import { toWellFormedText } from '@shared/transcriptExport'
 import { sanitizeUntrustedText } from '../miniapps/sanitize'
 import { redactDispatchSummary } from './dispatchAuditLog'
 
@@ -100,12 +101,13 @@ export function sanitizeActiveRunSummary(raw: unknown, phase: DispatchActiveRunP
 function cleanLabel(raw: unknown, fallback: string, maxChars = ACTIVE_RUN_LABEL_MAX_CHARS): string {
   if (typeof raw !== 'string') return fallback
   const cleaned = sanitizeUntrustedText(raw).replace(/\s+/g, ' ').trim()
-  return cleaned ? cleaned.slice(0, maxChars) : fallback
+  // Re-apply `toWellFormedText` after slicing so truncation never splits a surrogate pair.
+  return cleaned ? toWellFormedText(cleaned.slice(0, maxChars)) : fallback
 }
 
 function cleanOptionalId(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
-  const cleaned = sanitizeUntrustedText(raw).trim().slice(0, ACTIVE_RUN_INTERNAL_ID_MAX_CHARS)
+  const cleaned = toWellFormedText(sanitizeUntrustedText(raw).trim().slice(0, ACTIVE_RUN_INTERNAL_ID_MAX_CHARS))
   return cleaned || undefined
 }
 
