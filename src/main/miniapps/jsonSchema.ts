@@ -111,6 +111,21 @@ export function jsonDeepEqual(a: unknown, b: unknown, depth = 0): boolean {
   return true
 }
 
+function containsBidiInJsonValue(value: unknown, depth = 0): boolean {
+  if (depth > MINI_APP_VALUE_MAX_DEPTH) return false
+  if (typeof value === 'string') return containsMiniAppBidiControl(value)
+  if (Array.isArray(value)) {
+    return value.some((item) => containsBidiInJsonValue(item, depth + 1))
+  }
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>
+    for (const key of Object.keys(obj)) {
+      if (containsMiniAppBidiControl(key) || containsBidiInJsonValue(obj[key], depth + 1)) return true
+    }
+  }
+  return false
+}
+
 /**
  * Validates that `raw` is a strict, bounded subset JSON Schema supported by BotArk mini apps.
  * Rejects `$ref`, remote schemas, regex patterns, combinators, and unknown keywords.
@@ -304,11 +319,27 @@ function checkSchemaNode(
       if (!isJsonPrimitiveOrValue(item)) {
         return { ok: false, path: `${path}.enum`, message: 'enum entries must be bounded JSON values' }
       }
+      if (containsBidiInJsonValue(item)) {
+        return {
+          ok: false,
+          path: `${path}.enum`,
+          message: 'enum entries cannot contain Unicode bidirectional control characters'
+        }
+      }
     }
   }
 
-  if (Object.hasOwn(node, 'const') && !isJsonPrimitiveOrValue(node['const'])) {
-    return { ok: false, path: `${path}.const`, message: 'const must be a bounded JSON value' }
+  if (Object.hasOwn(node, 'const')) {
+    if (!isJsonPrimitiveOrValue(node['const'])) {
+      return { ok: false, path: `${path}.const`, message: 'const must be a bounded JSON value' }
+    }
+    if (containsBidiInJsonValue(node['const'])) {
+      return {
+        ok: false,
+        path: `${path}.const`,
+        message: 'const cannot contain Unicode bidirectional control characters'
+      }
+    }
   }
 
   return { ok: true }

@@ -29,10 +29,12 @@
  */
 export const MINI_APP_SANDBOX_BOOTSTRAP = String.raw`
 'use strict';
+const fs = require('node:fs');
 const vm = require('node:vm');
 
 const MAX_STDIN_BYTES = 256 * 1024;
 const internalCodes = new WeakMap();
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
 
 function internalError(code, message) {
   const err = new Error(message);
@@ -47,9 +49,29 @@ function errorCodeOf(cause, fallback) {
   return fallback;
 }
 
+// Flush synchronously to fd 1 so large replies (> 64 KiB OS pipe buffer) are never
+// truncated by an immediate process.exit(0), even if user code queued microtasks.
+function writeAllSync(fd, text) {
+  const buf = Buffer.from(text, 'utf8');
+  let offset = 0;
+  while (offset < buf.length) {
+    try {
+      const written = fs.writeSync(fd, buf, offset, buf.length - offset);
+      if (written > 0) offset += written;
+    } catch (err) {
+      const code = err && err.code;
+      if (code === 'EAGAIN' || code === 'EWOULDBLOCK' || code === 'EINTR') {
+        try { Atomics.wait(sleepCell, 0, 0, 1); } catch (e) {}
+        continue;
+      }
+      break;
+    }
+  }
+}
+
 function reply(payload) {
   try {
-    process.stdout.write(JSON.stringify(payload) + '\n');
+    writeAllSync(1, JSON.stringify(payload) + '\n');
   } catch {
     /* parent pipe closed */
   }

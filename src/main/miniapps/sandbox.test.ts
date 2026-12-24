@@ -442,6 +442,27 @@ describe('MiniAppSandbox isolation & security', () => {
     expect(sandbox.inFlightCount).toBe(0)
   }, 15_000)
 
+  it('flushes quote/backslash-heavy outputs larger than the 64 KiB OS pipe buffer without truncation', async () => {
+    const sandbox = makeSandbox()
+    const cases = [
+      { appId: 'quotes', code: 'function run() { return \'"\'.repeat(20000); }', expected: '"'.repeat(20_000) },
+      { appId: 'backslashes', code: 'function run() { return "\\\\".repeat(30000); }', expected: '\\'.repeat(30_000) },
+      {
+        appId: 'mixed',
+        code: 'function run() { return \'"\'.repeat(16000) + "\\\\".repeat(16000); }',
+        expected: '"'.repeat(16_000) + '\\'.repeat(16_000)
+      }
+    ]
+    for (const c of cases) {
+      const res = await sandbox.execute({ appId: c.appId, code: c.code, input: {} })
+      expect(res.ok, c.appId).toBe(true)
+      if (res.ok) {
+        expect(res.output, c.appId).toBe(c.expected)
+      }
+    }
+    expect(sandbox.inFlightCount).toBe(0)
+  }, 15_000)
+
   it('prevents VM code from spoofing internal error codes and keeps bootstrap well under Windows argv limit', async () => {
     expect(Buffer.byteLength(MINI_APP_SANDBOX_BOOTSTRAP, 'utf8')).toBeLessThan(16 * 1024)
 

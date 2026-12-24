@@ -82,6 +82,18 @@ describe('mini-app subset JSON-Schema validator', () => {
     expect(
       checkMiniAppSchemaDefinition({ type: 'object', properties: { 'ok\u200Fname': { type: 'string' } } })
     ).toMatchObject({ ok: false, path: '$.properties' })
+    expect(checkMiniAppSchemaDefinition({ enum: ['ok', 'bad\u061cval'] })).toMatchObject({
+      ok: false,
+      path: '$.enum'
+    })
+    expect(checkMiniAppSchemaDefinition({ enum: [{ nested: 'bad\u200e' }] })).toMatchObject({
+      ok: false,
+      path: '$.enum'
+    })
+    expect(checkMiniAppSchemaDefinition({ const: 'fixed\u200fval' })).toMatchObject({
+      ok: false,
+      path: '$.const'
+    })
     expect(escapeMiniAppDisplayText('if (a\u202E != b)\u0000')).toBe('if (a\\u202E != b)\\u0000')
   })
 
@@ -130,11 +142,11 @@ describe('canonical digest & untrusted output sanitization', () => {
     expect(d3).not.toBe(d1)
   })
 
-  it('replaces lone surrogates and strips dangerous control and bidi override characters', () => {
-    const dirty = 'hello\u0000\u0007world \u202eEVIL\u202c lone:\ud800 ok:\ud83d\ude00'
+  it('replaces lone surrogates and strips dangerous control and all bidi mark characters', () => {
+    const dirty = 'hello\u0000\u0007world \u061c\u200e\u200f\u202eEVIL\u202c\u2066 lone:\ud800 ok:\ud83d\ude00'
     const clean = sanitizeUntrustedText(dirty)
     expect(clean).toBe('helloworld EVIL lone:\ufffd ok:\ud83d\ude00')
-    expect(sanitizeUntrustedJsonValue({ text: dirty, list: ['a\u0001b'] })).toEqual({
+    expect(sanitizeUntrustedJsonValue({ text: dirty, list: ['a\u0001b\u061c\u200e\u200f'] })).toEqual({
       text: clean,
       list: ['ab']
     })
