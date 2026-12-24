@@ -58,7 +58,9 @@ export function usePromptSlashMenu(
   const composing = useRef(false)
   const revision = useRef(0)
   const range = !blocked && session?.text === text ? session.range : null
-  useOverlayLock(Boolean(range || fill))
+  // Discard a pending fill form if the underlying draft changed (chat switch, external append).
+  const activeFill = fill && fill.baseText === text ? fill : null
+  useOverlayLock(Boolean(range || activeFill))
   const items = useMemo(
     () => (range ? filterPromptTemplates(localizedTemplates, range.query, POPUP_LIMIT) : []),
     [range, localizedTemplates]
@@ -195,11 +197,11 @@ export function usePromptSlashMenu(
     handleKey,
     menu: range ? (
       <PromptSlashMenu id={id} items={items} active={active} select={setIndex} pick={pick} manage={manage} />
-    ) : fill ? (
+    ) : activeFill ? (
       <PromptVariableFillForm
-        session={fill}
+        session={activeFill}
         onCancel={() => closeFill(true)}
-        onSubmit={(values) => void insert(fill.template, fill.range, fill.baseText, values)}
+        onSubmit={(values) => void insert(activeFill.template, activeFill.range, activeFill.baseText, values)}
       />
     ) : null,
     button: (

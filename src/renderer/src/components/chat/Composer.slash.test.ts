@@ -522,6 +522,19 @@ describe('Composer slash commands & prompt template variables', () => {
     expect(onSend).not.toHaveBeenCalled()
   })
 
+  it('discards a pending fill form if the underlying draft text changes', async () => {
+    const { onSend, textarea } = await renderComposer()
+
+    await typeInto(textarea, '/greet')
+    await fire(textarea, 'keydown', { key: 'Enter' })
+    expect(findByLabel(container, 'Fill in template variables')).toBeDefined()
+
+    await typeInto(textarea, '/greet edited')
+    expect(findByLabel(container, 'Fill in template variables')).toBeUndefined()
+    expect(textarea.value).toBe('/greet edited')
+    expect(onSend).not.toHaveBeenCalled()
+  })
+
   it('isolates inserted templates per draft key and discards an open fill form when the draft switches', async () => {
     const draftStore = createComposerDraftStore()
     const { textarea } = await renderComposer({ instanceKey: 'inst-a', draftKey: 'chat-a', draftStore })
