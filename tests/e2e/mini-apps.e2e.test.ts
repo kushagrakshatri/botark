@@ -157,8 +157,9 @@ describe('E2E: Agent-built mini apps over Dispatch MCP (#298)', () => {
     const submitted = parseResult(await submitPending)
     expect(submitted['ok']).toBe(true)
 
-    // 2. list_mini_apps returns metadata + schemas, never raw source code.
+    // 2. list_mini_apps returns metadata + schemas + untrusted notice, never raw source code.
     const listed = parseResult(await scopedClient.callTool({ name: 'list_mini_apps', arguments: {} }))
+    expect(listed['notice']).toBe(MINI_APP_UNTRUSTED_NOTICE)
     const miniAppsList = listed['mini_apps'] as Array<Record<string, unknown>>
     expect(miniAppsList).toHaveLength(1)
     expect(miniAppsList[0]).toMatchObject({
@@ -167,6 +168,40 @@ describe('E2E: Agent-built mini apps over Dispatch MCP (#298)', () => {
       status: 'approved'
     })
     expect(miniAppsList[0]).not.toHaveProperty('code')
+
+    // When tools=ask, out-of-scope or nonexistent apps are rejected BEFORE creating a Decision Inbox card.
+    await ipc({ op: 'setCategoryPolicy', category: 'tools', policy: 'ask' })
+    const askOutOfScope = await scopedClient.callTool({
+      name: 'call_mini_app',
+      arguments: { app_id: 'nonexistent-app', input: { text: 'abc' } }
+    })
+    expect(askOutOfScope.isError).toBe(true)
+    expect(parseResult(askOutOfScope)['error']).toBe('mini_app_out_of_scope')
+
+    const askMissing = await defaultClient.callTool({
+      name: 'call_mini_app',
+      arguments: { app_id: 'nonexistent-app', input: { text: 'abc' } }
+    })
+    expect(askMissing.isError).toBe(true)
+    expect(parseResult(askMissing)['error']).toBe('mini_app_not_found')
+    expect((await ipc({ op: 'listPendingDecisions' })).decisions ?? []).toEqual([])
+
+    // When tools=ask and app IS callable, approving the Decision Inbox card executes the mini app.
+    const askCall = scopedClient.callTool({
+      name: 'call_mini_app',
+      arguments: { app_id: 'text-stats', input: { text: 'ask-flow' } }
+    })
+    let askCards: DispatchMcpStateView['decisions'] = []
+    await vi.waitFor(async () => {
+      askCards = (await ipc({ op: 'listPendingDecisions' })).decisions
+      expect(askCards).toHaveLength(1)
+    })
+    expect(askCards![0]).toMatchObject({ tool: 'call_mini_app', category: 'tools', target: 'text-stats' })
+    await ipc({ op: 'decideApproval', decisionId: askCards![0]!.id, optionId: 'allow_once' })
+    const askResult = await askCall
+    expect(askResult.isError).toBeFalsy()
+    expect(parseResult(askResult)).toMatchObject({ ok: true, untrustedData: { length: 8, preview: 'ask-flow' } })
+    await ipc({ op: 'setCategoryPolicy', category: 'tools', policy: 'allow' })
 
     // 3. call_mini_app executes in sandbox, validates schemas, sanitizes lone surrogates/controls, and wraps in untrustedData envelope.
     const called = await scopedClient.callTool({

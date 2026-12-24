@@ -11,6 +11,7 @@ import {
 import { ArrowRight, Check, ChevronDown, Clock3, Code2, Inbox, Loader2 } from 'lucide-react'
 import type { MuseApproval } from '@adapters/types'
 import { adapterRegistry } from '@adapters/registry'
+import { escapeMiniAppDisplayText } from '@shared/miniApps'
 import { formatRelativeTime, type WorkspaceApprovalEntry } from '@/components/canvas/canvasView'
 import { useWorkspaceApprovals } from '@/components/canvas/useWorkspaceApprovals'
 import { ArkRelayOrbSvg, ArkShieldVaultSvg } from '@/components/ui/ArkGlyphs'
@@ -370,7 +371,7 @@ function DsBotDecisionCard({
 
 function formatSchemaPreview(schema: Record<string, unknown>): string {
   try {
-    return JSON.stringify(schema, null, 2)
+    return escapeMiniAppDisplayText(JSON.stringify(schema, null, 2))
   } catch {
     return '{}'
   }
@@ -385,7 +386,9 @@ function MiniAppDecisionPreview({ meta }: { meta: DecisionMiniAppMeta }) {
         <span className="rounded-full bg-accent-600/12 px-2 py-0.5 font-medium text-accent-700">
           {t('Compute-only · No permissions')}
         </span>
-        <code className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">{meta.appId}</code>
+        <code className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
+          {escapeMiniAppDisplayText(meta.appId)}
+        </code>
         <span className="text-ink-muted" title={meta.digest}>
           {t('Digest: {digest}', { digest: `${digestPrefix}…` })}
         </span>
@@ -421,7 +424,7 @@ function MiniAppDecisionPreview({ meta }: { meta: DecisionMiniAppMeta }) {
             data-miniapp-code="true"
             className="mt-1.5 max-h-56 overflow-auto rounded-lg border border-line/60 bg-surface px-2.5 py-2 font-mono text-[11.5px] leading-[17px] whitespace-pre text-ink"
           >
-            <code>{meta.code}</code>
+            <code>{escapeMiniAppDisplayText(meta.code)}</code>
           </pre>
         )}
       </div>

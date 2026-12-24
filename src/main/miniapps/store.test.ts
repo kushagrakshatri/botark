@@ -157,4 +157,35 @@ describe('MiniAppStore persistence & digest binding', () => {
     expect(store.list()).toEqual([])
     expect(new MiniAppStore({ filePath }).list()).toEqual([])
   })
+
+  it('rejects Unicode bidi controls in code, name, and description at submission', () => {
+    const store = new MiniAppStore({ filePath })
+    expect(
+      store.submit(sampleSubmission({ code: 'function run(i) { /* \u202E */ return { count: 1 }; }' }), AUTHOR)
+    ).toMatchObject({ ok: false, errorCode: 'invalid_code' })
+    expect(store.submit(sampleSubmission({ name: 'Counter\u2066' }), AUTHOR)).toMatchObject({
+      ok: false,
+      errorCode: 'invalid_name'
+    })
+    expect(store.submit(sampleSubmission({ description: 'Counts\u200Fwords' }), AUTHOR)).toMatchObject({
+      ok: false,
+      errorCode: 'invalid_description'
+    })
+  })
+
+  it('fails closed when disk persistence fails during approve (never leaves unapproved app executable)', async () => {
+    const blockerFile = join(dir, 'not-a-dir')
+    await writeFile(blockerFile, 'blocker', 'utf8')
+    const store = new MiniAppStore({ filePath })
+    const sub = store.submit(sampleSubmission(), AUTHOR)
+    if (!sub.ok) throw new Error('submit failed')
+
+    // Point persistence at an unwritable path (parent is a regular file -> ENOTDIR) to simulate I/O failure.
+    const failingStore = new MiniAppStore({ filePath })
+    ;(failingStore as unknown as { filePath: string }).filePath = join(blockerFile, 'apps.json')
+    expect(() => failingStore.approve('word-count', sub.app.digest)).toThrow()
+    expect(failingStore.get('word-count')?.status).toBe('pending')
+    expect(failingStore.get('word-count')?.approvedDigest).toBeUndefined()
+    expect(failingStore.getExecutable('word-count')).toBeUndefined()
+  })
 })

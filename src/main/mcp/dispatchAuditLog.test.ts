@@ -173,4 +173,25 @@ describe('DispatchAuditLog', () => {
     await writeFile(filePath, '{not valid json', 'utf8')
     expect(new DispatchAuditLog({ filePath }).list()).toEqual([])
   })
+
+  it('strips control/bidi characters and redacts secrets in audit target before persisting', async () => {
+    const log = new DispatchAuditLog({ filePath, maxEntries: 5 })
+    const entry = log.record({
+      tokenId: 'tok_1',
+      tokenLabel: 'Caller',
+      clientAddress: '127.0.0.1',
+      tool: 'call_mini_app',
+      category: 'tools',
+      target: 'app\u0000\u202eBearer super-secret-target-token-123456',
+      decision: 'denied',
+      outcome: 'error',
+      errorCategory: 'invalid_request'
+    })
+    expect(entry.target).not.toContain('\u0000')
+    expect(entry.target).not.toContain('\u202e')
+    expect(entry.target).not.toContain('super-secret-target-token-123456')
+    const onDisk = await readFile(filePath, 'utf8')
+    expect(onDisk).not.toContain('super-secret-target-token-123456')
+    expect(onDisk).not.toContain('\\u202e')
+  })
 })

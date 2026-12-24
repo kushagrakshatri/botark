@@ -34,7 +34,11 @@ function redactKeyValue(_match: string, prefix: string, value: string): string {
 }
 
 export function redactDispatchSummary(raw: string, maxChars = DISPATCH_AUDIT_SUMMARY_MAX_CHARS): string {
-  let redacted = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()
+  let redacted = raw
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
   for (const pattern of PREFIX_SECRET_PATTERNS) {
     redacted = redacted.replace(pattern, '[REDACTED]')
   }
@@ -83,7 +87,9 @@ function sanitizeStoredEntry(raw: unknown): DispatchAuditEntry | undefined {
     clientAddress: typeof raw['clientAddress'] === 'string' ? raw['clientAddress'].slice(0, 80) : '',
     tool: raw['tool'].slice(0, 80),
     category,
-    ...(typeof raw['target'] === 'string' && raw['target'] ? { target: raw['target'].slice(0, 256) } : {}),
+    ...(typeof raw['target'] === 'string' && raw['target']
+      ? { target: redactDispatchSummary(raw['target'], 256) }
+      : {}),
     ...(typeof raw['summary'] === 'string' && raw['summary']
       ? { summary: redactDispatchSummary(raw['summary']) }
       : {}),
@@ -143,7 +149,7 @@ export class DispatchAuditLog {
       clientAddress: input.clientAddress.slice(0, 80),
       tool: input.tool.slice(0, 80),
       category: input.category,
-      ...(input.target ? { target: input.target.slice(0, 256) } : {}),
+      ...(input.target ? { target: redactDispatchSummary(input.target, 256) } : {}),
       ...(input.summary ? { summary: redactDispatchSummary(input.summary) } : {}),
       decision: input.decision,
       outcome: input.outcome,

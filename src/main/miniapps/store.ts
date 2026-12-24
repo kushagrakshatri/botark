@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { app } from 'electron'
 import {
+  containsMiniAppBidiControl,
+  MINI_APP_ID_RE,
   MINI_APP_MAX_APPS,
   MINI_APP_MAX_CODE_BYTES,
   MINI_APP_MAX_DESCRIPTION_CHARS,
@@ -17,7 +19,7 @@ import { checkMiniAppSchemaDefinition, isPlainJsonObject } from './jsonSchema'
 import { sanitizeUntrustedText } from './sanitize'
 
 export const MINI_APP_STORE_FILE = 'botark-mini-apps.json'
-const MINI_APP_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+export { MINI_APP_ID_RE }
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 const VALID_STATUSES = new Set<MiniAppStatus>(['pending', 'approved', 'rejected', 'revoked'])
 
@@ -239,8 +241,16 @@ export class MiniAppStore {
     this.apps = out
   }
 
-  private persist(): void {
-    writeJsonAtomic(this.filePath, this.apps, 0o600)
+  /** Persists to disk atomically before committing in-memory state so I/O failures fail closed. */
+  private commit(nextApps: StoredMiniApp[]): void {
+    writeJsonAtomic(this.filePath, nextApps, 0o600)
+    this.apps = nextApps
+  }
+
+  private replaceAt(index: number, next: StoredMiniApp): void {
+    const copy = this.apps.slice()
+    copy[index] = next
+    this.commit(copy)
   }
 
   list(): MiniAppView[] {
@@ -271,12 +281,26 @@ export class MiniAppStore {
   }
 
   submit(input: MiniAppSubmissionInput, author: { tokenId: string; tokenLabel: string }): MiniAppSubmitStoreResult {
+    if (typeof input.name === 'string' && containsMiniAppBidiControl(input.name)) {
+      return {
+        ok: false,
+        errorCode: 'invalid_name',
+        message: 'name cannot contain Unicode bidirectional control characters.'
+      }
+    }
     const rawName = typeof input.name === 'string' ? sanitizeUntrustedText(input.name).trim() : ''
     if (!rawName || rawName.length > MINI_APP_MAX_NAME_CHARS) {
       return {
         ok: false,
         errorCode: 'invalid_name',
         message: `name must be a non-empty string up to ${MINI_APP_MAX_NAME_CHARS} characters.`
+      }
+    }
+    if (typeof input.description === 'string' && containsMiniAppBidiControl(input.description)) {
+      return {
+        ok: false,
+        errorCode: 'invalid_description',
+        message: 'description cannot contain Unicode bidirectional control characters.'
       }
     }
     const rawDesc = typeof input.description === 'string' ? sanitizeUntrustedText(input.description).trim() : ''
@@ -305,6 +329,13 @@ export class MiniAppStore {
         ok: false,
         errorCode: 'code_too_large',
         message: `code exceeds the ${MINI_APP_MAX_CODE_BYTES}-byte source limit.`
+      }
+    }
+    if (containsMiniAppBidiControl(code)) {
+      return {
+        ok: false,
+        errorCode: 'invalid_code',
+        message: 'code cannot contain Unicode bidirectional control characters (Trojan Source protection).'
       }
     }
     const inputCheck = checkMiniAppSchemaDefinition(input.inputSchema)
@@ -369,8 +400,7 @@ export class MiniAppStore {
         approvedAtMs: undefined,
         revokedAtMs: undefined
       }
-      this.apps[existingIndex] = updated
-      this.persist()
+      this.replaceAt(existingIndex, updated)
       return { ok: true, app: { ...updated }, created: false, changed: true, needsApproval: true }
     }
 
@@ -398,75 +428,94 @@ export class MiniAppStore {
       updatedAtMs: now,
       callCount: 0
     }
-    this.apps.push(created)
-    this.persist()
+    this.commit([...this.apps, created])
     return { ok: true, app: { ...created }, created: true, changed: true, needsApproval: true }
   }
 
   approve(id: string, expectedDigest?: string): MiniAppView | undefined {
-    const app = this.apps.find((entry) => entry.id === id)
-    if (!app) return undefined
+    const index = this.apps.findIndex((entry) => entry.id === id)
+    if (index < 0) return undefined
+    const app = this.apps[index]!
     if (app.permissions.length !== 0) return undefined
     const liveDigest = recomputeDigest(app)
     if (liveDigest !== app.digest) {
-      app.digest = liveDigest
-      app.approvedDigest = undefined
-      app.status = 'pending'
-      this.persist()
+      this.replaceAt(index, {
+        ...app,
+        digest: liveDigest,
+        approvedDigest: undefined,
+        status: 'pending'
+      })
       return undefined
     }
     if (expectedDigest && expectedDigest !== liveDigest) return undefined
     const now = this.now()
-    app.status = 'approved'
-    app.approvedDigest = liveDigest
-    app.approvedAtMs = now
-    app.revokedAtMs = undefined
-    app.updatedAtMs = now
-    this.persist()
-    return toView(app)
+    const updated: StoredMiniApp = {
+      ...app,
+      status: 'approved',
+      approvedDigest: liveDigest,
+      approvedAtMs: now,
+      revokedAtMs: undefined,
+      updatedAtMs: now
+    }
+    this.replaceAt(index, updated)
+    return toView(updated)
   }
 
   reject(id: string, expectedDigest?: string): MiniAppView | undefined {
-    const app = this.apps.find((entry) => entry.id === id)
-    if (!app) return undefined
+    const index = this.apps.findIndex((entry) => entry.id === id)
+    if (index < 0) return undefined
+    const app = this.apps[index]!
     if (expectedDigest && expectedDigest !== app.digest) return undefined
-    app.status = 'rejected'
-    app.approvedDigest = undefined
-    app.updatedAtMs = this.now()
-    this.persist()
-    return toView(app)
+    const updated: StoredMiniApp = {
+      ...app,
+      status: 'rejected',
+      approvedDigest: undefined,
+      updatedAtMs: this.now()
+    }
+    this.replaceAt(index, updated)
+    return toView(updated)
   }
 
   revoke(id: string): MiniAppView | undefined {
-    const app = this.apps.find((entry) => entry.id === id)
-    if (!app) return undefined
+    const index = this.apps.findIndex((entry) => entry.id === id)
+    if (index < 0) return undefined
+    const app = this.apps[index]!
     const now = this.now()
-    app.status = 'revoked'
-    app.approvedDigest = undefined
-    app.revokedAtMs = now
-    app.updatedAtMs = now
-    this.persist()
-    return toView(app)
+    const updated: StoredMiniApp = {
+      ...app,
+      status: 'revoked',
+      approvedDigest: undefined,
+      revokedAtMs: now,
+      updatedAtMs: now
+    }
+    this.replaceAt(index, updated)
+    return toView(updated)
   }
 
   delete(id: string): boolean {
     const idx = this.apps.findIndex((entry) => entry.id === id)
     if (idx < 0) return false
-    this.apps.splice(idx, 1)
-    this.persist()
+    this.commit(this.apps.filter((_, i) => i !== idx))
     return true
   }
 
   recordCall(id: string, digest: string): void {
-    const app = this.apps.find((entry) => entry.id === id)
-    if (!app || app.digest !== digest) return
-    app.callCount += 1
-    app.lastUsedAtMs = this.now()
-    this.persist()
+    const index = this.apps.findIndex((entry) => entry.id === id)
+    if (index < 0) return
+    const app = this.apps[index]!
+    if (app.digest !== digest) return
+    try {
+      this.replaceAt(index, {
+        ...app,
+        callCount: app.callCount + 1,
+        lastUsedAtMs: this.now()
+      })
+    } catch {
+      /* telemetry persistence failure must not fail an already-completed call */
+    }
   }
 
   clear(): void {
-    this.apps = []
-    this.persist()
+    this.commit([])
   }
 }

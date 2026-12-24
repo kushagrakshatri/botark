@@ -226,4 +226,66 @@ describe('MiniAppService lifecycle, approvals, schema checks & revocation', () =
     expect(service.listApps()).toEqual([])
     expect(service.listPendingDecisions()).toEqual([])
   })
+
+  it('checkCallable rejects invalid, nonexistent, unapproved, revoked, and out-of-scope apps before approval', async () => {
+    const { service } = makeService()
+    expect(service.checkCallable('bad\u0000id', CALLER)).toMatchObject({ ok: false, error: 'invalid_app_id' })
+    expect(service.checkCallable('missing-app', CALLER)).toMatchObject({ ok: false, error: 'mini_app_not_found' })
+
+    const p = service.submitFromCaller(validApp(), CALLER, '127.0.0.1')
+    await vi.waitFor(() => expect(service.listPendingDecisions()).toHaveLength(1))
+    expect(service.checkCallable('echo-app', CALLER)).toMatchObject({ ok: false, error: 'mini_app_not_approved' })
+
+    await service.decideApproval(service.listPendingDecisions()[0]!.id, 'approve')
+    await p
+    expect(service.checkCallable('echo-app', CALLER)).toEqual({ ok: true, appId: 'echo-app', name: 'Echo App' })
+
+    const scoped = { ...CALLER, tokenId: 'tok_scoped', allowedMiniApps: ['other-app'] }
+    expect(service.checkCallable('echo-app', scoped)).toMatchObject({ ok: false, error: 'mini_app_out_of_scope' })
+
+    service.revoke('echo-app')
+    expect(service.checkCallable('echo-app', CALLER)).toMatchObject({ ok: false, error: 'mini_app_revoked' })
+  })
+
+  it('validates sanitized output against outputSchema and sanitizes listForCaller schema strings', async () => {
+    const { service } = makeService()
+    // Output "ab\u0000" has raw length 3 (> maxLength 2) but sanitized length 2; must pass after sanitization.
+    const p = service.submitFromCaller(
+      validApp({
+        code: 'function run() { return { echo: "ab\\u0000" }; }',
+        outputSchema: {
+          type: 'object',
+          properties: { echo: { type: 'string', minLength: 2, maxLength: 2 } },
+          required: ['echo'],
+          additionalProperties: false
+        }
+      }),
+      CALLER,
+      '127.0.0.1'
+    )
+    await vi.waitFor(() => expect(service.listPendingDecisions()).toHaveLength(1))
+    await service.decideApproval(service.listPendingDecisions()[0]!.id, 'approve')
+    await p
+
+    const okRes = await service.callFromCaller('echo-app', { text: 'hi' }, CALLER, '127.0.0.1')
+    expect(okRes).toMatchObject({ ok: true, untrustedData: { echo: 'ab' } })
+
+    // Output "a\u0000" sanitizes to "a" (length 1 < minLength 2) and must fail output_schema_mismatch.
+    service.store.submit(
+      validApp({
+        code: 'function run() { return { echo: "a\\u0000" }; }',
+        outputSchema: {
+          type: 'object',
+          properties: { echo: { type: 'string', minLength: 2, maxLength: 2 } },
+          required: ['echo'],
+          additionalProperties: false
+        }
+      }),
+      { tokenId: CALLER.tokenId, tokenLabel: CALLER.tokenLabel }
+    )
+    const latest = service.store.get('echo-app')!
+    service.store.approve('echo-app', latest.digest)
+    const badRes = await service.callFromCaller('echo-app', { text: 'hi' }, CALLER, '127.0.0.1')
+    expect(badRes).toMatchObject({ ok: false, error: 'output_schema_mismatch' })
+  })
 })

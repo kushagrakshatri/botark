@@ -3129,7 +3129,7 @@ export const CA: Record<string, string> = {
   "Pending review": "Pendent de revisió",
   "Rejected": "Rebutjada",
   "Agent-built mini apps": "Miniaplicacions creades per agents",
-  "Compute-only JavaScript mini apps submitted by AI agents. Each app runs in an isolated worker sandbox with schema-validated input and output, and any code or schema change requires fresh approval. Revoking stops in-flight calls immediately.": "Miniaplicacions JavaScript de només càlcul enviades per agents d'IA. Cada aplicació s'executa en un entorn aïllat de worker amb entrada i sortida validades per esquema, i qualsevol canvi de codi o d'esquema requereix una nova aprovació. Revocar atura immediatament les crides en curs.",
+  "Compute-only JavaScript mini apps submitted by AI agents. Each app runs in an isolated process sandbox with schema-validated input and output, and any code or schema change requires fresh approval. Revoking stops in-flight calls immediately.": "Miniaplicacions JavaScript de només càlcul enviades per agents d'IA. Cada aplicació s'executa en un entorn aïllat de procés amb entrada i sortida validades per esquema, i qualsevol canvi de codi o d'esquema requereix una nova aprovació. Revocar atura immediatament les crides en curs.",
   "No mini apps registered yet. External AI agents can submit compute-only mini apps via submit_mini_app for your review in Decision inbox.": "Encara no hi ha cap miniaplicació registrada. Els agents d'IA externs poden enviar miniaplicacions de només càlcul mitjançant submit_mini_app perquè les revisis a la safata de decisions.",
   "Compute-only": "Només càlcul",
   "Author: {author}": "Autor: {author}",

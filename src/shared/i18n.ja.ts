@@ -3128,7 +3128,7 @@ export const JA: Record<string, string> = {
   "Pending review": "レビュー待ち",
   "Rejected": "拒否済み",
   "Agent-built mini apps": "エージェント作成のミニアプリ",
-  "Compute-only JavaScript mini apps submitted by AI agents. Each app runs in an isolated worker sandbox with schema-validated input and output, and any code or schema change requires fresh approval. Revoking stops in-flight calls immediately.": "AI エージェントが送信した計算専用の JavaScript ミニアプリです。各アプリは分離された Worker サンドボックス内で実行され、入力と出力はスキーマ検証されます。コードやスキーマを変更すると再承認が必要です。取り消すと実行中の呼び出しは直ちに停止します。",
+  "Compute-only JavaScript mini apps submitted by AI agents. Each app runs in an isolated process sandbox with schema-validated input and output, and any code or schema change requires fresh approval. Revoking stops in-flight calls immediately.": "AI エージェントが送信した計算専用の JavaScript ミニアプリです。各アプリは分離されたプロセスサンドボックス内で実行され、入力と出力はスキーマ検証されます。コードやスキーマを変更すると再承認が必要です。取り消すと実行中の呼び出しは直ちに停止します。",
   "No mini apps registered yet. External AI agents can submit compute-only mini apps via submit_mini_app for your review in Decision inbox.": "登録済みのミニアプリはまだありません。外部 AI エージェントは submit_mini_app で計算専用ミニアプリを送信でき、Decision Inbox でレビューできます。",
   "Compute-only": "計算のみ",
   "Author: {author}": "作成者: {author}",

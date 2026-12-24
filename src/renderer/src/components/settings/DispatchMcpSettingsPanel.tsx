@@ -15,7 +15,7 @@ import {
   type DispatchTokenView,
   type DispatchTunnelMode
 } from '@shared/dispatchMcp'
-import type { MiniAppStatus, MiniAppView } from '@shared/miniApps'
+import { escapeMiniAppDisplayText, type MiniAppStatus, type MiniAppView } from '@shared/miniApps'
 import { Button } from '@/components/ui/Button'
 import { SegmentedControl, type SegmentedOption } from '@/components/ui/SegmentedControl'
 import { StatusBadge } from '@/components/ui/Status'
@@ -597,7 +597,7 @@ export function DispatchMcpSettingsPanel() {
             <div>
               <h3 className="text-[14px] font-semibold text-ink">{tr('Agent-built mini apps')}</h3>
               <p className="mt-0.5 text-[12.5px] text-ink-secondary">
-                {tr('Compute-only JavaScript mini apps submitted by AI agents. Each app runs in an isolated worker sandbox with schema-validated input and output, and any code or schema change requires fresh approval. Revoking stops in-flight calls immediately.')}
+                {tr('Compute-only JavaScript mini apps submitted by AI agents. Each app runs in an isolated process sandbox with schema-validated input and output, and any code or schema change requires fresh approval. Revoking stops in-flight calls immediately.')}
               </p>
             </div>
           </div>
@@ -622,7 +622,7 @@ export function DispatchMcpSettingsPanel() {
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="truncate text-[13px] font-medium text-ink">{app.name}</span>
+                        <span className="truncate text-[13px] font-medium text-ink">{escapeMiniAppDisplayText(app.name)}</span>
                         <span className={cn('rounded-full px-2 py-0.5 text-[10.5px] font-medium', miniAppStatusClass(app.status))}>
                           {miniAppStatusLabel(app.status, tr)}
                         </span>
@@ -631,12 +631,12 @@ export function DispatchMcpSettingsPanel() {
                         </span>
                       </div>
                       {app.description && (
-                        <p className="mt-0.5 text-[12px] text-ink-secondary">{app.description}</p>
+                        <p className="mt-0.5 text-[12px] text-ink-secondary">{escapeMiniAppDisplayText(app.description)}</p>
                       )}
                       <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-ink-muted">
-                        <code className="font-mono text-ink-secondary">{app.id}</code>
+                        <code className="font-mono text-ink-secondary">{escapeMiniAppDisplayText(app.id)}</code>
                         <span title={app.digest}>{tr('Digest: {digest}', { digest: `${app.digest.slice(0, 12)}…` })}</span>
-                        <span>{tr('Author: {author}', { author: app.authorTokenLabel })}</span>
+                        <span>{tr('Author: {author}', { author: escapeMiniAppDisplayText(app.authorTokenLabel) })}</span>
                         <span>{tr('{count} calls', { count: app.callCount })}</span>
                         {lastUsedText && <span>{tr('Last used {time}', { time: lastUsedText })}</span>}
                       </div>
@@ -710,19 +710,19 @@ export function DispatchMcpSettingsPanel() {
                       <div>
                         <span className="block text-[11px] font-medium text-ink-muted">{tr('Input schema')}</span>
                         <pre className="mt-1 max-h-36 overflow-auto rounded-lg bg-main p-2 font-mono text-[11px] text-ink-secondary">
-                          {JSON.stringify(app.inputSchema, null, 2)}
+                          {escapeMiniAppDisplayText(JSON.stringify(app.inputSchema, null, 2))}
                         </pre>
                       </div>
                       <div>
                         <span className="block text-[11px] font-medium text-ink-muted">{tr('Output schema')}</span>
                         <pre className="mt-1 max-h-36 overflow-auto rounded-lg bg-main p-2 font-mono text-[11px] text-ink-secondary">
-                          {JSON.stringify(app.outputSchema, null, 2)}
+                          {escapeMiniAppDisplayText(JSON.stringify(app.outputSchema, null, 2))}
                         </pre>
                       </div>
                       <div className="sm:col-span-2">
                         <span className="block text-[11px] font-medium text-ink-muted">{tr('Source code')}</span>
                         <pre className="mt-1 max-h-56 overflow-auto rounded-lg bg-main p-2.5 font-mono text-[11.5px] whitespace-pre text-ink">
-                          <code>{app.code}</code>
+                          <code>{escapeMiniAppDisplayText(app.code)}</code>
                         </pre>
                       </div>
                     </div>

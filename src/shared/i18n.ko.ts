@@ -3130,7 +3130,7 @@ export const KO: Record<string, string> = {
   "Pending review": "검토 대기 중",
   "Rejected": "거절됨",
   "Agent-built mini apps": "에이전트가 만든 미니 앱",
-  "Compute-only JavaScript mini apps submitted by AI agents. Each app runs in an isolated worker sandbox with schema-validated input and output, and any code or schema change requires fresh approval. Revoking stops in-flight calls immediately.": "AI 에이전트가 제출한 계산 전용 JavaScript 미니 앱이에요. 각 앱은 격리된 워커 샌드박스에서 실행되며 입력과 출력이 스키마로 검증돼요. 코드나 스키마가 변경되면 다시 승인해야 해요. 권한을 취소하면 진행 중인 호출이 즉시 중단돼요.",
+  "Compute-only JavaScript mini apps submitted by AI agents. Each app runs in an isolated process sandbox with schema-validated input and output, and any code or schema change requires fresh approval. Revoking stops in-flight calls immediately.": "AI 에이전트가 제출한 계산 전용 JavaScript 미니 앱이에요. 각 앱은 격리된 프로세스 샌드박스에서 실행되며 입력과 출력이 스키마로 검증돼요. 코드나 스키마가 변경되면 다시 승인해야 해요. 권한을 취소하면 진행 중인 호출이 즉시 중단돼요.",
   "No mini apps registered yet. External AI agents can submit compute-only mini apps via submit_mini_app for your review in Decision inbox.": "아직 등록된 미니 앱이 없어요. 외부 AI 에이전트가 submit_mini_app으로 계산 전용 미니 앱을 제출하면 결정 받은편지함에서 검토할 수 있어요.",
   "Compute-only": "계산 전용",
   "Author: {author}": "작성자: {author}",

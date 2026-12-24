@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { escapeMiniAppDisplayText } from '@shared/miniApps'
 import { canonicalJsonStringify, computeMiniAppDigest } from './digest'
 import { checkMiniAppSchemaDefinition, validateJsonValueAgainstSchema } from './jsonSchema'
 import { sanitizeUntrustedJsonValue, sanitizeUntrustedText } from './sanitize'
@@ -61,6 +62,27 @@ describe('mini-app subset JSON-Schema validator', () => {
     expect(checkMiniAppSchemaDefinition({ type: 'string', minLength: 10, maxLength: 2 })).toMatchObject({
       ok: false
     })
+    expect(checkMiniAppSchemaDefinition({ type: 'number', exclusiveMinimum: 10, exclusiveMaximum: 10 })).toMatchObject({
+      ok: false
+    })
+    expect(checkMiniAppSchemaDefinition({ type: 'number', exclusiveMinimum: 20, exclusiveMaximum: 5 })).toMatchObject({
+      ok: false
+    })
+  })
+
+  it('rejects Unicode bidi controls in schema title, description, and property names (Trojan Source)', () => {
+    expect(checkMiniAppSchemaDefinition({ type: 'string', title: 'Safe\u202Eevil' })).toMatchObject({
+      ok: false,
+      path: '$.title'
+    })
+    expect(checkMiniAppSchemaDefinition({ type: 'string', description: 'Desc\u2066hidden' })).toMatchObject({
+      ok: false,
+      path: '$.description'
+    })
+    expect(
+      checkMiniAppSchemaDefinition({ type: 'object', properties: { 'ok\u200Fname': { type: 'string' } } })
+    ).toMatchObject({ ok: false, path: '$.properties' })
+    expect(escapeMiniAppDisplayText('if (a\u202E != b)\u0000')).toBe('if (a\\u202E != b)\\u0000')
   })
 
   it('enforces bounded schema nesting depth', () => {

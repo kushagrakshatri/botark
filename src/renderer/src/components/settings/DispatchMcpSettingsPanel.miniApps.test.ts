@@ -375,4 +375,22 @@ describe('DispatchMcpSettingsPanel mini apps management', () => {
     }
     expect(consoleError).not.toHaveBeenCalled()
   })
+
+  it('visibly escapes residual bidi control characters in code and schema previews', async () => {
+    const appWithBidi = makeMiniApp({
+      id: 'bidi-app',
+      name: 'Bidi App',
+      code: 'function run() { /* \u202E spoof */ return { count: 1 }; }'
+    })
+    const request = vi.fn<DispatchMcpBridge['request']>(async () => makeState([appWithBidi]))
+    await mount(request)
+
+    const row = allNodes(container).find(
+      (n) => n.nodeName === 'LI' && n.attributes['data-mini-app-row'] === 'bidi-app'
+    )!
+    await click(findButton(row, 'View code')!)
+    expect(container.textContent).toContain('\\u202E')
+    expect(container.textContent).not.toContain('\u202E')
+    expect(consoleError).not.toHaveBeenCalled()
+  })
 })

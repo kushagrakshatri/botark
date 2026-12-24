@@ -1,8 +1,10 @@
 import {
+  MINI_APP_ID_RE,
   MINI_APP_UNTRUSTED_NOTICE,
   type MiniAppApprovalDecisionView,
   type MiniAppCallSuccessEnvelope,
   type MiniAppDecideResult,
+  type MiniAppJsonSchema,
   type MiniAppSummaryView,
   type MiniAppView
 } from '@shared/miniApps'
@@ -103,7 +105,92 @@ export class MiniAppService {
     return this.store
       .listStored()
       .filter((app) => this.isInScope(app.id, caller))
-      .map(toMiniAppSummary)
+      .map((app) => {
+        const summary = toMiniAppSummary(app)
+        return {
+          ...summary,
+          name: sanitizeUntrustedText(summary.name),
+          description: sanitizeUntrustedText(summary.description),
+          inputSchema: sanitizeUntrustedJsonValue(summary.inputSchema) as MiniAppJsonSchema,
+          outputSchema: sanitizeUntrustedJsonValue(summary.outputSchema) as MiniAppJsonSchema
+        }
+      })
+  }
+
+  /**
+   * Fast pre-flight check used by `call_mini_app` before opening a Decision Inbox
+   * approval card so out-of-scope, nonexistent, revoked, or unapproved app IDs
+   * are rejected immediately without consuming pending approval slots.
+   */
+  checkCallable(
+    rawAppId: unknown,
+    caller: MiniAppCallerContext
+  ):
+    | { ok: true; appId: string; name: string }
+    | {
+        ok: false
+        error: string
+        message: string
+        decision: 'allow' | 'revoked' | 'out_of_scope' | 'denied'
+        errorCategory: string
+      } {
+    const appId = typeof rawAppId === 'string' ? rawAppId.trim().toLowerCase() : ''
+    if (!appId || !MINI_APP_ID_RE.test(appId)) {
+      return {
+        ok: false,
+        error: 'invalid_app_id',
+        message: 'app_id must match ^[a-z0-9][a-z0-9_-]{0,63}$.',
+        decision: 'allow',
+        errorCategory: 'invalid_request'
+      }
+    }
+    if (!this.callerActive(caller)) {
+      return {
+        ok: false,
+        error: 'token_revoked',
+        message: 'This access token was revoked.',
+        decision: 'revoked',
+        errorCategory: 'revoked'
+      }
+    }
+    if (!this.isInScope(appId, caller)) {
+      return {
+        ok: false,
+        error: 'mini_app_out_of_scope',
+        message: `Mini app "${appId}" is not in this token's allowed mini-app scope.`,
+        decision: 'out_of_scope',
+        errorCategory: 'out_of_scope'
+      }
+    }
+    const stored = this.store.getStored(appId)
+    if (!stored) {
+      return {
+        ok: false,
+        error: 'mini_app_not_found',
+        message: `Mini app "${appId}" was not found.`,
+        decision: 'allow',
+        errorCategory: 'not_found'
+      }
+    }
+    if (stored.status === 'revoked') {
+      return {
+        ok: false,
+        error: 'mini_app_revoked',
+        message: `Mini app "${appId}" has been revoked by the user.`,
+        decision: 'revoked',
+        errorCategory: 'mini_app_revoked'
+      }
+    }
+    if (!this.store.getExecutable(appId)) {
+      return {
+        ok: false,
+        error: 'mini_app_not_approved',
+        message: `Mini app "${appId}" is ${stored.status} and must be approved by the user before it can run.`,
+        decision: 'denied',
+        errorCategory: 'not_approved'
+      }
+    }
+    return { ok: true, appId, name: stored.name }
   }
 
   async submitFromCaller(
@@ -244,7 +331,8 @@ export class MiniAppService {
     clientAddress: string,
     opts: { decision?: 'allow' | 'approved'; accessIdentity?: string; signal?: AbortSignal; timeoutMs?: number } = {}
   ): Promise<MiniAppToolResponse> {
-    const appId = typeof rawAppId === 'string' ? rawAppId.trim().toLowerCase() : ''
+    const rawClean = typeof rawAppId === 'string' ? sanitizeUntrustedText(rawAppId).trim().toLowerCase() : ''
+    const appId = MINI_APP_ID_RE.test(rawClean) ? rawClean : ''
     const decision = opts.decision ?? 'allow'
     const auditBase = {
       tokenId: caller.tokenId,
@@ -253,12 +341,12 @@ export class MiniAppService {
       clientAddress,
       tool: 'call_mini_app',
       category: 'tools' as const,
-      ...(appId ? { target: appId } : {})
+      ...(appId ? { target: appId } : rawClean ? { target: rawClean.slice(0, 80) } : {})
     }
 
     if (!appId) {
       this.emitAudit({ ...auditBase, decision, outcome: 'error', errorCategory: 'invalid_request' })
-      return { ok: false, error: 'invalid_app_id', message: 'app_id must be a non-empty string.' }
+      return { ok: false, error: 'invalid_app_id', message: 'app_id must match ^[a-z0-9][a-z0-9_-]{0,63}$.' }
     }
 
     if (!this.callerActive(caller)) {
@@ -346,6 +434,14 @@ export class MiniAppService {
         this.emitAudit({ ...auditBase, decision: 'timeout', outcome: 'error', errorCategory: 'timeout' })
         return { ok: false, error: 'mini_app_timeout', message: runResult.message }
       }
+      if (runResult.errorCode === 'busy') {
+        this.emitAudit({ ...auditBase, decision, outcome: 'error', errorCategory: 'busy' })
+        return { ok: false, error: 'mini_app_busy', message: runResult.message }
+      }
+      if (runResult.errorCode === 'oom') {
+        this.emitAudit({ ...auditBase, decision, outcome: 'error', errorCategory: 'oom' })
+        return { ok: false, error: 'mini_app_oom', message: runResult.message }
+      }
       this.emitAudit({
         ...auditBase,
         decision,
@@ -355,7 +451,9 @@ export class MiniAppService {
       return { ok: false, error: runResult.errorCode, message: runResult.message }
     }
 
-    const outputCheck = validateJsonValueAgainstSchema(executable.outputSchema, runResult.output)
+    // Sanitize untrusted output first, then validate the exact sanitized payload against outputSchema.
+    const sanitized = sanitizeUntrustedJsonValue(runResult.output)
+    const outputCheck = validateJsonValueAgainstSchema(executable.outputSchema, sanitized)
     if (!outputCheck.ok) {
       this.emitAudit({
         ...auditBase,
@@ -372,7 +470,6 @@ export class MiniAppService {
       }
     }
 
-    const sanitized = sanitizeUntrustedJsonValue(runResult.output)
     this.store.recordCall(executable.id, executable.digest)
     this.emitAudit({
       ...auditBase,

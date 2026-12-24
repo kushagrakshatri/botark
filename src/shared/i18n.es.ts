@@ -3002,7 +3002,7 @@ export const ES: Record<string, string> = {
   "Pending review": "Pendiente de revisión",
   "Rejected": "Rechazada",
   "Agent-built mini apps": "Miniaplicaciones creadas por agentes",
-  "Compute-only JavaScript mini apps submitted by AI agents. Each app runs in an isolated worker sandbox with schema-validated input and output, and any code or schema change requires fresh approval. Revoking stops in-flight calls immediately.": "Miniaplicaciones JavaScript de solo cálculo enviadas por agentes de IA. Cada aplicación se ejecuta en un sandbox de worker aislado con entrada y salida validadas por esquema, y cualquier cambio en el código o esquema requiere una nueva aprobación. Revocar detiene las llamadas en curso de inmediato.",
+  "Compute-only JavaScript mini apps submitted by AI agents. Each app runs in an isolated process sandbox with schema-validated input and output, and any code or schema change requires fresh approval. Revoking stops in-flight calls immediately.": "Miniaplicaciones JavaScript de solo cálculo enviadas por agentes de IA. Cada aplicación se ejecuta en un sandbox de proceso aislado con entrada y salida validadas por esquema, y cualquier cambio en el código o esquema requiere una nueva aprobación. Revocar detiene las llamadas en curso de inmediato.",
   "No mini apps registered yet. External AI agents can submit compute-only mini apps via submit_mini_app for your review in Decision inbox.": "Aún no hay miniaplicaciones registradas. Los agentes de IA externos pueden enviar miniaplicaciones de solo cálculo mediante submit_mini_app para que las revises en la bandeja de decisiones.",
   "Compute-only": "Solo cálculo",
   "Author: {author}": "Autor: {author}",

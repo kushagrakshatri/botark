@@ -1,4 +1,5 @@
 import {
+  containsMiniAppBidiControl,
   MINI_APP_MAX_SCHEMA_BYTES,
   type MiniAppJsonSchema
 } from '@shared/miniApps'
@@ -158,11 +159,25 @@ function checkSchemaNode(
     }
   }
 
-  if (Object.hasOwn(node, 'title') && (typeof node['title'] !== 'string' || node['title'].length > 200)) {
-    return { ok: false, path: `${path}.title`, message: 'title must be a string up to 200 characters' }
+  if (Object.hasOwn(node, 'title')) {
+    if (typeof node['title'] !== 'string' || node['title'].length > 200) {
+      return { ok: false, path: `${path}.title`, message: 'title must be a string up to 200 characters' }
+    }
+    if (containsMiniAppBidiControl(node['title'])) {
+      return { ok: false, path: `${path}.title`, message: 'title cannot contain Unicode bidirectional control characters' }
+    }
   }
-  if (Object.hasOwn(node, 'description') && (typeof node['description'] !== 'string' || node['description'].length > 500)) {
-    return { ok: false, path: `${path}.description`, message: 'description must be a string up to 500 characters' }
+  if (Object.hasOwn(node, 'description')) {
+    if (typeof node['description'] !== 'string' || node['description'].length > 500) {
+      return { ok: false, path: `${path}.description`, message: 'description must be a string up to 500 characters' }
+    }
+    if (containsMiniAppBidiControl(node['description'])) {
+      return {
+        ok: false,
+        path: `${path}.description`,
+        message: 'description cannot contain Unicode bidirectional control characters'
+      }
+    }
   }
 
   if (Object.hasOwn(node, 'type')) {
@@ -195,6 +210,13 @@ function checkSchemaNode(
   if (isFiniteNumber(node['minimum']) && isFiniteNumber(node['maximum']) && node['minimum'] > node['maximum']) {
     return { ok: false, path, message: 'minimum cannot exceed maximum' }
   }
+  if (
+    isFiniteNumber(node['exclusiveMinimum']) &&
+    isFiniteNumber(node['exclusiveMaximum']) &&
+    node['exclusiveMinimum'] >= node['exclusiveMaximum']
+  ) {
+    return { ok: false, path, message: 'exclusiveMinimum must be strictly less than exclusiveMaximum' }
+  }
 
   for (const key of ['minLength', 'maxLength', 'minItems', 'maxItems'] as const) {
     if (Object.hasOwn(node, key) && !isNonNegativeInteger(node[key])) {
@@ -226,6 +248,13 @@ function checkSchemaNode(
     for (const key of keys) {
       if (key.length > 128) {
         return { ok: false, path: `${path}.properties`, message: 'property names cannot exceed 128 characters' }
+      }
+      if (containsMiniAppBidiControl(key)) {
+        return {
+          ok: false,
+          path: `${path}.properties`,
+          message: 'property names cannot contain Unicode bidirectional control characters'
+        }
       }
       const child = checkSchemaNode(props[key], `${path}.properties.${key}`, depth + 1, budget)
       if (!child.ok) return child

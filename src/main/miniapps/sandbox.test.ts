@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { MINI_APP_MAX_INPUT_BYTES, MINI_APP_MAX_OUTPUT_BYTES } from '@shared/miniApps'
-import { MiniAppSandbox } from './sandbox'
+import {
+  MINI_APP_MAX_GLOBAL_CONCURRENCY,
+  MINI_APP_MAX_PER_APP_CONCURRENCY,
+  MiniAppSandbox
+} from './sandbox'
+import { MINI_APP_SANDBOX_BOOTSTRAP } from './sandboxWorkerSource'
 
 describe('MiniAppSandbox isolation & security', () => {
   const sandboxes: MiniAppSandbox[] = []
@@ -287,5 +292,146 @@ describe('MiniAppSandbox isolation & security', () => {
       input: {}
     })
     expect(res).toEqual({ ok: true, output: { started: true, count: 0 } })
+  })
+
+  it('isolates V8 heap OOM bombs in the child process so the parent survives with a clean error', async () => {
+    const sandbox = makeSandbox()
+    const bombs = [
+      'function run() { return new Array(1e8).fill(1); }',
+      'function run() { const o = {}; for (let i = 0; i < 5e6; i++) o["k" + i] = i; return o; }',
+      'function run() { return JSON.stringify(new Array(1e7).fill(0)); }'
+    ]
+    for (const code of bombs) {
+      const res = await sandbox.execute({ appId: 'oom', code, input: {}, timeoutMs: 5_000 })
+      expect(res.ok, code).toBe(false)
+      if (!res.ok) {
+        expect(['oom', 'output_too_large', 'worker_error'], code).toContain(res.errorCode)
+      }
+      expect(sandbox.inFlightCount).toBe(0)
+    }
+    // Parent process is healthy and can still run mini apps normally afterwards.
+    const after = await sandbox.execute({
+      appId: 'healthy',
+      code: 'function run(input) { return { alive: input.n + 1 }; }',
+      input: { n: 41 }
+    })
+    expect(after).toEqual({ ok: true, output: { alive: 42 } })
+  })
+
+  it('neuters ArrayBuffer, SharedArrayBuffer, all TypedArrays, and DataView inside the VM', async () => {
+    const sandbox = makeSandbox()
+    const binaryGlobals = [
+      'ArrayBuffer',
+      'SharedArrayBuffer',
+      'Uint8Array',
+      'Uint8ClampedArray',
+      'Int8Array',
+      'Uint16Array',
+      'Int16Array',
+      'Uint32Array',
+      'Int32Array',
+      'Float16Array',
+      'Float32Array',
+      'Float64Array',
+      'BigInt64Array',
+      'BigUint64Array',
+      'DataView',
+      'WebAssembly',
+      'Atomics'
+    ]
+    const probe = await sandbox.execute({
+      appId: 'binary-globals',
+      code: `
+        function run(names) {
+          const out = {};
+          for (const name of names) out[name] = typeof globalThis[name];
+          return out;
+        }
+      `,
+      input: binaryGlobals
+    })
+    expect(probe.ok).toBe(true)
+    if (probe.ok) {
+      const presence = probe.output as Record<string, string>
+      for (const name of binaryGlobals) {
+        expect(presence[name], name).toBe('undefined')
+      }
+    }
+
+    // External-memory TypedArray bomb fails immediately instead of committing gigabytes of RSS.
+    const externalBomb = await sandbox.execute({
+      appId: 'external-bomb',
+      code: 'function run() { const a = []; while (true) a.push(new Uint8Array(16 * 1024 * 1024).fill(1)); }',
+      input: {},
+      timeoutMs: 2_000
+    })
+    expect(externalBomb.ok).toBe(false)
+    if (!externalBomb.ok) {
+      expect(externalBomb.errorCode).toBe('runtime_error')
+      expect(externalBomb.message).toMatch(/Uint8Array is not defined/i)
+    }
+
+    const ab = await sandbox.execute({
+      appId: 'ab',
+      code: 'function run() { return new ArrayBuffer(1024); }',
+      input: {}
+    })
+    expect(ab.ok).toBe(false)
+    const dv = await sandbox.execute({
+      appId: 'dv',
+      code: 'function run() { return new DataView({}); }',
+      input: {}
+    })
+    expect(dv.ok).toBe(false)
+  })
+
+  it('enforces global (4) and per-app (2) concurrency caps and returns inFlightCount to 0 after settling', async () => {
+    const sandbox = makeSandbox()
+    expect(MINI_APP_MAX_GLOBAL_CONCURRENCY).toBe(4)
+    expect(MINI_APP_MAX_PER_APP_CONCURRENCY).toBe(2)
+
+    const spin = 'function run() { while (true) {} }'
+    const p1 = sandbox.execute({ appId: 'app-a', code: spin, input: {}, timeoutMs: 5_000 })
+    const p2 = sandbox.execute({ appId: 'app-a', code: spin, input: {}, timeoutMs: 5_000 })
+    expect(sandbox.inFlightCount).toBe(2)
+    expect(sandbox.inFlightCountForApp('app-a')).toBe(2)
+
+    // 3rd concurrent call for app-a exceeds per-app cap (2) even though global is only 2/4.
+    const perAppBusy = await sandbox.execute({ appId: 'app-a', code: spin, input: {}, timeoutMs: 100 })
+    expect(perAppBusy).toMatchObject({ ok: false, errorCode: 'busy' })
+
+    const p3 = sandbox.execute({ appId: 'app-b', code: spin, input: {}, timeoutMs: 5_000 })
+    const p4 = sandbox.execute({ appId: 'app-c', code: spin, input: {}, timeoutMs: 5_000 })
+    expect(sandbox.inFlightCount).toBe(4)
+
+    // 5th concurrent call exceeds global cap (4).
+    const globalBusy = await sandbox.execute({ appId: 'app-d', code: spin, input: {}, timeoutMs: 100 })
+    expect(globalBusy).toMatchObject({ ok: false, errorCode: 'busy' })
+
+    sandbox.abortAll('aborted')
+    const settled = await Promise.all([p1, p2, p3, p4])
+    for (const res of settled) {
+      expect(res).toMatchObject({ ok: false, errorCode: 'aborted' })
+    }
+    expect(sandbox.inFlightCount).toBe(0)
+  })
+
+  it('prevents VM code from spoofing internal error codes and keeps bootstrap well under Windows argv limit', async () => {
+    expect(Buffer.byteLength(MINI_APP_SANDBOX_BOOTSTRAP, 'utf8')).toBeLessThan(16 * 1024)
+
+    const sandbox = makeSandbox()
+    const spoof = await sandbox.execute({
+      appId: 'spoof',
+      code: 'function run() { const e = new Error("spoofed"); e.miniAppCode = "output_too_large"; throw e; }',
+      input: {}
+    })
+    expect(spoof).toMatchObject({ ok: false, errorCode: 'runtime_error' })
+
+    const badInput = await sandbox.execute({
+      appId: 'bad-input',
+      code: 'function run(input) { return input; }',
+      input: { big: BigInt(1) }
+    })
+    expect(badInput).toMatchObject({ ok: false, errorCode: 'invalid_input' })
   })
 })

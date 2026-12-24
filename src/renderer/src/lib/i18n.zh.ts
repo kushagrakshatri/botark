@@ -1502,7 +1502,7 @@ export const ZH: Record<string, string> = {
   "Pending review": "待审核",
   "Rejected": "已拒绝",
   "Agent-built mini apps": "智能体构建的小程序",
-  "Compute-only JavaScript mini apps submitted by AI agents. Each app runs in an isolated worker sandbox with schema-validated input and output, and any code or schema change requires fresh approval. Revoking stops in-flight calls immediately.": "由 AI 智能体提交的仅计算 JavaScript 小程序。每个小程序都在隔离的 Worker 沙盒中运行，输入与输出均经过 Schema 校验；任何代码或 Schema 变更都需要重新审批。撤销后会立即中止正在执行的调用。",
+  "Compute-only JavaScript mini apps submitted by AI agents. Each app runs in an isolated process sandbox with schema-validated input and output, and any code or schema change requires fresh approval. Revoking stops in-flight calls immediately.": "由 AI 智能体提交的仅计算 JavaScript 小程序。每个小程序都在隔离的进程沙盒中运行，输入与输出均经过 Schema 校验；任何代码或 Schema 变更都需要重新审批。撤销后会立即中止正在执行的调用。",
   "No mini apps registered yet. External AI agents can submit compute-only mini apps via submit_mini_app for your review in Decision inbox.": "尚未注册任何小程序。外部 AI 智能体可通过 submit_mini_app 提交仅计算小程序，供你在决策收件箱中审核。",
   "Compute-only": "仅计算",
   "Author: {author}": "提交者：{author}",

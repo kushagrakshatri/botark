@@ -669,6 +669,7 @@ async function startConnectorInternal(
       listMiniApps: (caller) => getMiniAppService().listForCaller(caller),
       callMiniApp: (appId, input, caller, clientAddress, opts) =>
         getMiniAppService().callFromCaller(appId, input, caller, clientAddress, opts),
+      checkMiniAppCallable: (appId, caller) => getMiniAppService().checkCallable(appId, caller),
       getMiniAppName: (appId) => getMiniAppService().store.get(appId)?.name,
       host,
       port,
