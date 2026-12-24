@@ -416,4 +416,5 @@ export interface BotHubBridge {
   readonly schedules?: SchedulesBridge
   readonly outbox?: OutboxBridge
   readonly vault?: VaultBridge
+  readonly transcriptExport?: import('./transcriptExport').TranscriptExportBridge
 }

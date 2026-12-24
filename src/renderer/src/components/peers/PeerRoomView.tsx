@@ -2,13 +2,15 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { Archive, ArchiveRestore, ArrowUp, ChevronRight, Volume2, VolumeX } from 'lucide-react'
 import type { PeerRoomView as PeerRoom } from '@shared/peerSync'
 import { PaneHeader } from '@/components/layout/PaneHeader'
+import { TranscriptExportMenu } from '@/components/chat/TranscriptExportMenu'
 import { ArkDrawerToggleSvg, ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
+import { buildPeerRoomTranscript } from '@/lib/conversationExport'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
-import { useT } from '@/lib/i18n'
+import { useLocale, useT } from '@/lib/i18n'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { resizeComposerTextarea } from '@/lib/composerAutosize'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
@@ -93,6 +95,7 @@ function CreateRoom({ onCreated }: { onCreated: (roomId: string) => void }) {
 function RoomConversation({ room }: { room: PeerRoom }) {
   const tr = useT()
   useDesktopLocale()
+  const locale = useLocale()
   const state = usePeerSyncState()
   const messages = state?.roomTranscripts[room.roomId] ?? []
   const [body, setBody] = useState('')
@@ -207,6 +210,9 @@ function RoomConversation({ room }: { room: PeerRoom }) {
           />
         </button>
         <div className="no-drag flex min-w-0 flex-1 items-center justify-end gap-1">
+          {messages.length > 0 && (
+            <TranscriptExportMenu getDocument={() => buildPeerRoomTranscript(room, messages, locale)} />
+          )}
           {sync && (
             <>
               <IconButton

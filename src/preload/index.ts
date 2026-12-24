@@ -32,6 +32,7 @@ import type { GeminiEvent } from '@shared/gemini'
 import type { QwenEvent } from '@shared/qwen'
 import type { DoubaoEvent } from '@shared/doubao'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
+import { TRANSCRIPT_EXPORT_CHANNEL } from '@shared/transcriptExport'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
 import { WORKSPACE_CHANNEL } from '@shared/workspace'
 import { WORKSPACE_PORTAL_CHANNEL } from '@shared/workspacePortal'
@@ -565,6 +566,9 @@ const bridge: BotHubBridge = {
     deleteSecret: (key) => ipcRenderer.invoke(VAULT_CHANNELS.deleteSecret, key),
     clearAll: () => ipcRenderer.invoke(VAULT_CHANNELS.clearAll),
     hardenPermissions: () => ipcRenderer.invoke(VAULT_CHANNELS.hardenPermissions)
+  },
+  transcriptExport: {
+    save: (request) => ipcRenderer.invoke(TRANSCRIPT_EXPORT_CHANNEL, request)
   }
 }
 

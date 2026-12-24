@@ -1,67 +1,216 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatMessage } from '@/types'
 import type { CollabRoom } from '@/rooms/model'
-import { buildConversationJson, buildConversationMarkdown, buildRoomJson, sanitizeExportFilename } from './conversationExport'
+import type { PeerRoomMessageView, PeerRoomView } from '@shared/peerSync'
+import {
+  buildConversationJson,
+  buildConversationMarkdown,
+  buildPeerRoomJson,
+  buildPeerRoomMarkdown,
+  buildRoomJson,
+  buildRoomMarkdown,
+  sanitizeExportFilename
+} from './conversationExport'
 
 const date = new Date('2026-11-27T08:35:00Z')
 const bot = { id: 'b', name: 'Assistant', platformId: 'hermes' } as const
 const base = { botId: 'b', accountId: 'account', createdAt: date.getTime() }
 const messages: ChatMessage[] = [
-  { ...base, id: '1', role: 'user', text: 'Explain **this**.', replyQuote: 'First line\nsecond line',
-    attachments: [{ id: 'f', name: 'notes.pdf', size: 50, mimeType: 'application/pdf', dataBase64: 'VERY_LARGE_PAYLOAD' }] },
-  { ...base, id: '2', role: 'bot', text: '', media: [{ kind: 'file', path: '/work/report.txt' }],
-    tools: [{ id: 't', name: 'read_notes', status: 'completed', summary: 'Read 3 pages' }] }
+  {
+    ...base,
+    id: '1',
+    role: 'user',
+    text: 'Explain **this**.',
+    replyQuote: 'First line\nsecond line',
+    attachments: [{ id: 'f', name: 'notes.pdf', size: 50, mimeType: 'application/pdf', dataBase64: 'VERY_LARGE_PAYLOAD' }]
+  },
+  {
+    ...base,
+    id: '2',
+    role: 'bot',
+    text: '',
+    media: [{ kind: 'file', path: '/work/report.txt' }, { kind: 'image', path: '/work/secret/chart.png' }],
+    tools: [
+      { id: 't', name: 'read_notes', status: 'completed', summary: 'Read 3 pages' },
+      { id: 's', name: 'request_secret', status: 'completed', summary: 'OPENAI_API_KEY' }
+    ]
+  }
 ]
 
 describe('conversation exports', () => {
-  it('formats the title, dates, speaker turns, multiline quotes, tool summaries and file references', () => {
+  it('formats the title, dates, speaker turns, multiline quotes, tool summaries and attachment markers', () => {
     const md = buildConversationMarkdown(bot, 'Hermes', messages, 'en', date)
     const formatted = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' }).format(date)
     expect(md).toContain('# Assistant (Hermes)')
     expect(md).toContain(`Exported on ${formatted}`)
+    expect(md).toContain('Participants: Me, Assistant')
     expect(md).toContain(`### Me · ${formatted}`)
     expect(md).toContain(`### Assistant · ${formatted}`)
     expect(md).toContain('> Quote: First line\n> second line\n\nExplain **this**.')
     expect(md).toContain('- read_notes (completed) — Read 3 pages')
-    expect(md).toContain('- notes.pdf')
-    expect(md).toContain('- report.txt')
+    expect(md).toContain('- [Attachment: notes.pdf]')
+    expect(md).toContain('- [Attachment: report.txt]')
+    expect(md).toContain('- [Image]')
     expect(md).not.toContain('VERY_LARGE_PAYLOAD')
+    expect(md).not.toContain('/work/secret')
+    expect(md).not.toContain('request_secret')
     expect(buildConversationMarkdown(bot, 'Hermes', messages.slice(1), 'en', date)).not.toContain('notes.pdf')
   })
 
-  it('exports only supplied messages and public bot metadata without mutating attachments', () => {
-    const output = buildConversationJson({ ...bot }, 'Hermes', messages.slice(0, 1), date)
-    expect(JSON.parse(output)).toEqual({
-      schemaVersion: 1, exportedAt: date.toISOString(), bot: { id: 'b', name: 'Assistant' },
-      platform: { id: 'hermes', name: 'Hermes' }, messages: [{
-        ...messages[0], attachments: [{ id: 'f', name: 'notes.pdf', size: 50, mimeType: 'application/pdf' }]
-      }]
+  it('exports whitelisted public fields only and never mutates source attachments', () => {
+    const output = buildConversationJson(bot, 'Hermes', messages, date)
+    const parsed = JSON.parse(output) as Record<string, unknown>
+
+    expect(parsed).toEqual({
+      schemaVersion: 2,
+      kind: 'bot',
+      title: 'Assistant (Hermes)',
+      exportedAt: date.toISOString(),
+      platform: { id: 'hermes', name: 'Hermes' },
+      participants: [
+        { name: 'Me', role: 'user' },
+        { name: 'Assistant', role: 'bot', platform: 'Hermes' }
+      ],
+      messages: [
+        {
+          sender: 'Me',
+          role: 'user',
+          timestamp: date.toISOString(),
+          text: 'Explain **this**.',
+          quote: 'First line\nsecond line',
+          attachments: [{ kind: 'file', name: 'notes.pdf', mimeType: 'application/pdf', size: 50 }]
+        },
+        {
+          sender: 'Assistant',
+          role: 'assistant',
+          timestamp: date.toISOString(),
+          text: '',
+          attachments: [
+            { kind: 'file', name: 'report.txt' },
+            { kind: 'image', name: 'chart.png' }
+          ],
+          tools: [{ name: 'read_notes', status: 'completed', summary: 'Read 3 pages' }]
+        }
+      ]
     })
     expect(messages[0]?.attachments?.[0]?.dataBase64).toBe('VERY_LARGE_PAYLOAD')
+    for (const secret of ['account', 'VERY_LARGE_PAYLOAD', '/work/', 'request_secret']) {
+      expect(output).not.toContain(secret)
+    }
   })
 
-  it('removes nested binary fields and inline data URLs while keeping ordinary widget text', () => {
-    const msg = { ...messages[1]!, extra: { data_base64: 'huge', raw: new Uint8Array(250), blob: new Blob(['huge']), buf: Buffer.from('bytes') },
-      richWidgets: [{ kind: 'html' as const, widgetId: 'html', html: '<p>Result</p><img src="data:image/png;base64,aW1hZ2U=">' }],
-      media: [{ kind: 'image' as const, path: 'data:image/png;base64,aW1hZ2U=' }] }
+  it('drops rich widgets, internal ids and inline data URLs from JSON and Markdown', () => {
+    const msg: ChatMessage = {
+      ...messages[1]!,
+      agentId: 'agent-internal',
+      scheduleId: 'sched-internal',
+      text: 'see data:image/png;base64,aW1hZ2U=',
+      richWidgets: [
+        { kind: 'session_card', widgetId: 'w', cardType: 'vault', title: 'Vault', taskId: 'task-secret', previewSha256: 'sha' }
+      ],
+      media: [{ kind: 'image', path: 'data:image/png;base64,aW1hZ2U=' }]
+    }
     const exported = JSON.parse(buildConversationJson(bot, 'Hermes', [msg], date)).messages[0]
-    expect(exported.extra).toEqual({})
-    expect(exported.richWidgets[0].html).toBe('<p>Result</p><img src="[inline file]">')
-    expect(exported.media[0].path).toBe('[inline file]')
+    expect(exported.text).toBe('see [inline file]')
+    expect(exported.richWidgets).toBeUndefined()
+    expect(exported.agentId).toBeUndefined()
+    expect(exported.attachments).toEqual([{ kind: 'image', name: 'image' }])
     expect(buildConversationMarkdown(bot, 'Hermes', [msg], 'en', date)).not.toContain('aW1hZ2U=')
   })
 
-  it('exports room members, final and legacy messages, and references without session identifiers', () => {
+  it('exports room members, timestamps and final answers without session identifiers or cursors', () => {
     const room: CollabRoom = {
-      id: 'r', title: 'Team', mode: 'auto', limit: 3, brief: 'Review', finalId: 'final',
-      members: [{ botId: 'b', name: 'Assistant', platform: 'hermes', accountId: 'account', cursor: 22, sessionId: 'private-session' }],
-      messages: [{ id: 'final', author: 'Assistant', authorBotId: 'b', text: 'Done', final: true, references: [{ label: 'draft', text: 'text' }] }]
+      id: 'r',
+      title: 'Team',
+      mode: 'auto',
+      limit: 3,
+      brief: 'Review',
+      finalId: 'final',
+      members: [
+        { botId: 'b', name: 'Assistant', platform: 'hermes', accountId: 'account', cursor: 22, sessionId: 'private-session' }
+      ],
+      messages: [
+        { id: 'u1', author: 'User', text: 'Please review', createdAt: date.getTime() },
+        {
+          id: 'final',
+          author: 'Assistant',
+          authorBotId: 'b',
+          text: '[FINAL] Done',
+          final: true,
+          createdAt: date.getTime() + 1000,
+          references: [{ label: 'draft', text: 'text' }],
+          mediaSource: { accountId: 'account', platform: 'hermes', sessionId: 'private-session' }
+        }
+      ]
     }
-    const output = buildRoomJson(room, date)
-    expect(JSON.parse(output)).toMatchObject({ schemaVersion: 1, exportedAt: date.toISOString(), room: {
-      id: 'r', title: 'Team', finalId: 'final', members: [{ botId: 'b', name: 'Assistant', platform: 'hermes' }]
-    }, messages: room.messages })
-    expect(output).not.toContain('private-session')
+
+    const json = buildRoomJson(room, date)
+    const parsed = JSON.parse(json)
+    expect(parsed.room).toBeUndefined()
+    expect(parsed.kind).toBe('room')
+    expect(parsed.title).toBe('Team')
+    expect(parsed.participants).toEqual([
+      { name: 'Me', role: 'user' },
+      { name: 'Assistant', role: 'bot', platform: 'Hermes' }
+    ])
+    expect(parsed.messages[1]).toMatchObject({
+      sender: 'Assistant',
+      role: 'assistant',
+      text: 'Done',
+      final: true,
+      references: [{ label: 'draft', text: 'text' }]
+    })
+    for (const forbidden of ['private-session', 'mediaSource', 'cursor', 'accountId', 'botId']) {
+      expect(json).not.toContain(forbidden)
+    }
+
+    const md = buildRoomMarkdown(room, 'en', date)
+    expect(md).toContain('# Team')
+    expect(md).toContain('Participants: Me, Assistant')
+    expect(md).toContain('· Final\n\nDone')
+    expect(md).toContain('[Reference: draft]\n\n```\ntext\n```')
+  })
+
+  it('exports locally displayed PeerSync room transcripts read-only without peer fingerprints or cert ids', () => {
+    const room: Pick<PeerRoomView, 'title' | 'members' | 'bots'> = {
+      title: '设计评审群',
+      members: [
+        { peerId: 'abcdef1234567890', role: 'admin', joinedEpoch: 1, label: 'Ada', linked: true },
+        { peerId: '9988776655443322', role: 'member', joinedEpoch: 1, label: null, linked: false }
+      ],
+      bots: [{ botRef: 'botref-secret', ownerPeerId: 'abcdef1234567890', certId: 'cert-secret', displayName: 'Gemini 纪要员' }]
+    }
+    const transcript: PeerRoomMessageView[] = [
+      { id: 'm1', roomId: 'r1', epoch: 1, lamport: 1, from: 'abcdef1234567890', body: '大家好', at: date.getTime(), direction: 'out' },
+      {
+        id: 'm2',
+        roomId: 'r1',
+        epoch: 1,
+        lamport: 2,
+        from: '9988776655443322',
+        botName: 'Gemini 纪要员',
+        body: '已记录要点',
+        at: date.getTime() + 1000,
+        direction: 'in',
+        certId: 'cert-secret'
+      },
+      { id: 'm3', roomId: 'r1', epoch: 1, lamport: 3, from: '9988776655443322', body: '收到', at: date.getTime() + 2000, direction: 'in' }
+    ]
+
+    const md = buildPeerRoomMarkdown(room, transcript, 'en', date)
+    expect(md).toContain('# 设计评审群')
+    expect(md).toContain('Participants: Me, Ada, 99887766, Gemini 纪要员')
+    expect(md).toContain('### Me ·')
+    expect(md).toContain('### Gemini 纪要员 ·')
+    expect(md).toContain('### 99887766 ·')
+    expect(md).toContain('大家好')
+    expect(md).not.toContain('cert-secret')
+
+    const json = buildPeerRoomJson(room, transcript, date)
+    expect(JSON.parse(json).kind).toBe('peer-room')
+    for (const forbidden of ['cert-secret', 'botref-secret', 'lamport', 'epoch', 'roomId']) {
+      expect(json).not.toContain(forbidden)
+    }
   })
 })
 

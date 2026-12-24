@@ -8,8 +8,14 @@ import { Button } from '@/components/ui/Button'
 import { Dialog } from '@/components/ui/Dialog'
 import { MarkdownText } from '@/components/chat/MarkdownText'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
-import { buildConversationMarkdown, buildConversationJson, sanitizeExportFilename, downloadTextFile } from '@/lib/conversationExport'
+import {
+  buildBotTranscript,
+  buildConversationMarkdown,
+  sanitizeExportFilename,
+  downloadTextFile
+} from '@/lib/conversationExport'
 import { translate, useT } from '@/lib/i18n'
+import { saveTranscript } from '@/services/transcriptExport'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore, type Locale } from '@/store/prefsStore'
 import type { Bot, ChatMessage } from '@/types'
@@ -323,12 +329,8 @@ export function ShareConversationDialog({
     if (format === 'html') {
       downloadTextFile(sanitizeExportFilename(bot.name + '-share', format),
         buildStandaloneShareHtml(bot, platform.name, selectedMessages, locale), 'text/html;charset=utf-8')
-    } else if (format === 'md') {
-      downloadTextFile(sanitizeExportFilename(bot.name, format),
-        buildConversationMarkdown(bot, platform.name, selectedMessages, locale), 'text/markdown;charset=utf-8')
     } else {
-      downloadTextFile(sanitizeExportFilename(bot.name, format),
-        buildConversationJson(bot, platform.name, selectedMessages), 'application/json')
+      void saveTranscript(buildBotTranscript(bot, platform.name, selectedMessages, locale), format, locale)
     }
   }
 

@@ -1,77 +1,269 @@
+import { PLATFORMS } from '@adapters/platforms'
+import type { AttachmentMeta } from '@adapters/types'
+import type { PeerRoomMessageView, PeerRoomView } from '@shared/peerSync'
+import {
+  sanitizeExportFilename,
+  serializeTranscriptJson,
+  serializeTranscriptMarkdown,
+  type TranscriptAttachment,
+  type TranscriptDocument,
+  type TranscriptMarkdownLabels,
+  type TranscriptMessage,
+  type TranscriptParticipant
+} from '@shared/transcriptExport'
 import { translate } from '@/lib/i18n'
-import type { CollabRoom } from '@/rooms/model'
+import {
+  isHumanRoomMessage,
+  stripFinalPrefix,
+  visibleRoomMessages,
+  type CollabRoom
+} from '@/rooms/model'
+import { roomDisplayTitle } from '@/rooms/roomTitle'
 import type { Locale } from '@/store/prefsStore'
-import type { Bot, ChatMessage } from '@/types'
+import type { Bot, ChatMediaPart, ChatMessage } from '@/types'
 
-// Rich widgets and media paths can also contain inline images (including in HTML or Markdown).
-function withoutInlineData(text: string): string {
-  return text.replace(/data:[\w.+/-]*(?:;[\w.+-]+=[\w.+-]+)*;base64,[a-z\d+/=_-]+/gi, '[inline file]')
+export { sanitizeExportFilename, serializeTranscriptJson, serializeTranscriptMarkdown }
+export type { TranscriptDocument }
+
+export function dateLocaleTag(locale: Locale): string {
+  return locale === 'zh'
+    ? 'zh-CN'
+    : locale === 'ja'
+      ? 'ja-JP'
+      : locale === 'es'
+        ? 'es-ES'
+        : locale === 'ko'
+          ? 'ko-KR'
+          : locale === 'ca'
+            ? 'ca'
+            : 'en'
+}
+
+export function transcriptMarkdownLabels(locale: Locale): TranscriptMarkdownLabels {
+  return {
+    dateLocale: dateLocaleTag(locale),
+    exportedOn: (date) => translate(locale, 'Exported on {date}', { date }),
+    participants: (names) => translate(locale, 'Participants: {names}', { names }),
+    quote: (text) => translate(locale, 'Quote: {text}', { text }),
+    tools: translate(locale, 'Tools'),
+    attachments: translate(locale, 'Attachments'),
+    empty: translate(locale, 'No messages yet'),
+    final: translate(locale, 'Final')
+  }
+}
+
+export function platformDisplayName(platformId: string): string {
+  return PLATFORMS.find((platform) => platform.id === platformId)?.name ?? platformId
+}
+
+function userAttachment(file: AttachmentMeta): TranscriptAttachment {
+  const kind = file.mimeType?.toLowerCase().startsWith('image/') ? 'image' : 'file'
+  return {
+    kind,
+    name: file.name || (kind === 'image' ? 'image' : 'attachment'),
+    ...(file.mimeType ? { mimeType: file.mimeType } : {}),
+    ...(Number.isFinite(file.size) && file.size >= 0 ? { size: file.size } : {})
+  }
+}
+
+/**
+ * Derive a display name without leaking VM-local absolute paths, opaque artifact URIs,
+ * or inline data URLs into the export.
+ */
+function mediaDisplayName(rawPath: string | undefined): string {
+  if (!rawPath || /^data:/i.test(rawPath)) return ''
+  const local = /^file:\/\//i.test(rawPath)
+    ? rawPath.replace(/^file:\/\//i, '')
+    : /^[a-z][a-z\d+.-]*:\/\//i.test(rawPath)
+      ? ''
+      : rawPath
+  if (!local) return ''
+  return local.split(/[\\/]/).filter(Boolean).at(-1)?.split(/[?#]/)[0] ?? ''
+}
+
+function mediaAttachment(part: ChatMediaPart): TranscriptAttachment {
+  const kind = part.kind === 'image' || part.mimeType?.toLowerCase().startsWith('image/') ? 'image' : 'file'
+  return {
+    kind,
+    name: part.name?.trim() || mediaDisplayName(part.path) || (kind === 'image' ? 'image' : 'attachment'),
+    ...(part.mimeType ? { mimeType: part.mimeType } : {})
+  }
+}
+
+export function buildBotTranscript(
+  bot: Pick<Bot, 'name' | 'platformId'>,
+  platformName: string,
+  messages: readonly ChatMessage[],
+  locale: Locale = 'zh',
+  exportedAt: Date = new Date()
+): TranscriptDocument {
+  const me = translate(locale, 'Me')
+  return {
+    kind: 'bot',
+    title: translate(locale, '{name} ({platform})', { name: bot.name, platform: platformName }),
+    exportedAt: exportedAt.getTime(),
+    platform: { id: bot.platformId, name: platformName },
+    participants: [
+      { name: me, role: 'user' },
+      { name: bot.name, role: 'bot', platform: platformName }
+    ],
+    messages: messages.map((message): TranscriptMessage => {
+      const attachments = [
+        ...(message.attachments ?? []).map(userAttachment),
+        ...(message.media ?? []).map(mediaAttachment)
+      ]
+      const tools = (message.tools ?? []).map((tool) => ({
+        name: tool.name,
+        status: tool.status,
+        ...(tool.summary ? { summary: tool.summary } : {})
+      }))
+      return {
+        sender: message.role === 'user' ? me : bot.name,
+        role: message.role === 'user' ? 'user' : 'assistant',
+        timestamp: message.createdAt,
+        text: message.text ?? '',
+        ...(message.replyQuote ? { quote: message.replyQuote } : {}),
+        ...(attachments.length ? { attachments } : {}),
+        ...(tools.length ? { tools } : {})
+      }
+    })
+  }
+}
+
+export function buildRoomTranscript(
+  room: CollabRoom,
+  locale: Locale = 'zh',
+  exportedAt: Date = new Date()
+): TranscriptDocument {
+  const me = translate(locale, 'Me')
+  const participants: TranscriptParticipant[] = [{ name: me, role: 'user' }]
+  for (const member of room.members) {
+    participants.push({ name: member.name, role: 'bot', platform: platformDisplayName(member.platform) })
+  }
+
+  const visible = visibleRoomMessages(room.messages)
+  const seenAuthors = new Set(participants.map((participant) => participant.name))
+  for (const message of visible) {
+    if (!isHumanRoomMessage(message) || message.author === 'User' || seenAuthors.has(message.author)) continue
+    seenAuthors.add(message.author)
+    participants.push({ name: message.author, role: 'member' })
+  }
+
+  return {
+    kind: 'room',
+    title: roomDisplayTitle(room),
+    exportedAt: exportedAt.getTime(),
+    participants,
+    messages: visible.map((message): TranscriptMessage => {
+      const human = isHumanRoomMessage(message)
+      const attachments = (message.media ?? []).map(mediaAttachment)
+      return {
+        sender: human && message.author === 'User' ? me : message.author,
+        role: human ? 'user' : message.notice ? 'system' : 'assistant',
+        ...(message.createdAt !== undefined ? { timestamp: message.createdAt } : {}),
+        text: message.final ? stripFinalPrefix(message.text) : message.text,
+        ...(attachments.length ? { attachments } : {}),
+        ...(message.references?.length
+          ? { references: message.references.map((ref) => ({ label: ref.label, text: ref.text })) }
+          : {}),
+        ...(message.final ? { final: true } : {})
+      }
+    })
+  }
+}
+
+/** Read-only view of a locally displayed PeerSync room transcript. */
+export function buildPeerRoomTranscript(
+  room: Pick<PeerRoomView, 'title' | 'members' | 'bots'>,
+  messages: readonly PeerRoomMessageView[],
+  locale: Locale = 'zh',
+  exportedAt: Date = new Date()
+): TranscriptDocument {
+  const me = translate(locale, 'Me')
+  const memberName = (peerId: string): string =>
+    room.members.find((member) => member.peerId === peerId)?.label?.trim() || peerId.slice(0, 8)
+  const participants: TranscriptParticipant[] = [{ name: me, role: 'user' }]
+  for (const member of room.members) {
+    participants.push({ name: memberName(member.peerId), role: 'member' })
+  }
+  for (const bot of room.bots) {
+    participants.push({ name: bot.displayName, role: 'bot' })
+  }
+  return {
+    kind: 'peer-room',
+    title: room.title,
+    exportedAt: exportedAt.getTime(),
+    participants,
+    messages: messages.map((message): TranscriptMessage => {
+      const outgoing = message.direction === 'out'
+      const botName = message.botName?.trim()
+      return {
+        sender: outgoing ? me : botName || memberName(message.from),
+        role: outgoing ? 'user' : botName ? 'assistant' : 'member',
+        timestamp: message.at,
+        text: message.body
+      }
+    })
+  }
 }
 
 export function buildConversationMarkdown(
-  bot: Pick<Bot, 'name'>, platformName: string, messages: readonly ChatMessage[], locale: Locale = 'zh',
-  exportedAt = new Date()
+  bot: Pick<Bot, 'name' | 'platformId'>,
+  platformName: string,
+  messages: readonly ChatMessage[],
+  locale: Locale = 'zh',
+  exportedAt: Date = new Date()
 ): string {
-  const date = new Intl.DateTimeFormat(
-    locale === 'zh' ? 'zh-CN' : locale === 'ja' ? 'ja-JP' : locale === 'es' ? 'es-ES' : locale === 'ko' ? 'ko-KR' : locale === 'ca' ? 'ca' : 'en',
-    { dateStyle: 'medium', timeStyle: 'short' }
+  return serializeTranscriptMarkdown(
+    buildBotTranscript(bot, platformName, messages, locale, exportedAt),
+    transcriptMarkdownLabels(locale)
   )
-  const title = translate(locale, '{name} ({platform})', { name: bot.name, platform: platformName })
-  const header = `# ${title}\n\n${translate(locale, 'Exported on {date}', { date: date.format(exportedAt) })}`
-  const turns = messages.map((message) => {
-    const speaker = message.role === 'user' ? translate(locale, 'Me') : bot.name
-    const lines = [`### ${speaker} · ${date.format(message.createdAt)}`]
-    if (message.replyQuote) {
-      lines.push(translate(locale, 'Quote: {text}', { text: message.replyQuote }).split(/\r?\n/).map((line) => `> ${line}`).join('\n'))
-    }
-    if (message.text) lines.push(message.text)
-    if (message.tools?.length) {
-      lines.push(`**${translate(locale, 'Tools')}**\n` + message.tools.map((tool) =>
-        `- ${tool.name} (${tool.status})${tool.summary ? ` — ${tool.summary}` : ''}`).join('\n'))
-    }
-    const files = [
-      ...(message.attachments ?? []).map((file) => file.name),
-      ...(message.media ?? []).map((file) => file.name || (file.path.startsWith('data:') ? file.kind : file.path.split(/[\\/]/).pop()) || file.kind)
-    ]
-    if (files.length) lines.push(`**${translate(locale, 'Attachments')}**\n` + files.map((name) => `- ${name}`).join('\n'))
-    return lines.join('\n\n')
-  })
-  return withoutInlineData([header, ...turns].join('\n\n---\n\n') + '\n')
-}
-
-function exportJson(metadata: object, messages: readonly unknown[], exportedAt: Date): string {
-  return JSON.stringify({ schemaVersion: 1, exportedAt: exportedAt.toISOString(), ...metadata, messages }, (key, value: unknown) => {
-    if (/^(?:data_?base64|base64)$/i.test(key) || value instanceof Blob || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return undefined
-    // Buffers invoke toJSON before the replacer sees them.
-    if (value && typeof value === 'object' && 'type' in value && value.type === 'Buffer' && 'data' in value && Array.isArray(value.data)) return undefined
-    return typeof value === 'string' ? withoutInlineData(value) : value
-  }, 2)
 }
 
 export function buildConversationJson(
-  bot: Pick<Bot, 'id' | 'name' | 'platformId'>, platformName: string, messages: readonly ChatMessage[], exportedAt = new Date()
+  bot: Pick<Bot, 'name' | 'platformId'>,
+  platformName: string,
+  messages: readonly ChatMessage[],
+  exportedAt: Date = new Date(),
+  locale: Locale = 'en'
 ): string {
-  return exportJson({
-    bot: { id: bot.id, name: bot.name }, platform: { id: bot.platformId, name: platformName }
-  }, messages, exportedAt)
+  return serializeTranscriptJson(buildBotTranscript(bot, platformName, messages, locale, exportedAt))
 }
 
-export function buildRoomJson(room: CollabRoom, exportedAt = new Date()): string {
-  const { id, title, mode, brief, createdAt, finalId, members } = room
-  return exportJson({
-    room: { id, title, mode, brief, createdAt, finalId, members: members.map(({ botId, name, platform }) => ({ botId, name, platform })) }
-  }, room.messages.map(({ mediaSource: _source, ...message }) => message), exportedAt)
+export function buildRoomMarkdown(
+  room: CollabRoom,
+  locale: Locale = 'zh',
+  exportedAt: Date = new Date()
+): string {
+  return serializeTranscriptMarkdown(buildRoomTranscript(room, locale, exportedAt), transcriptMarkdownLabels(locale))
 }
 
-export function sanitizeExportFilename(name: string, ext: string): string {
-  const suffix = ext.replace(/[^a-z0-9]/gi, '').toLowerCase()
-  let stem = name.normalize('NFC').replace(/[^\p{L}\p{M}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, '') || 'conversation'
-  // Leave room for the extension on filesystems with a 255-byte component limit.
-  stem = [...stem].slice(0, 60).join('').replace(/-+$/, '')
-  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem)) stem = '_' + stem
-  return suffix ? `${stem}.${suffix.slice(0, 12)}` : stem
+export function buildRoomJson(room: CollabRoom, exportedAt: Date = new Date(), locale: Locale = 'en'): string {
+  return serializeTranscriptJson(buildRoomTranscript(room, locale, exportedAt))
 }
 
+export function buildPeerRoomMarkdown(
+  room: Pick<PeerRoomView, 'title' | 'members' | 'bots'>,
+  messages: readonly PeerRoomMessageView[],
+  locale: Locale = 'zh',
+  exportedAt: Date = new Date()
+): string {
+  return serializeTranscriptMarkdown(
+    buildPeerRoomTranscript(room, messages, locale, exportedAt),
+    transcriptMarkdownLabels(locale)
+  )
+}
+
+export function buildPeerRoomJson(
+  room: Pick<PeerRoomView, 'title' | 'members' | 'bots'>,
+  messages: readonly PeerRoomMessageView[],
+  exportedAt: Date = new Date(),
+  locale: Locale = 'en'
+): string {
+  return serializeTranscriptJson(buildPeerRoomTranscript(room, messages, locale, exportedAt))
+}
+
+/** Browser fallback used outside Electron (`npm run dev:web`). */
 export function downloadTextFile(filename: string, content: string, mimeType: string): void {
   const url = URL.createObjectURL(new Blob([content], { type: mimeType }))
   const link = document.createElement('a')

@@ -1,18 +1,22 @@
-import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
+import { useDesktopLocale } from '@/lib/desktopCopy'
 import { HarkProjects } from '../hark/HarkProjects'
 import { Bell, BellRing, ChevronRight, Globe, Pin, PinOff, RefreshCw } from 'lucide-react'
 import { memo, useEffect, useState } from 'react'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { getPlatformInspector } from '@/components/info/platformInspector'
-import { ArkComposeNewSvg, ArkDrawerToggleSvg, ArkExportDocSvg } from '@/components/ui/ArkGlyphs'
+import { ArkComposeNewSvg, ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
 import { TranscriptSearchButton } from './TranscriptSearchBar'
 import { triggerShareConversation } from './ShareConversationDialog'
+import { TranscriptExportMenu } from './TranscriptExportMenu'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { IconButton } from '@/components/ui/IconButton'
+import { MenuItem } from '@/components/ui/Menu'
 import { STATUS_LABEL } from '@/components/ui/Status'
 import { cn } from '@/lib/cn'
+import { buildBotTranscript, platformDisplayName } from '@/lib/conversationExport'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useBotStore } from '@/store/botStore'
+import { usePrefsStore } from '@/store/prefsStore'
 import { selectIsWatched, useWatchStore } from '@/store/watchStore'
 import { toggleBotWatch } from '@/services/turnWatch'
 import { adapterRegistry } from '@adapters/registry'
@@ -62,6 +66,7 @@ function useEnsureGrokAgentBound(bot: Bot): void {
 
 export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }: { bot: Bot; showTranscriptSearch: boolean }) {
   useDesktopLocale()
+  const locale = usePrefsStore((s) => s.locale)
   const hasMessages = useBotStore((s) => (s.messages[bot.id]?.length ?? 0) > 0)
   const infoOpen = useBotStore((s) => s.infoPanelOpen)
   const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
@@ -223,12 +228,24 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
         )}
         {showTranscriptSearch && <TranscriptSearchButton />}
         {hasMessages && (
-          <IconButton
-            label={desktopCopy("共享对话页面", "Share conversation")}
-            onClick={() => triggerShareConversation({ botId: bot.id })}
+          <TranscriptExportMenu
+            getDocument={() => {
+              const state = useBotStore.getState()
+              const current = state.bots.find((item) => item.id === bot.id)
+              if (!current) return null
+              return buildBotTranscript(
+                current,
+                platformDisplayName(current.platformId),
+                state.messages[bot.id] ?? [],
+                locale
+              )
+            }}
           >
-            <ArkExportDocSvg />
-          </IconButton>
+            <MenuItem onSelect={() => triggerShareConversation({ botId: bot.id })}>
+              <Globe aria-hidden />
+              {t('Share conversation')}
+            </MenuItem>
+          </TranscriptExportMenu>
         )}
         <IconButton label={bot.pinned ? t('Unpin from sidebar') : t('Pin to sidebar')} active={bot.pinned === true} onClick={() => togglePinBot(bot.id)}>
           {bot.pinned ? <PinOff /> : <Pin />}

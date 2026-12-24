@@ -54,7 +54,9 @@ import { NumberStepper } from '@/components/ui/Controls'
 import { TextInput } from '@/components/ui/Field'
 import { GrokBotMark } from '@/components/ui/GrokBotMark'
 import { IconButton } from '@/components/ui/IconButton'
-import { Menu, MenuContent, MenuItem, MenuTrigger, MENU_SURFACE } from '@/components/ui/Menu'
+import { MENU_SURFACE } from '@/components/ui/Menu'
+import { TranscriptExportMenu } from '@/components/chat/TranscriptExportMenu'
+import { buildRoomTranscript } from '@/lib/conversationExport'
 import { PlatformGlyph } from '@/components/ui/PlatformGlyph'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { cn } from '@/lib/cn'
@@ -81,7 +83,7 @@ import { RoomAvatarCluster } from './RoomAvatarCluster'
 import { BranchSourceBadge, RoomBranchBanner, SendConclusionDialog } from './RoomBranchControls'
 import { canBranchRoom } from './roomBranch'
 import { RoomGoalStrip } from './RoomGoalStrip'
-import { exportRoomJsonFile, exportRoomMarkdownFile, NEW_ROOM_ID } from './roomExport'
+import { exportRoomMarkdownFile, NEW_ROOM_ID } from './roomExport'
 import {
   addRoom,
   branchRoom,
@@ -950,7 +952,7 @@ export function RoomView({ id }: { id: string }) {
 
   const exportMessage = useCallback((messageId: string) => {
     const current = useRooms.getState().rooms.find((r) => r.id === id)
-    if (current) exportRoomMarkdownFile(current, messageId)
+    if (current) void exportRoomMarkdownFile(current, messageId)
   }, [id])
 
   const branchable = Boolean(
@@ -1131,15 +1133,12 @@ export function RoomView({ id }: { id: string }) {
           </IconButton>
           <TranscriptSearchButton />
           {room.messages.length > 0 && (
-            <Menu>
-              <MenuTrigger asChild>
-                <IconButton label={t('Export conversation')}><ArkExportDocSvg /></IconButton>
-              </MenuTrigger>
-              <MenuContent align="end">
-                <MenuItem onSelect={() => exportRoomMarkdownFile(room)}>{t('Download Markdown (.md)')}</MenuItem>
-                <MenuItem onSelect={() => exportRoomJsonFile(room)}>{t('Download JSON (.json)')}</MenuItem>
-              </MenuContent>
-            </Menu>
+            <TranscriptExportMenu
+              getDocument={() => {
+                const current = useRooms.getState().rooms.find((item) => item.id === room.id) ?? room
+                return buildRoomTranscript(current, locale)
+              }}
+            />
           )}
           <IconButton
             label={t(room.pinned ? 'Unpin from sidebar' : 'Pin to sidebar')}

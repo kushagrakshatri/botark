@@ -11,6 +11,7 @@ import { Sidebar } from '@/components/sidebar/Sidebar'
 import { usePeerSelection } from '@/services/peerSelection'
 import { ErrorBoundary } from '@/components/ui/ErrorBoundary'
 import { UpdateBanner } from '@/components/update/UpdateBanner'
+import { ToastHost } from '@/components/ui/ToastHost'
 import { openSettingsFromMenu, useGlobalShortcuts } from '@/lib/shortcuts'
 import { getBridge } from '@/lib/bridge'
 import { startMcpAutoStart } from '@/services/mcpAutoStart'
@@ -288,6 +289,7 @@ export default function App() {
     <>
       <div className="relative isolate h-full">
         <UpdateBanner />
+        <ToastHost />
         <AppShell
           asideOpen={infoOpen}
           sidebar={<Sidebar onAddBot={() => setAddBotOpen(true)} />}

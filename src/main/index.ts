@@ -36,6 +36,7 @@ import { cancelAllDsBotRuns } from './dsbot/dsBotClient'
 import { autoStartMobileSyncServer, registerMobileSyncIpc, stopMobileSyncServer } from './mobileSync/mobileSyncIpc'
 import { registerPeerSyncIpc, stopPeerSync } from './peersync/ipc'
 import { registerTodayIpc } from './today/todayIpc'
+import { registerTranscriptExportIpc } from './transcriptExportIpc'
 import { clearNotificationBadge, registerNotificationsIpc } from './notifications/notificationsIpc'
 import { notifyOutboxRendererUnavailable, registerOutboxIpc } from './outbox/outboxIpc'
 import {
@@ -341,6 +342,7 @@ app.whenReady().then(async () => {
   registerDsBotIpc()
   registerOrcaIpc(() => mainWindow)
   registerTodayIpc(() => mainWindow)
+  registerTranscriptExportIpc(() => mainWindow)
   registerMobileSyncIpc()
   registerPeerSyncIpc()
   void autoStartMobileSyncServer()
