@@ -2,6 +2,11 @@ import type { MiniAppApprovalDecisionView, MiniAppDecideResult, MiniAppView } fr
 
 export const DISPATCH_MCP_CHANNEL = 'botark:dispatch-mcp'
 export const DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL = 'botark:dispatch-mcp:decisions-changed'
+/** Renderer -> main: live bot-request / room-turn lifecycle events for the Active Runs Registry (#219 Phase 3). */
+export const DISPATCH_MCP_RUN_EVENT_CHANNEL = 'botark:dispatch-mcp:run-event'
+/** Main -> renderer: request/response bridge for room listings, room messages, and stop_run. */
+export const DISPATCH_MCP_RUNTIME_REQUEST_CHANNEL = 'botark:dispatch-mcp:runtime-request'
+export const DISPATCH_MCP_RUNTIME_RESULT_CHANNEL = 'botark:dispatch-mcp:runtime-result'
 
 export const DISPATCH_DOT_INSTRUCTION =
   'When I ask you to delegate to a BotArk/Grok agent, call delegate_task with only the current task content.'
@@ -208,4 +213,145 @@ export type DispatchMcpRequest =
 export interface DispatchMcpBridge {
   request(request: DispatchMcpRequest): Promise<DispatchMcpStateView>
   onDecisionsChanged?(listener: () => void): () => void
+}
+
+/* -------------------------------------------------------------------------- */
+/* Phase 3 (#219): live runs registry, room inspection & stop_run             */
+/* -------------------------------------------------------------------------- */
+
+/** Upper bound on rooms returned by `list_rooms`. */
+export const DISPATCH_ROOMS_MAX_LIST = 200
+/** Raw room-message window the renderer sends so main can filter excluded rows and still fill a page. */
+export const DISPATCH_ROOM_SCAN_LIMIT = 400
+
+export type DispatchActiveRunKind = 'bot' | 'room'
+
+export type DispatchActiveRunPhase =
+  | 'queued'
+  | 'connecting'
+  | 'streaming'
+  | 'waiting_tool'
+  | 'waiting_approval'
+  | 'retrying'
+
+export const DISPATCH_ACTIVE_RUN_PHASES: readonly DispatchActiveRunPhase[] = [
+  'queued',
+  'connecting',
+  'streaming',
+  'waiting_tool',
+  'waiting_approval',
+  'retrying'
+] as const
+
+/**
+ * Renderer -> main lifecycle payload for an in-flight bot request or room turn.
+ * `accountId`, `agentId`, and `sessionId` are main-process-only correlation fields
+ * used for scope evaluation and are never returned by any Dispatch MCP tool.
+ */
+export interface DispatchActiveRunEventInput {
+  runId: string
+  kind: DispatchActiveRunKind
+  botId: string
+  botName: string
+  platformId: string
+  accountId?: string
+  agentId?: string
+  roomId?: string
+  sessionId?: string
+  phase: DispatchActiveRunPhase
+  startedAt?: number
+  /** Short non-sensitive status label (phase or tool name) — never prompt text or message content. */
+  lastSummary?: string
+}
+
+export type DispatchRunLifecycleEvent =
+  | { op: 'upsert'; run: DispatchActiveRunEventInput }
+  | { op: 'end'; runId: string }
+
+/** Public, whitelisted room member projection returned by `list_rooms`. */
+export interface DispatchRoomMemberView {
+  botId: string
+  name: string
+  platformId: string
+  online: boolean
+}
+
+/** Public, whitelisted room projection returned by `list_rooms`. */
+export interface DispatchRoomView {
+  roomId: string
+  name: string
+  mode: 'manual' | 'auto'
+  memberCount: number
+  members: DispatchRoomMemberView[]
+  messageCount: number
+  lastActivityAt?: number
+  activeRunId?: string
+}
+
+export type DispatchRoomMessageRole = 'user' | 'assistant' | 'member'
+
+/** Public, whitelisted room message projection returned by `get_room_messages`. */
+export interface DispatchRoomMessageView {
+  id: string
+  author: string
+  role: DispatchRoomMessageRole
+  createdAt?: number
+  text: string
+}
+
+/**
+ * Internal renderer -> main room snapshot. `members[].accountId` / `agentId` exist solely so the
+ * main process can evaluate token scope and are stripped before any MCP response is built.
+ */
+export interface DispatchRoomSnapshotMember extends DispatchRoomMemberView {
+  accountId: string
+  agentId?: string
+}
+
+export interface DispatchRoomSnapshot {
+  roomId: string
+  name: string
+  mode: 'manual' | 'auto'
+  members: DispatchRoomSnapshotMember[]
+  messageCount: number
+  lastActivityAt?: number
+}
+
+/** Internal renderer -> main message snapshot; main re-applies every exclusion and redaction rule. */
+export interface DispatchRoomMessageSnapshot {
+  id: string
+  author: string
+  authorBotId?: string
+  role: DispatchRoomMessageRole
+  createdAt?: number
+  text: string
+  notice?: boolean
+  localOnly?: boolean
+  hasMedia?: boolean
+}
+
+export interface DispatchRoomMessagesSnapshot {
+  roomId: string
+  messages: DispatchRoomMessageSnapshot[]
+  hasMore: boolean
+}
+
+export type DispatchRendererRuntimeRequest =
+  | { op: 'list_rooms' }
+  | { op: 'get_room_messages'; roomId: string; limit: number; before?: string }
+  | { op: 'stop_run'; runId: string; kind: DispatchActiveRunKind; roomId?: string; botId?: string }
+
+export type DispatchRendererRuntimeResponse =
+  | { op: 'list_rooms'; ok: true; rooms: DispatchRoomSnapshot[] }
+  | { op: 'get_room_messages'; ok: true; page: DispatchRoomMessagesSnapshot | null }
+  | { op: 'stop_run'; ok: true; stopped: boolean }
+  | { op: DispatchRendererRuntimeRequest['op']; ok: false; error: string; message: string }
+
+export interface DispatchRuntimeBridge {
+  pushRunEvent(event: DispatchRunLifecycleEvent): void
+  onRequest(
+    listener: (
+      request: DispatchRendererRuntimeRequest
+    ) => Promise<DispatchRendererRuntimeResponse> | DispatchRendererRuntimeResponse
+  ): () => void
 }

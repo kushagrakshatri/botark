@@ -5,7 +5,15 @@ import {
   type CredentialOpenWebSessionEvent
 } from '@shared/credentialVault'
 import { DISPLAY_LOCALE_CHANNEL, isDisplayLocale } from '@shared/displayLocale'
-import { DISPATCH_MCP_CHANNEL, DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL } from '@shared/dispatchMcp'
+import {
+  DISPATCH_MCP_CHANNEL,
+  DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL,
+  DISPATCH_MCP_RUN_EVENT_CHANNEL,
+  DISPATCH_MCP_RUNTIME_REQUEST_CHANNEL,
+  DISPATCH_MCP_RUNTIME_RESULT_CHANNEL,
+  type DispatchRendererRuntimeRequest,
+  type DispatchRendererRuntimeResponse
+} from '@shared/dispatchMcp'
 import {
   NOTIFICATIONS_CHANNEL,
   NOTIFICATIONS_CLICK_CHANNEL,
@@ -393,6 +401,26 @@ const bridge: BotHubBridge = {
       const handler = () => listener()
       ipcRenderer.on(DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL, handler)
       return () => { ipcRenderer.removeListener(DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL, handler) }
+    }
+  },
+  dispatchRuntime: {
+    pushRunEvent: (event) => ipcRenderer.send(DISPATCH_MCP_RUN_EVENT_CHANNEL, event),
+    onRequest: (listener) => {
+      const handler = (_event: unknown, requestId: string, request: DispatchRendererRuntimeRequest) => {
+        Promise.resolve()
+          .then(() => listener(request))
+          .catch((error: unknown): DispatchRendererRuntimeResponse => ({
+            op: request?.op ?? 'list_rooms',
+            ok: false,
+            error: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not answer the dispatch request'
+          }))
+          .then((result) => {
+            ipcRenderer.send(DISPATCH_MCP_RUNTIME_RESULT_CHANNEL, requestId, result)
+          })
+      }
+      ipcRenderer.on(DISPATCH_MCP_RUNTIME_REQUEST_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(DISPATCH_MCP_RUNTIME_REQUEST_CHANNEL, handler) }
     }
   },
   peerSync: {

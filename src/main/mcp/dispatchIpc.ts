@@ -35,6 +35,14 @@ import { DispatchAuditLog } from './dispatchAuditLog'
 import { listGrokAgentsForAccounts, runDelegatedGrokTask } from './dispatchGrok'
 import { effectiveDispatchTargets, isHardDeniedDispatchCategory, resolveDispatchCategoryPolicy, sanitizeDispatchCategoryPolicies } from './dispatchPolicy'
 import {
+  clearDispatchRuntimeState,
+  getActiveRunsRegistry,
+  getRendererRoomMessages,
+  listRendererRooms,
+  registerDispatchRuntimeIpc,
+  stopRendererRun
+} from './dispatchRuntimeBridge'
+import {
   dispatchTokenHashMatches,
   extractDispatchBearerToken,
   generateDispatchToken,
@@ -671,6 +679,10 @@ async function startConnectorInternal(
         getMiniAppService().callFromCaller(appId, input, caller, clientAddress, opts),
       checkMiniAppCallable: (appId, caller) => getMiniAppService().checkCallable(appId, caller),
       getMiniAppName: (appId) => getMiniAppService().store.get(appId)?.name,
+      activeRuns: getActiveRunsRegistry(),
+      listRooms: listRendererRooms,
+      getRoomMessages: getRendererRoomMessages,
+      stopRun: stopRendererRun,
       host,
       port,
       onActivity: touchConnector
@@ -864,6 +876,7 @@ function sanitizeNewTokenLabel(raw: unknown): string {
 
 export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void {
   currentOwner = owner
+  registerDispatchRuntimeIpc()
   if (registered) return
   registered = true
 
@@ -1194,6 +1207,7 @@ export function resetDispatchMcpForTests(): void {
   miniAppService?.stopAll()
   miniAppService = undefined
   auditLog = undefined
+  clearDispatchRuntimeState()
   hasVaultTunnelToken = false
   vaultTunnelTokenLoaded = false
   accessVerifier = undefined

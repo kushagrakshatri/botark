@@ -30,9 +30,9 @@ type CopyTarget = 'url' | 'token' | 'issued-token' | 'instruction'
 const HARD_DENIED_CATEGORIES: ReadonlySet<DispatchOperationCategory> = new Set(['credentials', 'payment'])
 
 const CATEGORY_DESCRIPTION_KEYS: Record<DispatchOperationCategory, string> = {
-  read: 'List allowed agents, connector status, and task results',
+  read: 'List allowed agents, in-scope rooms, live runs, connector status, and task results',
   send: 'Delegate tasks and send messages to allowed agents',
-  manage: 'Create or edit bots, room members, pins, groups, and settings',
+  manage: 'Stop active runs and create or edit bots, room members, pins, groups, and settings',
   tools: 'Submit and run compute-only mini apps in an isolated sandbox',
   file: 'Read, upload, or delete local files',
   credentials: 'Passwords, verification codes, passkeys, and linked cards',
@@ -502,6 +502,9 @@ export function DispatchMcpSettingsPanel() {
             <h3 className="text-[14px] font-semibold text-ink">{tr('Allowed Grok Bot agents')}</h3>
             <p className="mt-0.5 text-[12.5px] text-ink-secondary">
               {tr('Only checked agents are visible to Dot. Each delegated task runs in a fresh, isolated conversation with only the task text.')}
+            </p>
+            <p className="mt-0.5 text-[12.5px] text-ink-muted">
+              {tr('Local rooms and live runs follow the same scope: a room is visible only when every bot member is an allowed agent.')}
             </p>
           </div>
           <Button size="sm" variant="ghost" disabled={loadingAgents} onClick={() => void refreshAgents()}>

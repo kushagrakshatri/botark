@@ -398,7 +398,11 @@ describe('E2E: Unified Credential Vault broker, Decision Inbox approval & non-pl
         'get_status',
         'submit_mini_app',
         'list_mini_apps',
-        'call_mini_app'
+        'call_mini_app',
+        'list_rooms',
+        'get_room_messages',
+        'list_active_runs',
+        'stop_run'
       ])
       const denied = await mcpClient.callTool({
         name: 'get_password',

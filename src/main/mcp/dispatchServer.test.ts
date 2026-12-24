@@ -123,10 +123,14 @@ describe('dispatch MCP HTTP server', () => {
     expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
       'call_mini_app',
       'delegate_task',
+      'get_room_messages',
       'get_status',
       'get_task_result',
+      'list_active_runs',
       'list_agents',
       'list_mini_apps',
+      'list_rooms',
+      'stop_run',
       'submit_mini_app'
     ])
   })
@@ -477,7 +481,11 @@ describe('dispatch MCP HTTP server', () => {
           'get_status',
           'submit_mini_app',
           'list_mini_apps',
-          'call_mini_app'
+          'call_mini_app',
+          'list_rooms',
+          'get_room_messages',
+          'list_active_runs',
+          'stop_run'
         ])
       } else if (i % 3 === 1) {
         const content = res.json.result['content'] as Array<{ text: string }>

@@ -57,10 +57,13 @@ export function classifyDispatchToolCategory(toolName: string): DispatchOperatio
     name === 'get_task_result' ||
     name === 'get_status' ||
     name === 'list_rooms' ||
+    name === 'get_room_messages' ||
+    name === 'list_active_runs' ||
     name === 'list_mini_apps'
   ) {
     return 'read'
   }
+  if (name === 'stop_run') return 'manage'
   if (name === 'submit_mini_app' || name === 'call_mini_app') return 'tools'
   if (name === 'delegate_task' || /^(?:send|dispatch|message|post)_/.test(name)) return 'send'
   if (/credential|passkey|password|otp|verification|auth_token|bind_card|login/.test(name)) return 'credentials'
