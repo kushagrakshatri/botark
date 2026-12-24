@@ -4,7 +4,7 @@ import {
   localizePromptTemplate, parseImportedPromptTemplates, parseSlashQuery, usePromptStore, type PromptTemplate
 } from './promptStore'
 
-const draft = { trigger: 'review', title: 'Review', category: 'Development', content: 'Read {{cursor}}' }
+const draft = { trigger: 'review', title: 'Review', category: 'Development', body: 'Read {{cursor}}' }
 const template = (fields: Partial<PromptTemplate> = {}): PromptTemplate => ({
   ...draft, id: 'a', pinned: false, usageCount: 0, createdAt: 1, updatedAt: 2, ...fields
 })
@@ -30,7 +30,7 @@ describe('parseSlashQuery', () => {
 
 describe('filterPromptTemplates', () => {
   const items = [
-    template({ trigger: 'prep', content: 'Review first', pinned: true, usageCount: 8 }),
+    template({ trigger: 'prep', body: 'Review first', pinned: true, usageCount: 8 }),
     template({ trigger: 'review-team', pinned: true }),
     template({ trigger: 'review-code', usageCount: 12 }),
     template({ trigger: 'review-pr' }),
@@ -44,7 +44,7 @@ describe('filterPromptTemplates', () => {
     expect(items[0].trigger).toBe('prep')
   })
   it.each(['rvw', 'unique title', 'develp', 'content only'])('matches %s', (query) => {
-    expect(filterPromptTemplates([template({ title: 'Unique title', content: 'Content only' })], query)).toHaveLength(1)
+    expect(filterPromptTemplates([template({ title: 'Unique title', body: 'Content only' })], query)).toHaveLength(1)
   })
   it('returns no unrelated templates', () => expect(filterPromptTemplates(items, 'xyz')).toEqual([]))
 })
@@ -66,7 +66,7 @@ describe('expandPromptTemplate', () => {
 
 describe('JSON interchange', () => {
   it('round-trips metadata, placeholders and multiline text', () => {
-    const original = template({ content: 'one\n{{cursor}}', builtIn: true, usageCount: 4 })
+    const original = template({ body: 'one\n{{cursor}}', builtIn: true, usageCount: 4 })
     expect(parseImportedPromptTemplates(exportPromptTemplatesJson([original]))).toEqual([original])
   })
   it('normalizes and deduplicates trigger names, isolates colliding ids, and keeps safe fields', () => {
@@ -80,7 +80,7 @@ describe('JSON interchange', () => {
     expect(result[1].id).not.toBe(result[0].id)
   })
   it.each(['{', '{}', '{"version":2,"templates":[]}', '[null]', '[{}]',
-    JSON.stringify([{ ...draft, title: 3 }]), JSON.stringify([{ ...draft, content: '  ' }]),
+    JSON.stringify([{ ...draft, title: 3 }]), JSON.stringify([{ ...draft, body: '  ' }]),
     JSON.stringify([{ ...draft, trigger: '/bad/path' }]), JSON.stringify([{ ...draft, category: {} }])
   ])('rejects malformed data (%s)', (raw) => expect(() => parseImportedPromptTemplates(raw)).toThrow())
 })
@@ -110,11 +110,11 @@ describe('prompt library store', () => {
     expect(() => state().save({ ...draft, trigger: 'new' })).toThrow()
     expect(state().templates.at(-1)).toMatchObject({ title: 'Updated title', trigger: 'new', pinned: true, usageCount: 1 })
     const [review, summary] = state().templates
-    state().save({ ...review, content: 'changed' }, review.id)
+    state().save({ ...review, body: 'changed' }, review.id)
     state().remove(summary.id)
     state().restoreDefaults()
     expect(state().templates).toHaveLength(7)
-    expect(state().templates[0].content).toBe(review.content)
+    expect(state().templates[0].body).toBe(review.body)
     expect(state().templates.at(-1)?.id).toBe(custom.id)
     state().remove(custom.id)
     expect(state().templates).toHaveLength(6)
@@ -133,23 +133,23 @@ describe('prompt library store', () => {
     const ja = localizePromptTemplate(starter, 'ja')
     expect(ja.title).toBe('コードレビュー')
     expect(ja.category).toBe('開発')
-    expect(ja.content).toContain('コードをレビュー')
+    expect(ja.body).toContain('コードをレビュー')
     expect(localizePromptTemplate(starter, 'en')).toBe(starter)
     expect(localizePromptTemplate(starter, 'zh')).toBe(starter)
     const edited = { ...starter, title: 'My Review' }
     const partially = localizePromptTemplate(edited, 'ja')
     expect(partially.title).toBe('My Review')
-    expect(partially.content).toBe(ja.content)
+    expect(partially.body).toBe(ja.body)
     const renamedTrigger = { ...starter, trigger: 'rev' }
     expect(localizePromptTemplate(renamedTrigger, 'ja')).toMatchObject({
-      trigger: 'rev', title: ja.title, category: ja.category, content: ja.content
+      trigger: 'rev', title: ja.title, category: ja.category, body: ja.body
     })
   })
 
   it('never rewrites custom or imported templates that reuse starter triggers or IDs', () => {
     const starter = state().templates.find((t) => t.id === 'starter-review')!
     state().remove(starter.id)
-    state().save({ trigger: starter.trigger, title: starter.title, category: starter.category, content: starter.content })
+    state().save({ trigger: starter.trigger, title: starter.title, category: starter.category, body: starter.body })
     const custom = state().templates.at(-1)!
     expect(custom.builtIn).toBeFalsy()
     expect(localizePromptTemplate(custom, 'ja')).toBe(custom)
@@ -173,7 +173,7 @@ describe('prompt library store', () => {
     expect(restored.trigger).toBe('review-2')
     const ja = localizePromptTemplate(restored, 'ja')
     expect(ja).toMatchObject({ id: 'starter-review', trigger: 'review-2', title: 'コードレビュー', category: '開発' })
-    expect(ja.content).toContain('コードをレビュー')
+    expect(ja.body).toContain('コードをレビュー')
     const custom = state().templates.find((t) => !t.builtIn && t.trigger === 'review')!
     expect(localizePromptTemplate(custom, 'ja')).toBe(custom)
   })
@@ -192,11 +192,11 @@ describe('prompt library store', () => {
     const starter = state().templates.find((t) => t.id === 'starter-review')!
     const displayed = localizePromptTemplate(starter, 'ja')
     expect(displayed.title).toBe('コードレビュー')
-    expect(displayed.content).not.toBe(starter.content)
+    expect(displayed.body).not.toBe(starter.body)
 
-    state().save({ trigger: starter.trigger, title: starter.title, category: starter.category, content: starter.content }, starter.id)
+    state().save({ trigger: starter.trigger, title: starter.title, category: starter.category, body: starter.body }, starter.id)
     const saved = state().templates.find((t) => t.id === 'starter-review')!
-    expect(saved).toMatchObject({ title: starter.title, category: starter.category, content: starter.content })
+    expect(saved).toMatchObject({ title: starter.title, category: starter.category, body: starter.body })
     expect(localizePromptTemplate(saved, 'zh')).toBe(saved)
     expect(localizePromptTemplate(saved, 'en')).toBe(saved)
 
@@ -204,7 +204,7 @@ describe('prompt library store', () => {
     expect(exported).not.toContain('コードレビュー')
     expect(exported).not.toContain('コードをレビュー')
     expect(parseImportedPromptTemplates(exported).find((t) => t.id === 'starter-review')).toMatchObject({
-      title: starter.title, category: starter.category, content: starter.content
+      title: starter.title, category: starter.category, body: starter.body
     })
   })
 

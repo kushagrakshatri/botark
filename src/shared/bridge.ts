@@ -2,6 +2,7 @@ import type { CredentialVaultBridge } from './credentialVault'
 import type { DispatchMcpBridge } from './dispatchMcp'
 import type { NotificationsBridge } from './notifications'
 import type { OutboxBridge } from './outbox'
+import type { PromptTemplatesBridge } from './promptTemplates'
 import type { SchedulesBridge } from './schedules'
 import type {
   TodayAuthStatus,
@@ -415,6 +416,7 @@ export interface BotHubBridge {
   readonly notifications?: NotificationsBridge
   readonly schedules?: SchedulesBridge
   readonly outbox?: OutboxBridge
+  readonly promptTemplates?: PromptTemplatesBridge
   readonly vault?: VaultBridge
   readonly transcriptExport?: import('./transcriptExport').TranscriptExportBridge
 }

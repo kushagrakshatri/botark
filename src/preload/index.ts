@@ -21,6 +21,12 @@ import {
   type OutboxStateView
 } from '@shared/outbox'
 import {
+  PROMPT_TEMPLATES_CHANNEL,
+  PROMPT_TEMPLATES_CHANGED_CHANNEL,
+  type PromptTemplatesRequest,
+  type PromptTemplatesStateView
+} from '@shared/promptTemplates'
+import {
   SCHEDULES_CHANNEL,
   SCHEDULES_CHANGED_CHANNEL,
   SCHEDULES_DISPATCH_CHANNEL,
@@ -465,6 +471,14 @@ const bridge: BotHubBridge = {
       const handler = (_event: unknown, state: OutboxStateView) => listener(state)
       ipcRenderer.on(OUTBOX_CHANGED_CHANNEL, handler)
       return () => { ipcRenderer.removeListener(OUTBOX_CHANGED_CHANNEL, handler) }
+    }
+  },
+  promptTemplates: {
+    request: (request: PromptTemplatesRequest) => ipcRenderer.invoke(PROMPT_TEMPLATES_CHANNEL, request),
+    onChanged: (listener) => {
+      const handler = (_event: unknown, state: PromptTemplatesStateView) => listener(state)
+      ipcRenderer.on(PROMPT_TEMPLATES_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(PROMPT_TEMPLATES_CHANGED_CHANNEL, handler) }
     }
   },
   schedules: {

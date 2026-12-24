@@ -39,6 +39,7 @@ import { registerTodayIpc } from './today/todayIpc'
 import { registerTranscriptExportIpc } from './transcriptExportIpc'
 import { clearNotificationBadge, registerNotificationsIpc } from './notifications/notificationsIpc'
 import { notifyOutboxRendererUnavailable, registerOutboxIpc } from './outbox/outboxIpc'
+import { registerPromptTemplatesIpc } from './promptTemplates/promptTemplatesIpc'
 import {
   notifySchedulesRendererUnavailable,
   registerSchedulesIpc,
@@ -364,6 +365,7 @@ app.whenReady().then(async () => {
   registerNotificationsIpc(() => mainWindow)
   registerSchedulesIpc(() => mainWindow)
   registerOutboxIpc(() => mainWindow)
+  registerPromptTemplatesIpc(() => mainWindow)
   startSchedules()
   mainWindow = createMainWindow()
   readyForDeepLinks = true

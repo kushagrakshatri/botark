@@ -1,4 +1,4 @@
-import { usePromptStore } from '@/store/promptStore'
+import { LEGACY_PROMPT_STORAGE_KEY, usePromptStore } from '@/store/promptStore'
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { Download, FolderPlus, RefreshCw, ShieldAlert, Sparkles, Trash2 } from 'lucide-react'
 import { listGrokAuthAccountIds } from '@adapters/grokbot/tokenStore'
@@ -30,7 +30,8 @@ const PURGED_VAULT_STORES = new Set([
   'credential-bitwarden',
   'credential-policies',
   'credential-audit',
-  'mini-apps'
+  'mini-apps',
+  'prompt-templates'
 ])
 
 async function purgeCredentials() {
@@ -339,6 +340,10 @@ export function GeneralSettingsSection({
         if (localStorage.getItem('bothub-workspace-v1') !== null) {
           throw new Error(tr('Could not remove the saved workspace'))
         }
+        await usePromptStore.getState().wipeAll()
+        if (localStorage.getItem(LEGACY_PROMPT_STORAGE_KEY) !== null) {
+          throw new Error(tr('Could not remove the saved prompt templates'))
+        }
       }
       onCleanupSuccess()
       setHint(factoryReset
@@ -588,7 +593,7 @@ export function GeneralSettingsSection({
             <div>
               <p className="text-[13.5px] font-medium text-ink">{tr('Factory reset')}</p>
               <p className="text-[12px] text-ink-muted">
-                {tr('Delete local bots, accounts, chat history, collaboration rooms, and saved credentials.')}
+                {tr('Delete local bots, accounts, chat history, collaboration rooms, prompt templates, and saved credentials.')}
               </p>
             </div>
             <Button

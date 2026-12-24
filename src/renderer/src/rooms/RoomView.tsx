@@ -991,7 +991,7 @@ export function RoomView({ id }: { id: string }) {
       : []
 
   const recipient = room?.members.find((m) => m.botId === room.coordinatorId)?.name ?? room?.title ?? ''
-  const prompts = usePromptSlashMenu(textareaRef, text, setText, resize, recipient, mentionCandidates.length > 0)
+  const prompts = usePromptSlashMenu(textareaRef, text, setText, resize, recipient, mentionCandidates.length > 0, id)
   if (!room) return <CreateRoom />
 
   // Sending is gated while attachment files are still being read, so a brief

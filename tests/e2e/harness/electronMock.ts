@@ -613,6 +613,10 @@ class ElectronHarness {
         request: (req: unknown) => this.invokeIpc('botark:outbox', req),
         onChanged: subChannel('botark:outbox:changed')
       },
+      promptTemplates: {
+        request: (req: unknown) => this.invokeIpc('botark:prompt-templates', req),
+        onChanged: subChannel('botark:prompt-templates:changed')
+      },
       cue: {
         openLogin: (req: unknown) => this.invokeIpc('bothub:cue:open-login', req),
         cancelLogin: (accountId: string) => this.invokeIpc('bothub:cue:cancel-login', accountId),

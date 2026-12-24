@@ -290,7 +290,7 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
     setMultiline(el.scrollHeight > 40)
   }
 
-  const prompts = usePromptSlashMenu(textareaRef, text, updateText, resize, bot.name)
+  const prompts = usePromptSlashMenu(textareaRef, text, updateText, resize, bot.name, false, draftKey ?? bot.id)
 
   const queueFollowUp = async () => {
     if (queueingRef.current) return

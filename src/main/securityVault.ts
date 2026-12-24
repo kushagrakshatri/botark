@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, ipcMain, safeStorage } from 'electron'
+import { PROMPT_TEMPLATES_FILE } from '@shared/promptTemplates'
 import { createMutex } from '@shared/proxyPool'
 import {
   VAULT_CHANNELS,
@@ -63,7 +64,8 @@ const AUDITED_STORES: ReadonlyArray<{ id: string; label: string; fileName: strin
   { id: 'credential-bitwarden', label: 'Bitwarden / Vaultwarden 连接配置', fileName: 'botark-credential-bitwarden.json' },
   { id: 'credential-policies', label: '密码库访问范围策略', fileName: 'botark-credential-policies.json' },
   { id: 'credential-audit', label: '密码库使用审计日志', fileName: 'botark-credential-audit.json' },
-  { id: 'mini-apps', label: '智能体小程序注册库', fileName: 'botark-mini-apps.json' }
+  { id: 'mini-apps', label: '智能体小程序注册库', fileName: 'botark-mini-apps.json' },
+  { id: 'prompt-templates', label: '提示词模板库', fileName: PROMPT_TEMPLATES_FILE }
 ]
 
 const PLATFORM_SECURITY_SPECS: Record<
@@ -330,6 +332,7 @@ function countEntriesInStore(filePath: string): number {
     if (obj['accounts'] && typeof obj['accounts'] === 'object' && !Array.isArray(obj['accounts'])) {
       return Object.keys(obj['accounts'] as Record<string, unknown>).length
     }
+    if (Array.isArray(obj['templates'])) return obj['templates'].length
     return Object.keys(obj).length
   } catch {
     return 0
