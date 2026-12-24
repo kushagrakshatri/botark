@@ -98,6 +98,7 @@ describe('E2E: External AI dispatch category approval, scoped tokens & audit log
       read: 'allow',
       send: 'ask',
       manage: 'deny',
+      tools: 'ask',
       file: 'deny',
       credentials: 'deny',
       payment: 'deny'

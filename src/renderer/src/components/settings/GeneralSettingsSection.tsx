@@ -29,7 +29,8 @@ const PURGED_VAULT_STORES = new Set([
   'credential-vault',
   'credential-bitwarden',
   'credential-policies',
-  'credential-audit'
+  'credential-audit',
+  'mini-apps'
 ])
 
 async function purgeCredentials() {
@@ -165,6 +166,14 @@ async function purgeCredentials() {
     }
     if (result.lockState !== 'unconfigured' || result.entries.length > 0 || result.bitwarden.configured) {
       throw new Error(t('Could not clear the security vault'))
+    }
+  })
+  await attempt(t('Mini apps'), async () => {
+    const dispatchMcp = bridge?.dispatchMcp
+    if (!dispatchMcp) return
+    const result = await dispatchMcp.request({ op: 'purgeMiniApps' })
+    if ((result.miniApps?.length ?? 0) > 0) {
+      throw new Error(t('Could not clear registered mini apps'))
     }
   })
   await attempt(t('Security vault'), clearVaultCredentials)

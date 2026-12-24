@@ -127,7 +127,7 @@ describe('desktop notification service', () => {
       config: {
         allowedTargets: [],
         confirmEachTask: true,
-        categoryPolicies: { read: 'allow', send: 'ask', manage: 'deny', file: 'deny', credentials: 'deny', payment: 'deny' },
+        categoryPolicies: { read: 'allow', send: 'ask', manage: 'deny', tools: 'ask', file: 'deny', credentials: 'deny', payment: 'deny' },
         hasToken: false,
         tokens: []
       },

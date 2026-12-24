@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Check, Copy, Eye, Globe, KeyRound, Lock, Plus, Power, RefreshCw, RotateCw, ScrollText, ShieldCheck, X } from 'lucide-react'
+import { Check, ChevronDown, Code2, Copy, Eye, Globe, KeyRound, Lock, Plus, Power, RefreshCw, RotateCw, ScrollText, ShieldCheck, Trash2, X } from 'lucide-react'
 import {
   DEFAULT_DISPATCH_CATEGORY_POLICIES,
   DISPATCH_DOT_INSTRUCTION,
@@ -15,6 +15,7 @@ import {
   type DispatchTokenView,
   type DispatchTunnelMode
 } from '@shared/dispatchMcp'
+import type { MiniAppStatus, MiniAppView } from '@shared/miniApps'
 import { Button } from '@/components/ui/Button'
 import { SegmentedControl, type SegmentedOption } from '@/components/ui/SegmentedControl'
 import { StatusBadge } from '@/components/ui/Status'
@@ -32,6 +33,7 @@ const CATEGORY_DESCRIPTION_KEYS: Record<DispatchOperationCategory, string> = {
   read: 'List allowed agents, connector status, and task results',
   send: 'Delegate tasks and send messages to allowed agents',
   manage: 'Create or edit bots, room members, pins, groups, and settings',
+  tools: 'Submit and run compute-only mini apps in an isolated sandbox',
   file: 'Read, upload, or delete local files',
   credentials: 'Passwords, verification codes, passkeys, and linked cards',
   payment: 'Purchases, transfers, and checkouts'
@@ -49,12 +51,39 @@ function categoryLabel(category: DispatchOperationCategory, tr: TFn): string {
       return tr('Send messages & delegate tasks')
     case 'manage':
       return tr('Manage bots, rooms & settings')
+    case 'tools':
+      return tr('Mini apps & sandboxed tools')
     case 'file':
       return tr('File access & deletion')
     case 'credentials':
       return tr('Credentials, codes & passkeys')
     case 'payment':
       return tr('Payments & cards')
+  }
+}
+
+function miniAppStatusLabel(status: MiniAppStatus, tr: TFn): string {
+  switch (status) {
+    case 'pending':
+      return tr('Pending review')
+    case 'approved':
+      return tr('Approved')
+    case 'rejected':
+      return tr('Rejected')
+    case 'revoked':
+      return tr('Revoked')
+  }
+}
+
+function miniAppStatusClass(status: MiniAppStatus): string {
+  switch (status) {
+    case 'approved':
+      return 'bg-status-online/12 text-status-online-ink'
+    case 'pending':
+      return 'bg-status-attention/12 text-status-attention-ink'
+    case 'rejected':
+    case 'revoked':
+      return 'bg-status-error/10 text-status-error'
   }
 }
 
@@ -98,6 +127,8 @@ export function DispatchMcpSettingsPanel() {
   const [issuedToken, setIssuedToken] = useState<DispatchMcpStateView['issuedToken']>()
   const [tokenLabel, setTokenLabel] = useState('')
   const [scopeOverride, setScopeOverride] = useState<Set<string> | null>(null)
+  const [miniAppScopeOverride, setMiniAppScopeOverride] = useState<Set<string> | null>(null)
+  const [expandedMiniAppId, setExpandedMiniAppId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [loadingAgents, setLoadingAgents] = useState(false)
   const [showToken, setShowToken] = useState(false)
@@ -134,11 +165,13 @@ export function DispatchMcpSettingsPanel() {
       }
       if (!token && prev?.token) setShowToken(false)
       const auditLog = next.auditLog ?? prev?.auditLog
+      const miniApps = next.miniApps ?? prev?.miniApps
       return {
         ...next,
         token,
         tokenId,
-        ...(auditLog !== undefined ? { auditLog } : {})
+        ...(auditLog !== undefined ? { auditLog } : {}),
+        ...(miniApps !== undefined ? { miniApps } : {})
       }
     })
     if (next.issuedToken) setIssuedToken(next.issuedToken)
@@ -155,10 +188,32 @@ export function DispatchMcpSettingsPanel() {
       const audited = await bridge.request({ op: 'listAuditLog' })
       if (!mounted.current) return
       applyState(audited)
+      const apps = await bridge.request({ op: 'listMiniApps' })
+      if (!mounted.current) return
+      applyState(apps)
     } catch (err) {
       if (mounted.current) setError(err instanceof Error ? err.message : String(err))
     }
   }, [applyState])
+
+  const refreshMiniApps = useCallback(async () => {
+    const bridge = getBridge()?.dispatchMcp
+    if (!bridge) return
+    try {
+      const next = await bridge.request({ op: 'listMiniApps' })
+      if (mounted.current) applyState(next)
+    } catch {
+      /* keep current list */
+    }
+  }, [applyState])
+
+  useEffect(() => {
+    const bridge = getBridge()?.dispatchMcp
+    if (!bridge?.onDecisionsChanged) return
+    return bridge.onDecisionsChanged(() => {
+      void refreshMiniApps()
+    })
+  }, [refreshMiniApps])
 
   const refreshAgents = useCallback(async () => {
     const bridge = getBridge()?.dispatchMcp
@@ -212,6 +267,8 @@ export function DispatchMcpSettingsPanel() {
   const policies = state?.config.categoryPolicies ?? DEFAULT_DISPATCH_CATEGORY_POLICIES
   const tokens = useMemo(() => state?.config.tokens ?? [], [state?.config.tokens])
   const auditLog = useMemo(() => state?.auditLog ?? [], [state?.auditLog])
+  const miniApps = useMemo(() => state?.miniApps ?? [], [state?.miniApps])
+  const approvedMiniApps = useMemo(() => miniApps.filter((app) => app.status === 'approved'), [miniApps])
 
   const runOp = async (request: DispatchMcpRequest) => {
     const bridge = getBridge()?.dispatchMcp
@@ -254,13 +311,30 @@ export function DispatchMcpSettingsPanel() {
     })
   }
 
+  const toggleMiniAppScope = (id: string) => {
+    setMiniAppScopeOverride((prev) => {
+      const next = new Set(prev ?? approvedMiniApps.map((app) => app.id))
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
   const issueScopedToken = () => {
     const label = tokenLabel.trim()
     if (!label || busy) return
     const targets = allowedTargets.filter((t) => effectiveScopeKeys.has(targetKey(t)))
+    const miniAppScope =
+      miniAppScopeOverride !== null ? approvedMiniApps.map((app) => app.id).filter((id) => miniAppScopeOverride.has(id)) : undefined
     setTokenLabel('')
     setScopeOverride(null)
-    void runOp({ op: 'issueToken', label, targets })
+    setMiniAppScopeOverride(null)
+    void runOp({
+      op: 'issueToken',
+      label,
+      targets,
+      ...(miniAppScope !== undefined ? { miniApps: miniAppScope } : {})
+    })
   }
 
   const saveNamedTunnel = async (overrides: { clearToken?: boolean; persistent?: boolean } = {}) => {
@@ -513,6 +587,151 @@ export function DispatchMcpSettingsPanel() {
             )
           })}
         </ul>
+      </section>
+
+      {/* Agent-built mini apps (#298) */}
+      <section className="rounded-2xl border border-line/70 bg-surface p-5 shadow-soft" data-mini-apps-section="true">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Code2 className="mt-0.5 size-4 shrink-0 text-accent-600" />
+            <div>
+              <h3 className="text-[14px] font-semibold text-ink">{tr('Agent-built mini apps')}</h3>
+              <p className="mt-0.5 text-[12.5px] text-ink-secondary">
+                {tr('Compute-only JavaScript mini apps submitted by AI agents. Each app runs in an isolated worker sandbox with schema-validated input and output, and any code or schema change requires fresh approval. Revoking stops in-flight calls immediately.')}
+              </p>
+            </div>
+          </div>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void refreshMiniApps()}>
+            <RefreshCw />{tr('Refresh')}
+          </Button>
+        </div>
+
+        {miniApps.length === 0 ? (
+          <p className="mt-3.5 rounded-xl bg-main px-3.5 py-3 text-[12.5px] text-ink-muted ring-1 ring-line/60">
+            {tr('No mini apps registered yet. External AI agents can submit compute-only mini apps via submit_mini_app for your review in Decision inbox.')}
+          </p>
+        ) : (
+          <ul className="mt-3.5 flex flex-col divide-y divide-line/60 rounded-xl bg-main ring-1 ring-line/60">
+            {miniApps.map((app: MiniAppView) => {
+              const expanded = expandedMiniAppId === app.id
+              const lastUsedText = app.lastUsedAtMs
+                ? new Date(app.lastUsedAtMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                : undefined
+              return (
+                <li key={app.id} className="px-3.5 py-3" data-mini-app-row={app.id}>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-[13px] font-medium text-ink">{app.name}</span>
+                        <span className={cn('rounded-full px-2 py-0.5 text-[10.5px] font-medium', miniAppStatusClass(app.status))}>
+                          {miniAppStatusLabel(app.status, tr)}
+                        </span>
+                        <span className="rounded-full bg-accent-600/10 px-2 py-0.5 text-[10.5px] font-medium text-accent-700">
+                          {tr('Compute-only')}
+                        </span>
+                      </div>
+                      {app.description && (
+                        <p className="mt-0.5 text-[12px] text-ink-secondary">{app.description}</p>
+                      )}
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-ink-muted">
+                        <code className="font-mono text-ink-secondary">{app.id}</code>
+                        <span title={app.digest}>{tr('Digest: {digest}', { digest: `${app.digest.slice(0, 12)}…` })}</span>
+                        <span>{tr('Author: {author}', { author: app.authorTokenLabel })}</span>
+                        <span>{tr('{count} calls', { count: app.callCount })}</span>
+                        {lastUsedText && <span>{tr('Last used {time}', { time: lastUsedText })}</span>}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-expanded={expanded}
+                        onClick={() => setExpandedMiniAppId((cur) => (cur === app.id ? null : app.id))}
+                      >
+                        {expanded ? tr('Hide code') : tr('View code')}
+                        <ChevronDown className={cn('size-3.5 transition-transform', expanded && 'rotate-180')} />
+                      </Button>
+                      {app.status === 'pending' && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={busy}
+                            onClick={() => void runOp({ op: 'approveMiniApp', appId: app.id, digest: app.digest })}
+                          >
+                            {tr('Approve')}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={busy}
+                            onClick={() => void runOp({ op: 'rejectMiniApp', appId: app.id })}
+                          >
+                            {tr('Reject')}
+                          </Button>
+                        </>
+                      )}
+                      {(app.status === 'approved' || app.status === 'pending') && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => void runOp({ op: 'revokeMiniApp', appId: app.id })}
+                          className="text-status-error hover:bg-status-error/8"
+                        >
+                          {tr('Revoke')}
+                        </Button>
+                      )}
+                      {(app.status === 'revoked' || app.status === 'rejected') && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={busy}
+                          onClick={() => void runOp({ op: 'approveMiniApp', appId: app.id, digest: app.digest })}
+                        >
+                          {tr('Re-approve')}
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        aria-label={tr('Delete mini app {name}', { name: app.name })}
+                        onClick={() => void runOp({ op: 'deleteMiniApp', appId: app.id })}
+                        className="text-status-error hover:bg-status-error/8"
+                      >
+                        <Trash2 className="size-3.5" />
+                        {tr('Delete')}
+                      </Button>
+                    </div>
+                  </div>
+                  {expanded && (
+                    <div className="mt-2.5 grid gap-2.5 rounded-xl bg-surface p-3 ring-1 ring-line/60 sm:grid-cols-2">
+                      <div>
+                        <span className="block text-[11px] font-medium text-ink-muted">{tr('Input schema')}</span>
+                        <pre className="mt-1 max-h-36 overflow-auto rounded-lg bg-main p-2 font-mono text-[11px] text-ink-secondary">
+                          {JSON.stringify(app.inputSchema, null, 2)}
+                        </pre>
+                      </div>
+                      <div>
+                        <span className="block text-[11px] font-medium text-ink-muted">{tr('Output schema')}</span>
+                        <pre className="mt-1 max-h-36 overflow-auto rounded-lg bg-main p-2 font-mono text-[11px] text-ink-secondary">
+                          {JSON.stringify(app.outputSchema, null, 2)}
+                        </pre>
+                      </div>
+                      <div className="sm:col-span-2">
+                        <span className="block text-[11px] font-medium text-ink-muted">{tr('Source code')}</span>
+                        <pre className="mt-1 max-h-56 overflow-auto rounded-lg bg-main p-2.5 font-mono text-[11.5px] whitespace-pre text-ink">
+                          <code>{app.code}</code>
+                        </pre>
+                      </div>
+                    </div>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        )}
       </section>
 
       {/* Public tunnel & optional Cloudflare Access (#245) */}
@@ -858,6 +1077,31 @@ export function DispatchMcpSettingsPanel() {
                   })}
                 </div>
               )}
+              {approvedMiniApps.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11.5px] text-ink-muted">{tr('Mini app scope:')}</span>
+                  {approvedMiniApps.map((app) => {
+                    const activeScope = miniAppScopeOverride === null || miniAppScopeOverride.has(app.id)
+                    return (
+                      <button
+                        key={app.id}
+                        type="button"
+                        aria-pressed={activeScope}
+                        disabled={busy}
+                        onClick={() => toggleMiniAppScope(app.id)}
+                        className={cn(
+                          'rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors',
+                          activeScope
+                            ? 'bg-accent-600/12 text-accent-700 ring-1 ring-accent-600/30'
+                            : 'bg-surface text-ink-muted ring-1 ring-line hover:text-ink'
+                        )}
+                      >
+                        {app.name}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
             </div>
 
             {tokens.length > 0 && (
@@ -884,6 +1128,9 @@ export function DispatchMcpSettingsPanel() {
                           {item.kind === 'env'
                             ? tr('All allowed agents · from environment')
                             : tr('{count} agents in scope', { count: item.allowedTargets.length })}
+                          {item.allowedMiniApps !== undefined
+                            ? ` · ${tr('{count} mini apps in scope', { count: item.allowedMiniApps.length })}`
+                            : ''}
                         </span>
                       </div>
                       {!revoked && (

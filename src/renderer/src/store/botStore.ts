@@ -4046,6 +4046,7 @@ export const useBotStore = create<BotHubState>()(
         await bridge?.orca?.clearAuth?.('*').catch(() => undefined)
         await bridge?.today?.clearAuth?.('*').catch(() => undefined)
         await bridge?.muse?.clearProxyPool?.().catch(() => undefined)
+        await bridge?.dispatchMcp?.request({ op: 'purgeMiniApps' }).catch(() => undefined)
         await bridge?.vault?.clearAll?.().catch(() => undefined)
         try {
           if (typeof window !== 'undefined') window.localStorage.removeItem('bothub.dot.memorySnapshot')

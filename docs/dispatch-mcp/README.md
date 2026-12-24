@@ -72,3 +72,18 @@ Cloudflare Access adds identity-aware authentication at Cloudflare's edge, and *
 2. Click **Enable connector** and confirm the desktop prompt.
 3. Copy the **HTTPS MCP URL** (e.g. `https://mcp.example.com/mcp`) and **Bearer token**.
 4. In ChatGPT / Dot → **Settings → Connectors → Developer mode**, add a custom MCP server with that URL and Bearer token authentication.
+
+## 4. Agent-Built Mini Apps (Compute-Only Sandbox)
+
+Authorized agents can submit small, compute-only JavaScript mini apps for other authorized agents to call through the Dispatch MCP server:
+
+- **`submit_mini_app`** (`tools` category, default **Ask**): submits `{ id?, name, description, code, input_schema, output_schema, permissions? }` (source ≤ 32 KiB, up to 64 registered apps, `permissions` must be `[]` in v1). Creates a `pending` app and a **Decision Inbox** review card showing the author token, schemas, digest, and collapsible read-only source preview (auto-rejects on 60s timeout).
+- **`list_mini_apps`** (`read` category, default **Allow**): returns metadata, status, schemas, and digest prefix for mini apps within the token's scope (never returns raw source code or secrets).
+- **`call_mini_app`** (`tools` category, default **Ask**): validates input against `input_schema`, executes `function run(input)` in a fresh `node:worker_threads` Worker with strict V8 `resourceLimits` (32 MB old gen / 8 MB young gen / 2 MB stack) inside `vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } })`, enforces a main-thread termination watchdog (default 1000ms), validates output against `output_schema`, sanitizes lone surrogates/control characters, and returns `{ ok: true, untrustedData, notice }`.
+
+### Security guarantees
+
+- **Digest-bound approval:** Approval is bound to the canonical SHA-256 digest of `{ name, description, code, inputSchema, outputSchema, permissions }`. Any edit resets the app to `pending` and blocks calls until re-approved.
+- **Immediate revocation:** Revoking a mini app in **Settings → Cross-platform dispatch → Agent-built mini apps** (or revoking its token) immediately terminates any in-flight worker executions and blocks future calls.
+- **Per-token mini-app scope:** Named tokens can optionally restrict which mini app IDs they may list and call.
+- **Full reset cleanup:** Wiping credentials or performing a Factory reset clears `botark-mini-apps.json` (stored atomically with `0600` permissions).

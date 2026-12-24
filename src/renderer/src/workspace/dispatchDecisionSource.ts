@@ -23,6 +23,8 @@ export function dispatchCategoryLabel(category: DispatchOperationCategory, tr: T
       return tr('Send messages & delegate tasks')
     case 'manage':
       return tr('Manage bots, rooms & settings')
+    case 'tools':
+      return tr('Mini apps & sandboxed tools')
     case 'file':
       return tr('File access & deletion')
     case 'credentials':
@@ -41,6 +43,8 @@ function dispatchCardTitle(card: DispatchApprovalDecisionView, targetName: strin
       return tr('Allow {token} to read {target}?', vars)
     case 'manage':
       return tr('Allow {token} to manage {target}?', vars)
+    case 'tools':
+      return tr('Allow {token} to run mini app {target}?', vars)
     case 'file':
       return tr('Allow {token} to access files on {target}?', vars)
     default:

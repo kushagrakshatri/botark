@@ -52,9 +52,16 @@ export function resolveDispatchCategoryPolicy(
 export function classifyDispatchToolCategory(toolName: string): DispatchOperationCategory {
   const name = toolName.trim().toLowerCase()
   if (name === 'vault_autofill' || name === 'vault_list_entries') return 'credentials'
-  if (name === 'list_agents' || name === 'get_task_result' || name === 'get_status' || name === 'list_rooms') {
+  if (
+    name === 'list_agents' ||
+    name === 'get_task_result' ||
+    name === 'get_status' ||
+    name === 'list_rooms' ||
+    name === 'list_mini_apps'
+  ) {
     return 'read'
   }
+  if (name === 'submit_mini_app' || name === 'call_mini_app') return 'tools'
   if (name === 'delegate_task' || /^(?:send|dispatch|message|post)_/.test(name)) return 'send'
   if (/credential|passkey|password|otp|verification|auth_token|bind_card|login/.test(name)) return 'credentials'
   if (/pay|payment|checkout|purchase|transfer|billing|invoice/.test(name)) return 'payment'

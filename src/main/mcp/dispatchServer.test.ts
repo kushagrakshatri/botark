@@ -120,7 +120,15 @@ describe('dispatch MCP HTTP server', () => {
 
     const client = await connectClient(server.mcpUrl, token)
     const tools = await client.listTools()
-    expect(tools.tools.map((tool) => tool.name).sort()).toEqual(['delegate_task', 'get_status', 'get_task_result', 'list_agents'])
+    expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
+      'call_mini_app',
+      'delegate_task',
+      'get_status',
+      'get_task_result',
+      'list_agents',
+      'list_mini_apps',
+      'submit_mini_app'
+    ])
   })
 
   it('lists only allowlisted agents and rejects delegate_task for non-allowlisted agents', async () => {
@@ -466,7 +474,10 @@ describe('dispatch MCP HTTP server', () => {
           'list_agents',
           'delegate_task',
           'get_task_result',
-          'get_status'
+          'get_status',
+          'submit_mini_app',
+          'list_mini_apps',
+          'call_mini_app'
         ])
       } else if (i % 3 === 1) {
         const content = res.json.result['content'] as Array<{ text: string }>
@@ -492,6 +503,7 @@ describe('dispatch MCP HTTP server', () => {
         read: 'allow',
         send: 'ask',
         manage: 'deny',
+        tools: 'ask',
         file: 'deny',
         credentials: 'deny',
         payment: 'deny'

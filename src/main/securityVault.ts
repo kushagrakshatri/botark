@@ -62,7 +62,8 @@ const AUDITED_STORES: ReadonlyArray<{ id: string; label: string; fileName: strin
   { id: 'credential-vault', label: '统一密码库（本地加密条目）', fileName: 'botark-credential-vault.json' },
   { id: 'credential-bitwarden', label: 'Bitwarden / Vaultwarden 连接配置', fileName: 'botark-credential-bitwarden.json' },
   { id: 'credential-policies', label: '密码库访问范围策略', fileName: 'botark-credential-policies.json' },
-  { id: 'credential-audit', label: '密码库使用审计日志', fileName: 'botark-credential-audit.json' }
+  { id: 'credential-audit', label: '密码库使用审计日志', fileName: 'botark-credential-audit.json' },
+  { id: 'mini-apps', label: '智能体小程序注册库', fileName: 'botark-mini-apps.json' }
 ]
 
 const PLATFORM_SECURITY_SPECS: Record<

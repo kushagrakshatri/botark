@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { app } from 'electron'
 import type { DispatchAgentTarget, DispatchCategoryPolicies, DispatchTunnelMode } from '@shared/dispatchMcp'
+import { MINI_APP_MAX_APPS } from '@shared/miniApps'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
 import { tryNormalizeCloudflareAccessTeamDomain } from './cloudflareAccess'
 import { sanitizeDispatchCategoryPolicies } from './dispatchPolicy'
@@ -8,6 +9,7 @@ import { sanitizeDispatchCategoryPolicies } from './dispatchPolicy'
 const STORE_FILE = 'botark-dispatch-mcp.json'
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
 const TEAM_DOMAIN_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com$/i
+const MINI_APP_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
 export const DISPATCH_MAX_STORED_TOKENS = 50
 
 export interface StoredDispatchToken {
@@ -18,6 +20,8 @@ export interface StoredDispatchToken {
   tokenSha256: string
   createdAtMs: number
   allowedTargets: DispatchAgentTarget[]
+  /** Optional per-token mini-app allowlist. Omitted = all approved mini apps; `[]` = none. */
+  allowedMiniApps?: string[]
   revokedAtMs?: number
   lastUsedAtMs?: number
 }
@@ -72,6 +76,21 @@ export function sanitizeDispatchTargets(raw: unknown): DispatchAgentTarget[] {
   return out
 }
 
+export function sanitizeDispatchMiniAppIds(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const id = item.trim().toLowerCase()
+    if (!MINI_APP_ID_RE.test(id) || seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+    if (out.length >= MINI_APP_MAX_APPS) break
+  }
+  return out
+}
+
 function sanitizeTokenLabel(raw: unknown, fallback: string): string {
   if (typeof raw !== 'string') return fallback
   const clean = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 80)
@@ -105,6 +124,7 @@ function sanitizeStoredTokens(raw: unknown): StoredDispatchToken[] {
       typeof rec['lastUsedAtMs'] === 'number' && Number.isFinite(rec['lastUsedAtMs']) && rec['lastUsedAtMs'] > 0
         ? rec['lastUsedAtMs']
         : undefined
+    const allowedMiniApps = sanitizeDispatchMiniAppIds(rec['allowedMiniApps'])
     out.push({
       id,
       label: sanitizeTokenLabel(rec['label'], kind === 'default' ? 'Default' : id),
@@ -112,6 +132,7 @@ function sanitizeStoredTokens(raw: unknown): StoredDispatchToken[] {
       tokenSha256: hash,
       createdAtMs,
       allowedTargets: sanitizeDispatchTargets(rec['allowedTargets']),
+      ...(allowedMiniApps !== undefined ? { allowedMiniApps } : {}),
       ...(revokedAtMs !== undefined ? { revokedAtMs } : {}),
       ...(lastUsedAtMs !== undefined ? { lastUsedAtMs } : {})
     })

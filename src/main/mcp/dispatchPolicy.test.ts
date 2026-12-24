@@ -9,11 +9,12 @@ import {
 } from './dispatchPolicy'
 
 describe('dispatch category policy engine', () => {
-  it('uses safe defaults: read=allow, send=ask, manage/file/credentials/payment=deny', () => {
+  it('uses safe defaults: read=allow, send/tools=ask, manage/file/credentials/payment=deny', () => {
     expect(DEFAULT_DISPATCH_CATEGORY_POLICIES).toEqual({
       read: 'allow',
       send: 'ask',
       manage: 'deny',
+      tools: 'ask',
       file: 'deny',
       credentials: 'deny',
       payment: 'deny'
@@ -45,6 +46,7 @@ describe('dispatch category policy engine', () => {
       read: 'allow',
       send: 'allow',
       manage: 'ask',
+      tools: 'ask',
       file: 'allow',
       credentials: 'deny',
       payment: 'deny'
@@ -65,6 +67,9 @@ describe('dispatch category policy engine', () => {
     expect(classifyDispatchToolCategory('get_task_result')).toBe('read')
     expect(classifyDispatchToolCategory('get_status')).toBe('read')
     expect(classifyDispatchToolCategory('list_rooms')).toBe('read')
+    expect(classifyDispatchToolCategory('list_mini_apps')).toBe('read')
+    expect(classifyDispatchToolCategory('submit_mini_app')).toBe('tools')
+    expect(classifyDispatchToolCategory('call_mini_app')).toBe('tools')
     expect(classifyDispatchToolCategory('delegate_task')).toBe('send')
     expect(classifyDispatchToolCategory('send_message')).toBe('send')
     expect(classifyDispatchToolCategory('create_bot')).toBe('manage')

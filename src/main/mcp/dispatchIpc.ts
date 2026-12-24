@@ -12,6 +12,9 @@ import {
   type DispatchTunnelMode
 } from '@shared/dispatchMcp'
 import { listGrokAccountIds } from '../grok/grokSandAuth'
+import { MiniAppApprovalCoordinator } from '../miniapps/approvals'
+import { MiniAppService } from '../miniapps/service'
+import { MiniAppStore } from '../miniapps/store'
 import { nativeDisplayCopy } from '../nativeDisplayCopy'
 import { deleteVaultSecret, getVaultSecret, setVaultSecret } from '../securityVault'
 import {
@@ -42,6 +45,7 @@ import {
 } from './dispatchServer'
 import {
   loadDispatchMcpConfig,
+  sanitizeDispatchMiniAppIds,
   sanitizeDispatchTargets,
   saveDispatchMcpConfig,
   type StoredDispatchMcpConfig,
@@ -183,6 +187,7 @@ let approvalTimeoutMs = DISPATCH_APPROVAL_DEFAULT_TIMEOUT_MS
 let registered = false
 let auditLog: DispatchAuditLog | undefined
 let approvals: DispatchApprovalCoordinator | undefined
+let miniAppService: MiniAppService | undefined
 let hasVaultTunnelToken = false
 let vaultTunnelTokenLoaded = false
 let accessVerifier: CloudflareAccessVerifier | undefined
@@ -252,6 +257,27 @@ function getApprovals(): DispatchApprovalCoordinator {
   return approvals
 }
 
+function getMiniAppService(): MiniAppService {
+  if (!miniAppService) {
+    miniAppService = new MiniAppService({
+      store: new MiniAppStore(),
+      approvals: new MiniAppApprovalCoordinator({
+        timeoutMs: approvalTimeoutMs,
+        onChanged: notifyDecisionsChanged
+      }),
+      isCallerActive,
+      getCallerMiniAppScope: resolveCallerMiniAppScope,
+      onAudit: (entry) => getAuditLog().record(entry),
+      onChanged: notifyDecisionsChanged
+    })
+  }
+  return miniAppService
+}
+
+export function purgeMiniApps(): void {
+  getMiniAppService().purge()
+}
+
 function hasActiveStoredToken(cfg: StoredDispatchMcpConfig): boolean {
   return cfg.tokens.some((t) => t.revokedAtMs === undefined)
 }
@@ -315,7 +341,8 @@ function authenticateCaller(header: string | string[] | undefined): DispatchAuth
         credentialId: token.tokenSha256,
         tokenLabel: token.label,
         kind: token.kind,
-        allowedTargets: effectiveDispatchTargets(cfg.allowedTargets, token.allowedTargets)
+        allowedTargets: effectiveDispatchTargets(cfg.allowedTargets, token.allowedTargets),
+        ...(token.allowedMiniApps !== undefined ? { allowedMiniApps: [...token.allowedMiniApps] } : {})
       }
     }
   }
@@ -361,6 +388,18 @@ function resolveCallerEffectiveScope(tokenId: string, credentialId?: string): Di
   return effectiveDispatchTargets(cfg.allowedTargets, token.allowedTargets)
 }
 
+function resolveCallerMiniAppScope(tokenId: string, credentialId?: string): readonly string[] | undefined {
+  const cfg = config()
+  if (tokenId === 'env') {
+    return active?.envTokenHash && (!credentialId || active.envTokenHash === credentialId) ? undefined : []
+  }
+  const token = cfg.tokens.find((t) => t.id === tokenId)
+  if (!token || token.revokedAtMs !== undefined || (credentialId && token.tokenSha256 !== credentialId)) {
+    return []
+  }
+  return token.allowedMiniApps !== undefined ? [...token.allowedMiniApps] : undefined
+}
+
 function touchConnector(): void {
   if (!active) return
   if (active.idleTimer) {
@@ -386,6 +425,7 @@ function tokenViews(cfg: StoredDispatchMcpConfig): DispatchTokenView[] {
     kind: t.kind,
     createdAtMs: t.createdAtMs,
     allowedTargets: t.allowedTargets.map((target) => ({ ...target })),
+    ...(t.allowedMiniApps !== undefined ? { allowedMiniApps: [...t.allowedMiniApps] } : {}),
     ...(t.revokedAtMs !== undefined ? { revokedAtMs: t.revokedAtMs } : {}),
     ...(t.lastUsedAtMs !== undefined ? { lastUsedAtMs: t.lastUsedAtMs } : {}),
     ...(t.kind === 'default' && revealable ? { sessionRevealable: true } : {})
@@ -618,11 +658,18 @@ async function startConnectorInternal(
       verifyAccess: verifyAccessRequest,
       isCallerActive,
       getCallerScope: resolveCallerEffectiveScope,
+      getCallerMiniAppScope: resolveCallerMiniAppScope,
       getPolicy: (category) => resolveDispatchCategoryPolicy(config().categoryPolicies, category),
       listAgents: listAllowedAgents,
       runTask: runDelegatedGrokTask,
       requestApproval: (request) => getApprovals().requestApproval({ ...request, timeoutMs: approvalTimeoutMs }),
       onAudit: (entry) => getAuditLog().record(entry),
+      submitMiniApp: (input, caller, clientAddress, accessIdentity) =>
+        getMiniAppService().submitFromCaller(input, caller, clientAddress, accessIdentity),
+      listMiniApps: (caller) => getMiniAppService().listForCaller(caller),
+      callMiniApp: (appId, input, caller, clientAddress, opts) =>
+        getMiniAppService().callFromCaller(appId, input, caller, clientAddress, opts),
+      getMiniAppName: (appId) => getMiniAppService().store.get(appId)?.name,
       host,
       port,
       onActivity: touchConnector
@@ -767,6 +814,7 @@ export async function stopDispatchConnector(opts: { awaitPending?: boolean } = {
   const connector = active
   active = undefined
   approvals?.cancelAll()
+  miniAppService?.stopAll()
   if (inflight) {
     inflight.abortController.abort()
     stopCloudflaredTunnel(inflight.tunnel)
@@ -791,6 +839,7 @@ export async function stopDispatchConnector(opts: { awaitPending?: boolean } = {
 export async function handleDispatchAccountPurged(accountId: string): Promise<void> {
   const id = typeof accountId === 'string' ? accountId.trim() : ''
   if (!id) return
+  if (id === '*') miniAppService?.purge()
   const cfg = config()
   const affectsAllowlist = id === '*' || cfg.allowedTargets.some((t) => t.accountId === id)
   const noGrokAccountsLeft = id !== '*' && listGrokAccountIds().length === 0
@@ -870,6 +919,7 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         const cfg = config()
         // Store only targets already in the global allowlist so widening it later never widens existing tokens.
         const targets = effectiveDispatchTargets(cfg.allowedTargets, sanitizeDispatchTargets(request.targets))
+        const allowedMiniApps = sanitizeDispatchMiniAppIds(request.miniApps)
         const token = generateDispatchToken()
         const id = `tok_${randomUUID().replace(/-/g, '').slice(0, 16)}`
         const entry: StoredDispatchToken = {
@@ -878,13 +928,27 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
           kind: 'named',
           tokenSha256: hashDispatchToken(token),
           createdAtMs: Date.now(),
-          allowedTargets: targets
+          allowedTargets: targets,
+          ...(allowedMiniApps !== undefined ? { allowedMiniApps } : {})
         }
         persist({ ...cfg, tokens: [...cfg.tokens, entry] })
         return {
           ...stateView(),
           issuedToken: { id, label, token }
         }
+      }
+      case 'setTokenMiniAppScope': {
+        const tokenId = typeof request.tokenId === 'string' ? request.tokenId.trim() : ''
+        const cfg = config()
+        const index = cfg.tokens.findIndex((t) => t.id === tokenId && t.revokedAtMs === undefined)
+        if (index >= 0) {
+          const nextScope = sanitizeDispatchMiniAppIds(request.miniApps)
+          const prev = cfg.tokens[index]!
+          const { allowedMiniApps: _removed, ...rest } = prev
+          cfg.tokens[index] = nextScope !== undefined ? { ...rest, allowedMiniApps: nextScope } : rest
+          persist({ ...cfg, tokens: [...cfg.tokens] })
+        }
+        return stateView()
       }
       case 'revokeToken': {
         const tokenId = typeof request.tokenId === 'string' ? request.tokenId.trim() : ''
@@ -895,6 +959,7 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
             active.envTokenHash = undefined
             active.server.abortToken(revokedEnvHash)
             approvals?.cancelForToken('env')
+            miniAppService?.cancelForToken('env', revokedEnvHash)
           }
           return stateView()
         }
@@ -905,6 +970,7 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
           persist({ ...cfg, tokens: [...cfg.tokens] })
           active?.server.abortToken(revokedHash)
           approvals?.cancelForToken(tokenId)
+          miniAppService?.cancelForToken(tokenId, revokedHash)
           if (cfg.tokens[index]!.kind === 'default') sessionToken = undefined
         }
         return stateView()
@@ -922,6 +988,40 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         const decisionResult = await getApprovals().decide(decisionId, optionId)
         return { ...stateView(), decisionResult }
       }
+      case 'listMiniApps':
+        return { ...stateView(), miniApps: getMiniAppService().listApps() }
+      case 'approveMiniApp': {
+        const appId = typeof request.appId === 'string' ? request.appId.trim().toLowerCase() : ''
+        const digest = typeof request.digest === 'string' ? request.digest.trim() : undefined
+        const miniAppDecisionResult = getMiniAppService().approveFromSettings(appId, digest)
+        return { ...stateView(), miniApps: getMiniAppService().listApps(), miniAppDecisionResult }
+      }
+      case 'rejectMiniApp': {
+        const appId = typeof request.appId === 'string' ? request.appId.trim().toLowerCase() : ''
+        const miniAppDecisionResult = getMiniAppService().rejectFromSettings(appId)
+        return { ...stateView(), miniApps: getMiniAppService().listApps(), miniAppDecisionResult }
+      }
+      case 'revokeMiniApp': {
+        const appId = typeof request.appId === 'string' ? request.appId.trim().toLowerCase() : ''
+        getMiniAppService().revoke(appId)
+        return { ...stateView(), miniApps: getMiniAppService().listApps() }
+      }
+      case 'deleteMiniApp': {
+        const appId = typeof request.appId === 'string' ? request.appId.trim().toLowerCase() : ''
+        getMiniAppService().delete(appId)
+        return { ...stateView(), miniApps: getMiniAppService().listApps() }
+      }
+      case 'listPendingMiniAppDecisions':
+        return { ...stateView(), miniAppDecisions: getMiniAppService().listPendingDecisions() }
+      case 'decideMiniAppApproval': {
+        const decisionId = typeof request.decisionId === 'string' ? request.decisionId : ''
+        const optionId = typeof request.optionId === 'string' ? request.optionId : ''
+        const miniAppDecisionResult = await getMiniAppService().decideApproval(decisionId, optionId)
+        return { ...stateView(), miniAppDecisionResult }
+      }
+      case 'purgeMiniApps':
+        getMiniAppService().purge()
+        return { ...stateView(), miniApps: [] }
       case 'revealToken': {
         if (active?.envTokenHash) return stateView({ includeToken: false })
         return stateView({ includeToken: isDefaultTokenRevealable(config()) })
@@ -945,9 +1045,13 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
           active.envTokenHash = undefined
           active.server.abortToken(previousEnvHash)
           approvals?.cancelForToken('env')
+          miniAppService?.cancelForToken('env', previousEnvHash)
         }
         // Abort only the outgoing credential hash, never the recycled 'default' slot id.
-        if (outgoingDefault) active?.server.abortToken(outgoingDefault.tokenSha256)
+        if (outgoingDefault) {
+          active?.server.abortToken(outgoingDefault.tokenSha256)
+          miniAppService?.cancelForToken('default', outgoingDefault.tokenSha256)
+        }
         approvals?.cancelForToken('default')
         const token = generateDispatchToken()
         const entry: StoredDispatchToken = {
@@ -1069,6 +1173,10 @@ export function setDispatchApprovalTimeoutMs(ms: number): void {
     approvals.cancelAll()
     approvals = undefined
   }
+  if (miniAppService) {
+    miniAppService.stopAll()
+    miniAppService = undefined
+  }
 }
 
 export function resetDispatchMcpForTests(): void {
@@ -1082,6 +1190,8 @@ export function resetDispatchMcpForTests(): void {
   lastRuntimeError = undefined
   approvals?.cancelAll()
   approvals = undefined
+  miniAppService?.stopAll()
+  miniAppService = undefined
   auditLog = undefined
   hasVaultTunnelToken = false
   vaultTunnelTokenLoaded = false

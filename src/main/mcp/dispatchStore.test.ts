@@ -32,6 +32,7 @@ describe('dispatchStore', () => {
       read: 'allow',
       send: 'ask',
       manage: 'deny',
+      tools: 'ask',
       file: 'deny',
       credentials: 'deny',
       payment: 'deny'
@@ -73,6 +74,7 @@ describe('dispatchStore', () => {
         read: 'allow',
         send: 'ask',
         manage: 'deny',
+        tools: 'ask',
         file: 'deny',
         credentials: 'allow',
         payment: 'ask'
@@ -138,6 +140,7 @@ describe('dispatchStore', () => {
         read: 'allow',
         send: 'ask',
         manage: 'deny',
+        tools: 'ask',
         file: 'deny',
         credentials: 'deny',
         payment: 'deny'

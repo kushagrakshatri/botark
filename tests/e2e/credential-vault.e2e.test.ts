@@ -391,7 +391,15 @@ describe('E2E: Unified Credential Vault broker, Decision Inbox approval & non-pl
     )
     try {
       const tools = await mcpClient.listTools()
-      expect(tools.tools.map((t) => t.name)).toEqual(['list_agents', 'delegate_task', 'get_task_result', 'get_status'])
+      expect(tools.tools.map((t) => t.name)).toEqual([
+        'list_agents',
+        'delegate_task',
+        'get_task_result',
+        'get_status',
+        'submit_mini_app',
+        'list_mini_apps',
+        'call_mini_app'
+      ])
       const denied = await mcpClient.callTool({
         name: 'get_password',
         arguments: { entry_id: saved.entries[0]!.id }

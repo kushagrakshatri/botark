@@ -1,3 +1,5 @@
+import type { MiniAppApprovalDecisionView, MiniAppDecideResult, MiniAppView } from './miniApps'
+
 export const DISPATCH_MCP_CHANNEL = 'botark:dispatch-mcp'
 export const DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL = 'botark:dispatch-mcp:decisions-changed'
 
@@ -19,12 +21,13 @@ export interface DispatchGrokAgentOption {
   accountLabel: string
 }
 
-export type DispatchOperationCategory = 'read' | 'send' | 'manage' | 'file' | 'credentials' | 'payment'
+export type DispatchOperationCategory = 'read' | 'send' | 'manage' | 'tools' | 'file' | 'credentials' | 'payment'
 
 export const DISPATCH_OPERATION_CATEGORIES: readonly DispatchOperationCategory[] = [
   'read',
   'send',
   'manage',
+  'tools',
   'file',
   'credentials',
   'payment'
@@ -35,10 +38,11 @@ export type DispatchPolicyMode = 'allow' | 'ask' | 'deny'
 export type DispatchCategoryPolicies = Record<DispatchOperationCategory, DispatchPolicyMode>
 
 /**
- * Safe defaults for external AI callers (#219):
+ * Safe defaults for external AI callers (#219, #298):
  * - `read`: allow (still strictly scoped to each token's allowlist)
  * - `send`: ask (human confirmation via Decision Inbox before delegating)
  * - `manage`: deny (Step 3 management APIs stay off until explicitly enabled)
+ * - `tools`: ask (mini app submissions & calls require user approval unless explicitly allowed)
  * - `file`: deny
  * - `credentials` / `payment`: hard-denied, never exposed to external AI callers
  */
@@ -46,6 +50,7 @@ export const DEFAULT_DISPATCH_CATEGORY_POLICIES: DispatchCategoryPolicies = {
   read: 'allow',
   send: 'ask',
   manage: 'deny',
+  tools: 'ask',
   file: 'deny',
   credentials: 'deny',
   payment: 'deny'
@@ -74,6 +79,8 @@ export interface DispatchTokenView {
   kind: DispatchTokenKind
   createdAtMs: number
   allowedTargets: DispatchAgentTarget[]
+  /** Optional per-token mini-app allowlist. Omitted = inherit all approved mini apps; `[]` = none. */
+  allowedMiniApps?: string[]
   revokedAtMs?: number
   lastUsedAtMs?: number
   /** True only when the legacy default token is still held in this process's memory. */
@@ -164,6 +171,9 @@ export interface DispatchMcpStateView {
   auditLog?: DispatchAuditEntry[]
   decisions?: DispatchApprovalDecisionView[]
   decisionResult?: DispatchDecideResult
+  miniApps?: MiniAppView[]
+  miniAppDecisions?: MiniAppApprovalDecisionView[]
+  miniAppDecisionResult?: MiniAppDecideResult
 }
 
 export type DispatchMcpRequest =
@@ -172,7 +182,8 @@ export type DispatchMcpRequest =
   | { op: 'setAllowlist'; targets: DispatchAgentTarget[] }
   | { op: 'setConfirmEachTask'; enabled: boolean }
   | { op: 'setCategoryPolicy'; category: DispatchOperationCategory; policy: DispatchPolicyMode }
-  | { op: 'issueToken'; label: string; targets: DispatchAgentTarget[] }
+  | { op: 'issueToken'; label: string; targets: DispatchAgentTarget[]; miniApps?: string[] }
+  | { op: 'setTokenMiniAppScope'; tokenId: string; miniApps?: string[] }
   | { op: 'revokeToken'; tokenId: string }
   | { op: 'revealToken' }
   | { op: 'rotateToken' }
@@ -180,6 +191,14 @@ export type DispatchMcpRequest =
   | { op: 'clearAuditLog' }
   | { op: 'listPendingDecisions' }
   | { op: 'decideApproval'; decisionId: string; optionId: string }
+  | { op: 'listMiniApps' }
+  | { op: 'approveMiniApp'; appId: string; digest?: string }
+  | { op: 'rejectMiniApp'; appId: string }
+  | { op: 'revokeMiniApp'; appId: string }
+  | { op: 'deleteMiniApp'; appId: string }
+  | { op: 'listPendingMiniAppDecisions' }
+  | { op: 'decideMiniAppApproval'; decisionId: string; optionId: string }
+  | { op: 'purgeMiniApps' }
   | { op: 'setTunnelMode'; mode: DispatchTunnelMode }
   | { op: 'setNamedTunnelConfig'; publicUrl: string; tunnelToken?: string; clearToken?: boolean; persistent?: boolean }
   | { op: 'setCloudflareAccess'; enabled: boolean; teamDomain: string; audience: string }

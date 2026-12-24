@@ -28,6 +28,19 @@ export interface DecisionSecretInputMeta {
   locked?: boolean
   readOnly?: boolean
 }
+
+/** Read-only mini app review metadata rendered inside Decision Inbox approval cards (#298). */
+export interface DecisionMiniAppMeta {
+  appId: string
+  name: string
+  description: string
+  digest: string
+  isUpdate: boolean
+  inputSchema: Record<string, unknown>
+  outputSchema: Record<string, unknown>
+  code: string
+  permissions: readonly string[]
+}
 export type DecisionOptionStyle = 'primary' | 'danger' | 'default'
 
 export interface DecisionOption {
@@ -77,6 +90,7 @@ export interface DecisionItem {
   resolvedOptionId?: string
   optionRoutes?: Record<string, DecisionOptionRoute>
   secretInput?: DecisionSecretInputMeta
+  miniApp?: DecisionMiniAppMeta
 }
 
 export type DecisionDecideErrorCode =
