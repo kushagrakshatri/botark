@@ -12,6 +12,8 @@ const EXPORT_STRINGS = [
   'Export transcript',
   'Export as Markdown (.md)',
   'Export as JSON (.json)',
+  'Save Markdown (.md)…',
+  'Save JSON (.json)…',
   'Copy as Markdown',
   'Copied Markdown',
   'Copy Markdown',

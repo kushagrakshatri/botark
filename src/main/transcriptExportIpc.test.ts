@@ -148,5 +148,15 @@ describe('transcriptExportIpc', () => {
 
     const subFrame = { sender: event.sender, senderFrame: { id: 99 } } as unknown as IpcMainInvokeEvent
     expect(() => handler(subFrame, { filename: 'x', format: 'md', content: '' })).toThrow('Desktop window required')
+
+    // A secondary window is rejected even when Electron could resolve it from the sender.
+    const secondary = fakeWindow()
+    mocks.fromWebContents.mockReturnValue(secondary.win)
+    registerTranscriptExportIpc(() => null)
+    const noPrimary = mocks.handle.mock.calls[1]?.[1] as Handler
+    expect(() => noPrimary(secondary.event, { filename: 'x', format: 'md', content: '' })).toThrow(
+      'Desktop window required'
+    )
+    expect(mocks.fromWebContents).not.toHaveBeenCalled()
   })
 })

@@ -16,7 +16,8 @@ import {
   isHumanRoomMessage,
   stripFinalPrefix,
   visibleRoomMessages,
-  type CollabRoom
+  type CollabRoom,
+  type RoomMessage
 } from '@/rooms/model'
 import { roomDisplayTitle } from '@/rooms/roomTitle'
 import type { Locale } from '@/store/prefsStore'
@@ -85,7 +86,12 @@ function mediaAttachment(part: ChatMediaPart): TranscriptAttachment {
   const kind = part.kind === 'image' || part.mimeType?.toLowerCase().startsWith('image/') ? 'image' : 'file'
   return {
     kind,
-    name: part.name?.trim() || mediaDisplayName(part.path) || (kind === 'image' ? 'image' : 'attachment'),
+    // Producers can put full paths or file:// / opaque URIs in `name` too, so both fields
+    // go through mediaDisplayName before anything reaches an export.
+    name:
+      mediaDisplayName(part.name?.trim()) ||
+      mediaDisplayName(part.path) ||
+      (kind === 'image' ? 'image' : 'attachment'),
     ...(part.mimeType ? { mimeType: part.mimeType } : {})
   }
 }
@@ -130,6 +136,22 @@ export function buildBotTranscript(
   }
 }
 
+function roomMessageToTranscript(message: RoomMessage, me: string): TranscriptMessage {
+  const human = isHumanRoomMessage(message)
+  const attachments = (message.media ?? []).map(mediaAttachment)
+  return {
+    sender: human && message.author === 'User' ? me : message.author,
+    role: human ? 'user' : message.notice ? 'system' : 'assistant',
+    ...(message.createdAt !== undefined ? { timestamp: message.createdAt } : {}),
+    text: message.final ? stripFinalPrefix(message.text) : message.text,
+    ...(attachments.length ? { attachments } : {}),
+    ...(message.references?.length
+      ? { references: message.references.map((ref) => ({ label: ref.label, text: ref.text })) }
+      : {}),
+    ...(message.final ? { final: true } : {})
+  }
+}
+
 export function buildRoomTranscript(
   room: CollabRoom,
   locale: Locale = 'zh',
@@ -154,21 +176,27 @@ export function buildRoomTranscript(
     title: roomDisplayTitle(room),
     exportedAt: exportedAt.getTime(),
     participants,
-    messages: visible.map((message): TranscriptMessage => {
-      const human = isHumanRoomMessage(message)
-      const attachments = (message.media ?? []).map(mediaAttachment)
-      return {
-        sender: human && message.author === 'User' ? me : message.author,
-        role: human ? 'user' : message.notice ? 'system' : 'assistant',
-        ...(message.createdAt !== undefined ? { timestamp: message.createdAt } : {}),
-        text: message.final ? stripFinalPrefix(message.text) : message.text,
-        ...(attachments.length ? { attachments } : {}),
-        ...(message.references?.length
-          ? { references: message.references.map((ref) => ({ label: ref.label, text: ref.text })) }
-          : {}),
-        ...(message.final ? { final: true } : {})
-      }
-    })
+    messages: visible.map((message) => roomMessageToTranscript(message, me))
+  }
+}
+
+/**
+ * Single-message export of a room's final answer, routed through the same sanitizing
+ * serializer as full transcripts (inline-data stripping, well-formed UTF-16, fence closing).
+ */
+export function buildRoomFinalTranscript(
+  room: CollabRoom,
+  finalId: string | undefined,
+  locale: Locale = 'zh',
+  exportedAt: Date = new Date()
+): TranscriptDocument {
+  const full = buildRoomTranscript(room, locale, exportedAt)
+  const target = visibleRoomMessages(room.messages).find((message) => message.id === finalId)
+  if (!target) return full
+  const me = translate(locale, 'Me')
+  return {
+    ...full,
+    messages: [{ ...roomMessageToTranscript(target, me), text: stripFinalPrefix(target.text), final: true }]
   }
 }
 

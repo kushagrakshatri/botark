@@ -434,7 +434,12 @@ export function parseTranscriptExportRequest(raw: unknown): ParsedTranscriptExpo
   if (typeof record['content'] !== 'string') {
     return { ok: false, error: 'Export content must be text' }
   }
-  if (utf8ByteLength(record['content']) > MAX_TRANSCRIPT_EXPORT_BYTES) {
+  // UTF-8 is always at least one byte per UTF-16 code unit, so this rejects oversized
+  // payloads without allocating an encoded copy first.
+  if (
+    record['content'].length > MAX_TRANSCRIPT_EXPORT_BYTES ||
+    utf8ByteLength(record['content']) > MAX_TRANSCRIPT_EXPORT_BYTES
+  ) {
     return { ok: false, error: 'Export is too large to save' }
   }
   if (record['filename'] !== undefined && typeof record['filename'] !== 'string') {

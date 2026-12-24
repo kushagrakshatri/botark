@@ -488,10 +488,10 @@ export function ShareConversationDialog({
               {t(copiedMd ? 'Copied Markdown' : 'Copy Markdown')}
             </Button>
             <Button size="sm" variant="secondary" disabled={!canExport} onClick={() => handleDownload('md')}>
-              {t('Download Markdown (.md)')}
+              {t('Save Markdown (.md)…')}
             </Button>
             <Button size="sm" variant="secondary" disabled={!canExport} onClick={() => handleDownload('json')}>
-              {t('Download JSON (.json)')}
+              {t('Save JSON (.json)…')}
             </Button>
             <Button
               size="sm"

@@ -7,10 +7,13 @@ import {
   buildConversationMarkdown,
   buildPeerRoomJson,
   buildPeerRoomMarkdown,
+  buildRoomFinalTranscript,
   buildRoomJson,
   buildRoomMarkdown,
   sanitizeExportFilename
 } from './conversationExport'
+import { serializeTranscriptMarkdown } from '@shared/transcriptExport'
+import { transcriptMarkdownLabels } from './conversationExport'
 
 const date = new Date('2026-11-27T08:35:00Z')
 const bot = { id: 'b', name: 'Assistant', platformId: 'hermes' } as const
@@ -169,6 +172,87 @@ describe('conversation exports', () => {
     expect(md).toContain('Participants: Me, Assistant')
     expect(md).toContain('· Final\n\nDone')
     expect(md).toContain('[Reference: draft]\n\n```\ntext\n```')
+  })
+
+  it('reduces paths and URIs in media.name to safe basenames for both bot and room exports', () => {
+    const leakyMedia: ChatMessage['media'] = [
+      { kind: 'file', name: '/home/vm/work/out.csv', path: '/home/vm/work/out.csv' },
+      { kind: 'file', name: 'C:\\Users\\alice\\secret\\report.pdf', path: 'C:\\Users\\alice\\secret\\report.pdf' },
+      { kind: 'image', name: 'file:///Users/alice/Pictures/private.png', path: 'file:///Users/alice/Pictures/private.png' },
+      { kind: 'file', name: 'harkatt://bucket/opaque', path: 'harkatt://bucket/opaque' }
+    ]
+    const forbidden = [
+      '/home/vm',
+      'vm/work',
+      'C:\\Users',
+      'Users\\alice',
+      'alice/secret',
+      'file://',
+      '/Users/alice',
+      'Pictures/',
+      'harkatt://',
+      'bucket/opaque'
+    ]
+
+    const botMsg: ChatMessage = { ...base, id: 'leak', role: 'bot', text: 'files', media: leakyMedia }
+    const botMd = buildConversationMarkdown(bot, 'Hermes', [botMsg], 'en', date)
+    const botJson = buildConversationJson(bot, 'Hermes', [botMsg], date)
+    const room: CollabRoom = {
+      id: 'r-leak',
+      title: 'Leak check',
+      mode: 'auto',
+      limit: 2,
+      brief: '',
+      members: [{ botId: 'b', name: 'Assistant', platform: 'hermes', accountId: 'account', cursor: 0 }],
+      messages: [{ id: 'rm-leak', author: 'Assistant', authorBotId: 'b', text: 'files', createdAt: date.getTime(), media: leakyMedia }]
+    }
+    const roomMd = buildRoomMarkdown(room, 'en', date)
+    const roomJson = buildRoomJson(room, date)
+
+    for (const output of [botMd, roomMd]) {
+      expect(output).toContain('- [Attachment: out.csv]')
+      expect(output).toContain('- [Attachment: report.pdf]')
+      expect(output).toContain('- [Image]')
+      expect(output).toContain('- [Attachment: attachment]')
+    }
+    for (const output of [botJson, roomJson]) {
+      const names = JSON.parse(output).messages[0].attachments.map((file: { name: string }) => file.name)
+      expect(names).toEqual(['out.csv', 'report.pdf', 'private.png', 'attachment'])
+    }
+    for (const output of [botMd, botJson, roomMd, roomJson]) {
+      for (const secret of forbidden) expect(output, secret).not.toContain(secret)
+    }
+  })
+
+  it('sanitizes single-final-message room exports through the shared pipeline', () => {
+    const room: CollabRoom = {
+      id: 'r-final',
+      title: 'Team',
+      mode: 'auto',
+      limit: 2,
+      brief: '',
+      finalId: 'fin',
+      members: [{ botId: 'b', name: 'Assistant', platform: 'hermes', accountId: 'account', cursor: 0 }],
+      messages: [
+        { id: 'u1', author: 'User', text: 'go', createdAt: date.getTime() },
+        {
+          id: 'fin',
+          author: 'Assistant',
+          authorBotId: 'b',
+          text: '[FINAL] pic data:image/png;base64,aW1hZ2U= bell\u0007 lone\uD800\n```sh\nunterminated',
+          final: true,
+          createdAt: date.getTime() + 1000
+        }
+      ]
+    }
+    const doc = buildRoomFinalTranscript(room, 'fin', 'en', date)
+    expect(doc.messages).toHaveLength(1)
+    const md = serializeTranscriptMarkdown(doc, transcriptMarkdownLabels('en'))
+    expect(md).not.toContain('aW1hZ2U=')
+    expect(md).toContain('[inline file]')
+    expect(md).not.toContain('\u0007')
+    expect(md).toContain('lone\uFFFD')
+    expect(md.endsWith('```sh\nunterminated\n```\n')).toBe(true)
   })
 
   it('exports locally displayed PeerSync room transcripts read-only without peer fingerprints or cert ids', () => {

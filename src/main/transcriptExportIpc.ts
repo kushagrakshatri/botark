@@ -1,7 +1,7 @@
 import {
-  BrowserWindow,
   dialog,
   ipcMain,
+  type BrowserWindow,
   type FileFilter,
   type IpcMainInvokeEvent,
   type SaveDialogReturnValue
@@ -69,7 +69,7 @@ export async function saveTranscriptToDisk(
 
 export function registerTranscriptExportIpc(getWindow: () => BrowserWindow | null): void {
   ipcMain.handle(TRANSCRIPT_EXPORT_CHANNEL, (event: IpcMainInvokeEvent, raw: unknown) => {
-    const win = getWindow() ?? BrowserWindow.fromWebContents(event.sender)
+    const win = getWindow()
     const contents = win?.webContents
     if (
       !win ||
