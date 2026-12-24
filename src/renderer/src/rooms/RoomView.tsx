@@ -818,6 +818,9 @@ export function RoomView({ id }: { id: string }) {
   const roundLimitPause = useRooms((s) => s.roundLimitPauses[id])
   const audience = useRooms((s) => s.externalAudiences[id])
   const slackBound = useRooms((s) => Boolean(s.slackDestinations[id]))
+  const branchParentExists = useRooms((s) =>
+    Boolean(room?.branchOrigin && s.rooms.some((r) => r.id === room.branchOrigin!.parentRoomId))
+  )
   const visibleMessages = useMemo(() => visibleRoomMessages(room?.messages ?? []), [room?.messages])
 
   const bots = useBotStore((s) => s.bots)
@@ -1251,7 +1254,7 @@ export function RoomView({ id }: { id: string }) {
               onMentionReply={insertMention}
               onExport={exportMessage}
               onBranch={branchable ? handleBranch : undefined}
-              onSendToParent={room.branchOrigin ? handleOpenConclusion : undefined}
+              onSendToParent={room.branchOrigin && branchParentExists ? handleOpenConclusion : undefined}
             />
 
             {speaker && !speakerReplyVisible && (

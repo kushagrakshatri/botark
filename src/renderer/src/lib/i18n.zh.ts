@@ -1470,4 +1470,5 @@ export const ZH: Record<string, string> = {
   "View parent room": "查看原群聊",
   "From branch: {room}": "来自分支：{room}",
   "Open branch room": "打开分支群聊",
+  "This parent room is linked to Slack ({channel}); sending will also post this conclusion to that channel.": "原群聊已关联 Slack（{channel}），发送后也会将此结论同步到该频道。",
 }

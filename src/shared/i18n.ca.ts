@@ -3098,4 +3098,5 @@ export const CA: Record<string, string> = {
   "View parent room": "Mostra el xat d’origen",
   "From branch: {room}": "Des de la branca: {room}",
   "Open branch room": "Obre el xat de la branca",
+  "This parent room is linked to Slack ({channel}); sending will also post this conclusion to that channel.": "El xat d’origen està enllaçat amb Slack ({channel}); en enviar, també es publicarà aquesta conclusió en aquell canal.",
 }

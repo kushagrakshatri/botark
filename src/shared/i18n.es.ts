@@ -2971,4 +2971,5 @@ export const ES: Record<string, string> = {
   "View parent room": "Ver chat de origen",
   "From branch: {room}": "Desde la rama: {room}",
   "Open branch room": "Abrir chat de la rama",
+  "This parent room is linked to Slack ({channel}); sending will also post this conclusion to that channel.": "El chat de origen está vinculado a Slack ({channel}); al enviar también se publicará esta conclusión en ese canal.",
 }

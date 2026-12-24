@@ -57,7 +57,8 @@ const BRANCH_I18N_KEYS = [
   'Sent to {room}',
   'View parent room',
   'From branch: {room}',
-  'Open branch room'
+  'Open branch room',
+  'This parent room is linked to Slack ({channel}); sending will also post this conclusion to that channel.'
 ] as const
 
 function memoryStorage() {
@@ -590,5 +591,21 @@ describe('Room branching (#272)', () => {
       const actualSlots = (rendered.match(/\{[^{}]+\}/g) ?? []).sort()
       expect(actualSlots, `${locale}:${key}`).toEqual(expectedSlots)
     }
+  })
+
+  it('uses the standard Korean 본내기/볼내기 verb stem (U+BCF4) without U+BCC2 typos', () => {
+    const sendKeys = [
+      'Send conclusion…',
+      'Send conclusion to parent room',
+      'Send to parent',
+      'Could not send this conclusion.',
+      'Sent to {room}'
+    ]
+    for (const key of sendKeys) {
+      const ko = translate('ko', key)
+      expect(ko, key).not.toContain('\uBCC2')
+      expect(ko, key).toContain('\uBCF4')
+    }
+    expect(translate('ko', 'Send conclusion…')).toBe(`결론 ${translate('ko', 'Send')}…`)
   })
 })

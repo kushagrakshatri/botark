@@ -3097,4 +3097,5 @@ export const JA: Record<string, string> = {
   "View parent room": "親グループチャットを表示",
   "From branch: {room}": "ブランチ元: {room}",
   "Open branch room": "ブランチのグループチャットを開く",
+  "This parent room is linked to Slack ({channel}); sending will also post this conclusion to that channel.": "親グループチャットは Slack（{channel}）と連携しているため、送信するとこの結論もそのチャンネルに投稿されます。",
 }

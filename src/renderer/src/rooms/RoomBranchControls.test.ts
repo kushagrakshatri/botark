@@ -459,6 +459,7 @@ describe('Room branching UI (#272)', () => {
     expect(banner).toBeDefined()
     const parentLink = findByTestId(container, 'room-branch-parent-link')
     expect(parentLink?.textContent).toBe('Branched from Budget Review')
+    expect(findAllByTestId(container, 'room-send-to-parent').length).toBeGreaterThan(0)
 
     await act(async () => {
       parentLink!.dispatchEvent(new Event('click'))
@@ -466,13 +467,14 @@ describe('Room branching UI (#272)', () => {
     expect(useBotStore.getState().selectedBotId).toBe('room-parent')
     expect(takeRoomMessageFocus('room-parent')).toBe('m2')
 
-    // Delete parent room: banner degrades gracefully and disables sending.
+    // Delete parent room: banner degrades gracefully and disables sending (banner + per-message).
     await act(async () => {
       deleteRoom('room-parent')
     })
     expect(findByTestId(container, 'room-branch-parent-link')).toBeUndefined()
     expect(findByTestId(container, 'room-branch-parent-missing')?.textContent).toBe('Branched from Budget Review (deleted)')
     expect(findByTestId(container, 'room-branch-send-conclusion')?.disabled).toBe(true)
+    expect(findAllByTestId(container, 'room-send-to-parent')).toHaveLength(0)
   })
 
   it('requires explicit confirmation before sending a conclusion, attributes provenance, and links back to the branch', async () => {
@@ -544,6 +546,51 @@ describe('Room branching UI (#272)', () => {
     })
     expect(findByTestId(container, 'room-branch-source-link')).toBeUndefined()
     expect(findByTestId(container, 'room-branch-source-badge')?.textContent).toBe(`From branch: ${branched.title}`)
+  })
+
+  it('warns in the confirmation dialog when the parent room is linked to Slack', async () => {
+    const branched = branchRoom('room-parent', 'm2')!
+    await act(async () => {
+      useRooms.setState((s) => ({
+        slackDestinations: { ...s.slackDestinations, 'room-parent': { channel: 'C42-launch' } }
+      }))
+      root!.render(createElement(RoomView, { id: branched.id }))
+    })
+
+    await act(async () => {
+      findByTestId(container, 'room-branch-send-conclusion')!.dispatchEvent(new Event('click'))
+    })
+    const warning = findByTestId(container, 'room-branch-slack-warning')
+    expect(warning).toBeDefined()
+    expect(warning!.textContent).toBe(
+      translate('en', 'This parent room is linked to Slack ({channel}); sending will also post this conclusion to that channel.', {
+        channel: 'C42-launch'
+      })
+    )
+
+    // Removing the Slack binding hides the warning.
+    await act(async () => {
+      useRooms.setState({ slackDestinations: {} })
+    })
+    expect(findByTestId(container, 'room-branch-slack-warning')).toBeUndefined()
+  })
+
+  it('deduplicates rapid double-clicks on the confirm button so only one conclusion is posted', async () => {
+    const branched = branchRoom('room-parent', 'm2')!
+    await act(async () => {
+      root!.render(createElement(RoomView, { id: branched.id }))
+    })
+    await act(async () => {
+      findByTestId(container, 'room-branch-send-conclusion')!.dispatchEvent(new Event('click'))
+    })
+    const confirmBtn = findByTestId(container, 'room-branch-confirm-send')!
+    await act(async () => {
+      confirmBtn.dispatchEvent(new Event('click'))
+      confirmBtn.dispatchEvent(new Event('click'))
+    })
+    const parent = useRooms.getState().rooms.find((r) => r.id === 'room-parent')!
+    expect(parent.messages).toHaveLength(4)
+    expect(parent.messages.filter((m) => m.branchSource?.roomId === branched.id)).toHaveLength(1)
   })
 
   it.each(['en', 'zh', 'ja', 'es', 'ko', 'ca'] as const)('renders localized branch banner and actions in %s', async (locale: Locale) => {

@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUpLeft, Check, GitBranch, Send } from 'lucide-react'
+import { ArkSlackWeaveSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
 import { Dialog } from '@/components/ui/Dialog'
 import { Select } from '@/components/ui/Select'
@@ -13,7 +14,7 @@ import {
   listBranchConclusionCandidates
 } from './roomBranch'
 import { focusRoomMessage } from './roomFocus'
-import { sendBranchConclusionToParent, useRooms } from './roomStore'
+import { roomSlackDestination, sendBranchConclusionToParent, useRooms } from './roomStore'
 import { roomDisplayTitle } from './roomTitle'
 
 function openRoomMessage(roomId: string, messageId?: string): void {
@@ -137,13 +138,20 @@ export function SendConclusionDialog({
       ? s.rooms.find((r) => r.id === liveBranch.branchOrigin!.parentRoomId)
       : undefined
   )
+  const slackDestinations = useRooms((s) => s.slackDestinations)
   const branchId = branch.id
   const candidates = useMemo(() => listBranchConclusionCandidates(liveBranch), [liveBranch])
   const [selectedId, setSelectedId] = useState('')
   const [error, setError] = useState('')
+  const [sending, setSending] = useState(false)
+  // Radix keeps the dialog mounted during its 160ms exit animation with pointer-events
+  // re-enabled, so guard synchronously against rapid double-clicks dispatching twice.
+  const sentRef = useRef(false)
 
   useEffect(() => {
     if (!open) return
+    sentRef.current = false
+    setSending(false)
     setError('')
     const current = useRooms.getState().rooms.find((r) => r.id === branchId)
     if (!current) {
@@ -171,11 +179,20 @@ export function SendConclusionDialog({
   const parentTitle = parent
     ? roomDisplayTitle(parent)
     : (liveBranch.branchOrigin?.parentRoomTitle ?? t('Parent room'))
+  const parentSlackChannel = useMemo(() => {
+    if (!parent || !slackDestinations[parent.slackParent ?? parent.id]) return undefined
+    return roomSlackDestination(parent)?.channel?.trim() || undefined
+  }, [parent, slackDestinations])
 
   const confirm = () => {
+    if (!open || sentRef.current) return
+    sentRef.current = true
+    setSending(true)
     setError('')
     const result = sendBranchConclusionToParent(liveBranch.id, effectiveSelectedId)
     if (!result.ok) {
+      sentRef.current = false
+      setSending(false)
       setError(
         result.reason === 'parent-missing'
           ? t('The parent room no longer exists.')
@@ -206,7 +223,7 @@ export function SendConclusionDialog({
             variant="primary"
             size="sm"
             data-testid="room-branch-confirm-send"
-            disabled={!parent || !effectiveSelectedId || !preview}
+            disabled={!open || sending || !parent || !effectiveSelectedId || !preview}
             onClick={confirm}
           >
             <Send aria-hidden />
@@ -268,6 +285,19 @@ export function SendConclusionDialog({
               </pre>
             </div>
           </>
+        )}
+        {parent && parentSlackChannel && (
+          <p
+            data-testid="room-branch-slack-warning"
+            className="flex items-start gap-2 rounded-xl border border-line bg-sunken/50 px-3.5 py-2.5 text-[12px] leading-[18px] text-ink-secondary"
+          >
+            <ArkSlackWeaveSvg aria-hidden className="mt-0.5 size-3.5 shrink-0 text-accent-600" />
+            <span>
+              {t('This parent room is linked to Slack ({channel}); sending will also post this conclusion to that channel.', {
+                channel: parentSlackChannel
+              })}
+            </span>
+          </p>
         )}
         {error && (
           <p role="alert" className="text-[12.5px] text-status-error">
