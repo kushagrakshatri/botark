@@ -5,6 +5,7 @@ import { AdapterError, type ConnectionStatus, type IncomingMessage, type SendRec
 import { createId } from '@shared/id'
 import { classifyOutboxSendError, type OutboxItem } from '@shared/outbox'
 import { getBridge } from '@/lib/bridge'
+import { t } from '@/lib/i18n'
 import { cancelPlatformTurn, useBotStore, type DeliverOutcome } from '@/store/botStore'
 import { useOutboxStore } from '@/store/outboxStore'
 import { isSupersededTurnError, SEND_HARD_TIMEOUT_MS, SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout } from '@/store/delivery'
@@ -31,6 +32,13 @@ import {
   type RoomMessage,
   type RoomReference
 } from './model'
+import {
+  buildBranchConclusionMessage,
+  canBranchRoom,
+  createBranchedRoom,
+  normalizeRoomBranchOrigin,
+  type SendBranchConclusionResult
+} from './roomBranch'
 import {
   advanceRoomMemory,
   normalizeRoomMemory,
@@ -147,6 +155,7 @@ export const useRooms = create<RoomState>()(
               .map((r) => {
                 const memory = r.memory !== undefined ? normalizeRoomMemory(r.memory) : undefined
                 const promptBudget = r.promptBudget !== undefined ? normalizeRoomPromptBudget(r.promptBudget) : undefined
+                const branchOrigin = r.branchOrigin !== undefined ? normalizeRoomBranchOrigin(r.branchOrigin) : undefined
                 return {
                   id: String(r.id),
                   title: typeof r.title === 'string' && r.title.trim() ? r.title : '协作讨论',
@@ -173,7 +182,8 @@ export const useRooms = create<RoomState>()(
                   finalId: typeof r.finalId === 'string' ? r.finalId : undefined,
                   createdAt: typeof r.createdAt === 'number' ? r.createdAt : undefined,
                   ...(memory ? { memory } : {}),
-                  ...(promptBudget ? { promptBudget } : {})
+                  ...(promptBudget ? { promptBudget } : {}),
+                  ...(branchOrigin ? { branchOrigin } : {})
                 }
               })
           : []
@@ -737,6 +747,56 @@ export function addRoom(title: string, ids: string[], mode: CollabRoom['mode'], 
   }
   useRooms.setState((s) => ({ rooms: [...s.rooms, room] }))
   return room
+}
+
+export function canBranchRoomById(roomId: string): boolean {
+  const state = useRooms.getState()
+  return canBranchRoom(state.rooms.find((r) => r.id === roomId), state)
+}
+
+/**
+ * Creates an independent local room branched from `messageId` in `roomId` (#272).
+ * Leaves the parent room untouched and never starts a turn in the new branch.
+ */
+export function branchRoom(
+  roomId: string,
+  messageId: string,
+  options: { title?: string } = {}
+): CollabRoom | undefined {
+  const state = useRooms.getState()
+  const parent = state.rooms.find((r) => r.id === roomId)
+  if (!parent || !canBranchRoom(parent, state)) return undefined
+  const title = options.title?.trim() || t('Branch of {room}', { room: parent.title })
+  const branched = createBranchedRoom(parent, messageId, { title })
+  if (!branched) return undefined
+  useRooms.setState((s) => ({ rooms: [...s.rooms, branched] }))
+  return branched
+}
+
+/** Resolves the live parent room for a branch, or `undefined` if unbranched or deleted. */
+export function getBranchParentRoom(room: CollabRoom | undefined): CollabRoom | undefined {
+  const parentId = room?.branchOrigin?.parentRoomId
+  if (!parentId) return undefined
+  return roomById(parentId)
+}
+
+/**
+ * Posts a user-confirmed assistant conclusion from a branched room back into its
+ * parent room as a user-attributed message. Appends to the transcript without
+ * triggering any bot turn in either room.
+ */
+export function sendBranchConclusionToParent(
+  branchRoomId: string,
+  messageId: string
+): SendBranchConclusionResult {
+  const branch = roomById(branchRoomId)
+  if (!branch?.branchOrigin?.parentRoomId) return { ok: false, reason: 'not-a-branch' }
+  const parent = roomById(branch.branchOrigin.parentRoomId)
+  if (!parent) return { ok: false, reason: 'parent-missing' }
+  const built = buildBranchConclusionMessage(branch, messageId)
+  if (!built.ok) return built
+  update(parent.id, (r) => advanceRoomMemory({ ...r, messages: [...r.messages, built.message] }))
+  return { ok: true, parentRoomId: parent.id, message: built.message }
 }
 
 export function removeMember(roomId: string, botId: string): { ok: boolean; error?: string } {

@@ -44,6 +44,24 @@ export interface RoomReference {
   text: string
 }
 
+/** Lightweight parent link stored on a room branched from another local room (#272). */
+export interface RoomBranchOrigin {
+  parentRoomId: string
+  parentMessageId: string
+  branchedAtMessageCount: number
+  branchedAt: number
+  /** Parent title captured at branch time, shown as a fallback after the parent is deleted. */
+  parentRoomTitle?: string
+}
+
+/** Provenance attached to a user-attributed conclusion sent from a branch back to its parent room. */
+export interface RoomMessageBranchSource {
+  roomId: string
+  roomTitle: string
+  messageId: string
+  author: string
+}
+
 export interface RoomMessage {
   id: string
   author: string
@@ -60,6 +78,8 @@ export interface RoomMessage {
   sourceMessageId?: string
   /** Local schedule ID when this human brief was sent by a scheduled automation. */
   scheduleId?: string
+  /** Present when this user-attributed message was sent back from a branched room. */
+  branchSource?: RoomMessageBranchSource
   createdAt?: number
 }
 
@@ -89,6 +109,8 @@ export interface CollabRoom {
   memory?: RoomMemory
   /** Optional per-room per-turn prompt injection budget (defaults to the `default` preset). */
   promptBudget?: RoomPromptBudget
+  /** Present on a local room branched from a parent room message; never injected into prompts or mobile snapshots. */
+  branchOrigin?: RoomBranchOrigin
 }
 
 export function normalizeMentionName(name: string): string {
