@@ -233,6 +233,22 @@ describe('prompt library store', () => {
     expect(state().templates).toEqual([])
   })
 
+  it('rehydrates valid entries per item when a non-desktop saved library mixes oversized and valid templates', async () => {
+    values.set('bothub-prompts', JSON.stringify({
+      state: {
+        templates: [
+          { ...draft, id: 'good', title: 'Good' },
+          { ...draft, id: 'huge', trigger: 'huge', title: 'Huge', content: 'x'.repeat(20 * 1024) },
+          { ...draft, id: 'long', trigger: 'long', title: 'L'.repeat(130) },
+          { id: 'broken' }
+        ]
+      },
+      version: 0
+    }))
+    await usePromptStore.persist.rehydrate()
+    expect(state().templates.map((t) => t.title)).toEqual(['Good', 'Huge', 'L'.repeat(120)])
+  })
+
   it('keeps usable state with damaged, unavailable, or quota-limited storage', async () => {
     values.set('bothub-prompts', '{')
     await usePromptStore.persist.rehydrate()

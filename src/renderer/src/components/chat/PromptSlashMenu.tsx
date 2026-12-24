@@ -7,6 +7,7 @@ import { MENU_SURFACE } from '@/components/ui/Menu'
 import { cn } from '@/lib/cn'
 import { useOverlayLock } from '@/lib/overlay'
 import { useLocale, useT } from '@/lib/i18n'
+import { promptTemplateUsesClipboard } from '@shared/promptTemplates'
 import {
   extractPromptTemplateVariables,
   fillPromptTemplate,
@@ -109,7 +110,7 @@ export function usePromptSlashMenu(
     if (!el) return
     const request = ++revision.current
     let clipboard = ''
-    if (template.body.includes('{{clipboard}}')) {
+    if (promptTemplateUsesClipboard(template.body)) {
       try {
         clipboard = await navigator.clipboard.readText()
       } catch {
@@ -162,6 +163,11 @@ export function usePromptSlashMenu(
   const handleKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (isImeKey(e, composing.current)) return true
     if (!range) return false
+    // Zero matches (only the "Manage" row is listed): let Enter send the literal text, like the room @ menu.
+    if (items.length === 0 && (e.key === 'Enter' || e.key === 'Tab')) {
+      close()
+      return false
+    }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault()
       setIndex((active + (e.key === 'ArrowDown' ? 1 : -1) + items.length + 1) % (items.length + 1))

@@ -86,7 +86,8 @@ export type PromptTemplateValidation<T> = { ok: true; value: T } | { ok: false; 
 
 const encoder = new TextEncoder()
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
-const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/
+const CONTROL_CHARS_GLOBAL_RE = /[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
 const TRIGGER_RE = /^[\p{L}\p{M}\p{N}_-]+$/u
 const VARIABLE_NAME_RE = /^[\p{L}\p{M}\p{N}_][\p{L}\p{M}\p{N}_ .-]*$/u
 const WORD_BOUNDARY_RE = /[\s\-_./]/
@@ -224,6 +225,31 @@ export function extractPromptTemplateVariables(body: string): string[] {
     names.push(token.name)
   }
   return names
+}
+
+/** True when `body` contains an unescaped `{{clipboard}}` / `{{ clipboard }}` token. */
+export function promptTemplateUsesClipboard(body: string): boolean {
+  return tokenizePromptTemplate(body).some((token) => token.kind === 'context' && token.name === 'clipboard')
+}
+
+/**
+ * Build a unique `<trigger>-copy` (then `-copy-2`, …) trigger clamped to
+ * `PROMPT_TEMPLATE_TRIGGER_MAX` code points; returns `undefined` if no free slot exists.
+ */
+export function duplicatePromptTrigger(source: string, taken: ReadonlySet<string>): string | undefined {
+  const stem = normalizePromptTrigger(source)
+  if (!stem) return undefined
+  const withSuffix = (suffix: string): string => {
+    const room = Math.max(1, PROMPT_TEMPLATE_TRIGGER_MAX - codePointLength(suffix))
+    return Array.from(stem).slice(0, room).join('') + suffix
+  }
+  const first = withSuffix('-copy')
+  if (!taken.has(first)) return first
+  for (let n = 2; n <= 999; n++) {
+    const candidate = withSuffix(`-copy-${n}`)
+    if (!taken.has(candidate)) return candidate
+  }
+  return undefined
 }
 
 /**
@@ -389,6 +415,131 @@ export function normalizePromptTemplatesDocument(
     templates.push(item)
   }
   return { version: 1, seeded: raw['seeded'] === true || templates.length > 0, templates }
+}
+
+function clampCodePoints(text: string, max: number): string {
+  const chars = Array.from(text)
+  return chars.length <= max ? text : chars.slice(0, max).join('')
+}
+
+export interface LegacyPromptMigrationResult {
+  templates: PromptTemplate[]
+  /** True when any entry was dropped, truncated, or had a field omitted, so callers can keep a raw backup. */
+  lossy: boolean
+}
+
+/**
+ * Tolerant per-entry migration for pre-cap libraries (v0.17–v0.26 stored
+ * unbounded templates in renderer `localStorage`). Oversized titles, bodies,
+ * descriptions, categories and triggers are clamped; unusable triggers are
+ * omitted; only entries without a usable title or body are skipped; the result
+ * is capped at 200. Sets `lossy` whenever any data was altered or dropped.
+ */
+export function migrateLegacyPromptTemplates(
+  rawList: readonly unknown[],
+  options: { nowMs?: number } = {}
+): LegacyPromptMigrationResult {
+  const nowMs = options.nowMs ?? 0
+  const ids = new Set<string>()
+  const triggers = new Set<string>()
+  const templates: PromptTemplate[] = []
+  let lossy = rawList.length > PROMPT_TEMPLATE_MAX_COUNT
+
+  const cleanSingleLine = (value: string, max: number): { text: string; changed: boolean } => {
+    const wellFormed = toWellFormed(value)
+    const stripped = wellFormed.replace(CONTROL_CHARS_GLOBAL_RE, '').trim()
+    const clamped = clampCodePoints(stripped, max)
+    return { text: clamped, changed: clamped !== wellFormed }
+  }
+
+  for (let index = 0; index < rawList.length && templates.length < PROMPT_TEMPLATE_MAX_COUNT; index++) {
+    const entry = rawList[index]
+    if (!isRecord(entry)) {
+      lossy = true
+      continue
+    }
+    const rawBody = entry['body'] ?? entry['content']
+    const wellFormedBody = typeof rawBody === 'string' ? toWellFormed(rawBody).replace(/\u0000/g, '') : ''
+    const body = clampPromptTextBytes(wellFormedBody, PROMPT_TEMPLATE_BODY_MAX_BYTES)
+    if (!body.trim()) {
+      lossy = true
+      continue
+    }
+    if (body !== rawBody) lossy = true
+    if (extractPromptTemplateVariables(body).length > PROMPT_TEMPLATE_MAX_VARIABLES) {
+      lossy = true
+      continue
+    }
+
+    let trigger: string | undefined
+    if (entry['trigger'] !== undefined && entry['trigger'] !== null && entry['trigger'] !== '') {
+      if (typeof entry['trigger'] === 'string') {
+        const normalized = clampCodePoints(normalizePromptTrigger(entry['trigger']), PROMPT_TEMPLATE_TRIGGER_MAX)
+        if (normalized && TRIGGER_RE.test(normalized) && !triggers.has(normalized)) {
+          trigger = normalized
+          if (normalized !== entry['trigger']) lossy = true
+        } else {
+          lossy = true
+        }
+      } else {
+        lossy = true
+      }
+    }
+
+    const rawTitle = typeof entry['title'] === 'string' ? entry['title'] : ''
+    const titleResult = cleanSingleLine(rawTitle, PROMPT_TEMPLATE_TITLE_MAX)
+    const title = titleResult.text || trigger || ''
+    if (!title) {
+      lossy = true
+      continue
+    }
+    if (title !== rawTitle) lossy = true
+
+    let description: string | undefined
+    if (entry['description'] !== undefined && entry['description'] !== null) {
+      if (typeof entry['description'] === 'string') {
+        const cleaned = cleanSingleLine(entry['description'], PROMPT_TEMPLATE_DESCRIPTION_MAX)
+        if (cleaned.changed) lossy = true
+        description = cleaned.text || undefined
+      } else {
+        lossy = true
+      }
+    }
+
+    let category: string | undefined
+    if (entry['category'] !== undefined && entry['category'] !== null) {
+      if (typeof entry['category'] === 'string') {
+        const cleaned = cleanSingleLine(entry['category'], PROMPT_TEMPLATE_CATEGORY_MAX)
+        if (cleaned.changed) lossy = true
+        category = cleaned.text || undefined
+      } else {
+        lossy = true
+      }
+    }
+
+    const baseId = isValidPromptTemplateId(entry['id']) ? entry['id'] : `legacy-${index + 1}`
+    let id = baseId
+    while (ids.has(id)) id += '-copy'
+    ids.add(id)
+    if (trigger) triggers.add(trigger)
+
+    const createdAt = nonNegativeInt(entry['createdAt'], nowMs)
+    templates.push({
+      id,
+      title,
+      body,
+      ...(description ? { description } : {}),
+      ...(trigger ? { trigger } : {}),
+      ...(category ? { category } : {}),
+      pinned: entry['pinned'] === true,
+      usageCount: nonNegativeInt(entry['usageCount'], 0),
+      ...(entry['builtIn'] === true ? { builtIn: true } : {}),
+      createdAt,
+      updatedAt: nonNegativeInt(entry['updatedAt'], createdAt)
+    })
+  }
+
+  return { templates, lossy }
 }
 
 export function sanitizePromptTemplatesStateView(raw: unknown): PromptTemplatesStateView | null {

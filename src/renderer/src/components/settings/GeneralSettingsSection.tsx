@@ -1,4 +1,4 @@
-import { LEGACY_PROMPT_STORAGE_KEY, usePromptStore } from '@/store/promptStore'
+import { LEGACY_PROMPT_BACKUP_KEY, LEGACY_PROMPT_STORAGE_KEY, usePromptStore } from '@/store/promptStore'
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { Download, FolderPlus, RefreshCw, ShieldAlert, Sparkles, Trash2 } from 'lucide-react'
 import { listGrokAuthAccountIds } from '@adapters/grokbot/tokenStore'
@@ -30,8 +30,7 @@ const PURGED_VAULT_STORES = new Set([
   'credential-bitwarden',
   'credential-policies',
   'credential-audit',
-  'mini-apps',
-  'prompt-templates'
+  'mini-apps'
 ])
 
 async function purgeCredentials() {
@@ -341,8 +340,20 @@ export function GeneralSettingsSection({
           throw new Error(tr('Could not remove the saved workspace'))
         }
         await usePromptStore.getState().wipeAll()
-        if (localStorage.getItem(LEGACY_PROMPT_STORAGE_KEY) !== null) {
+        if (
+          localStorage.getItem(LEGACY_PROMPT_STORAGE_KEY) !== null ||
+          localStorage.getItem(LEGACY_PROMPT_BACKUP_KEY) !== null ||
+          usePromptStore.getState().templates.length > 0
+        ) {
           throw new Error(tr('Could not remove the saved prompt templates'))
+        }
+        const vault = getBridge()?.vault
+        if (vault?.status) {
+          const { stores } = await vault.status()
+          const promptStore = stores.find((store) => store.id === 'prompt-templates')
+          if (promptStore && (promptStore.entryCount > 0 || (promptStore.exists && promptStore.modeOctal === null))) {
+            throw new Error(tr('Could not remove the saved prompt templates'))
+          }
         }
       }
       onCleanupSuccess()

@@ -8,15 +8,19 @@ import {
   PROMPT_TEMPLATE_TITLE_MAX,
   PROMPT_TEMPLATE_TRIGGER_MAX,
   clampPromptTextBytes,
+  duplicatePromptTrigger,
+  isValidPromptTemplateId,
   expandPromptTemplate,
   extractPromptTemplateVariables,
   fillPromptTemplate,
   filterPromptTemplates,
   isFuzzySubsequence,
+  migrateLegacyPromptTemplates,
   normalizePromptTemplatesDocument,
   normalizePromptVariableName,
   parsePromptTemplatesRequest,
   parseSlashQuery,
+  promptTemplateUsesClipboard,
   promptUtf8ByteLength,
   sanitizePromptTemplatesStateView,
   validatePromptTemplateDraft,
@@ -236,6 +240,13 @@ describe('validatePromptTemplateDraft', () => {
     fail({ ...valid, trigger: 'bad/trigger' })
     fail({ ...valid, trigger: 'a'.repeat(PROMPT_TEMPLATE_TRIGGER_MAX + 1) })
     fail({ ...valid, category: 'c'.repeat(PROMPT_TEMPLATE_CATEGORY_MAX + 1) })
+    // Unicode bidi overrides / marks are rejected in single-line metadata.
+    for (const bidi of ['\u061c', '\u200e', '\u200f', '\u202a', '\u202e', '\u2066', '\u2069']) {
+      fail({ ...valid, title: `Title${bidi}` })
+      fail({ ...valid, description: `Desc${bidi}` })
+      fail({ ...valid, category: `Cat${bidi}` })
+    }
+    expect(isValidPromptTemplateId('id\u202e')).toBe(false)
     const tooManyVars = Array.from({ length: PROMPT_TEMPLATE_MAX_VARIABLES + 1 }, (_, i) => `{{v${i}}}`).join(' ')
     fail({ ...valid, body: tooManyVars })
     expect(validatePromptTemplateDraft({ ...valid, title: 'a'.repeat(PROMPT_TEMPLATE_TITLE_MAX) }).ok).toBe(true)
@@ -306,5 +317,96 @@ describe('normalizePromptTemplatesDocument & IPC parsing', () => {
         ]
       })
     ).toThrow(TypeError)
+  })
+})
+
+describe('promptTemplateUsesClipboard', () => {
+  it('detects {{clipboard}} and whitespace variants via parsed tokens, ignoring escaped or partial spans', () => {
+    expect(promptTemplateUsesClipboard('Use {{clipboard}} here')).toBe(true)
+    expect(promptTemplateUsesClipboard('Use {{ clipboard }} here')).toBe(true)
+    expect(promptTemplateUsesClipboard('Use {{\tclipboard\n}} here')).toBe(true)
+    expect(promptTemplateUsesClipboard('Literal \\{{clipboard}}')).toBe(false)
+    expect(promptTemplateUsesClipboard('{{clipboard')).toBe(false)
+    expect(promptTemplateUsesClipboard('{{clipboard_extra}}')).toBe(false)
+  })
+})
+
+describe('duplicatePromptTrigger', () => {
+  it('appends -copy, then -copy-2, and clamps to the 64-char trigger cap', () => {
+    expect(duplicatePromptTrigger('review', new Set())).toBe('review-copy')
+    expect(duplicatePromptTrigger('/Review', new Set(['review-copy', 'review-copy-2']))).toBe('review-copy-3')
+    const maxTrigger = 'a'.repeat(PROMPT_TEMPLATE_TRIGGER_MAX)
+    const first = duplicatePromptTrigger(maxTrigger, new Set())!
+    expect(Array.from(first)).toHaveLength(PROMPT_TEMPLATE_TRIGGER_MAX)
+    expect(first.endsWith('-copy')).toBe(true)
+    expect(validatePromptTemplateDraft({ title: 'T', body: 'B', trigger: first }).ok).toBe(true)
+    const second = duplicatePromptTrigger(maxTrigger, new Set([first]))!
+    expect(Array.from(second)).toHaveLength(PROMPT_TEMPLATE_TRIGGER_MAX)
+    expect(second.endsWith('-copy-2')).toBe(true)
+    expect(second).not.toBe(first)
+    expect(validatePromptTemplateDraft({ title: 'T', body: 'B', trigger: second }).ok).toBe(true)
+  })
+
+  it('returns undefined when there is no usable stem', () => {
+    expect(duplicatePromptTrigger('  / ', new Set())).toBeUndefined()
+  })
+})
+
+describe('migrateLegacyPromptTemplates', () => {
+  it('preserves every valid entry and clamps oversized ones instead of dropping the library', () => {
+    const result = migrateLegacyPromptTemplates(
+      [
+        { id: 'ok-1', title: 'Valid', content: 'Hello {{name}}', trigger: 'ok', category: 'General', createdAt: 5, updatedAt: 6 },
+        { id: 'big', title: 'Huge body', content: 'x'.repeat(20 * 1024), trigger: 'big' },
+        { id: 'long-title', title: 'T'.repeat(130), content: 'Body', trigger: 'bad/trigger' },
+        { id: 'long-desc', title: 'Desc', content: 'Body', description: 'd'.repeat(600), category: 'c'.repeat(80) },
+        { id: 'blank', title: 'Blank', content: '   ' },
+        null,
+        { id: 'ok-1', title: 'Dup id', content: 'Second', trigger: 'OK' },
+        { id: 'too-many-vars', title: 'Vars', content: Array.from({ length: 21 }, (_, i) => `{{v${i}}}`).join(' ') }
+      ],
+      { nowMs: 99 }
+    )
+    expect(result.lossy).toBe(true)
+    expect(result.templates.map((t) => t.title)).toEqual([
+      'Valid',
+      'Huge body',
+      'T'.repeat(PROMPT_TEMPLATE_TITLE_MAX),
+      'Desc',
+      'Dup id'
+    ])
+    const [ok, big, longTitle, longDesc, dup] = result.templates
+    expect(ok).toMatchObject({ id: 'ok-1', body: 'Hello {{name}}', trigger: 'ok', createdAt: 5, updatedAt: 6 })
+    expect(promptUtf8ByteLength(big!.body)).toBeLessThanOrEqual(PROMPT_TEMPLATE_BODY_MAX_BYTES)
+    expect(longTitle!.trigger).toBeUndefined()
+    expect(Array.from(longDesc!.description!)).toHaveLength(PROMPT_TEMPLATE_DESCRIPTION_MAX)
+    expect(Array.from(longDesc!.category!)).toHaveLength(PROMPT_TEMPLATE_CATEGORY_MAX)
+    expect(dup!.id).toBe('ok-1-copy')
+    expect(dup!.trigger).toBeUndefined()
+    // Every migrated entry passes strict validation and replaceAll IPC parsing.
+    expect(() => parsePromptTemplatesRequest({ op: 'replaceAll', templates: result.templates })).not.toThrow()
+  })
+
+  it('slices a 201-entry legacy library to 200 and marks it lossy', () => {
+    const list = Array.from({ length: 201 }, (_, i) => ({
+      id: `l-${i}`,
+      title: `Legacy ${i}`,
+      content: `Body ${i}`,
+      trigger: `leg-${i}`
+    }))
+    const result = migrateLegacyPromptTemplates(list)
+    expect(result.templates).toHaveLength(PROMPT_TEMPLATE_MAX_COUNT)
+    expect(result.templates[0]?.id).toBe('l-0')
+    expect(result.templates.at(-1)?.id).toBe('l-199')
+    expect(result.lossy).toBe(true)
+  })
+
+  it('reports a clean, non-lossy migration for already-valid libraries including empty ones', () => {
+    expect(migrateLegacyPromptTemplates([])).toEqual({ templates: [], lossy: false })
+    const clean = migrateLegacyPromptTemplates([
+      { id: 'a', title: 'A', content: 'Body', trigger: 'a', pinned: true, usageCount: 2, createdAt: 1, updatedAt: 2 }
+    ])
+    expect(clean.lossy).toBe(false)
+    expect(clean.templates[0]).toMatchObject({ id: 'a', title: 'A', body: 'Body', trigger: 'a', pinned: true, usageCount: 2 })
   })
 })

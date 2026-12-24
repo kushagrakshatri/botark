@@ -191,3 +191,120 @@ describe('promptTemplatesBridge & desktop-backed promptStore', () => {
     expect(storage.has(LEGACY_PROMPT_STORAGE_KEY)).toBe(false)
   })
 })
+
+describe('legacy localStorage migration tolerance (B2)', () => {
+  const initial = usePromptStore.getInitialState()
+  let storage: Map<string, string>
+  let stop: (() => void) | undefined
+
+  beforeEach(() => {
+    storage = new Map()
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key)
+    })
+    usePromptStore.setState(initial, true)
+    storage.clear()
+  })
+
+  afterEach(() => {
+    stop?.()
+    stop = undefined
+    vi.unstubAllGlobals()
+    usePromptStore.setState(initial, true)
+  })
+
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
+  const BACKUP_KEY = 'bothub-prompts.backup'
+
+  function seedLegacy(templates: unknown[]): string {
+    const raw = JSON.stringify({ state: { templates }, version: 0 })
+    storage.set(LEGACY_PROMPT_STORAGE_KEY, raw)
+    return raw
+  }
+
+  it('migrates every valid entry from a mixed library with 20 KiB bodies and 130-char titles, keeping a raw backup', async () => {
+    const raw = seedLegacy([
+      { id: 'v1', title: 'Keep one', content: 'Hello {{name}}', trigger: 'one' },
+      { id: 'big', title: 'Huge', content: 'x'.repeat(20 * 1024), trigger: 'big' },
+      { id: 'long', title: 'L'.repeat(130), content: 'Long title body', trigger: 'long' },
+      { id: 'blank', title: 'Blank', content: '   ' },
+      { id: 'v2', title: 'Keep two', content: 'Second', trigger: 'two' }
+    ])
+    const bridge = createFakeBridge({ seeded: false, templates: [] })
+    vi.stubGlobal('window', { electron: { promptTemplates: bridge } })
+
+    stop = startPromptTemplatesBridge()
+    await flush()
+
+    const titles = usePromptStore.getState().templates.map((t) => t.title)
+    expect(titles).toEqual(['Keep one', 'Huge', 'L'.repeat(120), 'Keep two'])
+    const huge = usePromptStore.getState().templates.find((t) => t.id === 'big')!
+    expect(new TextEncoder().encode(huge.body).length).toBeLessThanOrEqual(16 * 1024)
+    // Original payload preserved for recovery; live legacy key removed after successful migration.
+    expect(storage.get(BACKUP_KEY)).toBe(raw)
+    expect(storage.has(LEGACY_PROMPT_STORAGE_KEY)).toBe(false)
+  })
+
+  it('migrates the first 200 entries of a 201-entry legacy library and keeps a raw backup', async () => {
+    const raw = seedLegacy(
+      Array.from({ length: 201 }, (_, i) => ({ id: `p-${i}`, title: `Prompt ${i}`, content: `Body ${i}`, trigger: `p-${i}` }))
+    )
+    const bridge = createFakeBridge({ seeded: false, templates: [] })
+    vi.stubGlobal('window', { electron: { promptTemplates: bridge } })
+
+    stop = startPromptTemplatesBridge()
+    await flush()
+
+    expect(usePromptStore.getState().templates).toHaveLength(200)
+    expect(usePromptStore.getState().templates.at(-1)?.id).toBe('p-199')
+    expect(storage.get(BACKUP_KEY)).toBe(raw)
+    expect(storage.has(LEGACY_PROMPT_STORAGE_KEY)).toBe(false)
+  })
+
+  it('migrates a clean legacy library without a backup and stays idempotent across restarts', async () => {
+    seedLegacy([{ id: 'c1', title: 'Clean', content: 'Body', trigger: 'clean' }])
+    const bridge = createFakeBridge({ seeded: false, templates: [] })
+    vi.stubGlobal('window', { electron: { promptTemplates: bridge } })
+
+    stop = startPromptTemplatesBridge()
+    await flush()
+    expect(usePromptStore.getState().templates.map((t) => t.id)).toEqual(['c1'])
+    expect(storage.has(BACKUP_KEY)).toBe(false)
+    expect(storage.has(LEGACY_PROMPT_STORAGE_KEY)).toBe(false)
+
+    // Second launch: main store is already seeded, so no replaceAll happens again.
+    stop()
+    bridge.request.mockClear()
+    stop = startPromptTemplatesBridge()
+    await flush()
+    expect(bridge.request.mock.calls.map(([req]) => req.op)).toEqual(['list'])
+    expect(usePromptStore.getState().templates.map((t) => t.id)).toEqual(['c1'])
+  })
+
+  it('does not re-seed starter templates when the user had intentionally deleted all legacy templates', async () => {
+    seedLegacy([])
+    const bridge = createFakeBridge({ seeded: false, templates: [] })
+    vi.stubGlobal('window', { electron: { promptTemplates: bridge } })
+
+    stop = startPromptTemplatesBridge()
+    await flush()
+
+    expect(bridge.request).toHaveBeenCalledWith({ op: 'replaceAll', templates: [] })
+    expect(usePromptStore.getState().templates).toEqual([])
+    expect(storage.has(BACKUP_KEY)).toBe(false)
+    expect(storage.has(LEGACY_PROMPT_STORAGE_KEY)).toBe(false)
+  })
+
+  it('wipeAll clears both the legacy key and its migration backup on factory reset', async () => {
+    storage.set(LEGACY_PROMPT_STORAGE_KEY, '{"state":{"templates":[]}}')
+    storage.set(BACKUP_KEY, '{"state":{"templates":[{"title":"old"}]}}')
+    const bridge = createFakeBridge({ seeded: true, templates: [] })
+    vi.stubGlobal('window', { electron: { promptTemplates: bridge } })
+
+    await usePromptStore.getState().wipeAll()
+    expect(storage.has(LEGACY_PROMPT_STORAGE_KEY)).toBe(false)
+    expect(storage.has(BACKUP_KEY)).toBe(false)
+  })
+})

@@ -3,6 +3,7 @@ import {
   PROMPT_TEMPLATE_IMPORT_MAX_BYTES,
   PROMPT_TEMPLATE_MAX_COUNT,
   isValidPromptTemplateId,
+  migrateLegacyPromptTemplates,
   promptUtf8ByteLength,
   sanitizePromptTemplatesStateView,
   sanitizeStoredPromptTemplate,
@@ -37,6 +38,8 @@ export {
 
 /** Legacy renderer-local storage key; migrated into the main-process `0600` store on first desktop launch. */
 export const LEGACY_PROMPT_STORAGE_KEY = 'bothub-prompts'
+/** Raw pre-migration payload preserved when any legacy entry had to be clamped, skipped, or was unreadable. */
+export const LEGACY_PROMPT_BACKUP_KEY = 'bothub-prompts.backup'
 
 type Draft = PromptTemplateDraft
 
@@ -171,23 +174,60 @@ export function parseImportedPromptTemplates(rawJson: string): PromptTemplate[] 
   return decodeTemplates((parsed as { templates?: unknown }).templates)
 }
 
-/** Read a pre-desktop library from `localStorage` for one-time migration into the main process. */
-export function readLegacyPromptLibrary(): PromptTemplate[] | null {
+function backupLegacyPromptLibrary(raw: string): void {
   try {
-    const raw = localStorage.getItem(LEGACY_PROMPT_STORAGE_KEY)
-    if (!raw) return null
-    const saved: unknown = JSON.parse(raw)
-    const list = (saved as { state?: { templates?: unknown } } | null)?.state?.templates
-    if (!Array.isArray(list)) return null
-    return decodeTemplates(list)
+    if (localStorage.getItem(LEGACY_PROMPT_BACKUP_KEY) === null) {
+      localStorage.setItem(LEGACY_PROMPT_BACKUP_KEY, raw)
+    }
+  } catch {
+    /* Storage may be unavailable or full; migration still proceeds. */
+  }
+}
+
+/**
+ * Read a pre-desktop library from `localStorage` for one-time migration into
+ * the main process. Migrates per entry (clamping oversized fields, skipping
+ * unusable entries, slicing to 200) and keeps the raw payload under
+ * `LEGACY_PROMPT_BACKUP_KEY` whenever anything was altered or unreadable.
+ * Returns `[]` for an intentionally emptied library so starters are not re-seeded,
+ * and `null` only when no legacy library exists or the payload is unreadable.
+ */
+export function readLegacyPromptLibrary(): PromptTemplate[] | null {
+  let raw: string | null
+  try {
+    raw = localStorage.getItem(LEGACY_PROMPT_STORAGE_KEY)
   } catch {
     return null
   }
+  if (!raw) return null
+  let list: unknown
+  try {
+    const saved: unknown = JSON.parse(raw)
+    list = (saved as { state?: { templates?: unknown } } | null)?.state?.templates
+  } catch {
+    backupLegacyPromptLibrary(raw)
+    return null
+  }
+  if (!Array.isArray(list)) {
+    backupLegacyPromptLibrary(raw)
+    return null
+  }
+  const { templates, lossy } = migrateLegacyPromptTemplates(list)
+  if (lossy) backupLegacyPromptLibrary(raw)
+  return templates
 }
 
 export function clearLegacyPromptLibrary(): void {
   try {
     localStorage.removeItem(LEGACY_PROMPT_STORAGE_KEY)
+  } catch {
+    /* Storage may be unavailable. */
+  }
+}
+
+export function clearLegacyPromptBackup(): void {
+  try {
+    localStorage.removeItem(LEGACY_PROMPT_BACKUP_KEY)
   } catch {
     /* Storage may be unavailable. */
   }
@@ -361,6 +401,7 @@ export const usePromptStore = create<PromptState>()(
             set({ templates: [], hydrated: true })
           }
           clearLegacyPromptLibrary()
+          clearLegacyPromptBackup()
         }
       }
     },
@@ -396,11 +437,12 @@ export const usePromptStore = create<PromptState>()(
       merge: (saved, state) => {
         if (desktopBridge()) return state
         if (!saved || typeof saved !== 'object' || !('templates' in saved)) return state
-        try {
-          return { ...state, templates: decodeTemplates((saved as { templates: unknown }).templates) }
-        } catch {
-          return state
-        }
+        const list = (saved as { templates: unknown }).templates
+        if (!Array.isArray(list)) return state
+        const { templates } = migrateLegacyPromptTemplates(list)
+        // An intentionally emptied library stays empty; a wholly unreadable one keeps starter defaults.
+        if (list.length > 0 && templates.length === 0) return state
+        return { ...state, templates }
       }
     }
   )

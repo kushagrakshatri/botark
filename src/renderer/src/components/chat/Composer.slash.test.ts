@@ -353,6 +353,16 @@ describe('Composer slash commands & prompt template variables', () => {
             usageCount: 0,
             createdAt: 1,
             updatedAt: 1
+          },
+          {
+            id: 'tpl-clip',
+            title: 'Clipboard notes',
+            trigger: 'clip',
+            body: 'Notes: {{ clipboard }}{{cursor}}',
+            pinned: false,
+            usageCount: 0,
+            createdAt: 1,
+            updatedAt: 1
           }
         ]
       },
@@ -455,12 +465,41 @@ describe('Composer slash commands & prompt template variables', () => {
     expect(onSend).not.toHaveBeenCalled()
     expect(textarea.value).toBe('/ふ')
 
-    // After composition ends the popup may re-open (e.g. Japanese triggers like /コード); Esc then Enter sends.
+    // After composition ends the popup re-opens with zero matches; Enter now sends the literal text.
     await fire(textarea, 'compositionend')
     expect(onSend).not.toHaveBeenCalled()
-    await fire(textarea, 'keydown', { key: 'Escape' })
     await fire(textarea, 'keydown', { key: 'Enter' })
     expect(onSend).toHaveBeenCalledWith('/ふ', [])
+  })
+
+  it('sends the literal text on Enter when a slash query matches zero templates instead of opening the library', async () => {
+    const { onSend, textarea } = await renderComposer()
+
+    await typeInto(textarea, '/nomatchxyz')
+    expect(findByLabel(container, 'Prompt templates')).toBeDefined()
+    expect(findByRole(container, 'option')).toHaveLength(1) // Only the "Manage prompt templates…" row.
+
+    await fire(textarea, 'keydown', { key: 'Enter' })
+    expect(onSend).toHaveBeenCalledWith('/nomatchxyz', [])
+    expect(usePromptStore.getState().libraryOpen).toBe(false)
+    expect(findByLabel(container, 'Prompt templates')).toBeUndefined()
+  })
+
+  it('reads the clipboard for whitespace-padded {{ clipboard }} placeholders', async () => {
+    const readText = vi.fn(async () => 'pasted snippet')
+    vi.stubGlobal('navigator', { clipboard: { readText } })
+    const { onSend, textarea } = await renderComposer()
+
+    await typeInto(textarea, '/clip')
+    await fire(textarea, 'keydown', { key: 'Enter' })
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    expect(readText).toHaveBeenCalledOnce()
+    expect(textarea.value).toBe('Notes: pasted snippet')
+    expect(textarea.selectionStart).toBe(textarea.value.length)
+    expect(onSend).not.toHaveBeenCalled()
   })
 
   it('opens an inline variable fill form for {{var}} templates, inserts plain text on submit, and never sends', async () => {

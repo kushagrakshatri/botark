@@ -1,3 +1,4 @@
+import { duplicatePromptTrigger } from '@shared/promptTemplates'
 import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useMemo, useRef, useState } from 'react'
 import { Copy, Pencil, Pin, PinOff, Trash2 } from 'lucide-react'
@@ -249,12 +250,10 @@ function LibraryBody() {
               onClick={() => {
                 const raw = storedTemplates.find((other) => other.id === item.id)
                 if (!raw) return
-                let trigger: string | undefined
-                if (raw.trigger) {
-                  const base = raw.trigger + '-copy'
-                  trigger = base
-                  for (let n = 2; storedTemplates.some((other) => other.trigger === trigger); n++) trigger = base + '-' + n
-                }
+                const taken = new Set(
+                  storedTemplates.map((other) => other.trigger).filter((name): name is string => Boolean(name))
+                )
+                const trigger = raw.trigger ? duplicatePromptTrigger(raw.trigger, taken) : undefined
                 edit({ ...raw, id: undefined, trigger, title: t('{title} (copy)', { title: raw.title }) })
               }}
             >
