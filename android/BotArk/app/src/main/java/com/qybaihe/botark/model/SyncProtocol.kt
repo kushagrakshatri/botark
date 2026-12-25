@@ -549,6 +549,70 @@ data class SyncedRoom(
     val updatedAtMs: Double = 0.0
 )
 
+/** Live bot/room run row mirrored from the desktop Active Runs Registry (`live-runs-v1`). */
+@Serializable
+data class SyncedLiveRun(
+    val runId: String,
+    val kind: String,
+    val botId: String? = null,
+    val botName: String,
+    val platformId: PlatformId? = null,
+    val roomId: String? = null,
+    val roomTitle: String? = null,
+    val phase: String,
+    val startedAt: Long,
+    val lastActivityAt: Long,
+    val stuck: Boolean = false,
+    val lastSummary: String? = null,
+) {
+    val isRoom: Boolean get() = kind == "room"
+
+    val displayName: String
+        get() = if (isRoom) roomTitle?.trim()?.takeIf { it.isNotEmpty() } ?: botName else botName
+}
+
+@Serializable
+data class StopLiveRunApiResponse(
+    val ok: Boolean = false,
+    val stopped: Boolean = false,
+    val code: String? = null,
+    val message: String? = null
+)
+
+/** Composer prompt template served by `GET /api/mobile/v1/prompt-templates`. */
+@Serializable
+data class SyncedPromptTemplate(
+    val id: String,
+    val title: String,
+    val description: String? = null,
+    val trigger: String? = null,
+    val category: String? = null,
+    val body: String,
+    val variables: List<String> = emptyList(),
+    val updatedAt: Long = 0L
+)
+
+@Serializable
+data class PromptTemplatesApiResponse(
+    val ok: Boolean = false,
+    val templates: List<SyncedPromptTemplate> = emptyList(),
+    val code: String? = null,
+    val message: String? = null
+)
+
+/** Transcript export payload served by `GET /api/mobile/v1/{bots|rooms}/:id/export`. */
+@Serializable
+data class TranscriptExportApiResponse(
+    val ok: Boolean = false,
+    val format: String = "",
+    val filename: String = "",
+    val mimeType: String = "",
+    val content: String = "",
+    val truncated: Boolean = false,
+    val code: String? = null,
+    val message: String? = null
+)
+
 @Serializable
 data class WorkspaceSnapshot(
     val version: Int = 1,
@@ -561,7 +625,8 @@ data class WorkspaceSnapshot(
     val messages: Map<String, List<SyncedMessage>> = emptyMap(),
     val approvals: Map<String, List<SyncedApproval>> = emptyMap(),
     val rooms: List<SyncedRoom> = emptyList(),
-    val decisions: List<SyncedDecision>? = null
+    val decisions: List<SyncedDecision>? = null,
+    val activeRuns: List<SyncedLiveRun>? = null
 ) {
     companion object {
         val EMPTY = WorkspaceSnapshot()
@@ -613,6 +678,7 @@ const val MOBILE_CAP_SECRET_INPUT = "secret-input-v1"
 const val MOBILE_CAP_EXTENDED_PLATFORMS = "extended-platforms-v1"
 const val MOBILE_CAP_ROOM_MEMORY = "room-memory-v1"
 const val MOBILE_CAP_SNAPSHOT_PATCH = "snapshot-patch-v1"
+const val MOBILE_CAP_LIVE_RUNS = "live-runs-v1"
 
 /** Every capability this Android build advertises (HTTP `caps` query and WS `hello`). */
 val MOBILE_CLIENT_CAPABILITIES: List<String> = listOf(
@@ -622,7 +688,8 @@ val MOBILE_CLIENT_CAPABILITIES: List<String> = listOf(
     MOBILE_CAP_SECRET_INPUT,
     MOBILE_CAP_EXTENDED_PLATFORMS,
     MOBILE_CAP_ROOM_MEMORY,
-    MOBILE_CAP_SNAPSHOT_PATCH
+    MOBILE_CAP_SNAPSHOT_PATCH,
+    MOBILE_CAP_LIVE_RUNS
 )
 
 @Serializable
@@ -763,7 +830,8 @@ data class WorkspaceSnapshotPatch(
     val approvals: Map<String, List<SyncedApproval>>? = null,
     val messages: WorkspaceMessagesPatch? = null,
     val rooms: WorkspaceRoomsPatch? = null,
-    val decisions: List<SyncedDecision>? = null
+    val decisions: List<SyncedDecision>? = null,
+    val activeRuns: List<SyncedLiveRun>? = null
 )
 
 @Serializable
@@ -783,8 +851,9 @@ data class WorkspaceRoomsPatch(
     val remove: List<String> = emptyList()
 )
 
-private val snapshotPatchJson = Json {
+internal val snapshotPatchJson = Json {
     ignoreUnknownKeys = true
+    coerceInputValues = true
     encodeDefaults = true
     explicitNulls = false
 }
@@ -864,7 +933,8 @@ fun applySnapshotPatch(
         messages = messages,
         approvals = patch.approvals ?: base.approvals,
         rooms = rooms,
-        decisions = patch.decisions ?: base.decisions
+        decisions = patch.decisions ?: base.decisions,
+        activeRuns = patch.activeRuns ?: base.activeRuns
     )
 }
 

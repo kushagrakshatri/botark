@@ -56,6 +56,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -63,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,8 +74,11 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -90,16 +96,30 @@ import com.qybaihe.botark.model.SyncedRoomPromptBudget
 import com.qybaihe.botark.model.SyncedRoomReference
 import com.qybaihe.botark.model.SyncedRoomTask
 import com.qybaihe.botark.model.SyncedRoomTaskCounts
+import com.qybaihe.botark.model.TranscriptExportApiResponse
+import com.qybaihe.botark.model.filterPromptTemplates
+import com.qybaihe.botark.model.parseSlashQuery
+import com.qybaihe.botark.service.TranscriptShare
+import com.qybaihe.botark.ui.components.LiveRunsSection
+import com.qybaihe.botark.ui.components.PendingTemplateFill
+import com.qybaihe.botark.ui.components.PromptTemplateFillDialog
+import com.qybaihe.botark.ui.components.PromptTemplateSlashPopup
+import com.qybaihe.botark.ui.components.TranscriptExportMenu
+import com.qybaihe.botark.ui.components.buildTemplateInsertion
 import com.qybaihe.botark.ui.components.renderMarkdown
 import com.qybaihe.botark.ui.components.PlatformBadgePill
 import com.qybaihe.botark.ui.components.PlatformIcon
 import com.qybaihe.botark.ui.components.decodeBase64Image
+import com.qybaihe.botark.ui.components.resolveTemplateVariables
 import com.qybaihe.botark.ui.theme.ArkColors
 import com.qybaihe.botark.ui.theme.ArkMonoFamily
 import com.qybaihe.botark.ui.theme.ArkSansFamily
 import com.qybaihe.botark.ui.theme.LivingPulseDot
 import com.qybaihe.botark.ui.theme.brandColor
 import com.qybaihe.botark.viewmodel.BotArkUiState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -139,7 +159,9 @@ fun RoomsScreen(
     onOpenRoom: (String) -> Unit,
     onOpenScanner: () -> Unit,
     onReconnect: () -> Unit,
-    onOpenCreateRoom: () -> Unit
+    onOpenCreateRoom: () -> Unit,
+    onOpenBot: (String) -> Unit = {},
+    onStopLiveRun: (String) -> Unit = {}
 ) {
     val palette = ArkColors.current
     val rooms = remember(state.snapshot.rooms) {
@@ -226,9 +248,19 @@ fun RoomsScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
                         .padding(horizontal = 32.dp)
-                        .padding(top = 64.dp)
+                        .padding(top = if (state.liveRuns.isEmpty()) 64.dp else 8.dp, bottom = 96.dp)
                 ) {
+                    if (state.liveRuns.isNotEmpty()) {
+                        LiveRunsSection(
+                            state = state,
+                            onOpenBot = onOpenBot,
+                            onOpenRoom = onOpenRoom,
+                            onStopRun = onStopLiveRun,
+                            modifier = Modifier.padding(bottom = 28.dp)
+                        )
+                    }
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -308,6 +340,17 @@ fun RoomsScreen(
                         .fillMaxSize()
                         .padding(horizontal = 18.dp)
                 ) {
+                    if (state.liveRuns.isNotEmpty()) {
+                        item(key = "live_runs") {
+                            LiveRunsSection(
+                                state = state,
+                                onOpenBot = onOpenBot,
+                                onOpenRoom = onOpenRoom,
+                                onStopRun = onStopLiveRun,
+                                modifier = Modifier.padding(bottom = 4.dp)
+                            )
+                        }
+                    }
                     items(rooms, key = { it.id }) { room ->
                         RoomListCard(room = room, onClick = { onOpenRoom(room.id) })
                     }
@@ -424,9 +467,13 @@ fun RoomChatScreen(
     onSend: (String, String) -> Unit,
     onStop: (String) -> Unit,
     onOpenRoom: (String) -> Unit = {},
-    onSendConclusion: (roomId: String, messageId: String, onSent: () -> Unit) -> Unit = { _, _, _ -> }
+    onSendConclusion: (roomId: String, messageId: String, onSent: () -> Unit) -> Unit = { _, _, _ -> },
+    onExportTranscript: (String, String, (Result<TranscriptExportApiResponse>) -> Unit) -> Unit = { _, _, _ -> }
 ) {
     val palette = ArkColors.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
     val room = state.snapshot.rooms.firstOrNull { it.id == roomId }
     if (room == null) {
         Box(Modifier.fillMaxSize().background(palette.canvas), contentAlignment = Alignment.Center) {
@@ -440,13 +487,61 @@ fun RoomChatScreen(
     val parentRoom = branchOrigin?.let { origin ->
         state.snapshot.rooms.firstOrNull { it.id == origin.parentRoomId && it.id != room.id }
     }
-    var draft by remember(roomId) { mutableStateOf("") }
+    var draft by remember(roomId) { mutableStateOf(TextFieldValue("")) }
     var showInspector by remember(roomId) { mutableStateOf(false) }
     var showTasks by remember(roomId) { mutableStateOf(false) }
     var sentConclusionIds by remember(roomId) { mutableStateOf(setOf<String>()) }
+    var pendingTemplateFill by remember(roomId) { mutableStateOf<PendingTemplateFill?>(null) }
     val listState = rememberLazyListState()
-    val suggestions = remember(draft, room.members) {
-        RoomMentionAutocomplete.matchingMembers(RoomMentionAutocomplete.activeQuery(draft), room.members)
+    val suggestions = remember(draft.text, room.members) {
+        RoomMentionAutocomplete.matchingMembers(RoomMentionAutocomplete.activeQuery(draft.text), room.members)
+    }
+    val mentionMember: (SyncedRoomMember) -> Unit = { member ->
+        val next = RoomMentionAutocomplete.insertMention(member, draft.text)
+        draft = TextFieldValue(text = next, selection = TextRange(next.length))
+    }
+
+    // IME composition safe: never open or filter the slash popup while a CJK composition is active.
+    val slashQuery = remember(draft, canSend) {
+        if (!canSend || draft.composition != null || !draft.selection.collapsed) {
+            null
+        } else {
+            parseSlashQuery(draft.text, draft.selection.start)
+        }
+    }
+    val templateMatches = remember(slashQuery, state.promptTemplates) {
+        val query = slashQuery ?: return@remember emptyList()
+        filterPromptTemplates(state.promptTemplates, query.query, limit = 6)
+    }
+
+    val handleExport: (String, Boolean) -> Unit = { format, copyOnly ->
+        onExportTranscript(room.id, format) { result ->
+            result.onSuccess { export ->
+                if (copyOnly) {
+                    TranscriptShare.copyToClipboard(context, room.title, export.content)
+                    scope.launch {
+                        snackbar.showSnackbar(
+                            if (export.truncated) tr("已复制 Markdown（内容已截断）") else tr("已复制 Markdown")
+                        )
+                    }
+                } else {
+                    scope.launch {
+                        val file = withContext(Dispatchers.IO) {
+                            runCatching { TranscriptShare.writeExportFile(context, export, room.id) }
+                        }
+                        file.onSuccess { f ->
+                            runCatching { TranscriptShare.shareExportFile(context, f, export.mimeType) }
+                                .onFailure { snackbar.showSnackbar(tr("无法打开系统分享面板")) }
+                            if (export.truncated) snackbar.showSnackbar(tr("内容较长，已截断导出"))
+                        }.onFailure {
+                            snackbar.showSnackbar(tr("导出对话失败"))
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                scope.launch { snackbar.showSnackbar(err.message ?: tr("导出对话失败")) }
+            }
+        }
     }
 
     LaunchedEffect(room.messages.size, room.liveReply?.text, room.running) {
@@ -454,6 +549,7 @@ fun RoomChatScreen(
         if (count > 0) listState.animateScrollToItem(count - 1)
     }
 
+    Box(modifier = Modifier.fillMaxSize().background(palette.canvas)) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -521,6 +617,12 @@ fun RoomChatScreen(
             ) {
                 Icon(Icons.Rounded.People, contentDescription = tr("成员与任务"), tint = palette.textPrimary, modifier = Modifier.size(16.dp))
             }
+            TranscriptExportMenu(
+                enabled = canSend,
+                busy = state.exportingTranscript,
+                onExport = { format -> handleExport(format, false) },
+                onCopyMarkdown = { handleExport("md", true) }
+            )
         }
 
         if (branchOrigin != null) {
@@ -651,7 +753,7 @@ fun RoomChatScreen(
             room.members.forEach { member ->
                 RoomMemberChip(
                     member = member,
-                    onClick = if (canSend) ({ draft = RoomMentionAutocomplete.insertMention(member, draft) }) else null
+                    onClick = if (canSend) ({ mentionMember(member) }) else null
                 )
             }
         }
@@ -737,7 +839,7 @@ fun RoomChatScreen(
                             .clip(CircleShape)
                             .background(palette.surface)
                             .border(0.8.dp, palette.accent.copy(alpha = 0.35f), CircleShape)
-                            .clickable { draft = RoomMentionAutocomplete.insertMention(member, draft) }
+                            .clickable { mentionMember(member) }
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
                         RoomMemberAvatar(member = member, size = 18.dp)
@@ -748,6 +850,32 @@ fun RoomChatScreen(
                     }
                 }
             }
+        }
+
+        if (slashQuery != null && templateMatches.isNotEmpty()) {
+            val slash = slashQuery
+            PromptTemplateSlashPopup(
+                templates = templateMatches,
+                onPick = { template ->
+                    val variables = resolveTemplateVariables(template)
+                    if (variables.isEmpty()) {
+                        val insertion = buildTemplateInsertion(
+                            context, template, slash, draft.text, emptyMap(), room.title
+                        )
+                        draft = TextFieldValue(text = insertion.text, selection = TextRange(insertion.caret))
+                    } else {
+                        pendingTemplateFill = PendingTemplateFill(
+                            template = template,
+                            slash = slash,
+                            baseText = draft.text,
+                            variables = variables
+                        )
+                    }
+                },
+                modifier = Modifier
+                    .padding(horizontal = 14.dp)
+                    .padding(top = 4.dp)
+            )
         }
 
         Row(
@@ -768,8 +896,10 @@ fun RoomChatScreen(
                     .clip(CircleShape)
                     .background(palette.subtleFill)
                     .clickable(enabled = canSend) {
-                        val prefix = if (draft.isEmpty() || draft.endsWith(" ") || draft.endsWith("\n")) "" else " "
-                        draft += "$prefix@"
+                        val current = draft.text
+                        val prefix = if (current.isEmpty() || current.endsWith(" ") || current.endsWith("\n")) "" else " "
+                        val next = current + "$prefix@"
+                        draft = TextFieldValue(text = next, selection = TextRange(next.length))
                     }
             ) {
                 Icon(
@@ -792,7 +922,7 @@ fun RoomChatScreen(
                 maxLines = 5,
                 decorationBox = { inner ->
                     Box(modifier = Modifier.padding(vertical = 8.dp)) {
-                        if (draft.isEmpty()) {
+                        if (draft.text.isEmpty()) {
                             Text(
                                 text = if (canSend) tr("发送消息，@ 指定智能体…") else tr("离线 · 只读"),
                                 fontSize = 14.sp,
@@ -805,7 +935,7 @@ fun RoomChatScreen(
                 },
                 modifier = Modifier.weight(1f)
             )
-            val ready = canSend && draft.isNotBlank()
+            val ready = canSend && draft.text.isNotBlank()
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -813,9 +943,9 @@ fun RoomChatScreen(
                     .clip(CircleShape)
                     .background(if (ready) palette.ink else palette.subtleFill)
                     .clickable(enabled = ready) {
-                        val text = draft.trim()
+                        val text = draft.text.trim()
                         if (text.isNotEmpty()) {
-                            draft = ""
+                            draft = TextFieldValue("")
                             onSend(room.id, text)
                         }
                     }
@@ -828,6 +958,31 @@ fun RoomChatScreen(
                 )
             }
         }
+    }
+
+    SnackbarHost(
+        hostState = snackbar,
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .padding(bottom = 72.dp)
+    )
+    }
+
+    pendingTemplateFill?.let { fill ->
+        PromptTemplateFillDialog(
+            template = fill.template,
+            variables = fill.variables,
+            onDismiss = { pendingTemplateFill = null },
+            onInsert = { values ->
+                pendingTemplateFill = null
+                if (draft.text == fill.baseText) {
+                    val insertion = buildTemplateInsertion(
+                        context, fill.template, fill.slash, fill.baseText, values, room.title
+                    )
+                    draft = TextFieldValue(text = insertion.text, selection = TextRange(insertion.caret))
+                }
+            }
+        )
     }
 
     if (showInspector) {
@@ -853,7 +1008,7 @@ fun RoomChatScreen(
                             .clip(RoundedCornerShape(12.dp))
                             .clickable {
                                 showInspector = false
-                                draft = RoomMentionAutocomplete.insertMention(member, draft)
+                                mentionMember(member)
                             }
                             .padding(vertical = 4.dp)
                     ) {

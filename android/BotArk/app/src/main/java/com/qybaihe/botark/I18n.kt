@@ -284,6 +284,28 @@ object UiText {
         "自定义" to "カスタム",
         "消息与审批" to "メッセージと承認",
         "只读" to "読み取り専用",
+        // P1 mobile parity: Live Runs, transcript export & Copy as Markdown, composer prompt templates
+        "该运行已结束" to "この実行はすでに終了しています",
+        "停止运行失败" to "実行を停止できませんでした",
+        "导出对话" to "会話をエクスポート",
+        "导出对话失败" to "会話のエクスポートに失敗しました",
+        "导出对话需要连接电脑端" to "会話をエクスポートするには PC 側に接続してください",
+        "无法打开系统分享面板" to "共有シートを開けませんでした",
+        "导出 Markdown…" to "Markdown をエクスポート…",
+        "导出 JSON…" to "JSON をエクスポート…",
+        "复制为 Markdown" to "Markdown としてコピー",
+        "已复制 Markdown" to "Markdown をコピーしました",
+        "已复制 Markdown（内容已截断）" to "Markdown をコピーしました（一部省略）",
+        "内容较长，已截断导出" to "内容が長いため、一部を省略してエクスポートしました",
+        "实时运行" to "実行中のラン",
+        "停止此运行？" to "この実行を停止しますか？",
+        "已卡住" to "停滞中",
+        "目标已移除" to "対象は削除されました",
+        "回复中" to "応答中",
+        "等待工具" to "ツール待ち",
+        "等待审批" to "承認待ち",
+        "重试中" to "再試行中",
+        "插入" to "挿入",
     )
 
     internal val rules: List<Pair<Regex, String>> = listOf(
@@ -347,6 +369,9 @@ object UiText {
         Regex("^分支自 (.+)$") to "$1 から分岐",
         Regex("^已折叠 (\\d+) 条消息$") to "$1 件のメッセージを折りたたみ済み",
         Regex("^引用（(\\d+)）$") to "参照（$1）",
+        Regex("^停止运行失败（HTTP (.+?)）$") to "実行の停止に失敗（HTTP $1）",
+        Regex("^获取提示词模板失败（HTTP (.+?)）$") to "プロンプトテンプレートの取得に失敗（HTTP $1）",
+        Regex("^导出对话失败（HTTP (.+?)）$") to "会話のエクスポートに失敗（HTTP $1）",
     )
 
 
@@ -610,6 +635,28 @@ object UiText {
         "自定义" to "사용자 지정",
         "消息与审批" to "메시지 및 승인",
         "只读" to "읽기 전용",
+        // P1 mobile parity: Live Runs, transcript export & Copy as Markdown, composer prompt templates
+        "该运行已结束" to "이 실행은 이미 종료됐어요",
+        "停止运行失败" to "실행을 중지하지 못했어요",
+        "导出对话" to "대화 보내기",
+        "导出对话失败" to "대화 보내기에 실패했어요",
+        "导出对话需要连接电脑端" to "대화 보내기는 데스크톱 연결이 필요해요",
+        "无法打开系统分享面板" to "공유 시트를 열 수 없어요",
+        "导出 Markdown…" to "Markdown으로 보내기…",
+        "导出 JSON…" to "JSON으로 보내기…",
+        "复制为 Markdown" to "Markdown으로 복사",
+        "已复制 Markdown" to "Markdown을 복사했어요",
+        "已复制 Markdown（内容已截断）" to "Markdown을 복사했어요(일부 잘림)",
+        "内容较长，已截断导出" to "내용이 길어 일부를 잘라 보냈어요",
+        "实时运行" to "실시간 실행",
+        "停止此运行？" to "이 실행을 중지할까요?",
+        "已卡住" to "멈춤",
+        "目标已移除" to "대상이 제거됨",
+        "回复中" to "응답 중",
+        "等待工具" to "도구 대기 중",
+        "等待审批" to "승인 대기 중",
+        "重试中" to "재시도 중",
+        "插入" to "삽입",
     )
 
     internal val koreanRules: List<Pair<Regex, String>> = listOf(
@@ -672,6 +719,9 @@ object UiText {
         Regex("^分支自 (.+)$") to "$1에서 분기됨",
         Regex("^已折叠 (\\d+) 条消息$") to "메시지 $1개 요약됨",
         Regex("^引用（(\\d+)）$") to "참조 ($1)",
+        Regex("^停止运行失败（HTTP (.+?)）$") to "실행을 중지하지 못했어요(HTTP $1)",
+        Regex("^获取提示词模板失败（HTTP (.+?)）$") to "프롬프트 템플릿을 불러오지 못했어요(HTTP $1)",
+        Regex("^导出对话失败（HTTP (.+?)）$") to "대화 보내기에 실패했어요(HTTP $1)",
     )
 
     internal val englishPlain: Map<String, String> = mapOf(
@@ -933,6 +983,28 @@ object UiText {
         "自定义" to "Custom",
         "消息与审批" to "Messages & approvals",
         "只读" to "Read-only",
+        // P1 mobile parity: Live Runs, transcript export & Copy as Markdown, composer prompt templates
+        "该运行已结束" to "This run has already finished",
+        "停止运行失败" to "Couldn't stop the run",
+        "导出对话" to "Export transcript",
+        "导出对话失败" to "Couldn't export transcript",
+        "导出对话需要连接电脑端" to "Connect to your desktop to export transcripts",
+        "无法打开系统分享面板" to "Couldn't open the share sheet",
+        "导出 Markdown…" to "Export Markdown…",
+        "导出 JSON…" to "Export JSON…",
+        "复制为 Markdown" to "Copy as Markdown",
+        "已复制 Markdown" to "Copied Markdown",
+        "已复制 Markdown（内容已截断）" to "Copied Markdown (truncated)",
+        "内容较长，已截断导出" to "Transcript was long and has been truncated",
+        "实时运行" to "Live Runs",
+        "停止此运行？" to "Stop this run?",
+        "已卡住" to "Stuck",
+        "目标已移除" to "Target removed",
+        "回复中" to "Streaming",
+        "等待工具" to "Waiting for tool",
+        "等待审批" to "Waiting for approval",
+        "重试中" to "Retrying",
+        "插入" to "Insert",
     )
 
     internal val englishRules: List<Pair<Regex, String>> = listOf(
@@ -995,6 +1067,9 @@ object UiText {
         Regex("^分支自 (.+)$") to "Branched from $1",
         Regex("^已折叠 (\\d+) 条消息$") to "$1 messages folded",
         Regex("^引用（(\\d+)）$") to "References ($1)",
+        Regex("^停止运行失败（HTTP (.+?)）$") to "Couldn't stop the run (HTTP $1)",
+        Regex("^获取提示词模板失败（HTTP (.+?)）$") to "Couldn't load prompt templates (HTTP $1)",
+        Regex("^导出对话失败（HTTP (.+?)）$") to "Couldn't export transcript (HTTP $1)",
     )
 
     fun tr(zh: String): String = tr(zh, language)

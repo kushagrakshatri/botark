@@ -305,7 +305,10 @@ private fun BotArkRoot(
                     onSend = { bot, text, attachments -> viewModel.sendMessage(bot, text, attachments) },
                     onStop = { bot -> viewModel.stopGeneration(bot) },
                     onNewSession = { bot -> viewModel.startNewSession(bot) },
-                    onDecideApproval = { item, dec -> viewModel.decideApproval(item, dec) }
+                    onDecideApproval = { item, dec -> viewModel.decideApproval(item, dec) },
+                    onExportTranscript = { id, format, onResult ->
+                        viewModel.exportBotTranscript(id, format, onResult)
+                    }
                 )
             }
         } else if (activeRoomId != null && currentTab == MainTab.ROOMS) {
@@ -318,6 +321,9 @@ private fun BotArkRoot(
                 onOpenRoom = { parentId -> activeRoomId = parentId },
                 onSendConclusion = { roomId, messageId, onSent ->
                     viewModel.sendConclusionToParent(roomId, messageId, onSent)
+                },
+                onExportTranscript = { id, format, onResult ->
+                    viewModel.exportRoomTranscript(id, format, onResult)
                 }
             )
         } else {
@@ -328,14 +334,26 @@ private fun BotArkRoot(
                     onOpenScanner = { showScanner = true },
                     onOpenAddPicker = { showAddPicker = true },
                     onPickPlatform = handlePickPlatform,
-                    onReconnect = { viewModel.reconnectDesktop() }
+                    onReconnect = { viewModel.reconnectDesktop() },
+                    onOpenRoom = { roomId ->
+                        activeBotId = null
+                        currentTab = MainTab.ROOMS
+                        activeRoomId = roomId
+                    },
+                    onStopLiveRun = { viewModel.stopLiveRun(it) }
                 )
                 MainTab.ROOMS -> RoomsScreen(
                     state = state,
                     onOpenRoom = { activeRoomId = it },
                     onOpenScanner = { showScanner = true },
                     onReconnect = { viewModel.reconnectDesktop() },
-                    onOpenCreateRoom = { showCreateRoom = true }
+                    onOpenCreateRoom = { showCreateRoom = true },
+                    onOpenBot = { botId ->
+                        activeRoomId = null
+                        currentTab = MainTab.CHATS
+                        activeBotId = botId
+                    },
+                    onStopLiveRun = { viewModel.stopLiveRun(it) }
                 )
                 MainTab.APPROVALS -> ApprovalsScreen(
                     state = state,

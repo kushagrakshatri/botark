@@ -10,28 +10,41 @@ import com.qybaihe.botark.model.DecisionRequestTracker
 import com.qybaihe.botark.model.DirectHermesCredential
 import com.qybaihe.botark.model.iconKind
 import com.qybaihe.botark.model.MOBILE_CAP_DECISIONS
+import com.qybaihe.botark.model.MOBILE_CAP_LIVE_RUNS
 import com.qybaihe.botark.model.MOBILE_CAP_ROOM_CREATE
+import com.qybaihe.botark.model.MOBILE_CLIENT_CAPABILITIES
 import com.qybaihe.botark.model.MobileWsEnvelope
 import com.qybaihe.botark.model.PairApiResponse
 import com.qybaihe.botark.model.PairedDesktopInfo
 import com.qybaihe.botark.model.PairingPayload
 import com.qybaihe.botark.model.PlatformId
+import com.qybaihe.botark.model.PromptTemplatesApiResponse
 import com.qybaihe.botark.model.RoomCreateRequestTracker
 import com.qybaihe.botark.model.SnapshotPatchOutcome
 import com.qybaihe.botark.model.SnapshotPatchTracker
+import com.qybaihe.botark.model.StopLiveRunApiResponse
 import com.qybaihe.botark.model.SyncedAccount
 import com.qybaihe.botark.model.SyncedApproval
 import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedDecision
 import com.qybaihe.botark.model.SyncedDecisionOption
+import com.qybaihe.botark.model.SyncedLiveRun
 import com.qybaihe.botark.model.SyncedMessage
 import com.qybaihe.botark.model.SyncedMiniAppDecision
 import com.qybaihe.botark.model.SyncedRoom
 import com.qybaihe.botark.model.SyncedRoomMember
 import com.qybaihe.botark.model.SyncedRoomMessage
+import com.qybaihe.botark.model.TranscriptExportApiResponse
 import com.qybaihe.botark.model.WorkspaceSnapshot
 import com.qybaihe.botark.model.WorkspaceSnapshotPatch
 import com.qybaihe.botark.model.applySnapshotPatch
+import com.qybaihe.botark.model.formatLiveRunElapsed
+import com.qybaihe.botark.model.liveRunPhaseLabel
+import com.qybaihe.botark.model.liveRunPhaseTone
+import com.qybaihe.botark.model.sanitizeExportFilename
+import com.qybaihe.botark.model.sanitizeLiveRunSummary
+import com.qybaihe.botark.model.snapshotPatchJson
+import com.qybaihe.botark.model.sortLiveRuns
 import com.qybaihe.botark.service.DirectHermesClient
 import com.qybaihe.botark.service.HermesSseParser
 import com.qybaihe.botark.service.SyncCrypto
@@ -1039,6 +1052,211 @@ class SyncProtocolTest {
         val legacy = json.decodeFromString<MobileWsEnvelope>("""{"type":"snapshot"}""")
         assertNull(legacy.snapshotRevision)
         assertNull(legacy.patch)
+    }
+
+    @Test
+    fun advertisesLiveRunsAlongsideAllEightCapabilities() {
+        assertEquals(8, MOBILE_CLIENT_CAPABILITIES.size)
+        assertTrue(MOBILE_CLIENT_CAPABILITIES.contains(MOBILE_CAP_LIVE_RUNS))
+        assertEquals("live-runs-v1", MOBILE_CLIENT_CAPABILITIES.last())
+        assertTrue(com.qybaihe.botark.service.DesktopBridgeClient.CAPS_QUERY.endsWith(",live-runs-v1"))
+    }
+
+    @Test
+    fun decodesActiveRunsWhenPresentAbsentAndWithUnknownKeys() {
+        val legacy = snapshotPatchJson.decodeFromString<WorkspaceSnapshot>(
+            """{"version":1,"hostName":"Old Mac","bots":[],"rooms":[]}"""
+        )
+        assertNull(legacy.activeRuns)
+
+        val decoded = snapshotPatchJson.decodeFromString<WorkspaceSnapshot>(
+            """
+            {
+              "version": 1,
+              "hostName": "Mac",
+              "futureTopLevel": {"a": 1},
+              "activeRuns": [
+                {
+                  "runId": "bot:bot_1:1",
+                  "kind": "bot",
+                  "botId": "bot_1",
+                  "botName": "Qwen",
+                  "platformId": "qwen",
+                  "phase": "streaming",
+                  "startedAt": 1700000000000,
+                  "lastActivityAt": 1700000005000,
+                  "stuck": false,
+                  "lastSummary": "Streaming reply",
+                  "accountId": "internal-should-be-ignored"
+                },
+                {
+                  "runId": "room:room_1:bot_2:2",
+                  "kind": "room",
+                  "botId": "bot_2",
+                  "botName": "Grok",
+                  "platformId": "future-platform",
+                  "roomId": "room_1",
+                  "roomTitle": "Launch",
+                  "phase": "waiting_approval",
+                  "startedAt": 1700000001000,
+                  "lastActivityAt": 1700000002000,
+                  "stuck": true
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        val runs = decoded.activeRuns!!
+        assertEquals(2, runs.size)
+        assertEquals("bot:bot_1:1", runs[0].runId)
+        assertFalse(runs[0].isRoom)
+        assertEquals("Qwen", runs[0].displayName)
+        assertEquals(PlatformId.QWEN, runs[0].platformId)
+        assertEquals("Streaming reply", runs[0].lastSummary)
+        // Unknown future platform coerces to null instead of failing the whole snapshot.
+        assertTrue(runs[1].isRoom)
+        assertNull(runs[1].platformId)
+        assertEquals("Launch", runs[1].displayName)
+        assertTrue(runs[1].stuck)
+        assertNull(runs[1].lastSummary)
+
+        // Room run without roomTitle falls back to botName.
+        val untitled = SyncedLiveRun(
+            runId = "r", kind = "room", botName = "Muse", roomId = "room_1",
+            phase = "queued", startedAt = 1L, lastActivityAt = 1L
+        )
+        assertEquals("Muse", untitled.displayName)
+    }
+
+    @Test
+    fun applySnapshotPatchUpdatesClearsAndPreservesActiveRuns() {
+        val initialRun = SyncedLiveRun(
+            runId = "run_1", kind = "bot", botId = "bot_a", botName = "Qwen",
+            platformId = PlatformId.QWEN, phase = "connecting", startedAt = 100L, lastActivityAt = 100L
+        )
+        val base = WorkspaceSnapshot(hostName = "Mac", activeRuns = listOf(initialRun))
+
+        // Omitted activeRuns keeps the base list.
+        val untouched = applySnapshotPatch(
+            base,
+            WorkspaceSnapshotPatch(epoch = "e", baseRevision = 1, revision = 2, updatedAtMs = 2.0)
+        )
+        assertEquals(listOf(initialRun), untouched.activeRuns)
+
+        // Present activeRuns replaces the list.
+        val updated = applySnapshotPatch(
+            base,
+            snapshotPatchJson.decodeFromString<WorkspaceSnapshotPatch>(
+                """
+                {
+                  "epoch": "e", "baseRevision": 1, "revision": 2, "updatedAtMs": 3,
+                  "activeRuns": [
+                    {"runId": "run_1", "kind": "bot", "botId": "bot_a", "botName": "Qwen", "platformId": "qwen",
+                     "phase": "streaming", "startedAt": 100, "lastActivityAt": 150, "stuck": true, "lastSummary": "Tool: search"},
+                    {"runId": "run_2", "kind": "room", "botId": "bot_b", "botName": "Doubao", "platformId": "doubao",
+                     "roomId": "room_1", "roomTitle": "Spec", "phase": "waiting_tool", "startedAt": 120, "lastActivityAt": 160}
+                  ]
+                }
+                """.trimIndent()
+            )
+        )
+        assertEquals(listOf("run_1", "run_2"), updated.activeRuns?.map { it.runId })
+        assertEquals("streaming", updated.activeRuns?.get(0)?.phase)
+        assertTrue(updated.activeRuns?.get(0)?.stuck == true)
+        assertEquals("Spec", updated.activeRuns?.get(1)?.roomTitle)
+
+        // Empty list clears the section.
+        val cleared = applySnapshotPatch(
+            updated,
+            snapshotPatchJson.decodeFromString<WorkspaceSnapshotPatch>(
+                """{"epoch": "e", "baseRevision": 2, "revision": 3, "updatedAtMs": 4, "activeRuns": []}"""
+            )
+        )
+        assertEquals(emptyList<SyncedLiveRun>(), cleared.activeRuns)
+    }
+
+    @Test
+    fun decodesPromptTemplateExportAndStopRunResponses() {
+        val templates = snapshotPatchJson.decodeFromString<PromptTemplatesApiResponse>(
+            """
+            {
+              "ok": true,
+              "extra": "ignored",
+              "templates": [
+                {
+                  "id": "starter-review",
+                  "title": "Code review",
+                  "description": "Review a diff",
+                  "trigger": "review",
+                  "category": "dev",
+                  "body": "Review {{file}} for {{bot}}{{cursor}}",
+                  "variables": ["file"],
+                  "updatedAt": 1735000000000,
+                  "pinned": true
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        assertTrue(templates.ok)
+        val t = templates.templates.single()
+        assertEquals("starter-review", t.id)
+        assertEquals("review", t.trigger)
+        assertEquals("dev", t.category)
+        assertEquals(listOf("file"), t.variables)
+        assertEquals(1735000000000L, t.updatedAt)
+
+        val export = snapshotPatchJson.decodeFromString<TranscriptExportApiResponse>(
+            """{"ok":true,"format":"md","filename":"Launch.md","mimeType":"text/markdown; charset=utf-8","content":"# Launch","truncated":true,"unknown":1}"""
+        )
+        assertTrue(export.ok)
+        assertEquals("md", export.format)
+        assertEquals("Launch.md", export.filename)
+        assertTrue(export.truncated)
+
+        val stop = snapshotPatchJson.decodeFromString<StopLiveRunApiResponse>("""{"ok":true,"stopped":true}""")
+        assertTrue(stop.ok && stop.stopped)
+        val notFound = snapshotPatchJson.decodeFromString<StopLiveRunApiResponse>("""{"ok":false,"code":"run_not_found"}""")
+        assertFalse(notFound.ok)
+        assertEquals("run_not_found", notFound.code)
+    }
+
+    @Test
+    fun liveRunHelpersSanitizeFormatAndSortWithoutWallClock() {
+        assertNull(sanitizeLiveRunSummary(null))
+        assertNull(sanitizeLiveRunSummary("   \n\t "))
+        assertEquals("Tool: search api", sanitizeLiveRunSummary("  Tool:\n  search\u202e\u0007 api  "))
+        // Truncates on code-point boundaries so emoji are never split into lone surrogates.
+        val capped = sanitizeLiveRunSummary("🙂".repeat(20), maxChars = 5)
+        assertEquals("🙂🙂🙂🙂🙂", capped)
+        assertEquals(10, capped!!.length)
+
+        assertEquals("0:00", formatLiveRunElapsed(1_000L, 500L))
+        assertEquals("0:00", formatLiveRunElapsed(0L, 5_000L))
+        assertEquals("0:07", formatLiveRunElapsed(1_000L, 8_999L))
+        assertEquals("12:34", formatLiveRunElapsed(0L + 1L, 1L + (12 * 60 + 34) * 1000L))
+        assertEquals("1:02:03", formatLiveRunElapsed(1L, 1L + (3600 + 2 * 60 + 3) * 1000L))
+
+        val runs = listOf(
+            SyncedLiveRun("c", "bot", botName = "C", phase = "streaming", startedAt = 10L, lastActivityAt = 10L),
+            SyncedLiveRun("b", "bot", botName = "B", phase = "waiting_approval", startedAt = 50L, lastActivityAt = 50L),
+            SyncedLiveRun("a", "bot", botName = "A", phase = "streaming", startedAt = 99L, lastActivityAt = 99L, stuck = true),
+            SyncedLiveRun("d", "bot", botName = "D", phase = "retrying", startedAt = 5L, lastActivityAt = 5L),
+            SyncedLiveRun("e", "bot", botName = "E", phase = "streaming", startedAt = 10L, lastActivityAt = 10L)
+        )
+        assertEquals(listOf("a", "b", "d", "c", "e"), sortLiveRuns(runs).map { it.runId })
+
+        assertEquals("neutral", liveRunPhaseTone("queued"))
+        assertEquals("online", liveRunPhaseTone("streaming"))
+        assertEquals("attention", liveRunPhaseTone("waiting_approval"))
+        assertEquals("attention", liveRunPhaseTone("retrying"))
+        assertEquals("busy", liveRunPhaseTone("future_phase"))
+        assertTrue(liveRunPhaseLabel("future_phase").isNotBlank())
+
+        assertEquals("Launch.md", sanitizeExportFilename("../../etc/Launch.md", "fallback.md"))
+        assertEquals("notes.json", sanitizeExportFilename("C:\\tmp\\notes.json", "fallback.md"))
+        assertEquals("fallback.md", sanitizeExportFilename("...", "fallback.md"))
+        assertEquals("fallback.md", sanitizeExportFilename(null, "fallback.md"))
     }
 
     private fun jsonError(code: String): DecideDecisionApiResponse =

@@ -11,6 +11,7 @@ import com.qybaihe.botark.model.DecisionCardFeedback
 import com.qybaihe.botark.model.DecisionRequestTracker
 import com.qybaihe.botark.model.DirectHermesCredential
 import com.qybaihe.botark.model.MOBILE_CAP_DECISIONS
+import com.qybaihe.botark.model.MOBILE_CAP_LIVE_RUNS
 import com.qybaihe.botark.model.MOBILE_CAP_ROOM_CREATE
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.MobileWsEnvelope
@@ -27,10 +28,14 @@ import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedDecision
 import com.qybaihe.botark.model.SyncedDecisionOption
 import com.qybaihe.botark.model.SyncedGroup
+import com.qybaihe.botark.model.SyncedLiveRun
 import com.qybaihe.botark.model.SyncedMediaPart
 import com.qybaihe.botark.model.SyncedMessage
+import com.qybaihe.botark.model.SyncedPromptTemplate
 import com.qybaihe.botark.model.SyncedRoomMessage
+import com.qybaihe.botark.model.TranscriptExportApiResponse
 import com.qybaihe.botark.model.WorkspaceSnapshot
+import com.qybaihe.botark.model.sortLiveRuns
 import com.qybaihe.botark.service.DesktopBridgeClient
 import com.qybaihe.botark.service.DesktopBridgeException
 import com.qybaihe.botark.service.DirectHermesClient
@@ -68,6 +73,9 @@ data class BotArkUiState(
     val decidingDecisionIds: Set<String> = emptySet(),
     val decidingOptionByDecisionId: Map<String, String> = emptyMap(),
     val decisionFeedback: Map<String, DecisionCardFeedback> = emptyMap(),
+    val promptTemplates: List<SyncedPromptTemplate> = emptyList(),
+    val stoppingLiveRunIds: Set<String> = emptySet(),
+    val exportingTranscript: Boolean = false,
     val lastError: String? = null,
     val lastDisconnectDiagnostic: String? = null
 ) {
@@ -88,6 +96,13 @@ data class BotArkUiState(
 
     val supportsDecisionInbox: Boolean
         get() = connectionState.isDesktopReachable && desktopCapabilities.contains(MOBILE_CAP_DECISIONS)
+
+    val supportsLiveRuns: Boolean
+        get() = connectionState.isDesktopReachable && desktopCapabilities.contains(MOBILE_CAP_LIVE_RUNS)
+
+    /** Live bot/room runs from the desktop snapshot, ordered stuck-first then longest-running. */
+    val liveRuns: List<SyncedLiveRun>
+        get() = sortLiveRuns(snapshot.activeRuns.orEmpty())
 
     /** True only when the paired desktop echoed `secret-input-v1`. */
     val supportsSecretInput: Boolean
@@ -222,7 +237,10 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     private val vault = SecureVault(application)
     private val bridge = DesktopBridgeClient()
     private val directHermes = DirectHermesClient()
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        coerceInputValues = true
+    }
 
     private val _uiState = MutableStateFlow(BotArkUiState())
     val uiState: StateFlow<BotArkUiState> = _uiState.asStateFlow()
@@ -246,6 +264,9 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     private val decisionRequestTracker = DecisionRequestTracker()
     private val feedbackJobs = mutableMapOf<String, Job>()
     private val pendingConclusionKeys = mutableSetOf<String>()
+    private val pendingLiveRunStops = mutableSetOf<String>()
+    private var promptTemplatesJob: Job? = null
+    @Volatile private var transcriptExportInFlight: Boolean = false
     /** Monotonic counter bumped on every applied snapshot/patch so a slow HTTP resync never clobbers newer WS state. */
     private var snapshotSeq: Long = 0L
     /** Single-parallelism IO lane keeps atomic tmp-file cache writes ordered and off the main thread. */
@@ -307,6 +328,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
                 openLiveSocket(info)
+                refreshPromptTemplates(info)
                 onSuccess()
             } catch (e: Exception) {
                 _uiState.update { it.copy(pairingBusy = false, lastError = e.message ?: tr("配对失败")) }
@@ -379,6 +401,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     dispatchNotifications { planSnapshotNotifications(previous, fresh) }
                     openLiveSocket(withCaps)
+                    refreshPromptTemplates(withCaps)
                     return@launch
                 } catch (e: DesktopBridgeException) {
                     _uiState.update {
@@ -473,9 +496,12 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         notificationPlanner.reset()
         notificationPoster.cancelAll()
         bridge.disconnectWebSocket()
+        promptTemplatesJob?.cancel()
+        promptTemplatesJob = null
         vault.clearPairedDesktop()
         pendingDecisionIds.clear()
         pendingConclusionKeys.clear()
+        pendingLiveRunStops.clear()
         feedbackJobs.values.forEach { it.cancel() }
         feedbackJobs.clear()
         _uiState.update {
@@ -486,6 +512,8 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 decidingDecisionIds = emptySet(),
                 decidingOptionByDecisionId = emptyMap(),
                 decisionFeedback = emptyMap(),
+                promptTemplates = emptyList(),
+                stoppingLiveRunIds = emptySet(),
                 lastDisconnectDiagnostic = null
             )
         }
@@ -819,6 +847,104 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         val desktop = _uiState.value.pairedDesktop
         if (desktop != null && _uiState.value.connectionState.isDesktopReachable) {
             launchDesktopCommand(tr("停止协作失败")) { bridge.stopRoom(desktop, roomId) }
+        }
+    }
+
+    /** Stops an active bot/room run on the desktop. Double-tap guarded per `runId`. */
+    fun stopLiveRun(runId: String) {
+        if (runId.isBlank() || !pendingLiveRunStops.add(runId)) return
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            pendingLiveRunStops.remove(runId)
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        _uiState.update { it.copy(stoppingLiveRunIds = it.stoppingLiveRunIds + runId) }
+        viewModelScope.launch {
+            try {
+                val response = bridge.stopLiveRun(desktop, runId)
+                removeLiveRunOptimistically(runId)
+                if (!response.stopped) commandErrorChannel.send(tr("该运行已结束"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DesktopBridgeException) {
+                if (e.code == "run_not_found") {
+                    removeLiveRunOptimistically(runId)
+                    commandErrorChannel.send(tr("该运行已结束"))
+                } else {
+                    commandErrorChannel.send(e.message ?: tr("停止运行失败"))
+                }
+            } catch (_: Exception) {
+                commandErrorChannel.send(tr("停止运行失败"))
+            } finally {
+                pendingLiveRunStops.remove(runId)
+                _uiState.update { it.copy(stoppingLiveRunIds = it.stoppingLiveRunIds - runId) }
+            }
+        }
+    }
+
+    private fun removeLiveRunOptimistically(runId: String) {
+        _uiState.update { st ->
+            val current = st.snapshot.activeRuns ?: return@update st
+            val next = current.filterNot { it.runId == runId }
+            if (next.size == current.size) return@update st
+            st.copy(snapshot = st.snapshot.copy(activeRuns = next))
+        }
+    }
+
+    /** Refreshes the cached desktop prompt template library; keeps the previous cache on failure. */
+    fun refreshPromptTemplates(desktop: PairedDesktopInfo? = _uiState.value.pairedDesktop) {
+        val target = desktop ?: return
+        if (!_uiState.value.connectionState.isDesktopReachable) return
+        promptTemplatesJob?.cancel()
+        promptTemplatesJob = viewModelScope.launch {
+            try {
+                val templates = bridge.fetchPromptTemplates(target)
+                if (_uiState.value.pairedDesktop?.deviceId != target.deviceId) return@launch
+                _uiState.update { it.copy(promptTemplates = templates) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Templates are optional composer sugar; never surface connect-time noise.
+            }
+        }
+    }
+
+    fun exportBotTranscript(botId: String, format: String, onResult: (Result<TranscriptExportApiResponse>) -> Unit) {
+        exportTranscript(onResult) { desktop -> bridge.exportBot(desktop, botId, format) }
+    }
+
+    fun exportRoomTranscript(roomId: String, format: String, onResult: (Result<TranscriptExportApiResponse>) -> Unit) {
+        exportTranscript(onResult) { desktop -> bridge.exportRoom(desktop, roomId, format) }
+    }
+
+    private fun exportTranscript(
+        onResult: (Result<TranscriptExportApiResponse>) -> Unit,
+        fetch: suspend (PairedDesktopInfo) -> TranscriptExportApiResponse
+    ) {
+        if (transcriptExportInFlight) return
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            onResult(Result.failure(DesktopBridgeException(tr("导出对话需要连接电脑端"))))
+            return
+        }
+        transcriptExportInFlight = true
+        _uiState.update { it.copy(exportingTranscript = true) }
+        viewModelScope.launch {
+            try {
+                onResult(Result.success(fetch(desktop)))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DesktopBridgeException) {
+                onResult(Result.failure(e))
+            } catch (e: Exception) {
+                onResult(Result.failure(DesktopBridgeException(e.message ?: tr("导出对话失败"))))
+            } finally {
+                transcriptExportInFlight = false
+                _uiState.update { it.copy(exportingTranscript = false) }
+            }
         }
     }
 

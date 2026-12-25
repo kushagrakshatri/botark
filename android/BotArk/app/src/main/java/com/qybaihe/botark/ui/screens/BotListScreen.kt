@@ -58,6 +58,7 @@ import com.qybaihe.botark.model.BridgeConnectionState
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.ui.components.BotAvatar
+import com.qybaihe.botark.ui.components.LiveRunsSection
 import com.qybaihe.botark.ui.components.PlatformBadgePill
 import com.qybaihe.botark.ui.components.PlatformIcon
 import com.qybaihe.botark.ui.theme.ArkColors
@@ -78,7 +79,9 @@ fun BotListScreen(
     onOpenScanner: () -> Unit,
     onOpenAddPicker: () -> Unit,
     onPickPlatform: (PlatformId) -> Unit,
-    onReconnect: () -> Unit
+    onReconnect: () -> Unit,
+    onOpenRoom: (String) -> Unit = {},
+    onStopLiveRun: (String) -> Unit = {}
 ) {
     val palette = ArkColors.current
     var selectedPlatform by remember { mutableStateOf<PlatformId?>(null) }
@@ -190,6 +193,18 @@ fun BotListScreen(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
+                    if (state.liveRuns.isNotEmpty()) {
+                        item(key = "live_runs") {
+                            LiveRunsSection(
+                                state = state,
+                                onOpenBot = onOpenBot,
+                                onOpenRoom = onOpenRoom,
+                                onStopRun = onStopLiveRun,
+                                modifier = Modifier.padding(horizontal = 18.dp)
+                            )
+                        }
+                    }
+
                     item {
                         PlatformFilterRow(
                             bots = state.snapshot.bots,

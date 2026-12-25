@@ -18,6 +18,7 @@ import java.io.File
 class SecureVault(private val context: Context) {
     private val json = Json {
         ignoreUnknownKeys = true
+        coerceInputValues = true
         encodeDefaults = true
     }
 

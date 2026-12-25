@@ -216,4 +216,42 @@ class UiTextTest {
         assertEquals("决策收件箱", UiText.tr("决策收件箱", AppLanguage.ZH))
         assertEquals("发送结论到主群", UiText.tr("发送结论到主群", AppLanguage.ZH))
     }
+
+    @Test
+    fun p1ParityStringsTranslateToEnglishJapaneseAndKorean() {
+        val plainSamples = listOf(
+            "该运行已结束", "停止运行失败", "导出对话", "导出对话失败", "导出对话需要连接电脑端",
+            "无法打开系统分享面板", "导出 Markdown…", "导出 JSON…", "复制为 Markdown",
+            "已复制 Markdown", "已复制 Markdown（内容已截断）", "内容较长，已截断导出",
+            "实时运行", "停止此运行？", "已卡住", "目标已移除",
+            "回复中", "等待工具", "等待审批", "重试中", "插入"
+        )
+        for (zh in plainSamples) {
+            val e = en(zh)
+            val j = ja(zh)
+            val k = ko(zh)
+            assertTrue("EN should translate $zh", e != zh)
+            assertTrue("JA should translate $zh", j != zh)
+            assertTrue("KO should translate $zh", k != zh)
+            assertTrue("KO should not equal JA for $zh", k != j)
+        }
+        assertEquals("Live Runs", en("实时运行"))
+        assertEquals("実行中のラン", ja("实时运行"))
+        assertEquals("실시간 실행", ko("实时运行"))
+        assertEquals("Stuck", en("已卡住"))
+        assertEquals("停滞中", ja("已卡住"))
+        assertEquals("멈춤", ko("已卡住"))
+        assertEquals("Export Markdown…", en("导出 Markdown…"))
+        assertEquals("Markdown をエクスポート…", ja("导出 Markdown…"))
+        assertEquals("Markdown으로 보내기…", ko("导出 Markdown…"))
+        assertEquals("Couldn't stop the run (HTTP 500)", en("停止运行失败（HTTP 500）"))
+        assertEquals("実行の停止に失敗（HTTP 500）", ja("停止运行失败（HTTP 500）"))
+        assertEquals("실행을 중지하지 못했어요(HTTP 500)", ko("停止运行失败（HTTP 500）"))
+        assertEquals("Couldn't load prompt templates (HTTP 404)", en("获取提示词模板失败（HTTP 404）"))
+        assertEquals("プロンプトテンプレートの取得に失敗（HTTP 404）", ja("获取提示词模板失败（HTTP 404）"))
+        assertEquals("프롬프트 템플릿을 불러오지 못했어요(HTTP 404)", ko("获取提示词模板失败（HTTP 404）"))
+        assertEquals("Couldn't export transcript (HTTP 500)", en("导出对话失败（HTTP 500）"))
+        assertEquals("会話のエクスポートに失敗（HTTP 500）", ja("导出对话失败（HTTP 500）"))
+        assertEquals("대화 보내기에 실패했어요(HTTP 500)", ko("导出对话失败（HTTP 500）"))
+    }
 }
