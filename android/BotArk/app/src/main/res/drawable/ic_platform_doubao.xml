@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Derived from src/renderer/src/assets/platforms/doubao.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="28dp"
+    android:height="28dp"
+    android:viewportWidth="28"
+    android:viewportHeight="28">
+    <path
+        android:fillColor="#1E6FFF"
+        android:pathData="M8,0 L20,0 A8,8 0 0 1 28,8 L28,20 A8,8 0 0 1 20,28 L8,28 A8,8 0 0 1 0,20 L0,8 A8,8 0 0 1 8,0 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M9,8.5h5.2c3.4,0 5.6,2.1 5.6,5.5s-2.2,5.5 -5.6,5.5H9v-11zM11.5,10.7v6.6h2.5c2,0 3.2,-1.2 3.2,-3.3s-1.2,-3.3 -3.2,-3.3h-2.5z" />
+</vector>

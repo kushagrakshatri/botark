@@ -4,6 +4,12 @@ import com.qybaihe.botark.tr
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import java.net.URI
 import java.net.URLDecoder
 import java.util.UUID
@@ -55,13 +61,22 @@ enum class PlatformId(
     GEMINI("gemini", "Gemini", "Gemini"),
 
     @SerialName("gemini-web")
-    GEMINI_WEB("gemini-web", "Gemini Web", "Gemini");
+    GEMINI_WEB("gemini-web", "Gemini Web", "Gemini"),
+
+    /** Qwen (`qwen`), emitted by BotArk Desktop when the client advertises `extended-platforms-v1`. */
+    @SerialName("qwen")
+    QWEN("qwen", "Qwen", "Qwen"),
+
+    /** Doubao (`doubao`), emitted by BotArk Desktop when the client advertises `extended-platforms-v1`. */
+    @SerialName("doubao")
+    DOUBAO("doubao", "Doubao", "Doubao");
 
     val supportsQuickNewSession: Boolean
         get() = this == META_MUSE || this == GROK || this == HERMES || this == ANTIGRAVITY
 
     // Mirrors desktop supportsCollabRooms (src/renderer/src/rooms/model.ts):
-    // Orca and Today are 1-1 only and cannot join collaboration rooms.
+    // Orca and Today are 1-1 only and cannot join collaboration rooms; qwen,
+    // doubao, gemini, and gemini-web can.
     val supportsCollabRooms: Boolean
         get() = this != ORCA && this != TODAY
 
@@ -78,6 +93,8 @@ enum class PlatformId(
             DS_BOT -> ""
             TODAY -> "https://today.ai"
             GEMINI, GEMINI_WEB -> "https://gemini.google.com"
+            QWEN -> "https://chat.qwen.ai"
+            DOUBAO -> "https://www.doubao.com"
         }
 
     val standaloneSubtitle: String
@@ -94,6 +111,8 @@ enum class PlatformId(
             TODAY -> "Today"
             GEMINI -> "Google Gemini"
             GEMINI_WEB -> "Gemini Web"
+            QWEN -> "Alibaba Qwen"
+            DOUBAO -> "ByteDance Doubao"
         }
 
     val standaloneTag: String
@@ -244,8 +263,17 @@ data class SyncedDecisionOption(
     val displayLabel: String
         get() {
             val kind = decision ?: id
+            val normalized = label.trim()
             return tr(when (kind) {
-                "allow_once", "approve" -> if (label != "Allow once") label else "允许一次"
+                "approve" -> when (normalized.lowercase()) {
+                    "", "approve", "allow once" -> "批准"
+                    else -> label
+                }
+                "reject" -> when (normalized.lowercase()) {
+                    "", "reject", "deny" -> "拒绝"
+                    else -> label
+                }
+                "allow_once" -> if (normalized != "Allow once" && normalized != "Approve") label else "允许一次"
                 "allow_session" -> if (label != "Allow for this task") label else "本次任务允许"
                 "allow_always" -> when {
                     labelVariant == "uploads" || label == "Always allow uploads to this site" -> "始终允许上传到此网站"
@@ -257,7 +285,7 @@ data class SyncedDecisionOption(
                     label != "Always allow" -> label
                     else -> "始终允许"
                 }
-                "deny", "reject" -> if (label != "Deny") label else "拒绝"
+                "deny" -> if (normalized != "Deny" && normalized != "Reject") label else "拒绝"
                 "deny_always" -> if (label != "Always deny") label else "始终拒绝"
                 "confirm" -> if (label != "Confirm") label else "确认"
                 "cancel" -> if (label != "Cancel") label else "取消"
@@ -288,6 +316,30 @@ data class SyncedDecisionSecretInput(
         get() = readOnly != true
 }
 
+/** Mini App install/update approval metadata attached to a `Mini App` decision. */
+@Serializable
+data class SyncedMiniAppDecision(
+    val appId: String = "",
+    val name: String = "",
+    val description: String = "",
+    val digest: String = "",
+    val isUpdate: Boolean = false,
+    val permissions: List<String> = emptyList(),
+    val codePreview: String? = null
+) {
+    /** Bounded preview so a misbehaving host can never blow up the card. */
+    val boundedCodePreview: String?
+        get() = codePreview?.take(MAX_CODE_PREVIEW_CHARS)?.takeIf { it.isNotBlank() }
+
+    val shortDigest: String
+        get() = if (digest.length <= SHORT_DIGEST_CHARS) digest else digest.take(SHORT_DIGEST_CHARS) + "…"
+
+    companion object {
+        const val MAX_CODE_PREVIEW_CHARS = 4096
+        const val SHORT_DIGEST_CHARS = 12
+    }
+}
+
 @Serializable
 data class SyncedDecision(
     val id: String,
@@ -305,17 +357,25 @@ data class SyncedDecision(
     val status: String = "pending",
     val resolvedOptionId: String? = null,
     val options: List<SyncedDecisionOption> = emptyList(),
-    val secretInput: SyncedDecisionSecretInput? = null
+    val secretInput: SyncedDecisionSecretInput? = null,
+    /** Human-readable caller label (e.g. MCP client name or vault requester). */
+    val callerLabel: String? = null,
+    /** Human-readable source ("Dispatch MCP" | "Password Vault" | "Mini App" | "Peer Sync"). */
+    val sourceName: String? = null,
+    val miniApp: SyncedMiniAppDecision? = null
 ) {
     val platform: PlatformId?
         get() = PlatformId.entries.firstOrNull { it.wireId == platformId }
 
     val sourceBadge: String
-        get() = when (source) {
-            "hermes" -> "Hermes"
-            "muse-sentinel" -> "Muse Sentinel"
-            "ds-bot-secret" -> "DS Bot"
-            else -> "BotArk"
+        get() {
+            sourceName?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+            return when (source) {
+                "hermes" -> "Hermes"
+                "muse-sentinel" -> "Muse Sentinel"
+                "ds-bot-secret" -> "DS Bot"
+                else -> "BotArk"
+            }
         }
 
     fun isPending(nowMs: Double = System.currentTimeMillis().toDouble()): Boolean {
@@ -348,6 +408,12 @@ data class SyncedRoomMember(
 }
 
 @Serializable
+data class SyncedRoomReference(
+    val label: String = "",
+    val text: String = ""
+)
+
+@Serializable
 data class SyncedRoomMessage(
     val id: String,
     val author: String,
@@ -358,12 +424,17 @@ data class SyncedRoomMessage(
     val final: Boolean? = null,
     val handoffBotIds: List<String>? = null,
     val media: List<SyncedMediaPart>? = null,
+    val references: List<SyncedRoomReference>? = null,
     val delivery: String? = null,
     val error: String? = null,
     @Transient val isLocalRelayMessage: Boolean = false
 ) {
     val isUser: Boolean
         get() = authorBotId == null && (author == "User" || author.startsWith("Slack "))
+
+    /** Assistant replies in a branched room can be sent back to the parent as a conclusion. */
+    val isAssistantReply: Boolean
+        get() = !isUser && notice != true && author != "Tool" && text.isNotBlank()
 }
 
 @Serializable
@@ -386,6 +457,42 @@ data class SyncedRoomTaskCounts(
     val total: Int = 0
 )
 
+/** Provenance of a room branched from a parent room message (desktop #272). */
+@Serializable
+data class SyncedRoomBranchOrigin(
+    val parentRoomId: String = "",
+    val parentMessageId: String = "",
+    val parentRoomTitle: String? = null,
+    val branchedAt: Long = 0L
+)
+
+/** Mirrors `MobileSyncedRoomMemory` in src/shared/mobileSync.ts, with defensive defaults. */
+@Serializable
+data class SyncedRoomMemory(
+    val coveredCount: Int = 0,
+    val foldedCount: Int = 0,
+    val decisions: List<String> = emptyList(),
+    val artifacts: List<String> = emptyList(),
+    val digest: List<String> = emptyList(),
+    val archivedDecisions: List<String>? = null,
+    val notes: String? = null,
+    val updatedAtMs: Double = 0.0
+) {
+    val isEmpty: Boolean
+        get() = decisions.isEmpty() && artifacts.isEmpty() && digest.isEmpty() &&
+            archivedDecisions.isNullOrEmpty() && notes.isNullOrBlank()
+}
+
+/** Mirrors `MobileSyncedRoomPromptBudget` in src/shared/mobileSync.ts. */
+@Serializable
+data class SyncedRoomPromptBudget(
+    val preset: String = "default",
+    val maxChars: Int? = null,
+    val memoryMaxChars: Int? = null,
+    val recentWindow: Int? = null,
+    val maxMessageChars: Int? = null
+)
+
 @Serializable
 data class SyncedRoom(
     val id: String,
@@ -405,6 +512,9 @@ data class SyncedRoom(
     val tasks: List<SyncedRoomTask> = emptyList(),
     val messages: List<SyncedRoomMessage> = emptyList(),
     val liveReply: SyncedRoomMessage? = null,
+    val memory: SyncedRoomMemory? = null,
+    val promptBudget: SyncedRoomPromptBudget? = null,
+    val branchOrigin: SyncedRoomBranchOrigin? = null,
     val updatedAtMs: Double = 0.0
 )
 
@@ -465,9 +575,24 @@ data class DirectHermesCredential(
     val displayName: String? = null
 )
 
+const val MOBILE_CAP_ORCA_PLATFORM = "orca-platform-v1"
 const val MOBILE_CAP_ROOM_CREATE = "room-create-v1"
 const val MOBILE_CAP_DECISIONS = "decisions-v1"
 const val MOBILE_CAP_SECRET_INPUT = "secret-input-v1"
+const val MOBILE_CAP_EXTENDED_PLATFORMS = "extended-platforms-v1"
+const val MOBILE_CAP_ROOM_MEMORY = "room-memory-v1"
+const val MOBILE_CAP_SNAPSHOT_PATCH = "snapshot-patch-v1"
+
+/** Every capability this Android build advertises (HTTP `caps` query and WS `hello`). */
+val MOBILE_CLIENT_CAPABILITIES: List<String> = listOf(
+    MOBILE_CAP_ORCA_PLATFORM,
+    MOBILE_CAP_ROOM_CREATE,
+    MOBILE_CAP_DECISIONS,
+    MOBILE_CAP_SECRET_INPUT,
+    MOBILE_CAP_EXTENDED_PLATFORMS,
+    MOBILE_CAP_ROOM_MEMORY,
+    MOBILE_CAP_SNAPSHOT_PATCH
+)
 
 @Serializable
 data class CreateRoomRequest(
@@ -576,8 +701,202 @@ class DecisionRequestTracker {
 
 data class SnapshotFetchResult(
     val snapshot: WorkspaceSnapshot,
-    val capabilities: List<String>
+    val capabilities: List<String>,
+    val snapshotRevision: Long? = null,
+    val snapshotEpoch: String? = null
 )
+
+/**
+ * Sentinel default for [WorkspaceSnapshotPatch.selectedBotId]: kotlinx.serialization
+ * maps both an absent key and an explicit JSON `null` to Kotlin `null` for nullable
+ * properties, so a non-null sentinel distinguishes "omitted" (keep base selection)
+ * from `"selectedBotId": null` (clear selection). An object is never valid on the wire.
+ */
+private val UNSET_SELECTED_BOT: JsonElement = JsonObject(emptyMap())
+
+/**
+ * Dirty-section delta mirroring `MobileWorkspaceSnapshotPatch` in
+ * src/shared/mobileSync.ts. `selectedBotId` uses [UNSET_SELECTED_BOT] so an
+ * explicit `null` (clear selection) is distinguishable from an omitted key.
+ */
+@Serializable
+data class WorkspaceSnapshotPatch(
+    val epoch: String = "",
+    val baseRevision: Long = 0L,
+    val revision: Long = 0L,
+    val updatedAtMs: Double = 0.0,
+    val selectedBotId: JsonElement = UNSET_SELECTED_BOT,
+    val groups: List<SyncedGroup>? = null,
+    val bots: List<SyncedBot>? = null,
+    val accounts: Map<String, SyncedAccount>? = null,
+    val approvals: Map<String, List<SyncedApproval>>? = null,
+    val messages: WorkspaceMessagesPatch? = null,
+    val rooms: WorkspaceRoomsPatch? = null,
+    val decisions: List<SyncedDecision>? = null
+)
+
+@Serializable
+data class WorkspaceMessagesPatch(
+    val upsert: Map<String, List<SyncedMessage>> = emptyMap(),
+    val remove: List<String> = emptyList()
+)
+
+/**
+ * Each `upsert` entry is either a full [SyncedRoom] or a partial `{id, ...changed}`
+ * delta (see `MobileSyncedRoomPatch`); kept as raw [JsonObject] so partial deltas
+ * merge onto the existing room instead of resetting omitted fields to defaults.
+ */
+@Serializable
+data class WorkspaceRoomsPatch(
+    val upsert: List<JsonObject> = emptyList(),
+    val remove: List<String> = emptyList()
+)
+
+private val snapshotPatchJson = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+    explicitNulls = false
+}
+
+private val FULL_ROOM_REQUIRED_KEYS = listOf(
+    "title", "mode", "goal", "isFinal", "running", "turnLimit",
+    "taskCounts", "members", "tasks", "messages", "updatedAtMs"
+)
+
+/** Mirrors `isFullSyncedRoom` in src/shared/mobileSync.ts. */
+internal fun isFullSyncedRoomObject(obj: JsonObject): Boolean =
+    FULL_ROOM_REQUIRED_KEYS.all { key ->
+        val value = obj[key]
+        value != null && value !is JsonNull
+    }
+
+/**
+ * Applies a dirty-section delta immutably, mirroring `applyMobileSnapshotPatch`
+ * in src/shared/mobileSync.ts. Untouched sections keep their references.
+ */
+fun applySnapshotPatch(
+    base: WorkspaceSnapshot,
+    patch: WorkspaceSnapshotPatch,
+    json: Json = snapshotPatchJson
+): WorkspaceSnapshot {
+    var messages = base.messages
+    if (patch.messages != null) {
+        val next = base.messages.toMutableMap()
+        for (botId in patch.messages.remove) next.remove(botId)
+        for ((botId, list) in patch.messages.upsert) next[botId] = list
+        messages = next
+    }
+
+    var rooms = base.rooms
+    if (patch.rooms != null) {
+        val removed = patch.rooms.remove.toHashSet()
+        val upsertById = LinkedHashMap<String, JsonObject>()
+        for (entry in patch.rooms.upsert) {
+            val id = (entry["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: continue
+            upsertById[id] = entry
+        }
+        val seen = HashSet<String>()
+        val merged = ArrayList<SyncedRoom>(base.rooms.size + upsertById.size)
+        for (room in base.rooms) {
+            if (room.id in removed) continue
+            seen.add(room.id)
+            val delta = upsertById[room.id]
+            if (delta == null) {
+                merged.add(room)
+            } else {
+                merged.add(mergeRoomDelta(room, delta, json) ?: room)
+            }
+        }
+        for ((id, delta) in upsertById) {
+            if (id !in seen && id !in removed && isFullSyncedRoomObject(delta)) {
+                runCatching { json.decodeFromJsonElement(SyncedRoom.serializer(), delta) }
+                    .getOrNull()
+                    ?.let { merged.add(it) }
+            }
+        }
+        rooms = merged
+    }
+
+    val selectedBotId = when (val sel = patch.selectedBotId) {
+        UNSET_SELECTED_BOT -> base.selectedBotId
+        is JsonNull -> null
+        is JsonPrimitive -> sel.contentOrNull
+        else -> base.selectedBotId
+    }
+
+    return base.copy(
+        updatedAtMs = patch.updatedAtMs,
+        selectedBotId = selectedBotId,
+        groups = patch.groups ?: base.groups,
+        bots = patch.bots ?: base.bots,
+        accounts = patch.accounts ?: base.accounts,
+        messages = messages,
+        approvals = patch.approvals ?: base.approvals,
+        rooms = rooms,
+        decisions = patch.decisions ?: base.decisions
+    )
+}
+
+private fun mergeRoomDelta(base: SyncedRoom, delta: JsonObject, json: Json): SyncedRoom? {
+    if (isFullSyncedRoomObject(delta)) {
+        return runCatching { json.decodeFromJsonElement(SyncedRoom.serializer(), delta) }.getOrNull()
+    }
+    val baseObj = runCatching { json.encodeToJsonElement(SyncedRoom.serializer(), base) as JsonObject }
+        .getOrNull() ?: return null
+    val merged = baseObj.toMutableMap()
+    for ((key, value) in delta) {
+        if (value is JsonNull) merged.remove(key) else merged[key] = value
+    }
+    return runCatching { json.decodeFromJsonElement(SyncedRoom.serializer(), JsonObject(merged)) }.getOrNull()
+}
+
+sealed interface SnapshotPatchOutcome {
+    data class Applied(val snapshot: WorkspaceSnapshot) : SnapshotPatchOutcome
+    /** Continuity broken (unknown base, revision gap, or epoch change): caller must fetch a full snapshot. */
+    data object NeedsFullSnapshot : SnapshotPatchOutcome
+}
+
+/**
+ * Tracks the desktop `(epoch, revision)` cursor for `snapshot-patch-v1`.
+ * A full WS `snapshot` frame supplies `snapshotRevision` (and `snapshotEpoch`
+ * on newer desktops). When the full frame omits the epoch, the first continuous
+ * patch adopts its epoch so a later desktop restart (new epoch) is still caught.
+ */
+class SnapshotPatchTracker {
+    var revision: Long? = null
+        private set
+    var epoch: String? = null
+        private set
+
+    fun onFullSnapshot(revision: Long?, epoch: String? = null) {
+        this.revision = revision
+        this.epoch = epoch?.takeIf { it.isNotBlank() }
+    }
+
+    fun reset() {
+        revision = null
+        epoch = null
+    }
+
+    fun apply(base: WorkspaceSnapshot, patch: WorkspaceSnapshotPatch): SnapshotPatchOutcome {
+        val current = revision
+        val knownEpoch = epoch
+        val continuous = current != null &&
+            patch.epoch.isNotBlank() &&
+            patch.revision > patch.baseRevision &&
+            patch.baseRevision == current &&
+            (knownEpoch == null || knownEpoch == patch.epoch)
+        if (!continuous) {
+            // Drop the cursor so a stale revision is never reused; the caller re-anchors on the full snapshot.
+            reset()
+            return SnapshotPatchOutcome.NeedsFullSnapshot
+        }
+        val next = applySnapshotPatch(base, patch)
+        revision = patch.revision
+        epoch = patch.epoch
+        return SnapshotPatchOutcome.Applied(next)
+    }
+}
 
 @Serializable
 data class PairedDesktopInfo(
@@ -668,6 +987,9 @@ data class OfflineSyncInnerPayload(
 data class MobileWsEnvelope(
     val type: String = "",
     val snapshot: WorkspaceSnapshot? = null,
+    val snapshotRevision: Long? = null,
+    val snapshotEpoch: String? = null,
+    val patch: WorkspaceSnapshotPatch? = null,
     val botId: String? = null,
     val accountId: String? = null,
     val messageId: String? = null,

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Derived from src/renderer/src/assets/platforms/qwen.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="28dp"
+    android:height="28dp"
+    android:viewportWidth="28"
+    android:viewportHeight="28">
+    <path
+        android:fillColor="#615CED"
+        android:pathData="M8,0 L20,0 A8,8 0 0 1 28,8 L28,20 A8,8 0 0 1 20,28 L8,28 A8,8 0 0 1 0,20 L0,8 A8,8 0 0 1 8,0 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M8,18.5V9.5h2.2l3.8,5.4 3.8,-5.4H20v9h-2.1v-5.5l-3.3,4.7h-1.2L10.1,13v5.5H8z" />
+</vector>

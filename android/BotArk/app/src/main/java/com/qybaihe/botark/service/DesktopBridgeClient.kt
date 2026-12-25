@@ -7,6 +7,7 @@ import com.qybaihe.botark.model.CreateRoomRequest
 import com.qybaihe.botark.model.DecideDecisionApiResponse
 import com.qybaihe.botark.model.DecideDecisionRequest
 import com.qybaihe.botark.model.DirectHermesCredential
+import com.qybaihe.botark.model.MOBILE_CLIENT_CAPABILITIES
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.MobileWsEnvelope
 import com.qybaihe.botark.model.PairApiResponse
@@ -63,8 +64,16 @@ private data class ApprovalDecisionBody(
 private data class SnapshotApiResponse(
     val ok: Boolean = false,
     val snapshot: WorkspaceSnapshot? = null,
-    val capabilities: List<String>? = null
+    val capabilities: List<String>? = null,
+    val snapshotRevision: Long? = null,
+    val snapshotEpoch: String? = null
 )
+
+@Serializable
+private data class SendConclusionBody(val messageId: String)
+
+@Serializable
+private data class WsHelloFrame(val type: String, val capabilities: List<String>)
 
 @Serializable
 private data class DesktopCommandResponse(val messageId: String? = null, val message: String? = null)
@@ -80,14 +89,17 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
 
     companion object {
         /**
-         * Advertised to the desktop:
-         * - `orca-platform-v1`: this build can decode Orca bots/accounts/room members.
-         * - `room-create-v1`: this build can create collaboration rooms when the
-         *   desktop echoes the capability back.
-         * - `decisions-v1`: this build renders unified Decision Inbox quick replies
-         *   when the desktop echoes `decisions-v1`; older desktops use legacy approvals.
+         * Advertised to the desktop (HTTP `caps` query and WS `hello`):
+         * - `orca-platform-v1`: decodes Orca bots/accounts/room members.
+         * - `room-create-v1`: creates collaboration rooms when echoed back.
+         * - `decisions-v1` + `secret-input-v1`: unified Decision Inbox quick replies
+         *   and masked DS Bot secret input.
+         * - `extended-platforms-v1`: decodes Qwen/Doubao/Gemini/Today platforms.
+         * - `room-memory-v1`: decodes room `memory` / `promptBudget` / `branchOrigin` / `references`.
+         * - `snapshot-patch-v1`: applies `snapshot_patch` deltas with epoch/revision checks.
          */
-        const val CAPS_QUERY = "caps=orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1"
+        val CLIENT_CAPABILITIES: List<String> = MOBILE_CLIENT_CAPABILITIES
+        const val CAPS_QUERY = "caps=orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1,extended-platforms-v1,room-memory-v1,snapshot-patch-v1"
         const val WS_PING_INTERVAL_SECONDS = 15L
 
         /** Surface-safe close summary: never includes URLs, tokens, or LAN IPs from exception messages. */
@@ -175,6 +187,20 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
     internal fun createRoomUrl(desktop: PairedDesktopInfo): String =
         "http://${desktop.activeHost}:${desktop.port}/api/mobile/v1/rooms"
 
+    internal fun sendConclusionUrl(desktop: PairedDesktopInfo, roomId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/rooms")
+            .addPathSegment(roomId)
+            .addPathSegment("send-conclusion")
+            .build()
+            .toString()
+
+    internal fun helloFrame(): String =
+        json.encodeToString(WsHelloFrame(type = "hello", capabilities = CLIENT_CAPABILITIES))
+
     internal fun decisionUrl(desktop: PairedDesktopInfo, decisionId: String): String =
         HttpUrl.Builder()
             .scheme("http")
@@ -256,7 +282,9 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             val parsed = json.decodeFromString<SnapshotApiResponse>(raw)
             SnapshotFetchResult(
                 snapshot = parsed.snapshot ?: WorkspaceSnapshot.EMPTY,
-                capabilities = parsed.capabilities.orEmpty()
+                capabilities = parsed.capabilities.orEmpty(),
+                snapshotRevision = parsed.snapshotRevision,
+                snapshotEpoch = parsed.snapshotEpoch
             )
         }
     }
@@ -300,6 +328,15 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
 
     suspend fun stopRoom(desktop: PairedDesktopInfo, roomId: String) {
         postCommand(desktop, "rooms", roomId, "stop", failure = tr("停止协作失败"))
+    }
+
+    /** Sends an assistant reply from a branched room back to its parent room as a conclusion. */
+    suspend fun sendConclusion(desktop: PairedDesktopInfo, roomId: String, messageId: String) {
+        val body = json.encodeToString(SendConclusionBody(messageId = messageId))
+        postCommand(
+            desktop, "rooms", roomId, "send-conclusion",
+            failure = tr("发送结论到主群失败"), body = body.toRequestBody(jsonMedia)
+        )
     }
 
     suspend fun createRoom(
@@ -406,6 +443,8 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         activeSocket = wsClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (activeSocket === webSocket) {
+                    // Idempotent capability upgrade (caps are also in the query string).
+                    webSocket.send(helloFrame())
                     onOpen()
                 }
             }

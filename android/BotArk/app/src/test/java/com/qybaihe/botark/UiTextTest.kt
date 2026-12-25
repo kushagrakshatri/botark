@@ -9,6 +9,7 @@ class UiTextTest {
 
     private fun ja(zh: String): String = UiText.tr(zh, isJapanese = true)
     private fun ko(zh: String): String = UiText.tr(zh, AppLanguage.KO)
+    private fun en(zh: String): String = UiText.tr(zh, AppLanguage.EN)
 
     @Test
     fun roomMemberCountRulesPreferSpecificPatternsOverGenericFallback() {
@@ -135,17 +136,84 @@ class UiTextTest {
     }
 
     @Test
-    fun detectAppLanguageMapsJapaneseAndKoreanTags() {
+    fun detectAppLanguageMapsChineseJapaneseKoreanAndDefaultsToEnglish() {
         assertEquals(AppLanguage.JA, detectAppLanguage(java.util.Locale.JAPAN))
+        assertEquals(AppLanguage.JA, detectAppLanguage(java.util.Locale.forLanguageTag("ja-JP")))
         assertEquals(AppLanguage.KO, detectAppLanguage(java.util.Locale.KOREA))
         assertEquals(AppLanguage.KO, detectAppLanguage(java.util.Locale.forLanguageTag("ko-KR")))
         assertEquals(AppLanguage.ZH, detectAppLanguage(java.util.Locale.SIMPLIFIED_CHINESE))
-        assertEquals(AppLanguage.ZH, detectAppLanguage(java.util.Locale.US))
+        assertEquals(AppLanguage.ZH, detectAppLanguage(java.util.Locale.forLanguageTag("zh-CN")))
+        assertEquals(AppLanguage.ZH, detectAppLanguage(java.util.Locale.forLanguageTag("zh-TW")))
+        assertEquals(AppLanguage.EN, detectAppLanguage(java.util.Locale.US))
+        assertEquals(AppLanguage.EN, detectAppLanguage(java.util.Locale.forLanguageTag("en-GB")))
+        assertEquals(AppLanguage.EN, detectAppLanguage(java.util.Locale.FRANCE))
     }
 
     @Test
-    fun chineseAndUnknownLocalesKeepSourceCopy() {
+    fun englishRendersEnglishCopyInsteadOfChineseFallback() {
+        assertEquals("Offline · 3 members", en("离线 · 3 位成员"))
+        assertEquals("Decision Inbox", en("决策收件箱"))
+        assertEquals("Rooms", en("协作群"))
+        assertEquals("Approvals", en("审批"))
+        assertEquals("Allow once", en("允许一次"))
+        assertEquals("Approve", en("批准"))
+        assertEquals("Turn 2/5 · 3 members", en("第 2/5 轮 · 3 位成员"))
+        assertEquals("Couldn't submit decision (HTTP 500)", en("决策提交失败（HTTP 500）"))
+        assertEquals("5m ago", en("5 分钟前"))
+    }
+
+    @Test
+    fun englishJapaneseAndKoreanShareIdenticalPlainKeysAndRegexRules() {
+        val enKeys = UiText.englishPlain.keys
+        val jaKeys = UiText.plain.keys
+        val koKeys = UiText.koreanPlain.keys
+        assertEquals("JA plain keys drifted from EN", enKeys, jaKeys)
+        assertEquals("KO plain keys drifted from EN", enKeys, koKeys)
+
+        val enPatterns = UiText.englishRules.map { it.first.pattern }
+        val jaPatterns = UiText.rules.map { it.first.pattern }
+        val koPatterns = UiText.koreanRules.map { it.first.pattern }
+        assertEquals("JA regex rules drifted from EN", enPatterns, jaPatterns)
+        assertEquals("KO regex rules drifted from EN", enPatterns, koPatterns)
+    }
+
+    @Test
+    fun newParityStringsTranslateToEnglishJapaneseAndKorean() {
+        val plainSamples = listOf(
+            "批准", "更新", "权限", "查看代码预览", "收起代码预览", "摘要",
+            "分支自原协作群", "原协作群已不在列表中", "发送结论到主群", "发送结论到主群失败",
+            "已发送到主群", "引用", "群记忆", "提示词预算", "关键决策", "产出物",
+            "备注", "预设", "最大字符数", "记忆上限", "最近消息窗口", "单条消息上限",
+            "紧凑", "默认", "自定义", "消息与审批", "只读"
+        )
+        for (zh in plainSamples) {
+            val e = en(zh)
+            val j = ja(zh)
+            val k = ko(zh)
+            assertTrue("EN should translate $zh", e != zh)
+            assertTrue("JA should translate $zh", j != zh)
+            assertTrue("KO should translate $zh", k != zh)
+            assertTrue("KO should not equal JA for $zh", k != j)
+        }
+        assertEquals("Branched from Launch", en("分支自 Launch"))
+        assertEquals("Launch から分岐", ja("分支自 Launch"))
+        assertEquals("Launch에서 분기됨", ko("分支自 Launch"))
+        assertEquals("From Claude Desktop", en("来自 Claude Desktop"))
+        assertEquals("Claude Desktop から", ja("来自 Claude Desktop"))
+        assertEquals("Claude Desktop에서", ko("来自 Claude Desktop"))
+        assertEquals("Qwen needs your decision", en("Qwen 需要你的决策"))
+        assertEquals("Qwen が判断を求めています", ja("Qwen 需要你的决策"))
+        assertEquals("Qwen에 결정이 필요해요", ko("Qwen 需要你的决策"))
+        assertEquals("12 messages folded", en("已折叠 12 条消息"))
+        assertEquals("References (3)", en("引用（3）"))
+        assertEquals("参照（3）", ja("引用（3）"))
+        assertEquals("참조 (3)", ko("引用（3）"))
+    }
+
+    @Test
+    fun chineseLocaleKeepsSourceCopy() {
         assertEquals("离线 · 3 位成员", UiText.tr("离线 · 3 位成员", AppLanguage.ZH))
         assertEquals("决策收件箱", UiText.tr("决策收件箱", AppLanguage.ZH))
+        assertEquals("发送结论到主群", UiText.tr("发送结论到主群", AppLanguage.ZH))
     }
 }

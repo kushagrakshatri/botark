@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Derived from src/renderer/src/assets/platforms/today.png (blue squircle with two vertical dots) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="28dp"
+    android:height="28dp"
+    android:viewportWidth="28"
+    android:viewportHeight="28">
+    <path android:pathData="M9,1 L19,1 A8,8 0 0 1 27,9 L27,19 A8,8 0 0 1 19,27 L9,27 A8,8 0 0 1 1,19 L1,9 A8,8 0 0 1 9,1 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="14"
+                android:startY="1"
+                android:endX="14"
+                android:endY="27">
+                <item
+                    android:offset="0"
+                    android:color="#FF6B9BF4" />
+                <item
+                    android:offset="1"
+                    android:color="#FFB6CFF8" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#F7FBFF"
+        android:pathData="M14,10.2 m-2.4,0 a2.4,2.4 0 1,0 4.8,0 a2.4,2.4 0 1,0 -4.8,0 Z" />
+    <path
+        android:fillColor="#F7FBFF"
+        android:pathData="M14,17.8 m-2.4,0 a2.4,2.4 0 1,0 4.8,0 a2.4,2.4 0 1,0 -4.8,0 Z" />
+</vector>

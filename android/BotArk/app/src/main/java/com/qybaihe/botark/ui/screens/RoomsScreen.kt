@@ -29,17 +29,22 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CallSplit
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -79,7 +84,10 @@ import com.qybaihe.botark.model.CreateRoomRequest
 import com.qybaihe.botark.model.RoomCreateRequestTracker
 import com.qybaihe.botark.model.SyncedRoom
 import com.qybaihe.botark.model.SyncedRoomMember
+import com.qybaihe.botark.model.SyncedRoomMemory
 import com.qybaihe.botark.model.SyncedRoomMessage
+import com.qybaihe.botark.model.SyncedRoomPromptBudget
+import com.qybaihe.botark.model.SyncedRoomReference
 import com.qybaihe.botark.model.SyncedRoomTask
 import com.qybaihe.botark.model.SyncedRoomTaskCounts
 import com.qybaihe.botark.ui.components.renderMarkdown
@@ -414,7 +422,9 @@ fun RoomChatScreen(
     roomId: String,
     onBack: () -> Unit,
     onSend: (String, String) -> Unit,
-    onStop: (String) -> Unit
+    onStop: (String) -> Unit,
+    onOpenRoom: (String) -> Unit = {},
+    onSendConclusion: (roomId: String, messageId: String, onSent: () -> Unit) -> Unit = { _, _, _ -> }
 ) {
     val palette = ArkColors.current
     val room = state.snapshot.rooms.firstOrNull { it.id == roomId }
@@ -426,9 +436,14 @@ fun RoomChatScreen(
     }
 
     val canSend = state.connectionState.isDesktopReachable
+    val branchOrigin = room.branchOrigin
+    val parentRoom = branchOrigin?.let { origin ->
+        state.snapshot.rooms.firstOrNull { it.id == origin.parentRoomId && it.id != room.id }
+    }
     var draft by remember(roomId) { mutableStateOf("") }
     var showInspector by remember(roomId) { mutableStateOf(false) }
     var showTasks by remember(roomId) { mutableStateOf(false) }
+    var sentConclusionIds by remember(roomId) { mutableStateOf(setOf<String>()) }
     val listState = rememberLazyListState()
     val suggestions = remember(draft, room.members) {
         RoomMentionAutocomplete.matchingMembers(RoomMentionAutocomplete.activeQuery(draft), room.members)
@@ -505,6 +520,60 @@ fun RoomChatScreen(
                     .clickable { showInspector = true }
             ) {
                 Icon(Icons.Rounded.People, contentDescription = tr("成员与任务"), tint = palette.textPrimary, modifier = Modifier.size(16.dp))
+            }
+        }
+
+        if (branchOrigin != null) {
+            val parentTitle = parentRoom?.title ?: branchOrigin.parentRoomTitle?.takeIf { it.isNotBlank() }
+            val bannerLabel = if (parentTitle != null) tr("分支自 $parentTitle") else tr("分支自原协作群")
+            val canJump = parentRoom != null
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .padding(horizontal = 14.dp)
+                    .padding(bottom = 6.dp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.prismViolet.copy(alpha = 0.08f))
+                    .border(0.8.dp, palette.prismViolet.copy(alpha = 0.22f), RoundedCornerShape(12.dp))
+                    .then(if (canJump) Modifier.clickable { onOpenRoom(parentRoom!!.id) } else Modifier)
+                    .padding(horizontal = 11.dp, vertical = 8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.CallSplit,
+                    contentDescription = null,
+                    tint = palette.prismViolet,
+                    modifier = Modifier.size(14.dp)
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = bannerLabel,
+                        fontSize = 12.sp,
+                        fontFamily = ArkSansFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (!canJump) {
+                        Text(
+                            text = tr("原协作群已不在列表中"),
+                            fontSize = 10.5.sp,
+                            fontFamily = ArkSansFamily,
+                            color = palette.textTertiary,
+                            maxLines = 1
+                        )
+                    }
+                }
+                if (canJump) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = palette.prismViolet,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
         }
 
@@ -615,7 +684,21 @@ fun RoomChatScreen(
                 }
             }
             items(room.messages, key = { it.id }) { msg ->
-                RoomMessageRow(message = msg, members = room.members)
+                val canSendConclusion = branchOrigin != null && canSend && parentRoom != null && msg.isAssistantReply
+                RoomMessageRow(
+                    message = msg,
+                    members = room.members,
+                    onSendConclusion = if (canSendConclusion) {
+                        {
+                            onSendConclusion(room.id, msg.id) {
+                                sentConclusionIds = sentConclusionIds + msg.id
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    conclusionSent = msg.id in sentConclusionIds
+                )
             }
             val live = room.liveReply
             if (live != null && live.text.isNotEmpty()) {
@@ -796,6 +879,115 @@ fun RoomChatScreen(
                     Text(tr("任务进度"), fontSize = 12.sp, fontFamily = ArkSansFamily, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
                     room.tasks.forEach { task -> RoomTaskRow(task = task) }
                 }
+                val memory = room.memory
+                if (memory != null && !memory.isEmpty) {
+                    HorizontalDivider(color = palette.hairline)
+                    RoomMemorySection(memory = memory)
+                }
+                room.promptBudget?.let { budget ->
+                    HorizontalDivider(color = palette.hairline)
+                    RoomPromptBudgetSection(budget = budget)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoomMemorySection(memory: SyncedRoomMemory) {
+    val palette = ArkColors.current
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = tr("群记忆"),
+                fontSize = 12.sp,
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textSecondary,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = tr("只读"),
+                fontSize = 9.5.sp,
+                fontFamily = ArkSansFamily,
+                color = palette.textTertiary,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(palette.subtleFill)
+                    .padding(horizontal = 6.dp, vertical = 1.5.dp)
+            )
+        }
+        if (memory.foldedCount > 0) {
+            Text(
+                text = tr("已折叠 ${memory.foldedCount} 条消息"),
+                fontSize = 10.5.sp,
+                fontFamily = ArkMonoFamily,
+                color = palette.textTertiary
+            )
+        }
+        RoomMemoryList(tr("关键决策"), memory.decisions + memory.archivedDecisions.orEmpty())
+        RoomMemoryList(tr("产出物"), memory.artifacts)
+        RoomMemoryList(tr("摘要"), memory.digest)
+        memory.notes?.trim()?.takeIf { it.isNotEmpty() }?.let { notes ->
+            RoomMemoryList(tr("备注"), listOf(notes))
+        }
+    }
+}
+
+@Composable
+private fun RoomMemoryList(label: String, items: List<String>) {
+    if (items.isEmpty()) return
+    val palette = ArkColors.current
+    Text(label, fontSize = 11.sp, fontFamily = ArkSansFamily, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+    items.forEach { item ->
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Top) {
+            Box(
+                modifier = Modifier
+                    .padding(top = 5.dp)
+                    .size(4.dp)
+                    .clip(CircleShape)
+                    .background(palette.textTertiary)
+            )
+            Text(
+                text = item,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                fontFamily = ArkSansFamily,
+                color = palette.textSecondary,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun RoomPromptBudgetSection(budget: SyncedRoomPromptBudget) {
+    val palette = ArkColors.current
+    val presetLabel = when (budget.preset) {
+        "compact" -> tr("紧凑")
+        "large" -> tr("大")
+        "custom" -> tr("自定义")
+        else -> tr("默认")
+    }
+    val rows = buildList {
+        add(tr("预设") to presetLabel)
+        budget.maxChars?.let { add(tr("最大字符数") to it.toString()) }
+        budget.memoryMaxChars?.let { add(tr("记忆上限") to it.toString()) }
+        budget.recentWindow?.let { add(tr("最近消息窗口") to it.toString()) }
+        budget.maxMessageChars?.let { add(tr("单条消息上限") to it.toString()) }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = tr("提示词预算"),
+            fontSize = 12.sp,
+            fontFamily = ArkSansFamily,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.textSecondary
+        )
+        rows.forEach { (key, value) ->
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(key, fontSize = 11.5.sp, fontFamily = ArkSansFamily, color = palette.textSecondary, modifier = Modifier.weight(1f))
+                Text(value, fontSize = 11.sp, fontFamily = ArkMonoFamily, color = palette.textPrimary)
             }
         }
     }
@@ -964,7 +1156,12 @@ private fun RoomTaskRow(task: SyncedRoomTask) {
 }
 
 @Composable
-private fun RoomMessageRow(message: SyncedRoomMessage, members: List<SyncedRoomMember>) {
+private fun RoomMessageRow(
+    message: SyncedRoomMessage,
+    members: List<SyncedRoomMember>,
+    onSendConclusion: (() -> Unit)? = null,
+    conclusionSent: Boolean = false
+) {
     val palette = ArkColors.current
     if (message.notice == true) {
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -1087,6 +1284,108 @@ private fun RoomMessageRow(message: SyncedRoomMessage, members: List<SyncedRoomM
                 Text(tr(message.error!!), fontSize = 11.sp, fontFamily = ArkSansFamily, color = palette.rose)
             } else if (message.isUser && message.delivery == "sending") {
                 Text(tr("发送中"), fontSize = 10.sp, fontFamily = ArkMonoFamily, color = palette.textTertiary)
+            }
+            if (!message.references.isNullOrEmpty()) {
+                RoomMessageReferences(references = message.references!!)
+            }
+            if (onSendConclusion != null || conclusionSent) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (conclusionSent) palette.emerald.copy(alpha = 0.12f) else palette.subtleFill)
+                        .then(if (onSendConclusion != null && !conclusionSent) Modifier.clickable { onSendConclusion() } else Modifier)
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (conclusionSent) Icons.Rounded.Check else Icons.AutoMirrored.Rounded.Reply,
+                        contentDescription = null,
+                        tint = if (conclusionSent) palette.emerald else palette.textSecondary,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = if (conclusionSent) tr("已发送到主群") else tr("发送结论到主群"),
+                        fontSize = 10.5.sp,
+                        fontFamily = ArkSansFamily,
+                        fontWeight = FontWeight.Medium,
+                        color = if (conclusionSent) palette.emerald else palette.textSecondary
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoomMessageReferences(references: List<SyncedRoomReference>) {
+    val palette = ArkColors.current
+    var expanded by remember(references) { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(palette.surface)
+                .border(0.8.dp, palette.hairline, CircleShape)
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 9.dp, vertical = 4.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Link,
+                contentDescription = null,
+                tint = palette.accent,
+                modifier = Modifier.size(12.dp)
+            )
+            Text(
+                text = tr("引用（${references.size}）"),
+                fontSize = 10.5.sp,
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary
+            )
+            Icon(
+                imageVector = if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                contentDescription = if (expanded) tr("关闭") else tr("引用"),
+                tint = palette.textTertiary,
+                modifier = Modifier.size(13.dp)
+            )
+        }
+        if (expanded) {
+            references.forEach { ref ->
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.surface)
+                        .border(0.8.dp, palette.hairline, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 9.dp, vertical = 7.dp)
+                ) {
+                    if (ref.label.isNotBlank()) {
+                        Text(
+                            text = ref.label,
+                            fontSize = 11.sp,
+                            fontFamily = ArkSansFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (ref.text.isNotBlank()) {
+                        Text(
+                            text = ref.text,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            fontFamily = ArkSansFamily,
+                            color = palette.textSecondary,
+                            maxLines = 6,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
         }
     }

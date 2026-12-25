@@ -24,10 +24,30 @@ import org.junit.Test
 
 class DesktopBridgeClientTest {
     @Test
-    fun advertisesOrcaPlatformAndRoomCreateCapabilities() {
-        // The desktop only syncs Orca entries and advertises room creation / decisions / secret input to capable clients.
-        val expectedCaps = "caps=orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1"
+    fun advertisesAllSevenCapabilitiesInQueryAndWsHello() {
+        // The desktop gates Orca, room creation, decisions, secret input, extended
+        // platforms, room memory, and snapshot patches on these advertised flags.
+        val expectedFlags = listOf(
+            "orca-platform-v1",
+            "room-create-v1",
+            "decisions-v1",
+            "secret-input-v1",
+            "extended-platforms-v1",
+            "room-memory-v1",
+            "snapshot-patch-v1"
+        )
+        val expectedCaps = "caps=" + expectedFlags.joinToString(",")
         assertEquals(expectedCaps, DesktopBridgeClient.CAPS_QUERY)
+        assertEquals(expectedFlags, DesktopBridgeClient.CLIENT_CAPABILITIES)
+        assertEquals(7, DesktopBridgeClient.CLIENT_CAPABILITIES.size)
+
+        val hello = Json.parseToJsonElement(bridgeResponding { 200 }.helloFrame()) as JsonObject
+        assertEquals(JsonPrimitive("hello"), hello["type"])
+        assertEquals(
+            JsonArray(expectedFlags.map { JsonPrimitive(it) }),
+            hello["capabilities"]
+        )
+
         val bridge = bridgeResponding { 200 }
         assertEquals(
             "http://127.0.0.1:19472/api/mobile/v1/pair?$expectedCaps",
@@ -44,6 +64,10 @@ class DesktopBridgeClientTest {
         assertEquals(
             "http://127.0.0.1:19472/api/mobile/v1/rooms",
             bridge.createRoomUrl(desktop)
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room%2Fbranch/send-conclusion",
+            bridge.sendConclusionUrl(desktop, "room/branch")
         )
         assertEquals(
             "http://127.0.0.1:19472/api/mobile/v1/decisions/hermes:acc_1:req%2F1/decide",
@@ -269,6 +293,41 @@ class DesktopBridgeClientTest {
         val unauthorizedBridge = bridgeResponding(status = { 401 })
         val unauthorized = assertThrows(DesktopBridgeException::class.java) {
             runBlocking { unauthorizedBridge.decideDecision(desktop, "d1", "allow_once", "and_decide_3") }
+        }
+        assertTrue(unauthorized.unauthorized)
+    }
+
+    @Test
+    fun postsSendConclusionToParentRoomWithMessageIdBody() {
+        val path = "/api/mobile/v1/rooms/room%2Fbranch%201/send-conclusion"
+        val okBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == path) 200 else 404 },
+            responseBody = { """{"ok":true,"messageId":"parent_msg_1"}""" }
+        )
+        runBlocking {
+            okBridge.sendConclusion(desktop, "room/branch 1", "msg_assistant_42")
+        }
+        val sent = commands.last()
+        assertEquals("POST", sent.method)
+        assertEquals(path, sent.url.encodedPath)
+        assertEquals("Bearer test-token", sent.header("Authorization"))
+        assertEquals(
+            JsonObject(mapOf("messageId" to JsonPrimitive("msg_assistant_42"))),
+            Json.parseToJsonElement(bodyOf(sent))
+        )
+
+        val failingBridge = bridgeResponding(
+            status = { 404 },
+            responseBody = { """{"ok":false,"code":"parent_missing","message":"Parent room not found"}""" }
+        )
+        val error = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { failingBridge.sendConclusion(desktop, "room_1", "msg_1") }
+        }
+        assertTrue(error.message.orEmpty().isNotBlank())
+
+        val unauthorizedBridge = bridgeResponding(status = { 401 })
+        val unauthorized = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { unauthorizedBridge.sendConclusion(desktop, "room_1", "msg_1") }
         }
         assertTrue(unauthorized.unauthorized)
     }
