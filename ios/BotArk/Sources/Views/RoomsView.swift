@@ -38,6 +38,7 @@ struct RoomsView: View {
     @Bindable var store: BotArkStore
     let onOpenScanner: () -> Void
     let onSelectRoom: (String) -> Void
+    var onSelectBot: ((String) -> Void)? = nil
     @State private var createRoomSession: CreateRoomSession?
 
     private var rooms: [SyncedRoom] {
@@ -105,11 +106,18 @@ struct RoomsView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 10)
 
-                if rooms.isEmpty {
+                if rooms.isEmpty && store.activeLiveRuns.isEmpty {
                     emptyState
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 10) {
+                            LiveRunsSection(
+                                store: store,
+                                onOpenBot: { botId in onSelectBot?(botId) },
+                                onOpenRoom: onSelectRoom
+                            )
+                            .padding(.bottom, 4)
+
                             ForEach(rooms) { room in
                                 Button {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -311,6 +319,9 @@ struct RoomChatView: View {
     @State private var sendError: String?
     @State private var sendingConclusionIds: Set<String> = []
     @State private var sentConclusionIds: Set<String> = []
+    @State private var exportPresenter = TranscriptExportPresenter()
+    @State private var templateState = PromptTemplateComposerState()
+    @State private var didRequestTemplates = false
 
     private var room: SyncedRoom? {
         store.snapshot.collaborationRooms.first { $0.id == roomId }
@@ -348,6 +359,15 @@ struct RoomChatView: View {
                 }
             }
         }
+        .sheet(item: $templateState.fillingTemplate) { template in
+            PromptTemplateFillSheet(
+                template: template,
+                contextName: room?.title ?? ""
+            ) { values in
+                templateState.insert(template, values: values, draft: &draft, contextName: room?.title ?? "")
+            }
+        }
+        .transcriptExportOverlay(exportPresenter)
     }
 
     private func roomCanvas(_ room: SyncedRoom) -> some View {
@@ -391,6 +411,13 @@ struct RoomChatView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(String(localized: "Stop Room"))
+                }
+
+                TranscriptExportMenuButton(
+                    isEnabled: store.connectionState.isDesktopReachable,
+                    presenter: exportPresenter
+                ) { format in
+                    try await store.exportRoomTranscript(roomId: room.id, format: format)
                 }
 
                 Button {
@@ -555,6 +582,22 @@ struct RoomChatView: View {
                 }
             }
 
+            if canSend, let slashQuery = templateState.slashQuery(in: draft) {
+                PromptTemplateSlashPopup(
+                    suggestions: templateState.suggestions(in: draft, templates: store.promptTemplates),
+                    query: slashQuery.query
+                ) { template in
+                    templateState.select(template, draft: &draft, contextName: room.title)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 4)
+                .onAppear {
+                    guard !didRequestTemplates, store.promptTemplates.isEmpty else { return }
+                    didRequestTemplates = true
+                    Task { await store.refreshPromptTemplates() }
+                }
+            }
+
             HStack(alignment: .bottom, spacing: 6) {
                 Button {
                     let prefix = draft.isEmpty || draft.hasSuffix(" ") || draft.hasSuffix("\n") ? "" : " "
@@ -572,16 +615,17 @@ struct RoomChatView: View {
                 .padding(.vertical, 4)
                 .accessibilityLabel(String(localized: "Mention Member"))
 
-                TextField(
-                    canSend ? String(localized: "Message room · @ to mention…") : String(localized: "Offline · Read Only"),
+                ComposerTextView(
                     text: $draft,
-                    axis: .vertical
+                    placeholder: canSend
+                        ? String(localized: "Message room · @ to mention…")
+                        : String(localized: "Offline · Read Only"),
+                    isEnabled: canSend,
+                    isComposing: $templateState.isComposing,
+                    pendingCaretUTF16: $templateState.pendingCaretUTF16
                 )
-                .font(ArkFont.regular(14))
-                .lineLimit(1...5)
-                .disabled(!canSend)
                 .padding(.horizontal, 4)
-                .padding(.vertical, 9)
+                .padding(.vertical, 1)
 
                 let ready = canSend && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 Button {

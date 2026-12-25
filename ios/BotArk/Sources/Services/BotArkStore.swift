@@ -123,6 +123,12 @@ public enum DecisionCardFeedback: Equatable, Sendable {
     case failed(String)
 }
 
+public enum LiveRunStopResult: Equatable, Sendable {
+    case stopped
+    case alreadyFinished
+    case failed(String)
+}
+
 internal protocol DesktopBridgeServing: Sendable {
     func pair(
         payload: PairingPayload
@@ -171,6 +177,18 @@ internal protocol DesktopBridgeServing: Sendable {
         secretValue: String?,
         secretScope: String?
     ) async throws -> DecideDecisionApiResponse
+    func stopLiveRun(desktop: PairedDesktopInfo, runId: String) async throws -> StopLiveRunApiResponse
+    func fetchPromptTemplates(desktop: PairedDesktopInfo) async throws -> [SyncedPromptTemplate]
+    func exportBot(
+        desktop: PairedDesktopInfo,
+        botId: String,
+        format: TranscriptExportFormat
+    ) async throws -> TranscriptExportResult
+    func exportRoom(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        format: TranscriptExportFormat
+    ) async throws -> TranscriptExportResult
     func connectWebSocket(
         desktop: PairedDesktopInfo,
         onOpen: (@Sendable () -> Void)?,
@@ -198,6 +216,10 @@ public final class BotArkStore {
     public var decidingDecisionIds: Set<String> = []
     public var decidingOptionByDecisionId: [String: String] = [:]
     public var decisionFeedback: [String: DecisionCardFeedback] = [:]
+    /// Run IDs with an in-flight stop request (double-tap guard for Live Runs).
+    public var stoppingLiveRunIds: Set<String> = []
+    /// Desktop prompt templates cached in memory and refreshed on pair / reconnect.
+    public private(set) var promptTemplates: [SyncedPromptTemplate] = []
     internal private(set) var postedNotifications: [(id: String, title: String, body: String)] = []
 
     private let bridge: any DesktopBridgeServing
@@ -279,6 +301,20 @@ public final class BotArkStore {
     /// True only when the paired desktop echoed `secret-input-v1`.
     public var supportsSecretInput: Bool {
         connectionState.isDesktopReachable && desktopCapabilities.contains(DesktopBridgeClient.secretInputCapability)
+    }
+
+    /// Live runs mirrored from the desktop (`live-runs-v1`), ordered like the desktop Live Runs panel.
+    public var activeLiveRuns: [SyncedLiveRun] {
+        SyncedLiveRun.sortForDisplay(snapshot.activeRuns ?? [])
+    }
+
+    public func liveRunTargetExists(_ run: SyncedLiveRun) -> Bool {
+        if run.isRoom {
+            guard let roomId = run.roomId else { return false }
+            return snapshot.collaborationRooms.contains { $0.id == roomId }
+        }
+        guard let botId = run.botId else { return false }
+        return snapshot.bots.contains { $0.id == botId }
     }
 
     public var pendingDecisions: [SyncedDecision] {
@@ -421,6 +457,7 @@ public final class BotArkStore {
             applySnapshot(initialSnapshot)
             connectionState = .syncing(hostName: info.hostName, activeHost: info.activeHost)
             openLiveSocket(for: info)
+            Task { await refreshPromptTemplates() }
             if ProcessInfo.processInfo.environment["BOTARK_TEST_PAIR_URI"] == nil {
                 requestNotificationPermission()
             }
@@ -470,6 +507,7 @@ public final class BotArkStore {
                 // and `backoff.attempt` resets only after a stable WS session.
                 connectionState = .syncing(hostName: desktop.hostName, activeHost: best)
                 openLiveSocket(for: desktop)
+                Task { await refreshPromptTemplates() }
                 return
             } catch DesktopBridgeError.unauthorized {
                 lastError = DesktopBridgeError.unauthorized.localizedDescription
@@ -501,6 +539,8 @@ public final class BotArkStore {
         KeychainStore.clearPairedDesktop()
         pairedDesktop = nil
         desktopCapabilities = []
+        promptTemplates = []
+        stoppingLiveRunIds = []
         decidingDecisionIds = []
         decidingOptionByDecisionId = [:]
         decisionFeedback = [:]
@@ -957,6 +997,69 @@ public final class BotArkStore {
             )
         }
         _ = try await bridge.sendConclusionToParent(desktop: desktop, roomId: roomId, messageId: messageId)
+    }
+
+    // MARK: - Live Runs, Prompt Templates & Transcript Export (P1)
+
+    /// Stops a live bot turn or room round on the desktop. Returns `nil` when a stop for the
+    /// same run is already in flight (double-tap guard). Removes the run locally on success
+    /// or `run_not_found`; the next snapshot/patch stays authoritative.
+    @discardableResult
+    public func stopLiveRun(_ run: SyncedLiveRun) async -> LiveRunStopResult? {
+        guard !stoppingLiveRunIds.contains(run.runId) else { return nil }
+        guard let desktop = pairedDesktop, connectionState.isDesktopReachable else {
+            let message = String(localized: "Connect to the desktop app to stop runs.")
+            lastError = message
+            return .failed(message)
+        }
+        stoppingLiveRunIds.insert(run.runId)
+        defer { stoppingLiveRunIds.remove(run.runId) }
+        do {
+            let response = try await bridge.stopLiveRun(desktop: desktop, runId: run.runId)
+            removeActiveRun(runId: run.runId)
+            return (response.isRunNotFound || response.stopped == false) ? .alreadyFinished : .stopped
+        } catch {
+            let message = error.localizedDescription
+            lastError = message
+            return .failed(message)
+        }
+    }
+
+    private func removeActiveRun(runId: String) {
+        guard var runs = snapshot.activeRuns else { return }
+        runs.removeAll { $0.runId == runId }
+        snapshot.activeRuns = runs
+    }
+
+    /// Refreshes the cached desktop prompt templates. Failures keep the previous cache and
+    /// never clobber `lastError` (older desktops may not expose `/prompt-templates`).
+    public func refreshPromptTemplates() async {
+        guard let desktop = pairedDesktop, connectionState.isDesktopReachable else { return }
+        do {
+            let templates = try await bridge.fetchPromptTemplates(desktop: desktop)
+            guard pairedDesktop?.deviceId == desktop.deviceId else { return }
+            promptTemplates = templates
+        } catch {
+            // Keep cached templates; `/` popup simply stays empty when none were fetched.
+        }
+    }
+
+    public func exportBotTranscript(botId: String, format: TranscriptExportFormat) async throws -> TranscriptExportResult {
+        guard let desktop = pairedDesktop, connectionState.isDesktopReachable else {
+            throw DesktopBridgeError.serverError(
+                String(localized: "Connect to the desktop app to export transcripts.")
+            )
+        }
+        return try await bridge.exportBot(desktop: desktop, botId: botId, format: format)
+    }
+
+    public func exportRoomTranscript(roomId: String, format: TranscriptExportFormat) async throws -> TranscriptExportResult {
+        guard let desktop = pairedDesktop, connectionState.isDesktopReachable else {
+            throw DesktopBridgeError.serverError(
+                String(localized: "Connect to the desktop app to export transcripts.")
+            )
+        }
+        return try await bridge.exportRoom(desktop: desktop, roomId: roomId, format: format)
     }
 
     private func upsertRoomMessage(roomId: String, message: SyncedRoomMessage) {

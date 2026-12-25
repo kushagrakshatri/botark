@@ -47,6 +47,24 @@ struct RootTabView: View {
         }
     }
 
+    private func openBotChat(_ botId: String) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            activeRoomId = nil
+            selectedTab = .chats
+            activeChatBotId = botId
+        }
+    }
+
+    private func openRoomChat(_ roomId: String) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            activeChatBotId = nil
+            selectedTab = .rooms
+            activeRoomId = roomId
+        }
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             ArkTheme.canvas.ignoresSafeArea()
@@ -105,12 +123,8 @@ struct RootTabView: View {
                             showQRScanner: $showQRScanner,
                             showAddPicker: $showAddPicker,
                             onPickPlatform: handlePickPlatform,
-                            onSelectBot: { botId in
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                                    activeChatBotId = botId
-                                }
-                            }
+                            onSelectBot: openBotChat,
+                            onSelectRoom: openRoomChat
                         )
                     case .rooms:
                         RoomsView(
@@ -120,7 +134,8 @@ struct RootTabView: View {
                                 withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                     activeRoomId = roomId
                                 }
-                            }
+                            },
+                            onSelectBot: openBotChat
                         )
                     case .approvals:
                         ApprovalsView(store: store)
@@ -219,6 +234,7 @@ struct RootTabView: View {
                             Text(tab.label)
                                 .font(ArkFont.semibold(12.5))
                                 .lineLimit(1)
+                                .fixedSize()
                                 .transition(.opacity.combined(with: .scale(scale: 0.9)))
                         }
                     }

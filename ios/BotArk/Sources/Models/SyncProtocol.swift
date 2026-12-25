@@ -175,7 +175,7 @@ public struct SyncedGroup: Codable, Identifiable, Equatable, Sendable {
         // Older snapshots stored the default in the language active at creation.
         // User-named groups, including names received from a desktop, are data.
         guard id == Self.standaloneDefault.id,
-              name == Self.standaloneDefault.name || name == "个人智能体" || name == "개인 에이전트" else { return name }
+              name == Self.standaloneDefault.name || name == "个人智能体" || name == "개인 에이전트" || name == "パーソナルエージェント" else { return name }
         return bundle.localizedString(forKey: Self.standaloneDefault.name, value: nil, table: nil)
     }
 }
@@ -1012,6 +1012,164 @@ public struct SyncedRoom: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+/// Live bot turn or collaboration room round mirrored from the desktop (`live-runs-v1`).
+/// Decoded defensively so unknown future platforms or partial payloads never break a snapshot.
+public struct SyncedLiveRun: Codable, Identifiable, Equatable, Sendable {
+    public static let summaryMaxChars = 240
+
+    public let runId: String
+    /// "bot" | "room"
+    public let kind: String
+    public let botId: String?
+    public let botName: String
+    public let platformId: PlatformId?
+    public let roomId: String?
+    public let roomTitle: String?
+    /// "queued" | "connecting" | "streaming" | "waiting_tool" | "waiting_approval" | "retrying"
+    public let phase: String
+    /// Epoch milliseconds.
+    public let startedAt: Double
+    /// Epoch milliseconds.
+    public let lastActivityAt: Double
+    public let stuck: Bool
+    public let lastSummary: String?
+
+    public var id: String { runId }
+    public var isRoom: Bool { kind == "room" }
+
+    public init(
+        runId: String,
+        kind: String,
+        botId: String? = nil,
+        botName: String,
+        platformId: PlatformId? = nil,
+        roomId: String? = nil,
+        roomTitle: String? = nil,
+        phase: String,
+        startedAt: Double,
+        lastActivityAt: Double,
+        stuck: Bool = false,
+        lastSummary: String? = nil
+    ) {
+        self.runId = runId
+        self.kind = kind
+        self.botId = botId
+        self.botName = botName
+        self.platformId = platformId
+        self.roomId = roomId
+        self.roomTitle = roomTitle
+        self.phase = phase
+        self.startedAt = startedAt
+        self.lastActivityAt = lastActivityAt
+        self.stuck = stuck
+        self.lastSummary = lastSummary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let started = try container.decodeIfPresent(Double.self, forKey: .startedAt) ?? 0
+        self.init(
+            runId: try container.decode(String.self, forKey: .runId),
+            kind: try container.decodeIfPresent(String.self, forKey: .kind) ?? "bot",
+            botId: try container.decodeIfPresent(String.self, forKey: .botId),
+            botName: try container.decodeIfPresent(String.self, forKey: .botName) ?? "",
+            platformId: (try? container.decodeIfPresent(PlatformId.self, forKey: .platformId)) ?? nil,
+            roomId: try container.decodeIfPresent(String.self, forKey: .roomId),
+            roomTitle: try container.decodeIfPresent(String.self, forKey: .roomTitle),
+            phase: try container.decodeIfPresent(String.self, forKey: .phase) ?? "connecting",
+            startedAt: started,
+            lastActivityAt: try container.decodeIfPresent(Double.self, forKey: .lastActivityAt) ?? started,
+            stuck: try container.decodeIfPresent(Bool.self, forKey: .stuck) ?? false,
+            lastSummary: try container.decodeIfPresent(String.self, forKey: .lastSummary)
+        )
+    }
+
+    /// Primary label for the row: the room title for room runs when available, else the bot name.
+    public var displayTitle: String {
+        if isRoom, let title = roomTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
+        let trimmedBot = botName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedBot.isEmpty { return trimmedBot }
+        return roomTitle ?? ""
+    }
+
+    public var localizedPhaseLabel: String {
+        switch phase {
+        case "queued": return String(localized: "Queued")
+        case "connecting": return String(localized: "Connecting")
+        case "streaming": return String(localized: "Streaming")
+        case "waiting_tool": return String(localized: "Waiting on tool")
+        case "waiting_approval": return String(localized: "Waiting for approval")
+        case "retrying": return String(localized: "Retrying")
+        default: return phase
+        }
+    }
+
+    /// Strips control/bidi characters, collapses whitespace, and caps length for safe display.
+    public var sanitizedSummary: String? {
+        Self.sanitizeSummary(lastSummary)
+    }
+
+    public static func sanitizeSummary(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var scalars = String.UnicodeScalarView()
+        for scalar in raw.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" || scalar == "\t" {
+                scalars.append(" ")
+                continue
+            }
+            if CharacterSet.controlCharacters.contains(scalar) { continue }
+            switch scalar.value {
+            case 0x061C, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069:
+                continue
+            default:
+                scalars.append(scalar)
+            }
+        }
+        let collapsed = String(scalars)
+            .split(separator: " ", omittingEmptySubsequences: true)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return nil }
+        return String(collapsed.prefix(summaryMaxChars))
+    }
+
+    /// Deterministic display order mirroring the desktop Live Runs panel: stuck first, then
+    /// approval waits, then retries, then longest-running (oldest `startedAt`), then `runId`.
+    public static func displayPriority(_ run: SyncedLiveRun) -> Int {
+        if run.stuck { return 0 }
+        if run.phase == "waiting_approval" { return 1 }
+        if run.phase == "retrying" { return 2 }
+        return 3
+    }
+
+    public static func sortForDisplay(_ runs: [SyncedLiveRun]) -> [SyncedLiveRun] {
+        runs.sorted { lhs, rhs in
+            let lp = displayPriority(lhs)
+            let rp = displayPriority(rhs)
+            if lp != rp { return lp < rp }
+            if lhs.startedAt != rhs.startedAt { return lhs.startedAt < rhs.startedAt }
+            return lhs.runId < rhs.runId
+        }
+    }
+}
+
+/// Pure elapsed-time formatter for Live Runs rows (`0:07`, `3:12`, `1:04:09`).
+public enum LiveRunElapsedFormatter {
+    public static func string(startedAtMs: Double, nowMs: Double) -> String {
+        guard startedAtMs.isFinite, startedAtMs > 0, nowMs.isFinite else { return "0:00" }
+        let totalSeconds = Int(max(0, (nowMs - startedAtMs) / 1000).rounded(.down))
+        let hours = totalSeconds / 3600
+        let minutes = (totalSeconds % 3600) / 60
+        let seconds = totalSeconds % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%d:%02d", minutes, seconds)
+    }
+}
+
 public struct WorkspaceSnapshot: Codable, Equatable, Sendable {
     public var version: Int
     public var updatedAtMs: Double
@@ -1024,6 +1182,8 @@ public struct WorkspaceSnapshot: Codable, Equatable, Sendable {
     public var approvals: [String: [SyncedApproval]]
     public var rooms: [SyncedRoom]?
     public var decisions: [SyncedDecision]?
+    /// `live-runs-v1` active runs; absent on older desktops.
+    public var activeRuns: [SyncedLiveRun]? = nil
 
     public static let empty = WorkspaceSnapshot(
         version: 1,
@@ -1036,7 +1196,8 @@ public struct WorkspaceSnapshot: Codable, Equatable, Sendable {
         messages: [:],
         approvals: [:],
         rooms: [],
-        decisions: nil
+        decisions: nil,
+        activeRuns: nil
     )
 
     public var collaborationRooms: [SyncedRoom] { rooms ?? [] }
@@ -1234,10 +1395,13 @@ public struct WorkspaceSnapshotPatch: Codable, Equatable, Sendable {
     public let messages: WorkspaceSnapshotMessagesPatch?
     public let rooms: WorkspaceSnapshotRoomsPatch?
     public let decisions: [SyncedDecision]?
+    public let activeRuns: [SyncedLiveRun]?
+    /// Distinguishes `"activeRuns": null` (clear runs) from an omitted key (keep base runs).
+    public let hasActiveRuns: Bool
 
     private enum CodingKeys: String, CodingKey {
         case epoch, baseRevision, revision, updatedAtMs, selectedBotId
-        case groups, bots, accounts, approvals, messages, rooms, decisions
+        case groups, bots, accounts, approvals, messages, rooms, decisions, activeRuns
     }
 
     public init(
@@ -1253,7 +1417,9 @@ public struct WorkspaceSnapshotPatch: Codable, Equatable, Sendable {
         approvals: [String: [SyncedApproval]]? = nil,
         messages: WorkspaceSnapshotMessagesPatch? = nil,
         rooms: WorkspaceSnapshotRoomsPatch? = nil,
-        decisions: [SyncedDecision]? = nil
+        decisions: [SyncedDecision]? = nil,
+        activeRuns: [SyncedLiveRun]? = nil,
+        hasActiveRuns: Bool = false
     ) {
         self.epoch = epoch
         self.baseRevision = baseRevision
@@ -1268,6 +1434,8 @@ public struct WorkspaceSnapshotPatch: Codable, Equatable, Sendable {
         self.messages = messages
         self.rooms = rooms
         self.decisions = decisions
+        self.activeRuns = activeRuns
+        self.hasActiveRuns = hasActiveRuns || activeRuns != nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -1285,6 +1453,8 @@ public struct WorkspaceSnapshotPatch: Codable, Equatable, Sendable {
         self.messages = try container.decodeIfPresent(WorkspaceSnapshotMessagesPatch.self, forKey: .messages)
         self.rooms = try container.decodeIfPresent(WorkspaceSnapshotRoomsPatch.self, forKey: .rooms)
         self.decisions = try container.decodeIfPresent([SyncedDecision].self, forKey: .decisions)
+        self.hasActiveRuns = container.contains(.activeRuns)
+        self.activeRuns = try container.decodeIfPresent([SyncedLiveRun].self, forKey: .activeRuns)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1303,6 +1473,9 @@ public struct WorkspaceSnapshotPatch: Codable, Equatable, Sendable {
         try container.encodeIfPresent(messages, forKey: .messages)
         try container.encodeIfPresent(rooms, forKey: .rooms)
         try container.encodeIfPresent(decisions, forKey: .decisions)
+        if hasActiveRuns {
+            try container.encode(activeRuns, forKey: .activeRuns)
+        }
     }
 }
 
@@ -1362,6 +1535,7 @@ public func applySnapshotPatch(
     next.messages = messages
     next.rooms = rooms
     if let decisions = patch.decisions { next.decisions = decisions }
+    if patch.hasActiveRuns { next.activeRuns = patch.activeRuns }
     return next
 }
 
@@ -1594,6 +1768,142 @@ public struct DecideDecisionApiResponse: Decodable, Equatable, Sendable {
     public let alreadyResolved: Bool?
     public let code: String?
     public let message: String?
+}
+
+/// `POST /api/mobile/v1/live-runs/:runId/stop` response (`200 { ok, stopped }` or `404 { ok: false, code: "run_not_found" }`).
+public struct StopLiveRunApiResponse: Decodable, Equatable, Sendable {
+    public let ok: Bool
+    public let stopped: Bool?
+    public let code: String?
+    public let message: String?
+
+    public init(ok: Bool, stopped: Bool? = nil, code: String? = nil, message: String? = nil) {
+        self.ok = ok
+        self.stopped = stopped
+        self.code = code
+        self.message = message
+    }
+
+    public var isRunNotFound: Bool { !ok && code == "run_not_found" }
+}
+
+/// Composer prompt template mirrored from the desktop (`GET /api/mobile/v1/prompt-templates`).
+public struct SyncedPromptTemplate: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let description: String?
+    public let trigger: String?
+    public let category: String?
+    public let body: String
+    public let variables: [String]
+    public let updatedAt: Double
+
+    public init(
+        id: String,
+        title: String,
+        description: String? = nil,
+        trigger: String? = nil,
+        category: String? = nil,
+        body: String,
+        variables: [String] = [],
+        updatedAt: Double = 0
+    ) {
+        self.id = id
+        self.title = title
+        self.description = description
+        self.trigger = trigger
+        self.category = category
+        self.body = body
+        self.variables = variables
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let body = try container.decodeIfPresent(String.self, forKey: .body) ?? ""
+        let decodedVariables = try container.decodeIfPresent([String].self, forKey: .variables)
+        self.init(
+            id: try container.decode(String.self, forKey: .id),
+            title: try container.decodeIfPresent(String.self, forKey: .title) ?? "",
+            description: try container.decodeIfPresent(String.self, forKey: .description),
+            trigger: try container.decodeIfPresent(String.self, forKey: .trigger),
+            category: try container.decodeIfPresent(String.self, forKey: .category),
+            body: body,
+            variables: decodedVariables ?? PromptTemplateEngine.extractVariables(in: body),
+            updatedAt: try container.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+        )
+    }
+
+    /// User-fillable `{{variable}}` names (reserved `date`/`bot`/`clipboard`/`cursor` excluded).
+    /// Prefers the server list when present and falls back to scanning the body.
+    public var fillableVariables: [String] {
+        let reserved = Set(PromptTemplateEngine.reservedVariables)
+        let source = variables.isEmpty ? PromptTemplateEngine.extractVariables(in: body) : variables
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in source {
+            guard let name = PromptTemplateEngine.normalizeVariableName(raw),
+                  !reserved.contains(name),
+                  seen.insert(name).inserted else { continue }
+            result.append(name)
+        }
+        return result
+    }
+}
+
+public struct PromptTemplatesApiResponse: Decodable, Equatable, Sendable {
+    public let ok: Bool
+    public let templates: [SyncedPromptTemplate]?
+    public let code: String?
+    public let message: String?
+}
+
+public enum TranscriptExportFormat: String, Codable, CaseIterable, Identifiable, Sendable {
+    case md
+    case json
+
+    public var id: String { rawValue }
+    public var fileExtension: String { rawValue }
+}
+
+/// `GET /api/mobile/v1/bots/:botId/export` and `/rooms/:roomId/export` payload.
+public struct TranscriptExportResult: Decodable, Equatable, Sendable {
+    public let ok: Bool
+    public let format: String
+    public let filename: String
+    public let mimeType: String
+    public let content: String
+    public let truncated: Bool
+
+    public init(
+        ok: Bool = true,
+        format: String,
+        filename: String,
+        mimeType: String,
+        content: String,
+        truncated: Bool = false
+    ) {
+        self.ok = ok
+        self.format = format
+        self.filename = filename
+        self.mimeType = mimeType
+        self.content = content
+        self.truncated = truncated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try container.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        self.format = try container.decodeIfPresent(String.self, forKey: .format) ?? "md"
+        self.filename = try container.decodeIfPresent(String.self, forKey: .filename) ?? ""
+        self.mimeType = try container.decodeIfPresent(String.self, forKey: .mimeType) ?? "text/plain"
+        self.content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
+        self.truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, format, filename, mimeType, content, truncated
+    }
 }
 
 /// Reuses one idempotency key across retries of the same `[decisionId, optionId]` tap.

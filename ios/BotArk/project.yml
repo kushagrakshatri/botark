@@ -23,6 +23,11 @@ targets:
     sources:
       - path: Sources
       - path: Resources
+      - path: Sources/Models/PromptTemplateEngine.swift
+      - path: Sources/Views/ComposerTextView.swift
+      - path: Sources/Views/LiveRunsSection.swift
+      - path: Sources/Views/PromptTemplateViews.swift
+      - path: Sources/Views/TranscriptExportSupport.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.qybaihe.botark.ios
@@ -72,6 +77,7 @@ targets:
     platform: iOS
     sources:
       - path: BotArkTests
+      - path: BotArkTests/MobileP1Tests.swift
     dependencies:
       - target: BotArk
     settings:

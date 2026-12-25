@@ -104,6 +104,28 @@ private actor MockDesktopBridge: DesktopBridgeServing {
         DecideDecisionApiResponse(ok: true, decisionId: decisionId, optionId: optionId, status: "resolved", alreadyResolved: false, code: nil, message: nil)
     }
 
+    func stopLiveRun(desktop: PairedDesktopInfo, runId: String) async throws -> StopLiveRunApiResponse {
+        StopLiveRunApiResponse(ok: true, stopped: true)
+    }
+
+    func fetchPromptTemplates(desktop: PairedDesktopInfo) async throws -> [SyncedPromptTemplate] { [] }
+
+    func exportBot(
+        desktop: PairedDesktopInfo,
+        botId: String,
+        format: TranscriptExportFormat
+    ) async throws -> TranscriptExportResult {
+        TranscriptExportResult(format: format.rawValue, filename: "bot.\(format.rawValue)", mimeType: "text/plain", content: "")
+    }
+
+    func exportRoom(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        format: TranscriptExportFormat
+    ) async throws -> TranscriptExportResult {
+        TranscriptExportResult(format: format.rawValue, filename: "room.\(format.rawValue)", mimeType: "text/plain", content: "")
+    }
+
     func connectWebSocket(
         desktop: PairedDesktopInfo,
         onOpen: (@Sendable () -> Void)?,
@@ -611,7 +633,7 @@ final class DesktopBridgeReconnectTests: XCTestCase {
         third.onDisconnect(WebSocketDisconnectDiagnostic(closeCode: 1006, errorDomain: nil, errorCode: nil, summary: "close=1006"))
     }
 
-    func testAdvertisedSyncCapabilitiesIncludeAllSevenFlagsAndHelloFrame() throws {
+    func testAdvertisedSyncCapabilitiesIncludeAllEightFlagsAndHelloFrame() throws {
         let expected = [
             "orca-platform-v1",
             "room-create-v1",
@@ -619,7 +641,8 @@ final class DesktopBridgeReconnectTests: XCTestCase {
             "secret-input-v1",
             "extended-platforms-v1",
             "room-memory-v1",
-            "snapshot-patch-v1"
+            "snapshot-patch-v1",
+            "live-runs-v1"
         ]
         XCTAssertEqual(DesktopBridgeClient.syncCapabilityList, expected)
         XCTAssertEqual(DesktopBridgeClient.syncCapabilities, expected.joined(separator: ","))

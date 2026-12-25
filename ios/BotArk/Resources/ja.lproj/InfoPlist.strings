@@ -1,0 +1,3 @@
+/* BotArk Japanese localization. English defaults are in the Swift source. */
+"NSCameraUsageDescription" = "コンピュータの BotArk に表示された QR コードをスキャンして、このデバイスをペアリングします。";
+"NSLocalNetworkUsageDescription" = "BotArk はペアリング済みのコンピュータに接続するためにローカルネットワークを使用します。";

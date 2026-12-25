@@ -36,6 +36,9 @@ Native **SwiftUI (iOS 17+)** companion app for **BotArk Desktop**, designed arou
    - **Decision Inbox**: unified approvals with source-specific badges and icons (Hermes, Muse Sentinel, DS Bot secret inputs, Dispatch MCP, Password Vault, Mini App, Peer Sync), caller subtitles, and expandable Mini App disclosures (digest, permissions, code preview).
    - **Collaboration Rooms (协作群)**: open desktop rooms, follow live turns and task progress, send `@mention` briefs, stop a round, or tap **+** in the Rooms tab to create a new room on the paired desktop (2–6 connected desktop bots, optional initial goal, auto/manual reply mode, 1–24 turn limit). Orca and Today bots are 1-1 only and phone-local standalone bots are not room members. Creating rooms requires a desktop that advertises `room-create-v1`; the button is hidden automatically on older desktops.
    - **Branched Rooms & Room Context**: branched rooms show a "Branched from …" banner with jump-to-parent and a "Send conclusion to parent" action on assistant replies; messages render expandable reference chips; the room inspector includes read-only Room Memory (decisions, artifacts, summary, notes) and Prompt Budget sections.
+   - **Live Runs Overview (`live-runs-v1`)**: when the paired desktop reports `activeRuns`, a Live Runs card appears at the top of the Chats and Rooms tabs showing each running bot turn or room round with its platform badge, localized phase, live-ticking elapsed time, a **Stuck** badge when the desktop flags a stalled run, and the latest activity summary. Tap a row to jump straight to the bot chat or room, or tap **Stop** (with confirmation and double-tap protection) to interrupt the run via `POST /api/mobile/v1/live-runs/:runId/stop`.
+   - **Transcript Export & Copy as Markdown**: the `⋯` menu in bot chats and room headers offers **Export Markdown…**, **Export JSON…** (via the iOS share sheet, using a sanitized server filename in a temporary directory that is cleaned up afterwards), and **Copy as Markdown** with a confirmation banner and a notice when the desktop shortened the export to fit mobile sync limits (`GET /api/mobile/v1/bots/:botId/export` and `/rooms/:roomId/export?format=md|json`).
+   - **Prompt Templates in Composer**: templates are fetched from `GET /api/mobile/v1/prompt-templates`, cached in the store, and refreshed on connect. Typing `/` at the start of a chat or room composer opens a filtered popup (matching `trigger`/`title`; IME-safe so Japanese, Chinese and Korean composition is never interrupted). Templates with `{{variables}}` open a fill sheet before inserting into the draft — templates are never auto-sent — and `{{cursor}}`, `{{clipboard}}`, `{{date}}`, and `{{bot}}` are supported.
 
 2. **Channel 2 — Encrypted AirDrop Offline Bundle (`.botark-sync`) & Hermes Direct Mode**
    - Even without shared Wi-Fi, export an **AES-256-GCM** encrypted `.botark-sync` file from BotArk Desktop and AirDrop it to your iPhone.
@@ -63,7 +66,7 @@ xcodegen generate
 xcodebuild test \
   -project BotArk.xcodeproj \
   -scheme BotArk \
-  -destination 'platform=iOS Simulator,name=iPhone 15 Pro' \
+  -destination 'platform=iOS Simulator,name=iPhone 17e' \
   CODE_SIGNING_ALLOWED=NO
 ```
 
@@ -77,11 +80,19 @@ xcodebuild test \
 ### Localization
 
 BotArk's iOS interface follows the app language selected by iOS. English is the
-development language and fallback; Simplified Chinese and Korean are bundled
-alongside it. Third-party web pages, agent output and server-provided messages
-retain their original language.
+development language and fallback; Simplified Chinese, Korean, and Japanese are
+bundled alongside it. Third-party web pages, agent output and server-provided
+messages retain their original language.
 
 For app-owned copy, use `String(localized:)` and update the corresponding
-`Resources/en.lproj`, `Resources/zh-Hans.lproj` and `Resources/ko.lproj`
-entries. Keep format placeholders consistent across languages. Camera and
-local-network prompts use the `InfoPlist.strings` tables.
+`Resources/en.lproj`, `Resources/zh-Hans.lproj`, `Resources/ko.lproj` and
+`Resources/ja.lproj` entries. Keep format placeholders consistent across
+languages. Camera and local-network prompts use the `InfoPlist.strings` tables.
+The unit test suite verifies that every `en` key exists in `zh-Hans`, `ko`, and
+`ja` with identical format specifiers.
+
+When adding a new `.lproj` locale or Swift source file without `xcodegen`
+installed, register it in both `project.yml` (new `.lproj` folders under
+`Resources` are picked up automatically, including `knownRegions` and variant
+groups) and `BotArk.xcodeproj/project.pbxproj` (`PBXFileReference`,
+`PBXBuildFile`, group children, `knownRegions`, and `PBXVariantGroup` children).

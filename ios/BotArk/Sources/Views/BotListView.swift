@@ -6,6 +6,7 @@ struct BotListView: View {
     @Binding var showAddPicker: Bool
     let onPickPlatform: (PlatformId) -> Void
     let onSelectBot: (String) -> Void
+    var onSelectRoom: ((String) -> Void)? = nil
 
     @State private var selectedPlatform: PlatformId? = nil
     @State private var glowBreath = false
@@ -264,6 +265,13 @@ struct BotListView: View {
     private var workspaceFeed: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
+                LiveRunsSection(
+                    store: store,
+                    onOpenBot: onSelectBot,
+                    onOpenRoom: { roomId in onSelectRoom?(roomId) }
+                )
+                .padding(.top, 2)
+
                 platformFilterStrip
                     .padding(.top, 2)
 

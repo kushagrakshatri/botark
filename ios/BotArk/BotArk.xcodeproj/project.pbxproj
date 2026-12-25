@@ -34,6 +34,12 @@
 		F1EB6DA6B413A0414D6E7B39 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DAD3586F316948194631689 /* KeychainStore.swift */; };
 		F899D10530639F1FA1B3DD73 /* ApprovalsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D58FAF1BF12C3BADE6AF0C5 /* ApprovalsView.swift */; };
 		F8C40DA2C27CE2B9F0E55FE5 /* QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46B91B7B4B2C0786F1752C45 /* QRScannerView.swift */; };
+		B1A700000000000000000101 /* PromptTemplateEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000102 /* PromptTemplateEngine.swift */; };
+		B1A700000000000000000103 /* ComposerTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000104 /* ComposerTextView.swift */; };
+		B1A700000000000000000105 /* LiveRunsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000106 /* LiveRunsSection.swift */; };
+		B1A700000000000000000107 /* PromptTemplateViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000108 /* PromptTemplateViews.swift */; };
+		B1A700000000000000000109 /* TranscriptExportSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A70000000000000000010A /* TranscriptExportSupport.swift */; };
+		B1A70000000000000000010B /* MobileP1Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A70000000000000000010C /* MobileP1Tests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -50,9 +56,11 @@
 		5A946DAD022645259F6F5303 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		5A946DAD022645259F6F5304 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = zh-Hans; path = zh-Hans.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		5A946DAD022645259F6F5305 /* ko */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ko; path = ko.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		B1A70000000000000000010D /* ja */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ja; path = ja.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		5A946DAD022645259F6F5313 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
 		5A946DAD022645259F6F5314 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = zh-Hans; path = zh-Hans.lproj/Localizable.strings; sourceTree = "<group>"; };
 		5A946DAD022645259F6F5315 /* ko */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ko; path = ko.lproj/Localizable.strings; sourceTree = "<group>"; };
+		B1A70000000000000000010E /* ja */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ja; path = ja.lproj/Localizable.strings; sourceTree = "<group>"; };
 		063FAFCB0FC48429332792E7 /* SyncProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncProtocolTests.swift; sourceTree = "<group>"; };
 		7A292002B66B7B8C74931102 /* DesktopBridgeReconnectTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopBridgeReconnectTests.swift; sourceTree = "<group>"; };
 		0D421E4D33505238D2C84C35 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
@@ -81,6 +89,12 @@
 		DD2C91A7CE05653D5CFEF104 /* RoomsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoomsView.swift; sourceTree = "<group>"; };
 		F3FA2D59707EA72BF86B1743 /* SyncCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncCrypto.swift; sourceTree = "<group>"; };
 		F6F6463B8194B75E651BD4DE /* BotArkApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BotArkApp.swift; sourceTree = "<group>"; };
+		B1A700000000000000000102 /* PromptTemplateEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptTemplateEngine.swift; sourceTree = "<group>"; };
+		B1A700000000000000000104 /* ComposerTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerTextView.swift; sourceTree = "<group>"; };
+		B1A700000000000000000106 /* LiveRunsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveRunsSection.swift; sourceTree = "<group>"; };
+		B1A700000000000000000108 /* PromptTemplateViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptTemplateViews.swift; sourceTree = "<group>"; };
+		B1A70000000000000000010A /* TranscriptExportSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptExportSupport.swift; sourceTree = "<group>"; };
+		B1A70000000000000000010C /* MobileP1Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileP1Tests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -124,12 +138,16 @@
 				F6F6463B8194B75E651BD4DE /* BotArkApp.swift */,
 				6C926A7C489C17FB34A432FA /* BotListView.swift */,
 				0D421E4D33505238D2C84C35 /* ChatView.swift */,
+				B1A700000000000000000104 /* ComposerTextView.swift */,
+				B1A700000000000000000106 /* LiveRunsSection.swift */,
 				A1C9998F25E8CAF5F0B3DE9C /* PlatformBadgeView.swift */,
+				B1A700000000000000000108 /* PromptTemplateViews.swift */,
 				46B91B7B4B2C0786F1752C45 /* QRScannerView.swift */,
 				DD2C91A7CE05653D5CFEF104 /* RoomsView.swift */,
 				DD2C91A7CE05653D5CFEF103 /* RootTabView.swift */,
 				25BD4034BCAC8D4410013E12 /* StandaloneBotWebView.swift */,
 				53CE6D2458F68E63E53D7FB4 /* SyncSettingsView.swift */,
+				B1A70000000000000000010A /* TranscriptExportSupport.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -172,6 +190,7 @@
 			children = (
 				063FAFCB0FC48429332792E7 /* SyncProtocolTests.swift */,
 				7A292002B66B7B8C74931102 /* DesktopBridgeReconnectTests.swift */,
+				B1A70000000000000000010C /* MobileP1Tests.swift */,
 			);
 			path = BotArkTests;
 			sourceTree = "<group>";
@@ -179,6 +198,7 @@
 		FEF165AB4494412C3257214C /* Models */ = {
 			isa = PBXGroup;
 			children = (
+				B1A700000000000000000102 /* PromptTemplateEngine.swift */,
 				9BED8010708C71AD4DDBD184 /* SyncProtocol.swift */,
 			);
 			path = Models;
@@ -242,6 +262,7 @@
 				en,
 				"zh-Hans",
 				ko,
+				ja,
 			);
 			mainGroup = 3D22DBBEE742E79C76B7206A;
 			minimizedProjectReferenceProxies = 1;
@@ -285,10 +306,14 @@
 				7DEFDEAA5AECC8E3BD6651E3 /* BotArkStore.swift in Sources */,
 				C6E9D1C77DCF59509D0BF5DC /* BotListView.swift in Sources */,
 				AC99A0A9940C8F36BC566BF0 /* ChatView.swift in Sources */,
+				B1A700000000000000000103 /* ComposerTextView.swift in Sources */,
 				EEACECD7D25DF2FEDFD26B71 /* DesktopBridgeClient.swift in Sources */,
 				4C7ACF35171F48BB1F1DF925 /* DirectHermesClient.swift in Sources */,
 				F1EB6DA6B413A0414D6E7B39 /* KeychainStore.swift in Sources */,
+				B1A700000000000000000105 /* LiveRunsSection.swift in Sources */,
 				D04F5894C92A08315C0D6FD7 /* PlatformBadgeView.swift in Sources */,
+				B1A700000000000000000101 /* PromptTemplateEngine.swift in Sources */,
+				B1A700000000000000000107 /* PromptTemplateViews.swift in Sources */,
 				F8C40DA2C27CE2B9F0E55FE5 /* QRScannerView.swift in Sources */,
 				75572630A7938AE162D6C924 /* RoomsView.swift in Sources */,
 				75572630A7938AE162D6C923 /* RootTabView.swift in Sources */,
@@ -296,6 +321,7 @@
 				19A641BF12E3005FD8CC3291 /* SyncCrypto.swift in Sources */,
 				31836BB72159C6351E402046 /* SyncProtocol.swift in Sources */,
 				66503001C65F11F6E60CA420 /* SyncSettingsView.swift in Sources */,
+				B1A700000000000000000109 /* TranscriptExportSupport.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -305,6 +331,7 @@
 			files = (
 				0DB9B3C5B66B7B8C7493110C /* SyncProtocolTests.swift in Sources */,
 				7A292001B66B7B8C74931101 /* DesktopBridgeReconnectTests.swift in Sources */,
+				B1A70000000000000000010B /* MobileP1Tests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -325,6 +352,7 @@
 				5A946DAD022645259F6F5303 /* en */,
 				5A946DAD022645259F6F5304 /* zh-Hans */,
 				5A946DAD022645259F6F5305 /* ko */,
+				B1A70000000000000000010D /* ja */,
 			);
 			name = InfoPlist.strings;
 			sourceTree = "<group>";
@@ -335,6 +363,7 @@
 				5A946DAD022645259F6F5313 /* en */,
 				5A946DAD022645259F6F5314 /* zh-Hans */,
 				5A946DAD022645259F6F5315 /* ko */,
+				B1A70000000000000000010E /* ja */,
 			);
 			name = Localizable.strings;
 			sourceTree = "<group>";
