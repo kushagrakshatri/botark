@@ -1656,6 +1656,13 @@ export class MobileSyncServer {
             supportsDecisions: caps.has(MOBILE_SYNC_DECISIONS_CAPABILITY),
             supportsSecretInput: caps.has(MOBILE_SYNC_SECRET_INPUT_CAPABILITY)
           })
+          // Patch-capable clients fall back here after an epoch/revision gap;
+          // returning the exact server tracker values lets them accept the next
+          // continuous `snapshot_patch` instead of refetching on every patch.
+          // Omitted without `snapshot-patch-v1` (legacy clients stay byte-identical)
+          // or before an epoch exists.
+          const includeSyncCursor =
+            caps.has(MOBILE_SYNC_SNAPSHOT_PATCH_CAPABILITY) && this.syncEpoch !== undefined
           sendJson(res, 200, {
             ok: true,
             snapshot: this.snapshotForClient({
@@ -1665,6 +1672,9 @@ export class MobileSyncServer {
               supportsDecisions: caps.has(MOBILE_SYNC_DECISIONS_CAPABILITY),
               supportsSecretInput: caps.has(MOBILE_SYNC_SECRET_INPUT_CAPABILITY)
             }),
+            ...(includeSyncCursor
+              ? { snapshotRevision: this.syncRevision, snapshotEpoch: this.syncEpoch }
+              : {}),
             ...(serverCaps ? { capabilities: serverCaps } : {})
           })
         } else {

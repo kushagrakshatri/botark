@@ -1,6 +1,7 @@
 import { WebSocket } from 'ws'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  applyMobileSnapshotPatch,
   MOBILE_SYNC_DECISIONS_CAPABILITY,
   MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY,
   MOBILE_SYNC_ORCA_PLATFORM_CAPABILITY,
@@ -497,6 +498,103 @@ describe('POST /api/mobile/v1/rooms/:roomId/send-conclusion', () => {
       expect(res.status).toBe(503)
       expect(await res.json()).toMatchObject({ ok: false, code: 'unavailable' })
     } finally {
+      await server.stop()
+    }
+  })
+})
+
+describe('GET /api/mobile/v1/snapshot patch-recovery cursor', () => {
+  it('returns the exact snapshotRevision/snapshotEpoch that the next continuous snapshot_patch builds on', async () => {
+    let refreshes = 0
+    const server = new MobileSyncServer({
+      defaultPort: 0,
+      refreshSnapshot: async () => { refreshes++ }
+    })
+    const sockets: WebSocket[] = []
+    try {
+      const patchCaps = `${MOBILE_SYNC_SNAPSHOT_PATCH_CAPABILITY},${MOBILE_SYNC_ORCA_PLATFORM_CAPABILITY},${MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY}`
+      const { base, deviceToken } = await pair(server, patchCaps)
+
+      // Before any renderer epoch exists, no cursor is emitted.
+      const beforeEpoch = await fetch(`${base}/api/mobile/v1/snapshot?caps=${patchCaps}`, {
+        headers: { Authorization: `Bearer ${deviceToken}` }
+      }).then((r) => r.json() as Promise<Record<string, unknown>>)
+      expect('snapshotRevision' in beforeEpoch).toBe(false)
+      expect('snapshotEpoch' in beforeEpoch).toBe(false)
+
+      server.updateSnapshot(makeSnapshot(), true, { epoch: 'ep-recover', revision: 1 })
+      server.applySnapshotPatch({
+        epoch: 'ep-recover',
+        baseRevision: 1,
+        revision: 2,
+        updatedAtMs: 2,
+        messages: {
+          upsert: {
+            bot_qwen: [{ id: 'm_qwen', botId: 'bot_qwen', accountId: 'acc_qwen', role: 'bot', text: 'v2', createdAt: 2 }]
+          },
+          remove: []
+        }
+      })
+
+      // A WS client with the same capabilities sees revision 2 on its snapshot frame.
+      const ws = new WebSocket(`${base.replace('http:', 'ws:')}/api/mobile/v1/ws?token=${deviceToken}&caps=${patchCaps}`)
+      sockets.push(ws)
+      const frames: Array<Record<string, any>> = []
+      ws.on('message', (raw) => frames.push(JSON.parse(String(raw))))
+      await vi.waitFor(() => expect(frames.length).toBeGreaterThanOrEqual(1))
+      expect(frames[0]).toMatchObject({ type: 'snapshot', snapshotRevision: 2 })
+
+      // HTTP fallback after a patch gap returns the same revision plus the epoch.
+      const recovered = await fetch(`${base}/api/mobile/v1/snapshot?caps=${patchCaps}`, {
+        headers: { Authorization: `Bearer ${deviceToken}` }
+      }).then((r) => r.json() as Promise<{
+        ok: boolean
+        snapshot: MobileWorkspaceSnapshot
+        snapshotRevision?: number
+        snapshotEpoch?: string
+      }>)
+      expect(recovered.ok).toBe(true)
+      expect(recovered.snapshotRevision).toBe(2)
+      expect(recovered.snapshotEpoch).toBe('ep-recover')
+      expect(recovered.snapshotRevision).toBe(frames[0]!.snapshotRevision)
+      expect(recovered.snapshot.messages['bot_qwen']?.[0]?.text).toBe('v2')
+
+      // Also negotiable via the X-Botark-Capabilities header.
+      const viaHeader = await fetch(`${base}/api/mobile/v1/snapshot`, {
+        headers: { Authorization: `Bearer ${deviceToken}`, 'X-Botark-Capabilities': patchCaps }
+      }).then((r) => r.json() as Promise<{ snapshotRevision?: number; snapshotEpoch?: string }>)
+      expect(viaHeader).toMatchObject({ snapshotRevision: 2, snapshotEpoch: 'ep-recover' })
+
+      // A continuous patch building on baseRevision=2 is accepted (no resync) and
+      // applies cleanly on top of the HTTP-recovered snapshot.
+      const refreshesBefore = refreshes
+      const nextPatch = {
+        epoch: 'ep-recover',
+        baseRevision: recovered.snapshotRevision!,
+        revision: recovered.snapshotRevision! + 1,
+        updatedAtMs: 3,
+        messages: {
+          upsert: {
+            bot_qwen: [{ id: 'm_qwen', botId: 'bot_qwen', accountId: 'acc_qwen', role: 'bot' as const, text: 'v3', createdAt: 3 }]
+          },
+          remove: []
+        }
+      }
+      server.applySnapshotPatch(nextPatch)
+      await vi.waitFor(() => expect(frames.some((f) => f.type === 'snapshot_patch')).toBe(true))
+      expect(refreshes).toBe(refreshesBefore)
+      const wsPatch = frames.find((f) => f.type === 'snapshot_patch')!
+      expect(wsPatch.patch).toMatchObject({ epoch: 'ep-recover', baseRevision: 2, revision: 3 })
+      const applied = applyMobileSnapshotPatch(recovered.snapshot, nextPatch)
+      expect(applied.messages['bot_qwen']?.[0]?.text).toBe('v3')
+
+      // Legacy clients without snapshot-patch-v1 keep a byte-compatible response (no cursor keys).
+      const legacy = await fetch(`${base}/api/mobile/v1/snapshot?caps=${LEGACY_CAPS}`, {
+        headers: { Authorization: `Bearer ${deviceToken}` }
+      }).then((r) => r.json() as Promise<Record<string, unknown>>)
+      expect(Object.keys(legacy).sort()).toEqual(['capabilities', 'ok', 'snapshot'])
+    } finally {
+      for (const ws of sockets) ws.terminate()
       await server.stop()
     }
   })
