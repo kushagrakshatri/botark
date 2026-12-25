@@ -308,15 +308,6 @@ public final class BotArkStore {
         SyncedLiveRun.sortForDisplay(snapshot.activeRuns ?? [])
     }
 
-    public func liveRunTargetExists(_ run: SyncedLiveRun) -> Bool {
-        if run.isRoom {
-            guard let roomId = run.roomId else { return false }
-            return snapshot.collaborationRooms.contains { $0.id == roomId }
-        }
-        guard let botId = run.botId else { return false }
-        return snapshot.bots.contains { $0.id == botId }
-    }
-
     public var pendingDecisions: [SyncedDecision] {
         let now = Date().timeIntervalSince1970 * 1000
         return (snapshot.decisions ?? [])
@@ -1029,6 +1020,7 @@ public final class BotArkStore {
         guard var runs = snapshot.activeRuns else { return }
         runs.removeAll { $0.runId == runId }
         snapshot.activeRuns = runs
+        saveCacheToDisk()
     }
 
     /// Refreshes the cached desktop prompt templates. Failures keep the previous cache and
