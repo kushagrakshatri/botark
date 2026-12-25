@@ -210,8 +210,12 @@ data class BotArkUiState(
             title: String,
             goal: String,
             memberIds: List<String>,
-            turnLimit: Int
+            turnLimit: Int,
+            mode: String = CreateRoomRequest.MODE_AUTO
         ): String? {
+            if (mode !in CreateRoomRequest.VALID_MODES) {
+                return tr("协作模式无效")
+            }
             val cleaned = memberIds.map { it.trim() }
             if (cleaned.any { it.isEmpty() } || cleaned.toSet().size != cleaned.size) {
                 return tr("每位成员只能选择一次")
@@ -984,7 +988,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         onSuccess: (String) -> Unit,
         onError: (String) -> Unit
     ) {
-        val validationError = BotArkUiState.validateRoomCreation(title, goal, memberIds, turnLimit)
+        val validationError = BotArkUiState.validateRoomCreation(title, goal, memberIds, turnLimit, mode)
         if (validationError != null) {
             onError(validationError)
             return

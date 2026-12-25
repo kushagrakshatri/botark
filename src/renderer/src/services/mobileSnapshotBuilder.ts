@@ -13,13 +13,17 @@ import {
   type MobileSyncedLiveRun,
   type MobileSyncedMessage,
   type MobileSyncedRoom,
+  type MobileSyncedRoomBoard,
+  type MobileSyncedRoomBoardItem,
+  type MobileSyncedRoomBoardItemStatus,
+  type MobileSyncedRoomBoardPhase,
   type MobileSyncedRoomMemory,
   type MobileSyncedRoomMessage,
   type MobileSyncedRoomReference,
   type MobileWorkspaceSnapshot
 } from '@shared/mobileSync'
 import { getBridge } from '@/lib/bridge'
-import type { CollabRoom, RoomMember, RoomMessage, RoomReference } from '@/rooms/model'
+import type { CollabRoom, RoomBoard, RoomMember, RoomMessage, RoomReference } from '@/rooms/model'
 import { sliceSafe } from '@/rooms/roomMemory'
 import type { RoomTurnProgress } from '@/rooms/roomStore'
 import { useRooms } from '@/rooms/roomStore'
@@ -30,9 +34,25 @@ import { deriveRoomTasks } from '@/workspace/roomTasks'
 const MAX_MESSAGES_PER_BOT = 60
 const MAX_MESSAGES_PER_ROOM = 60
 const MAX_TASKS_PER_ROOM = 40
+const MAX_ACTIVE_SPEAKERS_PER_ROOM = 12
+const MAX_BOARD_ITEMS_PER_ROOM = 32
+const MAX_BOARD_ENTRIES_PER_ROOM = 24
+const MAX_BOARD_BRIEF_CHARS = 2_000
+const MAX_BOARD_ENTRY_CHARS = 300
+const MAX_BOARD_ARTIFACT_URL_CHARS = 1_000
 const MAX_MEDIA_CACHE_ENTRIES = 512
 const MAX_MOBILE_IMAGE_BYTES = 6 * 1024 * 1024
 const MAX_MOBILE_VIDEO_BYTES = 8 * 1024 * 1024
+
+const VALID_BOARD_PHASES = new Set<MobileSyncedRoomBoardPhase>(['kickoff', 'executing', 'reviewing', 'done'])
+const VALID_BOARD_ITEM_STATUSES = new Set<MobileSyncedRoomBoardItemStatus>([
+  'pending',
+  'running',
+  'background',
+  'done',
+  'failed',
+  'skipped'
+])
 
 const resolvedMediaCache = new Map<string, MuseMediaPartView>()
 const pendingMediaResolves = new Set<string>()
@@ -221,6 +241,85 @@ export function mapRoomReferencesForMobile(
   return out.length > 0 ? out : undefined
 }
 
+function clampBoardText(raw: unknown, maxChars: number): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  return trimmed.length > maxChars ? sliceSafe(trimmed, 0, maxChars) : trimmed
+}
+
+/** Bounds and clones active parallel speakers for the mobile wire. */
+export function mapActiveSpeakersForMobile(
+  activeSpeakers: readonly string[] | undefined
+): string[] | undefined {
+  if (!activeSpeakers?.length) return undefined
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const speaker of activeSpeakers) {
+    if (typeof speaker !== 'string') continue
+    const cleaned = clampBoardText(speaker, 120)
+    if (!cleaned || seen.has(cleaned)) continue
+    seen.add(cleaned)
+    out.push(cleaned)
+    if (out.length >= MAX_ACTIVE_SPEAKERS_PER_ROOM) break
+  }
+  return out.length > 0 ? out : undefined
+}
+
+/** Sanitizes and bounds a room's Living Team Board for the mobile wire. */
+export function mapRoomBoardForMobile(
+  board: RoomBoard | undefined
+): MobileSyncedRoomBoard | undefined {
+  if (!board || typeof board !== 'object') return undefined
+  const phase: MobileSyncedRoomBoardPhase = VALID_BOARD_PHASES.has(board.phase) ? board.phase : 'kickoff'
+  const wave = typeof board.wave === 'number' && Number.isFinite(board.wave) && board.wave >= 1
+    ? Math.floor(board.wave)
+    : 1
+  const items: MobileSyncedRoomBoardItem[] = []
+  for (const item of board.items ?? []) {
+    if (!item || typeof item !== 'object') continue
+    const id = clampBoardText(item.id, 128)
+    const ownerBotId = clampBoardText(item.ownerBotId, 128)
+    const ownerName = clampBoardText(item.ownerName, 120)
+    if (!ownerBotId && !ownerName) continue
+    const status: MobileSyncedRoomBoardItemStatus = VALID_BOARD_ITEM_STATUSES.has(item.status)
+      ? item.status
+      : 'pending'
+    const artifactUrl = clampBoardText(item.artifactUrl, MAX_BOARD_ARTIFACT_URL_CHARS)
+    items.push({
+      id: id || `${ownerBotId || ownerName}_${items.length}`,
+      ownerBotId,
+      ownerName,
+      summary: clampBoardText(item.summary, MAX_BOARD_ENTRY_CHARS),
+      status,
+      ...(artifactUrl ? { artifactUrl } : {}),
+      updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : 0
+    })
+    if (items.length >= MAX_BOARD_ITEMS_PER_ROOM) break
+  }
+  const mapEntries = (entries: readonly string[] | undefined): string[] => {
+    const out: string[] = []
+    for (const entry of entries ?? []) {
+      const cleaned = clampBoardText(entry, MAX_BOARD_ENTRY_CHARS)
+      if (!cleaned) continue
+      out.push(cleaned)
+      if (out.length >= MAX_BOARD_ENTRIES_PER_ROOM) break
+    }
+    return out
+  }
+  const leadBotId = clampBoardText(board.leadBotId, 128)
+  return {
+    taskId: clampBoardText(board.taskId, 128),
+    brief: clampBoardText(board.brief, MAX_BOARD_BRIEF_CHARS),
+    ...(leadBotId ? { leadBotId } : {}),
+    phase,
+    wave,
+    items,
+    decisions: mapEntries(board.decisions),
+    openQuestions: mapEntries(board.openQuestions),
+    updatedAt: typeof board.updatedAt === 'number' && Number.isFinite(board.updatedAt) ? board.updatedAt : 0
+  }
+}
+
 interface CachedBotMessage {
   mediaVersion: number
   revalidate: boolean
@@ -250,6 +349,8 @@ interface CachedMobileRoom {
   finalId: string | undefined
   createdAt: number | undefined
   speaker: string | undefined
+  activeSpeakersRef: readonly string[] | undefined
+  activeSpeakersOut: string[] | undefined
   error: string | undefined
   turnProgress: RoomTurnProgress | undefined
   liveReply: RoomMessage | undefined
@@ -273,6 +374,8 @@ interface CachedMobileRoom {
   branchOriginRef: CollabRoom['branchOrigin']
   branchOriginParentTitle: string | undefined
   branchOriginOut: MobileSyncedRoom['branchOrigin']
+  boardRef: CollabRoom['board']
+  boardOut: MobileSyncedRoomBoard | undefined
   mapped: MobileSyncedRoom
 }
 
@@ -528,6 +631,7 @@ export function createMobileSnapshotBuilder(): (
     for (let i = 0; i < roomState.rooms.length; i++) {
       const room = roomState.rooms[i]!
       const speaker = roomState.speakers[room.id]
+      const rawActiveSpeakers = roomState.activeSpeakers[room.id]
       const error = roomState.errors[room.id]
       const turnProgress = roomState.turnProgress[room.id]
       const liveReply = roomState.liveReplies[room.id]
@@ -539,7 +643,7 @@ export function createMobileSnapshotBuilder(): (
         ? (parentRoom?.title || room.branchOrigin.parentRoomTitle || undefined)
         : undefined
 
-      const wireMode: MobileSyncedRoom['mode'] = room.mode === 'manual' ? 'manual' : 'auto'
+      const wireMode: MobileSyncedRoom['mode'] = room.mode
       const wireCoordinatorId = room.board?.leadBotId ?? room.coordinatorId
 
       const roomBaseUnchanged =
@@ -554,6 +658,7 @@ export function createMobileSnapshotBuilder(): (
         cached.finalId === room.finalId &&
         cached.createdAt === room.createdAt &&
         cached.speaker === speaker &&
+        cached.activeSpeakersRef === rawActiveSpeakers &&
         cached.error === error &&
         cached.onlineBotIds === onlineBotIds &&
         cached.botsRef === s.bots &&
@@ -564,7 +669,8 @@ export function createMobileSnapshotBuilder(): (
         cached.memoryRef === room.memory &&
         cached.promptBudget === room.promptBudget &&
         cached.branchOriginRef === room.branchOrigin &&
-        cached.branchOriginParentTitle === parentRoomTitle
+        cached.branchOriginParentTitle === parentRoomTitle &&
+        cached.boardRef === room.board
 
       if (
         roomBaseUnchanged &&
@@ -700,15 +806,29 @@ export function createMobileSnapshotBuilder(): (
               branchedAt: room.branchOrigin.branchedAt
             }
 
+      const activeSpeakersOut: string[] | undefined = !rawActiveSpeakers?.length
+        ? undefined
+        : cached?.activeSpeakersRef === rawActiveSpeakers
+          ? cached.activeSpeakersOut
+          : mapActiveSpeakersForMobile(rawActiveSpeakers)
+
+      const boardOut: MobileSyncedRoomBoard | undefined = !room.board
+        ? undefined
+        : cached?.boardRef === room.board
+          ? cached.boardOut
+          : mapRoomBoardForMobile(room.board)
+
       const sameRoomOutput = Boolean(
         cached &&
         sameTaskSnapshot &&
+        cached.activeSpeakersOut === activeSpeakersOut &&
         cached.turnProgress === turnProgress &&
         cached.liveReplyOut === liveReplyOut &&
         cached.messagesOut === messagesForRoom &&
         cached.memoryOut === memoryOut &&
         cached.promptBudgetOut === promptBudgetOut &&
-        cached.branchOriginOut === branchOriginOut
+        cached.branchOriginOut === branchOriginOut &&
+        cached.boardOut === boardOut
       )
       const mapped: MobileSyncedRoom = sameRoomOutput && cached
         ? cached.mapped
@@ -720,8 +840,9 @@ export function createMobileSnapshotBuilder(): (
             ...(wireCoordinatorId ? { coordinatorId: wireCoordinatorId } : {}),
             goal: taskSnapshot.goal,
             isFinal: taskSnapshot.isFinal,
-            running: Boolean(speaker || liveReply || turnProgress),
+            running: Boolean(speaker || activeSpeakersOut?.length || liveReply || turnProgress),
             ...(speaker ? { speaker } : {}),
+            ...(activeSpeakersOut ? { activeSpeakers: activeSpeakersOut } : {}),
             ...(turnProgress ? { turn: turnProgress.turn } : {}),
             turnLimit: turnProgress?.limit ?? room.limit,
             ...(error ? { error } : {}),
@@ -733,6 +854,7 @@ export function createMobileSnapshotBuilder(): (
             ...(memoryOut ? { memory: memoryOut } : {}),
             ...(promptBudgetOut ? { promptBudget: promptBudgetOut } : {}),
             ...(branchOriginOut ? { branchOrigin: branchOriginOut } : {}),
+            ...(boardOut ? { board: boardOut } : {}),
             updatedAtMs: lastMessage?.createdAt ?? room.createdAt ?? 0
           }
       const cacheEntry: CachedMobileRoom = {
@@ -746,6 +868,8 @@ export function createMobileSnapshotBuilder(): (
         finalId: room.finalId,
         createdAt: room.createdAt,
         speaker,
+        activeSpeakersRef: rawActiveSpeakers,
+        activeSpeakersOut,
         error,
         turnProgress,
         liveReply,
@@ -769,6 +893,8 @@ export function createMobileSnapshotBuilder(): (
         branchOriginRef: room.branchOrigin,
         branchOriginParentTitle: parentRoomTitle,
         branchOriginOut,
+        boardRef: room.board,
+        boardOut,
         mapped
       }
       roomCache.set(room, cacheEntry)

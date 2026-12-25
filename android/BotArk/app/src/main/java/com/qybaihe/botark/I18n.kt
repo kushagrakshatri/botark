@@ -306,6 +306,23 @@ object UiText {
         "等待审批" to "承認待ち",
         "重试中" to "再試行中",
         "插入" to "挿入",
+        // Milestone 2: Team (Elected Lead) mode, Living Team Board & parallel speakers
+        "团队" to "チーム",
+        "团队看板" to "チームボード",
+        "主控" to "リード",
+        "待选举" to "選出待ち",
+        "启动提案" to "キックオフ",
+        "并行执行" to "並列実行",
+        "交叉评审" to "レビュー中",
+        "后台执行中" to "バックグラウンド実行中",
+        "已跳过" to "スキップ",
+        "待定" to "待機",
+        "待解问题" to "未解決の質問",
+        "并行波次协作 · 同伴推选主控 · 共享团队看板" to "並列ウェーブ協働 · メンバー選出リード · 共有チームボード",
+        "自动接力讨论，按 @ 依次发言" to "メンバー間で自動リレーして議論します",
+        "仅响应你手动 @ 提及的成员" to "手動で @ メンションしたメンバーのみ返信します",
+        "协作模式无效" to "協働モードが無効です",
+        "发送任务目标，团队将并行提案并推选主控开始协作。" to "タスク目標を送信すると、チームが並列で提案しリードを選出して協働を始めます。",
     )
 
     internal val rules: List<Pair<Regex, String>> = listOf(
@@ -372,6 +389,9 @@ object UiText {
         Regex("^停止运行失败（HTTP (.+?)）$") to "実行の停止に失敗（HTTP $1）",
         Regex("^获取提示词模板失败（HTTP (.+?)）$") to "プロンプトテンプレートの取得に失敗（HTTP $1）",
         Regex("^导出对话失败（HTTP (.+?)）$") to "会話のエクスポートに失敗（HTTP $1）",
+        Regex("^主控：(.+)$") to "リード：$1",
+        Regex("^并行协作中：(.+)$") to "並列作業中：$1",
+        Regex("^第 (\\d+) 波 · (.+)$") to "ウェーブ $1 · $2",
     )
 
 
@@ -657,6 +677,23 @@ object UiText {
         "等待审批" to "승인 대기 중",
         "重试中" to "재시도 중",
         "插入" to "삽입",
+        // Milestone 2: Team (Elected Lead) mode, Living Team Board & parallel speakers
+        "团队" to "팀",
+        "团队看板" to "팀 보드",
+        "主控" to "리드",
+        "待选举" to "선출 대기",
+        "启动提案" to "킥오프",
+        "并行执行" to "병렬 실행",
+        "交叉评审" to "검토 중",
+        "后台执行中" to "백그라운드 작업 중",
+        "已跳过" to "건너뜀",
+        "待定" to "대기",
+        "待解问题" to "열린 질문",
+        "并行波次协作 · 同伴推选主控 · 共享团队看板" to "병렬 웨이브 협업 · 동료가 선출한 리드 · 공유 팀 보드",
+        "自动接力讨论，按 @ 依次发言" to "멤버 간에 자동으로 차례를 넘기며 토론해요",
+        "仅响应你手动 @ 提及的成员" to "직접 @ 멘션한 멤버만 답장해요",
+        "协作模式无效" to "협업 모드가 올바르지 않아요",
+        "发送任务目标，团队将并行提案并推选主控开始协作。" to "작업 목표를 보내면 팀이 병렬로 제안하고 리드를 선출해 협업을 시작해요.",
     )
 
     internal val koreanRules: List<Pair<Regex, String>> = listOf(
@@ -722,6 +759,9 @@ object UiText {
         Regex("^停止运行失败（HTTP (.+?)）$") to "실행을 중지하지 못했어요(HTTP $1)",
         Regex("^获取提示词模板失败（HTTP (.+?)）$") to "프롬프트 템플릿을 불러오지 못했어요(HTTP $1)",
         Regex("^导出对话失败（HTTP (.+?)）$") to "대화 보내기에 실패했어요(HTTP $1)",
+        Regex("^主控：(.+)$") to "리드: $1",
+        Regex("^并行协作中：(.+)$") to "병렬 작업 중: $1",
+        Regex("^第 (\\d+) 波 · (.+)$") to "웨이브 $1 · $2",
     )
 
     internal val englishPlain: Map<String, String> = mapOf(
@@ -1005,6 +1045,23 @@ object UiText {
         "等待审批" to "Waiting for approval",
         "重试中" to "Retrying",
         "插入" to "Insert",
+        // Milestone 2: Team (Elected Lead) mode, Living Team Board & parallel speakers
+        "团队" to "Team",
+        "团队看板" to "Team Board",
+        "主控" to "Lead",
+        "待选举" to "Pending",
+        "启动提案" to "Kickoff",
+        "并行执行" to "Executing",
+        "交叉评审" to "Reviewing",
+        "后台执行中" to "Working in bg",
+        "已跳过" to "Skipped",
+        "待定" to "Pending",
+        "待解问题" to "Open questions",
+        "并行波次协作 · 同伴推选主控 · 共享团队看板" to "Parallel waves · elected peer Lead · shared Team Board",
+        "自动接力讨论，按 @ 依次发言" to "Auto-relays turns across members",
+        "仅响应你手动 @ 提及的成员" to "Only members you @mention will reply",
+        "协作模式无效" to "Invalid room mode",
+        "发送任务目标，团队将并行提案并推选主控开始协作。" to "Send a goal — the team will pitch in parallel and elect a Lead.",
     )
 
     internal val englishRules: List<Pair<Regex, String>> = listOf(
@@ -1070,6 +1127,9 @@ object UiText {
         Regex("^停止运行失败（HTTP (.+?)）$") to "Couldn't stop the run (HTTP $1)",
         Regex("^获取提示词模板失败（HTTP (.+?)）$") to "Couldn't load prompt templates (HTTP $1)",
         Regex("^导出对话失败（HTTP (.+?)）$") to "Couldn't export transcript (HTTP $1)",
+        Regex("^主控：(.+)$") to "Lead: $1",
+        Regex("^并行协作中：(.+)$") to "Working in parallel: $1",
+        Regex("^第 (\\d+) 波 · (.+)$") to "Wave $1 · $2",
     )
 
     fun tr(zh: String): String = tr(zh, language)

@@ -524,6 +524,32 @@ data class SyncedRoomPromptBudget(
     val maxMessageChars: Int? = null
 )
 
+/** Mirrors `MobileSyncedRoomBoardItem` in src/shared/mobileSync.ts. */
+@Serializable
+data class SyncedRoomBoardItem(
+    val id: String = "",
+    val ownerBotId: String = "",
+    val ownerName: String = "",
+    val summary: String = "",
+    val status: String = "pending",
+    val artifactUrl: String? = null,
+    val updatedAt: Double = 0.0
+)
+
+/** Mirrors `MobileSyncedRoomBoard` in src/shared/mobileSync.ts. */
+@Serializable
+data class SyncedRoomBoard(
+    val taskId: String = "",
+    val brief: String = "",
+    val leadBotId: String? = null,
+    val phase: String = "kickoff",
+    val wave: Int = 1,
+    val items: List<SyncedRoomBoardItem> = emptyList(),
+    val decisions: List<String> = emptyList(),
+    val openQuestions: List<String> = emptyList(),
+    val updatedAt: Double = 0.0
+)
+
 @Serializable
 data class SyncedRoom(
     val id: String,
@@ -535,6 +561,7 @@ data class SyncedRoom(
     val isFinal: Boolean = false,
     val running: Boolean = false,
     val speaker: String? = null,
+    val activeSpeakers: List<String>? = null,
     val turn: Int? = null,
     val turnLimit: Int = 6,
     val error: String? = null,
@@ -546,8 +573,20 @@ data class SyncedRoom(
     val memory: SyncedRoomMemory? = null,
     val promptBudget: SyncedRoomPromptBudget? = null,
     val branchOrigin: SyncedRoomBranchOrigin? = null,
+    val board: SyncedRoomBoard? = null,
     val updatedAtMs: Double = 0.0
-)
+) {
+    val isTeamMode: Boolean
+        get() = mode == CreateRoomRequest.MODE_TEAM
+
+    val electedLeadName: String?
+        get() = board?.leadBotId?.takeIf { it.isNotBlank() }?.let { leadId ->
+            members.firstOrNull { it.botId == leadId }?.name
+        }
+
+    val parallelSpeakers: List<String>
+        get() = activeSpeakers.orEmpty().filter { it.isNotBlank() }
+}
 
 /** Live bot/room run row mirrored from the desktop Active Runs Registry (`live-runs-v1`). */
 @Serializable
@@ -704,6 +743,8 @@ data class CreateRoomRequest(
     companion object {
         const val MODE_AUTO = "auto"
         const val MODE_MANUAL = "manual"
+        const val MODE_TEAM = "team"
+        val VALID_MODES: Set<String> = setOf(MODE_AUTO, MODE_MANUAL, MODE_TEAM)
         const val MIN_MEMBERS = 2
         // Matches desktop MOBILE_ROOM_MAX_MEMBERS (src/shared/mobileSync.ts).
         const val MAX_MEMBERS = 6

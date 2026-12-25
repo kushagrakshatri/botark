@@ -230,16 +230,44 @@ export interface MobileSyncedRoomBranchOrigin {
   branchedAt: number
 }
 
+export type MobileRoomMode = 'manual' | 'auto' | 'team'
+
+export type MobileSyncedRoomBoardItemStatus = 'pending' | 'running' | 'background' | 'done' | 'failed' | 'skipped'
+export type MobileSyncedRoomBoardPhase = 'kickoff' | 'executing' | 'reviewing' | 'done'
+
+export interface MobileSyncedRoomBoardItem {
+  id: string
+  ownerBotId: string
+  ownerName: string
+  summary: string
+  status: MobileSyncedRoomBoardItemStatus
+  artifactUrl?: string
+  updatedAt: number
+}
+
+export interface MobileSyncedRoomBoard {
+  taskId: string
+  brief: string
+  leadBotId?: string
+  phase: MobileSyncedRoomBoardPhase
+  wave: number
+  items: MobileSyncedRoomBoardItem[]
+  decisions: string[]
+  openQuestions: string[]
+  updatedAt: number
+}
+
 export interface MobileSyncedRoom {
   id: string
   title: string
   pinned?: boolean
-  mode: 'manual' | 'auto'
+  mode: MobileRoomMode
   coordinatorId?: string
   goal: string
   isFinal: boolean
   running: boolean
   speaker?: string
+  activeSpeakers?: string[]
   turn?: number
   turnLimit: number
   error?: string
@@ -251,6 +279,7 @@ export interface MobileSyncedRoom {
   memory?: MobileSyncedRoomMemory
   promptBudget?: MobileSyncedRoomPromptBudget
   branchOrigin?: MobileSyncedRoomBranchOrigin
+  board?: MobileSyncedRoomBoard
   updatedAtMs: number
 }
 
@@ -847,7 +876,19 @@ export function stripLiveRunsFromMobileSnapshotPatch(
   return rest
 }
 
-const OPTIONAL_ROOM_KEYS = ['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory', 'promptBudget', 'branchOrigin'] as const
+const OPTIONAL_ROOM_KEYS = [
+  'pinned',
+  'coordinatorId',
+  'speaker',
+  'activeSpeakers',
+  'turn',
+  'error',
+  'liveReply',
+  'memory',
+  'promptBudget',
+  'branchOrigin',
+  'board'
+] as const
 const ROOM_PATCH_KEYS = [
   'title',
   'pinned',
@@ -857,6 +898,7 @@ const ROOM_PATCH_KEYS = [
   'isFinal',
   'running',
   'speaker',
+  'activeSpeakers',
   'turn',
   'turnLimit',
   'error',
@@ -868,6 +910,7 @@ const ROOM_PATCH_KEYS = [
   'memory',
   'promptBudget',
   'branchOrigin',
+  'board',
   'updatedAtMs'
 ] as const
 
@@ -1154,8 +1197,6 @@ export interface MobileRoomSendCommand {
   clientMessageId: string
 }
 
-export type MobileRoomMode = 'auto' | 'manual'
-
 export interface MobileRoomCreateCommand {
   deviceId?: string
   title?: string
@@ -1249,8 +1290,8 @@ export function validateMobileRoomCreateInput(
 
   let mode: MobileRoomMode | undefined
   if (body['mode'] !== undefined) {
-    if (body['mode'] !== 'auto' && body['mode'] !== 'manual') {
-      return { ok: false, code: 'invalid_request', message: 'Mode must be "auto" or "manual"' }
+    if (body['mode'] !== 'auto' && body['mode'] !== 'manual' && body['mode'] !== 'team') {
+      return { ok: false, code: 'invalid_request', message: 'Mode must be "auto", "manual", or "team"' }
     }
     mode = body['mode']
   }

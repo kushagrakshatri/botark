@@ -1259,6 +1259,146 @@ class SyncProtocolTest {
         assertEquals("fallback.md", sanitizeExportFilename(null, "fallback.md"))
     }
 
+    @Test
+    fun decodesTeamModeRoomWithActiveSpeakersBoardAndBackwardCompatDefaults() {
+        val json = Json { ignoreUnknownKeys = true }
+        val teamSnap = json.decodeFromString<WorkspaceSnapshot>(
+            """
+            {
+              "version": 1,
+              "updatedAtMs": 500,
+              "hostName": "Mac",
+              "rooms": [
+                {
+                  "id": "room_team",
+                  "title": "Milestone 2",
+                  "mode": "team",
+                  "coordinatorId": "bot_dot",
+                  "goal": "Ship Team UI",
+                  "isFinal": false,
+                  "running": true,
+                  "speaker": "Dot",
+                  "activeSpeakers": ["Dot", "Muse", "Hark"],
+                  "turn": 2,
+                  "turnLimit": 10,
+                  "members": [
+                    {"botId": "bot_dot", "name": "Dot", "platformId": "dot", "role": "coordinator", "state": "working"},
+                    {"botId": "bot_muse", "name": "Muse", "platformId": "meta-muse", "role": "member", "state": "working"},
+                    {"botId": "bot_hark", "name": "Hark", "platformId": "hark", "role": "member", "state": "working"}
+                  ],
+                  "board": {
+                    "taskId": "task_42",
+                    "brief": "Wire protocol and Android UI",
+                    "leadBotId": "bot_dot",
+                    "phase": "executing",
+                    "wave": 2,
+                    "items": [
+                      {
+                        "id": "item_1",
+                        "ownerBotId": "bot_dot",
+                        "ownerName": "Dot",
+                        "summary": "Coordinating parallel wave",
+                        "status": "running",
+                        "updatedAt": 100
+                      },
+                      {
+                        "id": "item_2",
+                        "ownerBotId": "bot_muse",
+                        "ownerName": "Muse",
+                        "summary": "Building Android unit tests",
+                        "status": "background",
+                        "artifactUrl": "https://example.com/pr/42",
+                        "updatedAt": 101
+                      }
+                    ],
+                    "decisions": ["Keep mode=team on wire"],
+                    "openQuestions": ["Keep board collapsed by default?"],
+                    "updatedAt": 101
+                  },
+                  "updatedAtMs": 101
+                },
+                {
+                  "id": "room_legacy",
+                  "title": "Old Desktop Room",
+                  "mode": "auto",
+                  "goal": "Legacy sync",
+                  "updatedAtMs": 50
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        val teamRoom = teamSnap.rooms[0]
+        assertTrue(teamRoom.isTeamMode)
+        assertEquals("team", teamRoom.mode)
+        assertEquals("Dot", teamRoom.electedLeadName)
+        assertEquals(listOf("Dot", "Muse", "Hark"), teamRoom.parallelSpeakers)
+        val board = teamRoom.board
+        assertNotNull(board)
+        assertEquals("task_42", board!!.taskId)
+        assertEquals("bot_dot", board.leadBotId)
+        assertEquals("executing", board.phase)
+        assertEquals(2, board.wave)
+        assertEquals(2, board.items.size)
+        assertEquals("background", board.items[1].status)
+        assertEquals("https://example.com/pr/42", board.items[1].artifactUrl)
+        assertEquals(listOf("Keep mode=team on wire"), board.decisions)
+        assertEquals(listOf("Keep board collapsed by default?"), board.openQuestions)
+
+        // Legacy desktop snapshot omitting board and activeSpeakers decodes cleanly with null defaults.
+        val legacyRoom = teamSnap.rooms[1]
+        assertFalse(legacyRoom.isTeamMode)
+        assertNull(legacyRoom.activeSpeakers)
+        assertNull(legacyRoom.board)
+        assertNull(legacyRoom.electedLeadName)
+        assertEquals(emptyList<String>(), legacyRoom.parallelSpeakers)
+
+        // Snapshot patch updates board wave/phase and activeSpeakers cleanly.
+        val patch = snapshotPatchJson.decodeFromString<WorkspaceSnapshotPatch>(
+            """
+            {
+              "epoch": "ep1",
+              "baseRevision": 1,
+              "revision": 2,
+              "updatedAtMs": 600,
+              "rooms": {
+                "upsert": [{
+                  "id": "room_team",
+                  "activeSpeakers": ["Dot"],
+                  "board": {
+                    "taskId": "task_42",
+                    "brief": "Wire protocol and Android UI",
+                    "leadBotId": "bot_muse",
+                    "phase": "reviewing",
+                    "wave": 3,
+                    "items": [],
+                    "decisions": ["Keep mode=team on wire", "Ship M2"],
+                    "openQuestions": [],
+                    "updatedAt": 600
+                  }
+                }],
+                "remove": []
+              }
+            }
+            """.trimIndent()
+        )
+        val patched = applySnapshotPatch(teamSnap, patch)
+        val updatedRoom = patched.rooms[0]
+        assertEquals("team", updatedRoom.mode)
+        assertEquals("Muse", updatedRoom.electedLeadName)
+        assertEquals(listOf("Dot"), updatedRoom.parallelSpeakers)
+        assertEquals(3, updatedRoom.board?.wave)
+        assertEquals("reviewing", updatedRoom.board?.phase)
+        assertEquals(2, updatedRoom.board?.decisions?.size)
+
+        // Client-side validation accepts team, auto, manual and rejects unknown modes.
+        assertNull(BotArkUiState.validateRoomCreation("Team", "Goal", listOf("b1", "b2"), 8, CreateRoomRequest.MODE_TEAM))
+        assertNull(BotArkUiState.validateRoomCreation("Auto", "Goal", listOf("b1", "b2"), 8, CreateRoomRequest.MODE_AUTO))
+        assertNull(BotArkUiState.validateRoomCreation("Manual", "Goal", listOf("b1", "b2"), 8, CreateRoomRequest.MODE_MANUAL))
+        assertNotNull(BotArkUiState.validateRoomCreation("Bad", "Goal", listOf("b1", "b2"), 8, "coordinator"))
+    }
+
     private fun jsonError(code: String): DecideDecisionApiResponse =
         Json { ignoreUnknownKeys = true }.decodeFromString("""{"ok":false,"code":"$code","message":"err"}""")
 }

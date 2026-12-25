@@ -528,12 +528,13 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(updated.board?.leadBotId).toBe('bot_dot')
     expect(updated.leadHistory).toEqual(['bot_dot'])
 
-    // Mobile snapshot maps mode: 'team' -> 'auto' and coordinatorId -> board.leadBotId
+    // Mobile snapshot emits native mode: 'team', board, and coordinatorId -> board.leadBotId
     const buildSnapshot = createMobileSnapshotBuilder()
     const snap = buildSnapshot()
     const synced = snap.rooms?.find((r) => r.id === 'room_team')
-    expect(synced?.mode).toBe('auto')
+    expect(synced?.mode).toBe('team')
     expect(synced?.coordinatorId).toBe('bot_dot')
+    expect(synced?.board?.leadBotId).toBe('bot_dot')
 
     // Team Board strip renders Lead selector, Wave/Phase, and statuses
     const prevLocale = usePrefsStore.getState().locale

@@ -24,6 +24,8 @@ import type { Bot, BotAccount, ChatMessage } from '@/types'
 import { deriveRoomTasks } from '@/workspace/roomTasks'
 import {
   createMobileSnapshotBuilder,
+  mapActiveSpeakersForMobile,
+  mapRoomBoardForMobile,
   mapRoomReferencesForMobile,
   resolveMediaForMobile
 } from './mobileSnapshotBuilder'
@@ -109,6 +111,7 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
   }
   const rooms: MobileSyncedRoom[] = roomState.rooms.map((room) => {
     const speaker = roomState.speakers[room.id]
+    const activeSpeakers = mapActiveSpeakersForMobile(roomState.activeSpeakers[room.id])
     const error = roomState.errors[room.id]
     const turnProgress = roomState.turnProgress[room.id]
     const liveReply = roomState.liveReplies[room.id]
@@ -118,16 +121,18 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
       ? (roomsById.get(room.branchOrigin.parentRoomId)?.title || room.branchOrigin.parentRoomTitle || undefined)
       : undefined
     const wireCoordinatorId = room.board?.leadBotId ?? room.coordinatorId
+    const board = mapRoomBoardForMobile(room.board)
     return {
       id: room.id,
       title: room.title,
       ...(room.pinned ? { pinned: true } : {}),
-      mode: room.mode === 'manual' ? 'manual' : 'auto',
+      mode: room.mode,
       ...(wireCoordinatorId ? { coordinatorId: wireCoordinatorId } : {}),
       goal: taskSnapshot.goal,
       isFinal: taskSnapshot.isFinal,
-      running: Boolean(speaker || liveReply || turnProgress),
+      running: Boolean(speaker || activeSpeakers?.length || liveReply || turnProgress),
       ...(speaker ? { speaker } : {}),
+      ...(activeSpeakers ? { activeSpeakers } : {}),
       ...(turnProgress ? { turn: turnProgress.turn } : {}),
       turnLimit: turnProgress?.limit ?? room.limit,
       ...(error ? { error } : {}),
@@ -168,6 +173,7 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
           branchedAt: room.branchOrigin.branchedAt
         }
       } : {}),
+      ...(board ? { board } : {}),
       updatedAtMs: lastMessage?.createdAt ?? room.createdAt ?? 0
     }
   })
@@ -245,7 +251,7 @@ function seedWorkspace() {
     ]
   }))
   useBotStore.setState({ accounts, bots, messages, groups: [{ id: 'grp', name: 'Group' }], collapsedGroups: {}, selectedBotId: 'bot_0' })
-  useRooms.setState({ rooms, speakers: {}, liveReplies: {}, turnProgress: {}, errors: {} })
+  useRooms.setState({ rooms, speakers: {}, activeSpeakers: {}, liveReplies: {}, turnProgress: {}, errors: {} })
 }
 
 describe('createMobileSnapshotBuilder', () => {
@@ -592,5 +598,129 @@ describe('createMobileSnapshotBuilder', () => {
     const orphaned = build(undefined, {})
     expect(orphaned.rooms?.[0]?.branchOrigin?.parentRoomTitle).toBe('Stale title')
     expect(orphaned).toEqual(buildReferenceSnapshot({}))
+  })
+
+  it('emits native team mode, activeSpeakers, and bounded Living Team Board with structural sharing and patch parity', () => {
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.id === 'room_0'
+          ? {
+              ...r,
+              mode: 'team',
+              coordinatorId: undefined,
+              board: {
+                taskId: 'task_team_1',
+                brief: 'Build Milestone 2 wire protocol and Android UI',
+                leadBotId: 'bot_1',
+                phase: 'executing',
+                wave: 2,
+                items: [
+                  {
+                    id: 'i1',
+                    ownerBotId: 'bot_0',
+                    ownerName: 'Bot 0',
+                    summary: 'Implementing desktop snapshot builder',
+                    status: 'running',
+                    updatedAt: 500
+                  },
+                  {
+                    id: 'i2',
+                    ownerBotId: 'bot_1',
+                    ownerName: 'Bot 1',
+                    summary: 'Long-running audit in background',
+                    status: 'background',
+                    artifactUrl: 'https://example.com/report',
+                    updatedAt: 501
+                  }
+                ],
+                decisions: ['Preserve mode="team" on wire'],
+                openQuestions: ['Default collapsed on Android?'],
+                updatedAt: 501
+              }
+            }
+          : r
+      ),
+      speakers: { room_0: 'Bot 0' },
+      activeSpeakers: { room_0: ['Bot 0', 'Bot 1'] }
+    }))
+
+    const build = createMobileSnapshotBuilder()
+    const first = build(undefined, {})
+    const room0 = first.rooms?.[0]
+    expect(room0?.mode).toBe('team')
+    expect(room0?.coordinatorId).toBe('bot_1')
+    expect(room0?.running).toBe(true)
+    expect(room0?.activeSpeakers).toEqual(['Bot 0', 'Bot 1'])
+    expect(room0?.board).toEqual({
+      taskId: 'task_team_1',
+      brief: 'Build Milestone 2 wire protocol and Android UI',
+      leadBotId: 'bot_1',
+      phase: 'executing',
+      wave: 2,
+      items: [
+        {
+          id: 'i1',
+          ownerBotId: 'bot_0',
+          ownerName: 'Bot 0',
+          summary: 'Implementing desktop snapshot builder',
+          status: 'running',
+          updatedAt: 500
+        },
+        {
+          id: 'i2',
+          ownerBotId: 'bot_1',
+          ownerName: 'Bot 1',
+          summary: 'Long-running audit in background',
+          status: 'background',
+          artifactUrl: 'https://example.com/report',
+          updatedAt: 501
+        }
+      ],
+      decisions: ['Preserve mode="team" on wire'],
+      openQuestions: ['Default collapsed on Android?'],
+      updatedAt: 501
+    })
+    expect(first).toEqual(buildReferenceSnapshot({}))
+
+    // Unrelated update shares exact activeSpeakers, board, and room references.
+    useBotStore.getState().toggleGroup('grp')
+    const unchanged = build(undefined, {})
+    expect(unchanged.rooms?.[0]).toBe(first.rooms?.[0])
+    expect(unchanged.rooms?.[0]?.activeSpeakers).toBe(first.rooms?.[0]?.activeSpeakers)
+    expect(unchanged.rooms?.[0]?.board).toBe(first.rooms?.[0]?.board)
+
+    // Updating board items without changing leadBotId reuses members/tasks/messages and emits compact delta patch.
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.id === 'room_0'
+          ? {
+              ...r,
+              board: {
+                ...r.board!,
+                phase: 'reviewing',
+                wave: 3,
+                updatedAt: 600
+              }
+            }
+          : r
+      )
+    }))
+    const wave3 = build(undefined, {})
+    expect(wave3.rooms?.[0]?.members).toBe(first.rooms?.[0]?.members)
+    expect(wave3.rooms?.[0]?.tasks).toBe(first.rooms?.[0]?.tasks)
+    expect(wave3.rooms?.[0]?.messages).toBe(first.rooms?.[0]?.messages)
+    expect(wave3.rooms?.[0]?.board?.wave).toBe(3)
+    expect(wave3.rooms?.[0]?.board?.phase).toBe('reviewing')
+    const patchWave = diffMobileSnapshots(first, wave3, 'epoch', 1, 2)
+    expect(patchWave?.rooms?.upsert).toEqual([{ id: 'room_0', board: wave3.rooms?.[0]?.board }])
+    expect(applyMobileSnapshotPatch(first, patchWave!)).toEqual(wave3)
+
+    // Clearing activeSpeakers and speaker stops running and clears activeSpeakers via patch.
+    useRooms.setState({ speakers: {}, activeSpeakers: {} })
+    const stopped = build(undefined, {})
+    expect(stopped.rooms?.[0]?.running).toBe(false)
+    expect(stopped.rooms?.[0]?.activeSpeakers).toBeUndefined()
+    const patchStop = diffMobileSnapshots(wave3, stopped, 'epoch', 2, 3)
+    expect(applyMobileSnapshotPatch(wave3, patchStop!)).toEqual(stopped)
   })
 })

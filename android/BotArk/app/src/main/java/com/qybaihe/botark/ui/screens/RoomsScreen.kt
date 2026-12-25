@@ -75,6 +75,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -89,6 +90,8 @@ import com.qybaihe.botark.model.ConnectionStatus
 import com.qybaihe.botark.model.CreateRoomRequest
 import com.qybaihe.botark.model.RoomCreateRequestTracker
 import com.qybaihe.botark.model.SyncedRoom
+import com.qybaihe.botark.model.SyncedRoomBoard
+import com.qybaihe.botark.model.SyncedRoomBoardItem
 import com.qybaihe.botark.model.SyncedRoomMember
 import com.qybaihe.botark.model.SyncedRoomMemory
 import com.qybaihe.botark.model.SyncedRoomMessage
@@ -409,17 +412,46 @@ private fun RoomListCard(room: SyncedRoom, onClick: () -> Unit) {
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     RoomModeBadge(room)
+                    room.electedLeadName?.let { leadName ->
+                        Text(
+                            text = tr("主控：$leadName"),
+                            fontSize = 10.sp,
+                            fontFamily = ArkSansFamily,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(palette.accent.copy(alpha = 0.08f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
                     Text(
                         text = tr("${room.members.size} 位成员"),
                         fontSize = 11.sp,
                         fontFamily = ArkSansFamily,
-                        color = palette.textTertiary
+                        color = palette.textTertiary,
+                        maxLines = 1
                     )
                 }
             }
         }
 
-        if (room.running && !room.speaker.isNullOrEmpty()) {
+        if (room.parallelSpeakers.size >= 2) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                LivingPulseDot(color = palette.accent, size = 5.5.dp, animated = true)
+                Text(
+                    text = tr("并行协作中：${room.parallelSpeakers.joinToString(", ")}"),
+                    fontSize = 12.sp,
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        } else if (room.running && !room.speaker.isNullOrEmpty()) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 LivingPulseDot(color = palette.accent, size = 5.5.dp, animated = true)
                 Text(
@@ -490,6 +522,7 @@ fun RoomChatScreen(
     var draft by remember(roomId) { mutableStateOf(TextFieldValue("")) }
     var showInspector by remember(roomId) { mutableStateOf(false) }
     var showTasks by remember(roomId) { mutableStateOf(false) }
+    var showTeamBoard by remember(roomId) { mutableStateOf(false) }
     var sentConclusionIds by remember(roomId) { mutableStateOf(setOf<String>()) }
     var pendingTemplateFill by remember(roomId) { mutableStateOf<PendingTemplateFill?>(null) }
     val listState = rememberLazyListState()
@@ -575,16 +608,25 @@ fun RoomChatScreen(
                 Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, contentDescription = tr("返回"), tint = palette.textPrimary)
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = room.title,
-                    fontSize = 14.5.sp,
-                    fontFamily = ArkSansFamily,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                val subtitle = when {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = room.title,
+                        fontSize = 14.5.sp,
+                        fontFamily = ArkSansFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (room.isTeamMode) {
+                        RoomModeBadge(room)
+                    }
+                }
+                val baseSubtitle = when {
                     room.running && room.turn != null -> tr("第 ${room.turn}/${room.turnLimit} 轮 · ${room.members.size} 位成员")
                     state.connectionState is BridgeConnectionState.Connected ->
                         tr("${(state.connectionState as BridgeConnectionState.Connected).hostName} · ${room.members.size} 位成员")
@@ -592,7 +634,17 @@ fun RoomChatScreen(
                         tr("${(state.connectionState as BridgeConnectionState.Syncing).hostName} · 同步中 · ${room.members.size} 位成员")
                     else -> tr("离线 · ${room.members.size} 位成员")
                 }
-                Text(text = subtitle, fontSize = 10.5.sp, fontFamily = ArkSansFamily, color = palette.textSecondary)
+                val subtitle = room.electedLeadName?.let { leadName ->
+                    "${tr("主控：$leadName")} · $baseSubtitle"
+                } ?: baseSubtitle
+                Text(
+                    text = subtitle,
+                    fontSize = 10.5.sp,
+                    fontFamily = ArkSansFamily,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
             if (room.running) {
                 Box(
@@ -733,6 +785,42 @@ fun RoomChatScreen(
             }
         }
 
+        room.board?.let { board ->
+            RoomTeamBoardCard(
+                board = board,
+                leadName = room.electedLeadName,
+                parallelSpeakers = room.parallelSpeakers,
+                expanded = showTeamBoard,
+                onToggle = { showTeamBoard = !showTeamBoard }
+            )
+        } ?: run {
+            if (room.parallelSpeakers.size >= 2) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .padding(horizontal = 14.dp)
+                        .padding(bottom = 6.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.accent.copy(alpha = 0.08f))
+                        .border(0.8.dp, palette.accent.copy(alpha = 0.22f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 11.dp, vertical = 7.dp)
+                ) {
+                    LivingPulseDot(color = palette.accent, size = 5.5.dp, animated = true)
+                    Text(
+                        text = tr("并行协作中：${room.parallelSpeakers.joinToString(", ")}"),
+                        fontSize = 11.5.sp,
+                        fontFamily = ArkSansFamily,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
         if (!room.error.isNullOrEmpty()) {
             Text(
                 text = tr(room.error!!),
@@ -751,8 +839,11 @@ fun RoomChatScreen(
                 .padding(horizontal = 14.dp, vertical = 2.dp)
         ) {
             room.members.forEach { member ->
+                val isElectedLead = room.isTeamMode && room.board?.leadBotId == member.botId
                 RoomMemberChip(
                     member = member,
+                    isElectedLead = isElectedLead,
+                    isTeamMode = room.isTeamMode,
                     onClick = if (canSend) ({ mentionMember(member) }) else null
                 )
             }
@@ -776,8 +867,11 @@ fun RoomChatScreen(
                         Spacer(Modifier.height(8.dp))
                         Text(room.title, fontSize = 15.sp, fontFamily = ArkSansFamily, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                         Text(
-                            text = if (room.mode == "manual") tr("当前为手动模式，请在下方 @ 指定成员来分派任务。")
-                            else tr("发送任务目标，开始多智能体协作。"),
+                            text = when {
+                                room.isTeamMode -> tr("发送任务目标，团队将并行提案并推选主控开始协作。")
+                                room.mode == CreateRoomRequest.MODE_MANUAL -> tr("当前为手动模式，请在下方 @ 指定成员来分派任务。")
+                                else -> tr("发送任务目标，开始多智能体协作。")
+                            },
                             fontSize = 12.sp,
                             fontFamily = ArkSansFamily,
                             color = palette.textSecondary
@@ -812,7 +906,11 @@ fun RoomChatScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = palette.accent)
                         Text(
-                            text = if (!room.speaker.isNullOrEmpty()) tr("${room.speaker} 正在思考…") else tr("正在协调…"),
+                            text = when {
+                                room.parallelSpeakers.size >= 2 -> tr("并行协作中：${room.parallelSpeakers.joinToString(", ")}")
+                                !room.speaker.isNullOrEmpty() -> tr("${room.speaker} 正在思考…")
+                                else -> tr("正在协调…")
+                            },
                             fontSize = 12.sp,
                             fontFamily = ArkSansFamily,
                             color = palette.textSecondary
@@ -1024,7 +1122,9 @@ fun RoomChatScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (member.isCoordinator) {
+                        if (room.isTeamMode && room.board?.leadBotId == member.botId) {
+                            Text(tr("主控"), fontSize = 10.sp, fontFamily = ArkSansFamily, color = palette.accent)
+                        } else if (!room.isTeamMode && member.isCoordinator) {
                             Text(tr("管理员"), fontSize = 10.sp, fontFamily = ArkSansFamily, color = palette.prismViolet)
                         }
                     }
@@ -1151,8 +1251,17 @@ private fun RoomPromptBudgetSection(budget: SyncedRoomPromptBudget) {
 @Composable
 private fun RoomModeBadge(room: SyncedRoom) {
     val palette = ArkColors.current
-    val label = if (room.coordinatorId != null) tr("管理员调度") else if (room.mode == "manual") tr("手动 @") else tr("自动接力")
-    val color = if (room.coordinatorId != null) palette.prismViolet else palette.textSecondary
+    val label = when {
+        room.isTeamMode -> tr("团队")
+        room.coordinatorId != null -> tr("管理员调度")
+        room.mode == CreateRoomRequest.MODE_MANUAL -> tr("手动 @")
+        else -> tr("自动接力")
+    }
+    val color = when {
+        room.isTeamMode -> palette.accent
+        room.coordinatorId != null -> palette.prismViolet
+        else -> palette.textSecondary
+    }
     Text(
         text = label,
         fontSize = 10.sp,
@@ -1164,6 +1273,246 @@ private fun RoomModeBadge(room: SyncedRoom) {
             .background(color.copy(alpha = 0.10f))
             .padding(horizontal = 6.5.dp, vertical = 2.dp)
     )
+}
+
+private fun teamBoardPhaseLabel(phase: String): String = when (phase) {
+    "executing" -> tr("并行执行")
+    "reviewing" -> tr("交叉评审")
+    "done" -> tr("已完成")
+    else -> tr("启动提案")
+}
+
+private fun teamBoardStatusLabel(status: String): String = when (status) {
+    "running" -> tr("运行中")
+    "background" -> tr("后台执行中")
+    "done" -> tr("已完成")
+    "failed" -> tr("失败")
+    "skipped" -> tr("已跳过")
+    else -> tr("待定")
+}
+
+@Composable
+private fun RoomTeamBoardCard(
+    board: SyncedRoomBoard,
+    leadName: String?,
+    parallelSpeakers: List<String>,
+    expanded: Boolean,
+    onToggle: () -> Unit
+) {
+    val palette = ArkColors.current
+    val uriHandler = LocalUriHandler.current
+    val leadChip = if (!leadName.isNullOrBlank()) tr("主控：$leadName") else "${tr("主控")}: ${tr("待选举")}"
+    val wavePhaseLabel = tr("第 ${board.wave} 波 · ${teamBoardPhaseLabel(board.phase)}")
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .padding(horizontal = 14.dp)
+            .padding(bottom = 6.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.surface)
+            .border(0.8.dp, palette.hairline, RoundedCornerShape(14.dp))
+            .clickable { onToggle() }
+            .padding(11.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.EmojiEvents,
+                contentDescription = null,
+                tint = palette.accent,
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = tr("团队看板"),
+                fontSize = 12.sp,
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary
+            )
+            Text(
+                text = leadChip,
+                fontSize = 10.sp,
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.Medium,
+                color = palette.accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(palette.accent.copy(alpha = 0.10f))
+                    .padding(horizontal = 6.5.dp, vertical = 2.dp)
+            )
+            Box(
+                contentAlignment = Alignment.CenterStart,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = wavePhaseLabel,
+                    fontSize = 10.sp,
+                    fontFamily = ArkMonoFamily,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(palette.subtleFill)
+                        .padding(horizontal = 6.5.dp, vertical = 2.dp)
+                )
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                contentDescription = null,
+                tint = palette.textTertiary,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+
+        if (parallelSpeakers.size >= 2) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(palette.accent.copy(alpha = 0.08f))
+                    .padding(horizontal = 8.dp, vertical = 5.dp)
+            ) {
+                LivingPulseDot(color = palette.accent, size = 5.5.dp, animated = true)
+                Text(
+                    text = tr("并行协作中：${parallelSpeakers.joinToString(", ")}"),
+                    fontSize = 11.sp,
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (expanded) {
+            if (board.items.isNotEmpty() || board.decisions.isNotEmpty() || board.openQuestions.isNotEmpty()) {
+                HorizontalDivider(color = palette.hairline)
+            }
+            if (board.items.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    board.items.forEach { item ->
+                        TeamBoardItemRow(
+                            item = item,
+                            onOpenArtifact = { url ->
+                                runCatching { uriHandler.openUri(url) }
+                            }
+                        )
+                    }
+                }
+            }
+            if (board.decisions.isNotEmpty()) {
+                RoomMemoryList(tr("关键决策"), board.decisions)
+            }
+            if (board.openQuestions.isNotEmpty()) {
+                RoomMemoryList(tr("待解问题"), board.openQuestions)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TeamBoardItemRow(
+    item: SyncedRoomBoardItem,
+    onOpenArtifact: (String) -> Unit
+) {
+    val palette = ArkColors.current
+    val statusColor = when (item.status) {
+        "running" -> palette.accent
+        "background" -> palette.amber
+        "done" -> palette.emerald
+        "failed" -> palette.rose
+        "skipped" -> palette.textTertiary
+        else -> palette.textSecondary
+    }
+    Column(
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.canvas)
+            .border(0.7.dp, palette.hairline, RoundedCornerShape(10.dp))
+            .padding(horizontal = 9.dp, vertical = 7.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = item.ownerName.ifBlank { item.ownerBotId },
+                fontSize = 11.5.sp,
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = teamBoardStatusLabel(item.status),
+                fontSize = 9.5.sp,
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                color = statusColor,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(statusColor.copy(alpha = 0.12f))
+                    .padding(horizontal = 6.5.dp, vertical = 2.dp)
+            )
+        }
+        if (item.summary.isNotBlank()) {
+            Text(
+                text = item.summary,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                fontFamily = ArkSansFamily,
+                color = palette.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        val artifact = item.artifactUrl?.trim()?.takeIf { it.isNotEmpty() }
+        if (artifact != null) {
+            val isWebUrl = artifact.startsWith("https://", ignoreCase = true) ||
+                artifact.startsWith("http://", ignoreCase = true)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(palette.surface)
+                    .border(0.6.dp, palette.hairline, RoundedCornerShape(7.dp))
+                    .then(if (isWebUrl) Modifier.clickable { onOpenArtifact(artifact) } else Modifier)
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Link,
+                    contentDescription = null,
+                    tint = if (isWebUrl) palette.accent else palette.textTertiary,
+                    modifier = Modifier.size(11.dp)
+                )
+                Text(
+                    text = artifact,
+                    fontSize = 10.sp,
+                    fontFamily = ArkMonoFamily,
+                    color = if (isWebUrl) palette.accent else palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -1224,7 +1573,12 @@ private fun RoomMemberAvatar(member: SyncedRoomMember, size: Dp, borderColor: Co
 }
 
 @Composable
-private fun RoomMemberChip(member: SyncedRoomMember, onClick: (() -> Unit)?) {
+private fun RoomMemberChip(
+    member: SyncedRoomMember,
+    isElectedLead: Boolean = false,
+    isTeamMode: Boolean = false,
+    onClick: (() -> Unit)?
+) {
     val palette = ArkColors.current
     val stateColor = when (member.state) {
         "working" -> palette.accent
@@ -1239,13 +1593,15 @@ private fun RoomMemberChip(member: SyncedRoomMember, onClick: (() -> Unit)?) {
         modifier = Modifier
             .clip(CircleShape)
             .background(palette.surface)
-            .border(0.8.dp, palette.hairline, CircleShape)
+            .border(0.8.dp, if (isElectedLead) palette.accent.copy(alpha = 0.4f) else palette.hairline, CircleShape)
             .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
             .padding(horizontal = 9.dp, vertical = 5.dp)
     ) {
         Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(stateColor))
         Text(member.name, fontSize = 11.5.sp, fontFamily = ArkSansFamily, color = palette.textPrimary, maxLines = 1)
-        if (member.isCoordinator) {
+        if (isElectedLead) {
+            Icon(Icons.Rounded.EmojiEvents, contentDescription = tr("主控"), tint = palette.accent, modifier = Modifier.size(11.dp))
+        } else if (!isTeamMode && member.isCoordinator) {
             Icon(Icons.Rounded.EmojiEvents, contentDescription = tr("管理员"), tint = palette.amber, modifier = Modifier.size(11.dp))
         }
     }
@@ -1586,7 +1942,7 @@ fun CreateRoomSheet(
     var title by remember { mutableStateOf("") }
     var goal by remember { mutableStateOf("") }
     var selectedIds by remember { mutableStateOf<List<String>>(emptyList()) }
-    var mode by remember { mutableStateOf(CreateRoomRequest.MODE_AUTO) }
+    var mode by remember { mutableStateOf(CreateRoomRequest.MODE_TEAM) }
     var turnLimit by remember { mutableStateOf(CreateRoomRequest.DEFAULT_TURN_LIMIT) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     val requestTracker = remember { RoomCreateRequestTracker() }
@@ -1789,30 +2145,45 @@ fun CreateRoomSheet(
                     .border(0.8.dp, palette.hairline, RoundedCornerShape(14.dp))
                     .padding(14.dp)
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    listOf(
-                        CreateRoomRequest.MODE_AUTO to tr("自动接力"),
-                        CreateRoomRequest.MODE_MANUAL to tr("手动 @")
-                    ).forEach { (value, label) ->
-                        val selected = mode == value
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (selected) palette.ink else palette.subtleFill)
-                                .clickable(enabled = !creating) { mode = value }
-                                .padding(vertical = 9.dp)
-                        ) {
-                            Text(
-                                text = label,
-                                fontSize = 12.5.sp,
-                                fontFamily = ArkSansFamily,
-                                fontWeight = FontWeight.Medium,
-                                color = if (selected) palette.onInk else palette.textPrimary
-                            )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(
+                            CreateRoomRequest.MODE_TEAM to tr("团队"),
+                            CreateRoomRequest.MODE_AUTO to tr("自动接力"),
+                            CreateRoomRequest.MODE_MANUAL to tr("手动 @")
+                        ).forEach { (value, label) ->
+                            val selected = mode == value
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) palette.ink else palette.subtleFill)
+                                    .clickable(enabled = !creating) { mode = value }
+                                    .padding(vertical = 9.dp)
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 12.5.sp,
+                                    fontFamily = ArkSansFamily,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (selected) palette.onInk else palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
+                    Text(
+                        text = when (mode) {
+                            CreateRoomRequest.MODE_TEAM -> tr("并行波次协作 · 同伴推选主控 · 共享团队看板")
+                            CreateRoomRequest.MODE_MANUAL -> tr("仅响应你手动 @ 提及的成员")
+                            else -> tr("自动接力讨论，按 @ 依次发言")
+                        },
+                        fontSize = 11.sp,
+                        fontFamily = ArkSansFamily,
+                        color = palette.textSecondary
+                    )
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {

@@ -758,6 +758,22 @@ describe('mobile collaboration rooms sync', () => {
     const unscoped = onCreateRoomCommand(baseCommand)
     expect(unscoped.ok && unscoped.roomId !== first.roomId && unscoped.roomId !== second.roomId).toBe(true)
     expect(useRooms.getState().rooms).toHaveLength(3)
+
+    const teamCreated = onCreateRoomCommand({
+      title: 'Team Sync Room',
+      memberIds: ['bot_grok', 'bot_muse'],
+      mode: 'team',
+      turnLimit: 10,
+      clientRequestId: 'and_team_room_1',
+      deviceId: 'and_dev_2'
+    })
+    expect(teamCreated).toMatchObject({
+      ok: true,
+      room: { title: 'Team Sync Room', mode: 'team', turnLimit: 10 }
+    })
+    if (teamCreated.ok) {
+      expect(useRooms.getState().rooms.find((r) => r.id === teamCreated.roomId)?.mode).toBe('team')
+    }
   })
 
   it('sends dirty-section IPC patches after the base snapshot and skips no-op updates', async () => {

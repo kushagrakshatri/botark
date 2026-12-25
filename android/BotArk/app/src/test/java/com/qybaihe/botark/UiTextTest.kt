@@ -254,4 +254,53 @@ class UiTextTest {
         assertEquals("会話のエクスポートに失敗（HTTP 500）", ja("导出对话失败（HTTP 500）"))
         assertEquals("대화 보내기에 실패했어요(HTTP 500)", ko("导出对话失败（HTTP 500）"))
     }
+
+    @Test
+    fun englishParityCoversEveryPlainKeyWithNoChineseCharacters() {
+        assertEquals(AppLanguage.EN, detectAppLanguage(java.util.Locale.US))
+        val cjkRegex = Regex("[\\u4e00-\\u9fff]")
+        for (key in UiText.plain.keys) {
+            assertTrue("Missing englishPlain entry for key: $key", UiText.englishPlain.containsKey(key))
+            val translated = UiText.tr(key, AppLanguage.EN)
+            assertTrue(
+                "English translation for '$key' still contains CJK characters: '$translated'",
+                !cjkRegex.containsMatchIn(translated)
+            )
+        }
+    }
+
+    @Test
+    fun teamModeAndBoardStringsTranslateCleanlyToEnglishJapaneseAndKorean() {
+        val plainSamples = listOf(
+            "团队", "团队看板", "主控", "待选举", "启动提案", "并行执行", "交叉评审",
+            "后台执行中", "已跳过", "待定", "待解问题",
+            "并行波次协作 · 同伴推选主控 · 共享团队看板",
+            "自动接力讨论，按 @ 依次发言",
+            "仅响应你手动 @ 提及的成员",
+            "协作模式无效",
+            "发送任务目标，团队将并行提案并推选主控开始协作。"
+        )
+        for (zh in plainSamples) {
+            val e = en(zh)
+            val j = ja(zh)
+            val k = ko(zh)
+            assertTrue("EN should translate $zh", e != zh)
+            assertTrue("JA should translate $zh", j != zh)
+            assertTrue("KO should translate $zh", k != zh)
+            assertTrue("KO should not equal JA for $zh", k != j)
+        }
+        assertEquals("Team", en("团队"))
+        assertEquals("Team Board", en("团队看板"))
+        assertEquals("Working in bg", en("后台执行中"))
+        assertEquals("Open questions", en("待解问题"))
+        assertEquals("Lead: Dot", en("主控：Dot"))
+        assertEquals("リード：Dot", ja("主控：Dot"))
+        assertEquals("리드: Dot", ko("主控：Dot"))
+        assertEquals("Working in parallel: Dot, Muse, Hark", en("并行协作中：Dot, Muse, Hark"))
+        assertEquals("並列作業中：Dot, Muse, Hark", ja("并行协作中：Dot, Muse, Hark"))
+        assertEquals("병렬 작업 중: Dot, Muse, Hark", ko("并行协作中：Dot, Muse, Hark"))
+        assertEquals("Wave 2 · Executing", en("第 2 波 · ${en("并行执行")}"))
+        assertEquals("ウェーブ 2 · 並列実行", ja("第 2 波 · ${ja("并行执行")}"))
+        assertEquals("웨이브 2 · 병렬 실행", ko("第 2 波 · ${ko("并行执行")}"))
+    }
 }

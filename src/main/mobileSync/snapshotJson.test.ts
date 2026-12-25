@@ -244,6 +244,53 @@ describe('MobileSnapshotJsonEncoder', () => {
       JSON.stringify({ type: 'snapshot', snapshot: memoryUpdated, snapshotRevision: 22 })
     )
 
+    const teamSnapshot = makeSnapshot({
+      rooms: [
+        {
+          id: 'room_team',
+          title: 'Team "War Room"',
+          mode: 'team',
+          coordinatorId: 'bot_"1"',
+          goal: 'Ship Milestone 2',
+          isFinal: false,
+          running: true,
+          speaker: 'Muse',
+          activeSpeakers: ['Muse', 'Dot'],
+          turn: 2,
+          turnLimit: 8,
+          taskCounts: { open: 1, working: 1, done: 0, failed: 0, total: 2 },
+          members: [{ botId: 'bot_"1"', name: 'Muse', platformId: 'meta-muse', role: 'coordinator', state: 'working' }],
+          tasks: [],
+          messages: [],
+          board: {
+            taskId: 't1',
+            brief: 'Ship Milestone 2',
+            leadBotId: 'bot_"1"',
+            phase: 'executing',
+            wave: 2,
+            items: [
+              {
+                id: 'item_1',
+                ownerBotId: 'bot_"1"',
+                ownerName: 'Muse',
+                summary: 'Working in bg',
+                status: 'background',
+                artifactUrl: 'https://example.com/a',
+                updatedAt: 10
+              }
+            ],
+            decisions: ['Keep native team mode'],
+            openQuestions: [],
+            updatedAt: 10
+          },
+          updatedAtMs: 10
+        }
+      ]
+    })
+    expect(encoder.encodeSnapshotEvent(teamSnapshot, 23)).toBe(
+      JSON.stringify({ type: 'snapshot', snapshot: teamSnapshot, snapshotRevision: 23 })
+    )
+
     // Bot-only update: same rooms array ref, new message tail.
     const botStream: MobileWorkspaceSnapshot = {
       ...roomStream,

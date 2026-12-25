@@ -510,6 +510,88 @@ describe('extended platforms & room memory gating', () => {
     expect(removed.applied.rooms?.[0]?.branchOrigin).toBeUndefined()
     expect(removed.applied).toEqual(cleared)
   })
+
+  it('diffs team mode, activeSpeakers, and Living Team Board updates and clears optional fields cleanly', () => {
+    const prev = baseSnapshot()
+    const board = {
+      taskId: 'task_1',
+      brief: 'Ship Milestone 2',
+      leadBotId: 'bot_1',
+      phase: 'executing' as const,
+      wave: 2,
+      items: [
+        {
+          id: 'item_1',
+          ownerBotId: 'bot_1',
+          ownerName: 'Hermes',
+          summary: 'Implementing wire types',
+          status: 'running' as const,
+          updatedAt: 100
+        },
+        {
+          id: 'item_2',
+          ownerBotId: 'bot_2',
+          ownerName: 'Grok',
+          summary: 'Running background audit',
+          status: 'background' as const,
+          artifactUrl: 'https://example.com/audit',
+          updatedAt: 101
+        }
+      ],
+      decisions: ['Use mode="team" on wire'],
+      openQuestions: ['Keep board collapsed by default?'],
+      updatedAt: 101
+    }
+    const teamRoom: MobileWorkspaceSnapshot = {
+      ...prev,
+      updatedAtMs: 200,
+      rooms: [
+        {
+          ...prev.rooms![0]!,
+          mode: 'team',
+          running: true,
+          speaker: 'Hermes',
+          activeSpeakers: ['Hermes', 'Grok'],
+          board
+        },
+        prev.rooms![1]!
+      ]
+    }
+    const added = roundTripPatch(prev, teamRoom)
+    expect(added.patch?.rooms?.upsert).toEqual([
+      {
+        id: 'room_1',
+        mode: 'team',
+        running: true,
+        speaker: 'Hermes',
+        activeSpeakers: ['Hermes', 'Grok'],
+        board
+      }
+    ])
+    expect(added.applied).toEqual(teamRoom)
+    expect(added.applied.rooms?.[0]?.mode).toBe('team')
+    expect(added.applied.rooms?.[0]?.activeSpeakers).toEqual(['Hermes', 'Grok'])
+    expect(added.applied.rooms?.[0]?.board).toEqual(board)
+
+    // Clearing activeSpeakers and board falls back to full room upsert so clients clear both.
+    const cleared: MobileWorkspaceSnapshot = {
+      ...teamRoom,
+      updatedAtMs: 300,
+      rooms: [
+        {
+          ...prev.rooms![0]!,
+          mode: 'team',
+          running: false
+        },
+        prev.rooms![1]!
+      ]
+    }
+    const removed = roundTripPatch(teamRoom, cleared, 2, 3)
+    expect(removed.patch?.rooms?.upsert[0]).toMatchObject({ id: 'room_1', title: 'Launch', mode: 'team' })
+    expect(removed.applied.rooms?.[0]?.activeSpeakers).toBeUndefined()
+    expect(removed.applied.rooms?.[0]?.board).toBeUndefined()
+    expect(removed.applied).toEqual(cleared)
+  })
 })
 
 describe('validateMobileRoomCreateInput', () => {
@@ -538,6 +620,24 @@ describe('validateMobileRoomCreateInput', () => {
         mode: 'manual',
         turnLimit: 6,
         clientRequestId: 'ios_roomcreate_abc-123'
+      }
+    })
+
+    const team = validateMobileRoomCreateInput({
+      title: 'Team War Room',
+      goal: 'Ship Milestone 2',
+      memberIds: ['bot_1', 'bot_2'],
+      mode: 'team',
+      turnLimit: 10
+    })
+    expect(team).toEqual({
+      ok: true,
+      command: {
+        title: 'Team War Room',
+        goal: 'Ship Milestone 2',
+        memberIds: ['bot_1', 'bot_2'],
+        mode: 'team',
+        turnLimit: 10
       }
     })
   })
@@ -573,7 +673,7 @@ describe('validateMobileRoomCreateInput', () => {
       .toMatchObject({ ok: false, code: 'invalid_request' })
 
     expect(validateMobileRoomCreateInput({ memberIds: ['b1', 'b2'], mode: 'coordinator' }))
-      .toMatchObject({ ok: false, code: 'invalid_request' })
+      .toEqual({ ok: false, code: 'invalid_request', message: 'Mode must be "auto", "manual", or "team"' })
     for (const turnLimit of [0, 25, 1.5, Number.NaN, '8']) {
       expect(validateMobileRoomCreateInput({ memberIds: ['b1', 'b2'], turnLimit }))
         .toMatchObject({ ok: false, code: 'invalid_request' })
