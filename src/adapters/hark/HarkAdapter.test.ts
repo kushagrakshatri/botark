@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import type { HarkMainEvent } from '@shared/ipc'
 import type { HarkRequest } from './harkRequests'
-import { HarkAdapter } from './HarkAdapter'
+import { HARK_REPLY_TIMEOUT_MS, HarkAdapter } from './HarkAdapter'
 
 afterEach(() => vi.unstubAllGlobals())
 it('reads, sends and watches the explicitly selected conversation', async () => {
@@ -245,4 +245,70 @@ it('recovers terminal media-only snapshot replies and maps raw Hark tools, media
     media,
     richWidgets
   }))
+})
+
+it('waits long enough for slow Hark work before giving up', async () => {
+  const rpc = vi.fn(async (req: HarkRequest) => {
+    if (req.op === 'conversationSnapshot') return { ok: true, data: { conversationId: 'project', messages: [] } }
+    if (req.op === 'sendMessage') return { ok: true, data: { responseMessageId: 'answer', idempotencyKey: 'sent-id' } }
+    if (req.op === 'pollReply') return { ok: true, data: { outcome: 'completed', reply: { id: 'answer', role: 'assistant', content: 'Done' } } }
+    return { ok: true, data: null }
+  })
+  const { adapter } = setupHarkAdapter(rpc)
+  await adapter.sendMessage(turn)
+  const poll = rpc.mock.calls.find(([r]) => r.op === 'pollReply')?.[0] as { timeoutMs?: number }
+  expect(poll.timeoutMs).toBe(HARK_REPLY_TIMEOUT_MS)
+  expect(HARK_REPLY_TIMEOUT_MS).toBeGreaterThanOrEqual(600_000)
+})
+
+it('does not take a progress line as the answer while the turn still runs', async () => {
+  let snapshots = 0
+  const { adapter, onMessage } = setupHarkAdapter(async (req) => {
+    if (req.op === 'conversationSnapshot') {
+      snapshots += 1
+      if (snapshots === 1) return { ok: true, data: { conversationId: 'project', messages: [{ id: 'old' }] } }
+      return {
+        ok: true,
+        data: {
+          conversationId: 'project',
+          messages: [
+            { id: 'old', role: 'assistant', content: 'Old' },
+            { id: 'update', role: 'assistant', content: 'Checking the repo now.', jobStatus: 'completed' },
+            { id: 'answer', role: 'assistant', content: '', isStreaming: true, jobStatus: 'running' }
+          ]
+        }
+      }
+    }
+    if (req.op === 'sendMessage') return { ok: true, data: { responseMessageId: 'answer', idempotencyKey: 'sent-id' } }
+    return { ok: true, data: { outcome: 'timed-out', reply: null } }
+  })
+  const receipt = await adapter.sendMessage(turn)
+  expect(receipt.noReply).toBe(true)
+  expect(onMessage).not.toHaveBeenCalled()
+})
+
+it('still recovers the final answer from the snapshot once the turn has finished', async () => {
+  let snapshots = 0
+  const { adapter, onMessage } = setupHarkAdapter(async (req) => {
+    if (req.op === 'conversationSnapshot') {
+      snapshots += 1
+      if (snapshots === 1) return { ok: true, data: { conversationId: 'project', messages: [{ id: 'old' }] } }
+      return {
+        ok: true,
+        data: {
+          conversationId: 'project',
+          messages: [
+            { id: 'old', role: 'assistant', content: 'Old' },
+            { id: 'update', role: 'assistant', content: 'Checking the repo now.', jobStatus: 'completed' },
+            { id: 'answer', role: 'assistant', content: 'Here is the audit.', jobStatus: 'completed' }
+          ]
+        }
+      }
+    }
+    if (req.op === 'sendMessage') return { ok: true, data: { responseMessageId: 'answer', idempotencyKey: 'sent-id' } }
+    return { ok: true, data: { outcome: 'timed-out', reply: null } }
+  })
+  const receipt = await adapter.sendMessage(turn)
+  expect(receipt.noReply).toBeUndefined()
+  expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ text: 'Here is the audit.' }))
 })
