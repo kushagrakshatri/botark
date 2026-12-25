@@ -103,6 +103,7 @@ describe('desktop notification service', () => {
       selectedBotId: null,
       canvasOpen: false,
       canvasLens: 'overview',
+      liveRunsOpen: false,
       settingsOpen: false,
       webSessionOpen: false
     })
@@ -193,6 +194,7 @@ describe('desktop notification service', () => {
       selectedBotId: originalSelected,
       canvasOpen: false,
       canvasLens: 'overview',
+      liveRunsOpen: false,
       settingsOpen: false,
       webSessionOpen: false
     })
@@ -330,6 +332,62 @@ describe('desktop notification service', () => {
     for (const listener of clickListeners) listener({ kind: 'reply', roomId: 'missing-room' })
     expect(usePeerSelection.getState().selectedRoomId).toBe('peer-room-1')
     expect(useBotStore.getState().selectedBotId).toBeNull()
+  })
+
+  it('closes the Live Runs panel when a PeerSync room notification is clicked (#306 review)', () => {
+    usePeerSyncState.setState({ state: makePeerSyncState(['peer-room-1']) })
+    unsubscribe = startDesktopNotifications()
+
+    useBotStore.setState({ liveRunsOpen: true, canvasOpen: false, selectedBotId: 'bot-1' })
+    for (const listener of clickListeners) listener({ kind: 'reply', roomId: 'peer-room-1' })
+    expect(usePeerSelection.getState().selectedRoomId).toBe('peer-room-1')
+    expect(useBotStore.getState().liveRunsOpen).toBe(false)
+    expect(useBotStore.getState().selectedBotId).toBeNull()
+
+    useBotStore.setState({ liveRunsOpen: true })
+    for (const listener of clickListeners) {
+      listener({ kind: 'approval', roomId: 'peer-room-1', decisionId: 'peersync:approval-1' })
+    }
+    expect(usePeerSelection.getState().selectedRoomId).toBe('peer-room-1')
+    expect(useBotStore.getState().liveRunsOpen).toBe(false)
+  })
+
+  it('still delivers reply, room-final, and room-error OS banners while the Live Runs panel covers the selected chat (#306 review)', async () => {
+    const bot = makeBot('bot-1', 'Muse')
+    useBotStore.setState({ bots: [bot], selectedBotId: 'bot-1', liveRunsOpen: true, canvasOpen: false })
+    useRooms.setState({
+      rooms: [{ id: 'room-1', title: 'Launch room', members: [], messages: [], mode: 'auto', limit: 8, brief: '' }],
+      errors: {}
+    })
+    focusState = { visibilityState: 'visible', focused: true }
+    unsubscribe = startDesktopNotifications()
+
+    notifyBotReply(bot, { id: 'msg-lr', accountId: 'acc-1', text: 'Reply while Live Runs is open' })
+    expect(notificationRequests.some((r) => r.op === 'send' && r.payload.key === 'reply:bot-1:msg-lr')).toBe(true)
+
+    useBotStore.setState({ selectedBotId: 'room-1', liveRunsOpen: true })
+    useRooms.setState({
+      rooms: [
+        {
+          id: 'room-1',
+          title: 'Launch room',
+          members: [],
+          messages: [{ id: 'post-lr', author: 'Muse', authorBotId: 'bot-1', text: '[FINAL]\nShip it', final: true }],
+          mode: 'auto',
+          limit: 8,
+          brief: 'Launch',
+          finalId: 'post-lr'
+        }
+      ]
+    })
+    await vi.waitFor(() => {
+      expect(notificationRequests.some((r) => r.op === 'send' && r.payload.key === 'room-final:room-1:post-lr')).toBe(true)
+    })
+
+    useRooms.setState({ errors: { 'room-1': '@Muse disconnected' } })
+    await vi.waitFor(() => {
+      expect(notificationRequests.some((r) => r.op === 'send' && r.payload.kind === 'room-error')).toBe(true)
+    })
   })
 
   it('retries rate-limited sends and only consumes renderer dedupe keys after shown or foreground-suppressed', async () => {

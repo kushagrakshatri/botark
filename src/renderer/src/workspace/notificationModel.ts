@@ -22,6 +22,8 @@ export interface NotificationSuppressionContext {
   selectedBotId: string | null
   settingsOpen: boolean
   canvasOpen: boolean
+  /** The Live Runs panel covers the selected chat/room even though `selectedBotId` still points at it. */
+  liveRunsOpen?: boolean
   /** ChatArea unmounts the transcript/approvals when the embedded web session is open. */
   webSessionOpen?: boolean
   /** WorkspaceCanvas only mounts the Decision Inbox on the overview lens. */
@@ -46,7 +48,7 @@ export function shouldSuppressNotification(
   if (target.kind === 'approval') {
     return !context.settingsOpen && context.canvasOpen && (context.canvasLens ?? 'overview') === 'overview'
   }
-  if (context.settingsOpen || context.canvasOpen) return false
+  if (context.settingsOpen || context.canvasOpen || context.liveRunsOpen) return false
   if (target.roomId) return context.selectedBotId === target.roomId
   if (target.botId) {
     return context.selectedBotId === target.botId && !context.webSessionOpen

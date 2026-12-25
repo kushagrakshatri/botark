@@ -27,6 +27,7 @@ function suppressionContext(): NotificationSuppressionContext {
     selectedBotId: state.selectedBotId,
     settingsOpen: state.settingsOpen,
     canvasOpen: state.canvasOpen,
+    liveRunsOpen: state.liveRunsOpen,
     webSessionOpen: state.webSessionOpen,
     canvasLens: state.canvasLens
   }

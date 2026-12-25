@@ -66,6 +66,7 @@ describe('one-shot turn watch notifications', () => {
       selectedBotId: bot.id,
       settingsOpen: false,
       canvasOpen: false,
+      liveRunsOpen: false,
       webSessionOpen: false
     })
     useRooms.setState({ rooms: [room], speakers: { [room.id]: bot.name }, liveReplies: {}, turnProgress: {}, errors: {}, roundLimitPauses: {} })
@@ -176,6 +177,25 @@ describe('one-shot turn watch notifications', () => {
 
     expect(selectIsWatched(`bot:${bot.id}`)(useWatchStore.getState())).toBe(false)
     expect(sent).toHaveLength(0)
+  })
+
+  it('still delivers a watch toast while the Live Runs panel covers the selected bot (#306 review)', () => {
+    focused = true
+    vi.stubGlobal('document', { visibilityState: 'visible', hasFocus: () => true })
+    useBotStore.setState({ selectedBotId: bot.id, liveRunsOpen: true })
+    armBotWatch(bot)
+
+    useBotStore.setState((s) => ({
+      typing: {},
+      messages: {
+        ...s.messages,
+        [bot.id]: [{ ...(s.messages[bot.id]?.[0] as ChatMessage), delivery: 'failed', error: 'Adapter crashed' }]
+      }
+    }))
+
+    expect(selectIsWatched(`bot:${bot.id}`)(useWatchStore.getState())).toBe(false)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toMatchObject({ op: 'send', payload: { kind: 'watch', botId: bot.id } })
   })
 
   it('fires a rooms notification once when a watched room run completes', () => {

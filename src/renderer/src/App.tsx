@@ -308,7 +308,7 @@ export default function App() {
           asideOpen={infoOpen}
           sidebar={<Sidebar onAddBot={() => setAddBotOpen(true)} />}
           main={
-            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : liveRunsOpen ? 'live-runs' : canvasOpen ? 'canvas' : selectedPeerRoomId ? `peer-room:${selectedPeerRoomId}` : selectedPeerId ?? selectedBotId}>
+            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : liveRunsOpen ? desktopCopy("实时运行", "Live runs") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : liveRunsOpen ? 'live-runs' : canvasOpen ? 'canvas' : selectedPeerRoomId ? `peer-room:${selectedPeerRoomId}` : selectedPeerId ?? selectedBotId}>
               <Suspense fallback={null}>
                 {settingsOpen ? <SettingsView /> : liveRunsOpen ? (
                   <ErrorBoundary surface={desktopCopy("实时运行", "Live runs")} resetKey="live-runs">

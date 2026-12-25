@@ -553,6 +553,37 @@ describe('LiveRunsOverviewPanel', () => {
     expect(findByTestId(host, 'live-runs-empty')).toBeDefined()
   })
 
+  it('disables Cancel as well as Confirm while a stop request is in flight', async () => {
+    seedRuns([BOT_RUN])
+    let release: ((result: { ok: boolean; stopped: boolean; code?: 'unavailable' }) => void) | undefined
+    const onStop = vi.fn(
+      () =>
+        new Promise<{ ok: boolean; stopped: boolean; code?: 'unavailable' }>((resolve) => {
+          release = resolve
+        })
+    )
+    await act(async () => {
+      root!.render(createElement(LiveRunsOverviewPanel, { now: NOW, sync: false, onStop }))
+    })
+    const body = document.body as unknown as TestNode
+
+    await click(findByTestId(host, 'live-run-stop-bot:bot-1')!)
+    expect(findByTestId(body, 'live-run-cancel-stop')!.disabled).toBe(false)
+    await click(findByTestId(body, 'live-run-confirm-stop')!)
+    expect(onStop).toHaveBeenCalledTimes(1)
+    expect(findByTestId(body, 'live-run-confirm-stop')!.disabled).toBe(true)
+    expect(findByTestId(body, 'live-run-cancel-stop')!.disabled).toBe(true)
+
+    // A failed stop keeps the dialog open and re-enables both buttons for retry or cancel.
+    await act(async () => {
+      release?.({ ok: false, stopped: false, code: 'unavailable' })
+      await Promise.resolve()
+    })
+    expect(findByRole(body, 'dialog')).toBeDefined()
+    expect(findByTestId(body, 'live-run-confirm-stop')!.disabled).toBe(false)
+    expect(findByTestId(body, 'live-run-cancel-stop')!.disabled).toBe(false)
+  })
+
   it('returns focus to the Stop trigger on cancel, and to the panel heading when the row disappears', async () => {
     seedRuns([BOT_RUN])
     await act(async () => {

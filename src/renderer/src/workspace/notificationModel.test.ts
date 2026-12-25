@@ -96,6 +96,21 @@ describe('shouldSuppressNotification', () => {
       false
     )
   })
+
+  it('does not suppress reply, room-final, or room-error while the Live Runs panel covers the selected target', () => {
+    const botCovered = { ...context, selectedBotId: 'bot-1', liveRunsOpen: true }
+    expect(shouldSuppressNotification(botCovered, { kind: 'reply', botId: 'bot-1' })).toBe(false)
+    const roomCovered = { ...context, selectedBotId: 'room-1', liveRunsOpen: true }
+    expect(shouldSuppressNotification(roomCovered, { kind: 'room-final', roomId: 'room-1' })).toBe(false)
+    expect(shouldSuppressNotification(roomCovered, { kind: 'room-error', roomId: 'room-1' })).toBe(false)
+    // Sanity check: the same targets are suppressed once Live Runs is closed.
+    expect(shouldSuppressNotification({ ...roomCovered, liveRunsOpen: false }, { kind: 'room-final', roomId: 'room-1' })).toBe(
+      true
+    )
+    expect(shouldSuppressNotification({ ...roomCovered, liveRunsOpen: false }, { kind: 'room-error', roomId: 'room-1' })).toBe(
+      true
+    )
+  })
 })
 
 describe('notification payload builders', () => {

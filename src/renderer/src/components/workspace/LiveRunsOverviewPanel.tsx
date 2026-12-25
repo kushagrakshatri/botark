@@ -178,7 +178,7 @@ export function StopLiveRunDialog({
       footer={
         <>
           <RadixDialog.Close asChild>
-            <Button ref={cancelRef} variant="secondary" data-testid="live-run-cancel-stop">
+            <Button ref={cancelRef} variant="secondary" disabled={stopping} data-testid="live-run-cancel-stop">
               {t('liveRunsOverview.stopCancel')}
             </Button>
           </RadixDialog.Close>

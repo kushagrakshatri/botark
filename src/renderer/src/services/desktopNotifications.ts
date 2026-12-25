@@ -51,6 +51,7 @@ function notificationContext(): NotificationSuppressionContext {
     selectedBotId: state.selectedBotId,
     settingsOpen: state.settingsOpen,
     canvasOpen: state.canvasOpen,
+    liveRunsOpen: state.liveRunsOpen,
     webSessionOpen: state.webSessionOpen,
     canvasLens: state.canvasLens
   }
@@ -252,6 +253,7 @@ function openPeerSyncRoom(roomId: string): void {
     infoPanelOpen: false,
     settingsOpen: false,
     canvasOpen: false,
+    liveRunsOpen: false,
     webSessionOpen: false,
     webSessionTargetUrl: null
   })

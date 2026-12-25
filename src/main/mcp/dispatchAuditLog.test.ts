@@ -93,6 +93,19 @@ describe('redactDispatchSummary', () => {
       'split-chunk-host.trycloudflare.com'
     )
   })
+
+  it('redacts letters-only xAI tokens and 20-character AWS access key ids', () => {
+    const xaiLettersOnly = 'xai-abcdefghijklmnop'
+    const xaiMixed = 'xai_AbCdEf1234567890'
+    const awsKeyId = 'AKIAIOSFODNN7EXAMPLE'
+    const out = redactDispatchSummary(`call with ${xaiLettersOnly} or ${xaiMixed} using ${awsKeyId} in region us-east-1`)
+    expect(out).not.toContain(xaiLettersOnly)
+    expect(out).not.toContain(xaiMixed)
+    expect(out).not.toContain(awsKeyId)
+    expect(out).toBe('call with [REDACTED] or [REDACTED] using [REDACTED] in region us-east-1')
+    // Short or lowercase lookalikes in ordinary prose are left alone.
+    expect(redactDispatchSummary('AKIASHORT and akiaiosfodnn7example')).toBe('AKIASHORT and akiaiosfodnn7example')
+  })
 })
 
 describe('DispatchAuditLog', () => {
