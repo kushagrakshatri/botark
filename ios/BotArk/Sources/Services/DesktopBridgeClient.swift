@@ -126,6 +126,28 @@ public enum DesktopBridgeError: LocalizedError {
     }
 }
 
+/// Authoritative HTTP `/api/mobile/v1/snapshot` payload. Desktops advertising patch support
+/// include `snapshotRevision` (and optionally `snapshotEpoch`) so `snapshot_patch` tracking can
+/// resume immediately after an HTTP resync; older desktops omit both.
+public struct DesktopSnapshotState: Sendable {
+    public let snapshot: WorkspaceSnapshot
+    public let capabilities: [String]
+    public let snapshotRevision: Int?
+    public let snapshotEpoch: String?
+
+    public init(
+        snapshot: WorkspaceSnapshot,
+        capabilities: [String] = [],
+        snapshotRevision: Int? = nil,
+        snapshotEpoch: String? = nil
+    ) {
+        self.snapshot = snapshot
+        self.capabilities = capabilities
+        self.snapshotRevision = snapshotRevision
+        self.snapshotEpoch = snapshotEpoch
+    }
+}
+
 public actor DesktopBridgeClient {
     /// Sync capabilities advertised to the desktop via the `caps` query param and WS `hello`.
     /// `orca-platform-v1`: this build can decode platformId "orca" bots,
@@ -353,7 +375,7 @@ public actor DesktopBridgeClient {
 
     public func fetchSnapshotState(
         desktop: PairedDesktopInfo
-    ) async throws -> (snapshot: WorkspaceSnapshot, capabilities: [String]) {
+    ) async throws -> DesktopSnapshotState {
         guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/snapshot?caps=\(Self.syncCapabilities)") else {
             throw DesktopBridgeError.invalidResponse("Invalid URL")
         }
@@ -367,9 +389,21 @@ public actor DesktopBridgeClient {
         guard http.statusCode == 200 else {
             throw DesktopBridgeError.serverError(String.localizedStringWithFormat(String(localized: "Snapshot sync failed (HTTP %lld)"), http.statusCode))
         }
-        struct Wrapper: Decodable { let ok: Bool; let snapshot: WorkspaceSnapshot; let capabilities: [String]? }
         let decoded = try JSONDecoder().decode(Wrapper.self, from: data)
-        return (decoded.snapshot, decoded.capabilities ?? [])
+        return DesktopSnapshotState(
+            snapshot: decoded.snapshot,
+            capabilities: decoded.capabilities ?? [],
+            snapshotRevision: decoded.snapshotRevision,
+            snapshotEpoch: decoded.snapshotEpoch
+        )
+    }
+
+    struct Wrapper: Decodable {
+        let ok: Bool
+        let snapshot: WorkspaceSnapshot
+        let capabilities: [String]?
+        let snapshotRevision: Int?
+        let snapshotEpoch: String?
     }
 
     public func sendMessage(
@@ -460,11 +494,13 @@ public actor DesktopBridgeClient {
         return payload?.messageId
     }
 
-    public func createRoom(
+    /// Advertises `syncCapabilities` so the 201 create-room echo keeps extended-platform member
+    /// `platformId`s and room memory / prompt budget instead of stripping them until the next snapshot.
+    static func makeCreateRoomRequest(
         desktop: PairedDesktopInfo,
         request requestBody: CreateRoomRequest
-    ) async throws -> CreateRoomApiResponse {
-        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/rooms") else {
+    ) throws -> URLRequest {
+        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/rooms?caps=\(Self.syncCapabilities)") else {
             throw DesktopBridgeError.invalidResponse("Invalid URL")
         }
         var req = URLRequest(url: url)
@@ -472,6 +508,14 @@ public actor DesktopBridgeClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(desktop.deviceToken)", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONEncoder().encode(requestBody)
+        return req
+    }
+
+    public func createRoom(
+        desktop: PairedDesktopInfo,
+        request requestBody: CreateRoomRequest
+    ) async throws -> CreateRoomApiResponse {
+        let req = try Self.makeCreateRoomRequest(desktop: desktop, request: requestBody)
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw DesktopBridgeError.invalidResponse("No status") }
         if http.statusCode == 401 { throw DesktopBridgeError.unauthorized }

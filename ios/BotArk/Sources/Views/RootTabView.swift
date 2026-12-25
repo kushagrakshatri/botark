@@ -93,6 +93,9 @@ struct RootTabView: View {
                             }
                         }
                     )
+                    // Reset per-room @State (draft, sendError, showTasks, conclusion state) when
+                    // jumping between rooms (e.g. branch banner -> parent room).
+                    .id(roomId)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                 } else {
                     switch selectedTab {

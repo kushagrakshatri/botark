@@ -677,7 +677,7 @@ private struct MiniAppDecisionSection: View {
                             .foregroundStyle(.secondary)
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 5) {
-                                ForEach(miniApp.permissions, id: \.self) { permission in
+                                ForEach(Array(miniApp.permissions.enumerated()), id: \.offset) { _, permission in
                                     Text(permission)
                                         .font(ArkFont.mono(9.5))
                                         .foregroundStyle(ArkTheme.prismViolet)

@@ -130,7 +130,7 @@ internal protocol DesktopBridgeServing: Sendable {
     func probeBestHost(hosts: [String], port: Int) async -> String?
     func fetchSnapshotState(
         desktop: PairedDesktopInfo
-    ) async throws -> (snapshot: WorkspaceSnapshot, capabilities: [String])
+    ) async throws -> DesktopSnapshotState
     func sendMessage(
         desktop: PairedDesktopInfo,
         botId: String,
@@ -215,6 +215,9 @@ public final class BotArkStore {
     private var notifiedPendingDecisionIds: Set<String> = []
     internal private(set) var snapshotRevisionTracker = SnapshotRevisionTracker()
     private var snapshotResyncInFlight = false
+    /// Set when a mismatch fallback re-opened the live socket because the desktop's HTTP
+    /// snapshot carried no revision; suppresses repeat HTTP/socket churn until a WS snapshot arrives.
+    private var awaitingVersionedSocketSnapshot = false
 
     private static var cacheUrl: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -407,6 +410,7 @@ public final class BotArkStore {
             let (info, initialSnapshot, directCreds) = try await bridge.pair(payload: payload)
             backoff.reset()
             snapshotRevisionTracker.reset()
+            awaitingVersionedSocketSnapshot = false
             lastDisconnectDiagnostic = nil
             self.pairedDesktop = info
             self.desktopCapabilities = Set(info.serverCapabilities ?? [])
@@ -450,14 +454,18 @@ public final class BotArkStore {
             self.pairedDesktop = desktop
             KeychainStore.savePairedDesktop(desktop)
             do {
-                let (fresh, capabilities) = try await bridge.fetchSnapshotState(desktop: desktop)
+                let state = try await bridge.fetchSnapshotState(desktop: desktop)
                 guard pairedDesktop?.deviceId == desktop.deviceId else { return }
-                desktop.serverCapabilities = capabilities
+                desktop.serverCapabilities = state.capabilities
                 self.pairedDesktop = desktop
                 KeychainStore.savePairedDesktop(desktop)
-                desktopCapabilities = Set(capabilities)
-                applySnapshot(fresh)
-                snapshotRevisionTracker.reset()
+                desktopCapabilities = Set(state.capabilities)
+                applySnapshot(state.snapshot)
+                snapshotRevisionTracker.recordFullSnapshot(
+                    revision: state.snapshotRevision,
+                    epoch: state.snapshotEpoch
+                )
+                awaitingVersionedSocketSnapshot = false
                 // HTTP proves reachability only; `.connected` waits for the WS handshake
                 // and `backoff.attempt` resets only after a stable WS session.
                 connectionState = .syncing(hostName: desktop.hostName, activeHost: best)
@@ -487,6 +495,7 @@ public final class BotArkStore {
         liveSocketGeneration &+= 1
         backoff.reset()
         snapshotRevisionTracker.reset()
+        awaitingVersionedSocketSnapshot = false
         lastDisconnectDiagnostic = nil
         Task { await bridge.disconnectWebSocket() }
         KeychainStore.clearPairedDesktop()
@@ -526,6 +535,7 @@ public final class BotArkStore {
         }
         applySnapshot(inner.snapshot)
         snapshotRevisionTracker.reset()
+        awaitingVersionedSocketSnapshot = false
         lastError = nil
     }
 
@@ -1176,6 +1186,7 @@ public final class BotArkStore {
                     revision: env.snapshotRevision,
                     epoch: env.snapshotEpoch
                 )
+                awaitingVersionedSocketSnapshot = false
             }
         case "snapshot_patch":
             guard let patch = env.patch else { return }
@@ -1241,21 +1252,32 @@ public final class BotArkStore {
         }
     }
 
-    /// Epoch change or revision gap: drop back to an authoritative HTTP snapshot (which also
-    /// prompts the desktop to broadcast a fresh versioned WS snapshot). Coalesced so a burst
-    /// of mismatched patches triggers at most one request.
+    /// Epoch change or revision gap: drop back to an authoritative HTTP snapshot. Coalesced so a
+    /// burst of mismatched patches triggers at most one request. When the desktop includes
+    /// `snapshotRevision` in the HTTP payload, patch tracking resumes immediately; otherwise
+    /// (older desktop) we re-open the live socket once so a versioned WS snapshot re-arms
+    /// tracking instead of looping HTTP fetches on every later patch.
     private func resyncFullSnapshotAfterPatchMismatch() {
         snapshotRevisionTracker.reset()
-        guard !snapshotResyncInFlight, let desktop = pairedDesktop else { return }
+        guard !snapshotResyncInFlight, !awaitingVersionedSocketSnapshot, let desktop = pairedDesktop else { return }
         snapshotResyncInFlight = true
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.snapshotResyncInFlight = false }
             do {
-                let (fresh, capabilities) = try await self.bridge.fetchSnapshotState(desktop: desktop)
+                let state = try await self.bridge.fetchSnapshotState(desktop: desktop)
                 guard self.pairedDesktop?.deviceId == desktop.deviceId else { return }
-                self.desktopCapabilities = Set(capabilities)
-                self.applySnapshot(fresh)
+                self.desktopCapabilities = Set(state.capabilities)
+                self.applySnapshot(state.snapshot)
+                if state.snapshotRevision != nil {
+                    self.snapshotRevisionTracker.recordFullSnapshot(
+                        revision: state.snapshotRevision,
+                        epoch: state.snapshotEpoch
+                    )
+                } else {
+                    self.awaitingVersionedSocketSnapshot = true
+                    self.openLiveSocket(for: desktop)
+                }
             } catch DesktopBridgeError.unauthorized {
                 self.lastError = DesktopBridgeError.unauthorized.localizedDescription
                 self.connectionState = .offline(hostName: desktop.hostName)
