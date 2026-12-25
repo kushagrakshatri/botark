@@ -141,14 +141,20 @@ function resolveAssigneesUncached(
   const canRouteMentions =
     isHuman ||
     message.authorBotId === coordinatorId ||
-    (!coordinatorId && mode === 'auto' && Boolean(message.authorBotId))
+    (!coordinatorId && (mode === 'auto' || mode === 'team') && Boolean(message.authorBotId))
   if (!canRouteMentions) return []
 
   const mentioned = mentions(header ? header.body : message.text, members).filter(
     (member) => member.botId !== message.authorBotId
   )
   if (mentioned.length > 0) return mentioned
-  if (!isHuman || mode !== 'auto') return []
+  if (!isHuman || (mode !== 'auto' && mode !== 'team')) return []
+
+  if (mode === 'team') {
+    const lead = room.board?.leadBotId ? membersById.get(room.board.leadBotId) : undefined
+    if (lead) return [lead]
+    return members.length ? [...members] : []
+  }
 
   const first =
     (firstOnlineBotId !== undefined ? membersById.get(firstOnlineBotId) : undefined) ??
@@ -254,9 +260,14 @@ function computeRoomTasks(
   const membersById = new Map(room.members.map((member) => [member.botId, member]))
   const coordinator = room.coordinatorId ? membersById.get(room.coordinatorId) : undefined
   const speaker = opts.speaker?.trim()
-  const speakerMember = speaker
-    ? room.members.find((member) => normalizeMentionName(member.name) === normalizeMentionName(speaker))
-    : undefined
+  const speakerNames = speaker
+    ? speaker.split(',').map((s) => normalizeMentionName(s)).filter(Boolean)
+    : []
+  const speakingMembers = speakerNames.length
+    ? room.members.filter((member) => speakerNames.includes(normalizeMentionName(member.name)))
+    : []
+  const speakingBotIds = new Set(speakingMembers.map((member) => member.botId))
+  const speakerMember = speakingMembers[0]
   const routingContext: RoutingContext = {
     room,
     members: room.members,
@@ -275,7 +286,7 @@ function computeRoomTasks(
       const nextAssignees = new Set(routeMessage(message, routingContext).assignees.map((m) => m.botId))
       for (const task of tasks) {
         if ((task.state === 'queued' || task.state === 'working') &&
-            !nextAssignees.has(task.assigneeBotId) && speakerMember?.botId !== task.assigneeBotId) {
+            !nextAssignees.has(task.assigneeBotId) && !speakingBotIds.has(task.assigneeBotId)) {
           task.state = 'failed'
           task.updatedAt = message.createdAt
           failures.set(task.assigneeBotId, SUPERSEDED_TASK_DETAIL)
@@ -383,8 +394,8 @@ function computeRoomTasks(
     }
   }
 
-  if (speakerMember) {
-    const active = findOpenTask(speakerMember.botId)
+  for (const activeSpeaker of speakingMembers) {
+    const active = findOpenTask(activeSpeaker.botId)
     if (active) active.state = 'working'
   }
 
@@ -401,7 +412,7 @@ function computeRoomTasks(
     const openTask = findOpenTask(member.botId)
     const latestTask = tasks.findLast((task) => task.assigneeBotId === member.botId)
 
-    if (speakerMember?.botId === member.botId) {
+    if (speakingBotIds.has(member.botId)) {
       return {
         botId: member.botId,
         name: member.name,

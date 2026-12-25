@@ -118,10 +118,16 @@ const HUMAN_CONSTRAINT_RE = /^(?:Must\b|Do not\b|Don't\b|Never\b|Always\b|Keep\b
 const URL_RE = /\bhttps?:\/\/[^\s<>"'`()\[\]，。！？；、：]+/giu
 const MEDIA_SCHEME_RE = /\b(?:grokatt|grokstore|grokdoc|muse-file):\/\/[^\s<>"'`()\[\]，。！？；、：]+/giu
 const BACKTICK_SPAN_RE = /(?<!`)`([^`\r\n]{2,180})`(?!`)/g
-const BARE_PATH_RE = /(?:^|(?<=[\s(（「『"'>]))((?:[A-Za-z]:[\\/]|\.{0,2}\/)?(?:[\w.@~-]+[\\/])+[\w.@~-]+(?:\.\w+)?(?::\d+(?:-\d+)?)?|[\w.@~-]+\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|json|md|mdx|yml|yaml|toml|css|scss|html|py|rs|go|java|kt|swift|c|h|cpp|hpp|cs|rb|sh|sql|pdf|png|jpg|jpeg|webp|svg)(?::\d+(?:-\d+)?)?)(?=$|[\s)）」』"`,，。.:：;；])/gu
-const FILE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|json|md|mdx|yml|yaml|toml|css|scss|html|xml|csv|tsv|log|py|rs|go|java|kt|swift|c|h|cpp|hpp|cs|rb|sh|sql|pdf|png|jpg|jpeg|webp|svg|txt|lock)(?::\d+(?:-\d+)?)?$/i
+const BARE_PATH_RE = /(?:^|(?<=[\s(（「『"'>]))((?:[A-Za-z]:[\\/]|\.{0,2}\/|~\/)?(?:[\w.@~-]+[\\/])+[\w.@~-]+(?:\.\w+)?(?::\d+(?:-\d+)?)?|[\w.@~-]+\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|json|md|mdx|yml|yaml|toml|css|scss|html|xml|csv|tsv|log|py|rs|go|java|kt|kts|gradle|swift|c|h|cpp|hpp|cs|rb|sh|sql|pdf|png|jpg|jpeg|webp|svg|txt|lock|apk|dmg)(?::\d+(?:-\d+)?)?)(?=$|[\s)）」』"`,，。.:：;；])/gu
+const FILE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|json|md|mdx|yml|yaml|toml|css|scss|html|xml|csv|tsv|log|py|rs|go|java|kt|kts|gradle|swift|c|h|cpp|hpp|cs|rb|sh|sql|pdf|png|jpg|jpeg|webp|svg|txt|lock|apk|dmg)(?::\d+(?:-\d+)?)?$/i
 const UNSAFE_SCHEME_RE = /^(?:data|javascript|file|blob):/i
 const WORKSPACE_ANCHORS = new Set(['src', 'docs', 'tests', 'scripts', 'ios', 'android', 'site', 'build', 'packages', 'apps'])
+const RECOGNIZABLE_PATH_ROOTS = new Set([
+  'src', 'app', 'apps', 'docs', 'scripts', 'android', 'ios', 'tests', 'test',
+  'packages', 'lib', 'config', 'build', 'site', 'public', 'electron', 'shared',
+  'main', 'renderer', 'resources'
+])
+const TEAM_CONTROL_LINE_RE = /^[\p{Zs}\t]*\[(?:LEAD|DECISION|QUESTION|ARTIFACT)\][^\r\n]*(?:\r?\n|$)/gimu
 
 function clampInt(value: number | undefined, min: number, max: number, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
@@ -257,6 +263,7 @@ export function stripRoomProtocolLines(text: string): string {
     .replace(LEADING_HANDOFF_RE, '')
     .replace(TRAILING_HANDOFF_RE, '')
     .replace(LEADING_FINAL_RE, '')
+    .replace(TEAM_CONTROL_LINE_RE, '')
     .trimStart()
 }
 
@@ -264,6 +271,7 @@ function stripProtocolMarkers(text: string): string {
   return text
     .replace(/^\s*\[HANDOFF\][^\r\n]*(?:\r?\n|$)/gimu, '')
     .replace(/^\s*\[FINAL\][\p{Zs}\t]*/gimu, '')
+    .replace(/^\s*\[LEAD\][^\r\n]*(?:\r?\n|$)/gimu, '')
     .trim()
 }
 
@@ -384,8 +392,19 @@ export function extractMessageDecisions(message: RoomMessage): RoomMemoryDecisio
 function looksLikeFilePath(candidate: string): boolean {
   if (!candidate || /\s/.test(candidate) || candidate.includes('://') || candidate.startsWith('@')) return false
   if (UNSAFE_SCHEME_RE.test(candidate)) return false
-  if (candidate.includes('/') || candidate.includes('\\')) return /[\w.@~-]/.test(candidate)
-  return FILE_EXT_RE.test(candidate)
+  if (FILE_EXT_RE.test(candidate)) return true
+  if (candidate.includes('/') || candidate.includes('\\')) {
+    if (!/[\w.@~-]/.test(candidate)) return false
+    // Explicit path prefix: ./foo, ../foo, /foo, ~/foo, C:\foo
+    if (/^(?:\.{1,2}[\\/]|[\\/]|~[\\/]|[A-Za-z]:[\\/])/.test(candidate)) return true
+    // Recognizable multi-segment workspace/code path (e.g. src/renderer/rooms, docs/arch)
+    const segments = candidate.split(/[\\/]/).filter(Boolean)
+    if (segments.length >= 2 && RECOGNIZABLE_PATH_ROOTS.has(segments[0]!.toLowerCase())) {
+      return true
+    }
+    return false
+  }
+  return false
 }
 
 function cleanRef(raw: string): string {

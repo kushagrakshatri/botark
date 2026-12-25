@@ -379,6 +379,7 @@ function CreateRoom() {
               aria-label={desktopCopy("发言模式", "Reply mode")}
               options={[
                 { value: 'auto', label: desktopCopy("自主接力", "Automatic handoff"), icon: <ArkPromptSparkSvg /> },
+                { value: 'team', label: desktopCopy("团队（选举主控）", "Team (Elected Lead)") },
                 { value: 'manual', label: desktopCopy("手动 @", "Manual @mentions") }
               ]}
             />
@@ -814,6 +815,7 @@ export function RoomView({ id }: { id: string }) {
   const locale = useLocale()
   const room = useRooms((s) => s.rooms.find((r) => r.id === id))
   const speaker = useRooms((s) => s.speakers[id])
+  const activeSpeakers = useRooms((s) => s.activeSpeakers[id])
   const liveReply = useRooms((s) => s.liveReplies[id])
   const progress = useRooms((s) => s.turnProgress[id])
   const error = useRooms((s) => s.errors[id])
@@ -1033,19 +1035,22 @@ export function RoomView({ id }: { id: string }) {
     }
   }
 
-  const speakingMember = speaker ? room.members.find((m) => m.name === speaker) : undefined
-  const speakerReplyVisible = Boolean(speaker && liveReply && liveReply.author === speaker)
+  const parallelSpeakers = activeSpeakers && activeSpeakers.length >= 2 ? activeSpeakers : undefined
+  const speakingMember = !parallelSpeakers && speaker ? room.members.find((m) => m.name === speaker) : undefined
+  const speakerReplyVisible = Boolean(!parallelSpeakers && speaker && liveReply && liveReply.author === speaker)
   const speakingBot = speakingMember
     ? bots.find((b) => b.id === speakingMember.botId)
     : undefined
   const hermesAccount = room.members.find((m) => m.platform === 'hermes')?.accountId
   const slackDestination = roomSlackDestination(room)
   const slackLabel = (slackDestination?.channel ?? room.slackChannel ?? audience?.replace(/^Slack\s+/, ''))?.trim()
-  const roomStatusLine = speaker
-    ? `@${speaker} ${desktopCopy("正在回复…", "Replying…")}`
-    : room.finalId
-      ? desktopCopy("已定稿", "Finalized")
-      : desktopCopy("{0} 位成员", "{0} Members", [room.members.length])
+  const roomStatusLine = parallelSpeakers
+    ? desktopCopy("并行协作中：{0}", "Working in parallel: {0}", [parallelSpeakers.join(', ')])
+    : speaker
+      ? `@${speaker} ${desktopCopy("正在回复…", "Replying…")}`
+      : room.finalId
+        ? desktopCopy("已定稿", "Finalized")
+        : desktopCopy("{0} 位成员", "{0} Members", [room.members.length])
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
@@ -1057,7 +1062,11 @@ export function RoomView({ id }: { id: string }) {
               role="status"
               className="hidden min-w-0 truncate text-[12px] shimmer-text sm:inline"
             >
-              {progress ? `${progress.turn}/${progress.limit} · ` : ''}@{speaker}{desktopCopy(" 思考中…", " Thinking…")}</span>
+              {progress ? `${progress.turn}/${progress.limit} · ` : ''}
+              {parallelSpeakers
+                ? desktopCopy("并行协作中：{0}", "Working in parallel: {0}", [parallelSpeakers.join(', ')])
+                : `@${speaker}${desktopCopy(" 思考中…", " Thinking…")}`}
+            </span>
           ) : slackLabel ? (
             <span
               title={desktopCopy("已映射 Slack {0}", "Linked Slack: {0}", [(slackLabel)])}
@@ -1086,6 +1095,7 @@ export function RoomView({ id }: { id: string }) {
           <RoomAvatarCluster
             members={room.members}
             speakingName={speaker}
+            speakingNames={activeSpeakers}
             size="xs"
             ringClassName="ring-main"
             seed={room.id}
@@ -1258,18 +1268,31 @@ export function RoomView({ id }: { id: string }) {
 
             {speaker && !speakerReplyVisible && (
               <div className="mx-auto flex w-full max-w-[780px] items-center gap-3 animate-veil-in">
-                <BotAvatar
-                  emoji={speakingBot?.emoji ?? '🤖'}
-                  seed={speakingBot?.id ?? speakingMember?.botId ?? speaker}
-                  avatar={speakingBot?.avatar}
-                  avatarShape={speakingBot?.avatarShape}
-                  avatarColor={speakingBot?.avatarColor}
-                  platformId={speakingMember?.platform}
-                  isWorking
-                  size="sm"
-                />
+                {parallelSpeakers ? (
+                  <RoomAvatarCluster
+                    members={room.members.filter((m) => parallelSpeakers.includes(m.name))}
+                    speakingNames={parallelSpeakers}
+                    size="sm"
+                    ringClassName="ring-main"
+                  />
+                ) : (
+                  <BotAvatar
+                    emoji={speakingBot?.emoji ?? '🤖'}
+                    seed={speakingBot?.id ?? speakingMember?.botId ?? speaker}
+                    avatar={speakingBot?.avatar}
+                    avatarShape={speakingBot?.avatarShape}
+                    avatarColor={speakingBot?.avatarColor}
+                    platformId={speakingMember?.platform}
+                    isWorking
+                    size="sm"
+                  />
+                )}
                 <div className="inline-flex items-center gap-2.5 rounded-2xl bg-bubble px-4 py-2.5">
-                  <span className="text-[13px] shimmer-text">@{speaker}{desktopCopy(" 正在回复…", " Replying…")}</span>
+                  <span className="text-[13px] shimmer-text">
+                    {parallelSpeakers
+                      ? desktopCopy("并行协作中：{0}", "Working in parallel: {0}", [parallelSpeakers.join(', ')])
+                      : `@${speaker}${desktopCopy(" 正在回复…", " Replying…")}`}
+                  </span>
                   <button
                     type="button"
                     onClick={() => stopRoom(id)}

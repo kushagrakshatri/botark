@@ -244,6 +244,7 @@ interface CachedMobileRoom {
   pinned: boolean | undefined
   mode: CollabRoom['mode']
   coordinatorId: string | undefined
+  boardLeadBotId: string | undefined
   limit: number
   brief: string
   finalId: string | undefined
@@ -538,12 +539,16 @@ export function createMobileSnapshotBuilder(): (
         ? (parentRoom?.title || room.branchOrigin.parentRoomTitle || undefined)
         : undefined
 
+      const wireMode: MobileSyncedRoom['mode'] = room.mode === 'manual' ? 'manual' : 'auto'
+      const wireCoordinatorId = room.board?.leadBotId ?? room.coordinatorId
+
       const roomBaseUnchanged =
         cached &&
         cached.title === room.title &&
         cached.pinned === room.pinned &&
         cached.mode === room.mode &&
         cached.coordinatorId === room.coordinatorId &&
+        cached.boardLeadBotId === room.board?.leadBotId &&
         cached.limit === room.limit &&
         cached.brief === room.brief &&
         cached.finalId === room.finalId &&
@@ -588,6 +593,7 @@ export function createMobileSnapshotBuilder(): (
         cached.pinned === room.pinned &&
         cached.mode === room.mode &&
         cached.coordinatorId === room.coordinatorId &&
+        cached.boardLeadBotId === room.board?.leadBotId &&
         cached.limit === room.limit &&
         cached.brief === room.brief &&
         cached.finalId === room.finalId &&
@@ -710,8 +716,8 @@ export function createMobileSnapshotBuilder(): (
             id: room.id,
             title: room.title,
             ...(room.pinned ? { pinned: true } : {}),
-            mode: room.mode,
-            ...(room.coordinatorId ? { coordinatorId: room.coordinatorId } : {}),
+            mode: wireMode,
+            ...(wireCoordinatorId ? { coordinatorId: wireCoordinatorId } : {}),
             goal: taskSnapshot.goal,
             isFinal: taskSnapshot.isFinal,
             running: Boolean(speaker || liveReply || turnProgress),
@@ -734,6 +740,7 @@ export function createMobileSnapshotBuilder(): (
         pinned: room.pinned,
         mode: room.mode,
         coordinatorId: room.coordinatorId,
+        boardLeadBotId: room.board?.leadBotId,
         limit: room.limit,
         brief: room.brief,
         finalId: room.finalId,

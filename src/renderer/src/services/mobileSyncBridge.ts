@@ -639,6 +639,7 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     if (
       state.rooms !== prev.rooms ||
       state.speakers !== prev.speakers ||
+      state.activeSpeakers !== prev.activeSpeakers ||
       state.liveReplies !== prev.liveReplies ||
       state.turnProgress !== prev.turnProgress ||
       state.errors !== prev.errors

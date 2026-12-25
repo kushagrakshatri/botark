@@ -9,6 +9,7 @@ export type RoomAvatarClusterSize = 'xs' | 'sm' | 'md' | 'lg' | 'row' | 'tile'
 export interface RoomAvatarClusterProps {
   members: ReadonlyArray<RoomMember>
   speakingName?: string
+  speakingNames?: readonly string[]
   size?: RoomAvatarClusterSize
   ringClassName?: string
   className?: string
@@ -66,6 +67,7 @@ const MARK_SIZE: Record<RoomAvatarClusterSize, number> = {
 export function RoomAvatarCluster({
   members,
   speakingName,
+  speakingNames,
   size = 'sm',
   ringClassName = 'ring-main',
   className,
@@ -115,7 +117,9 @@ export function RoomAvatarCluster({
     <span className={cn('inline-flex shrink-0 items-center', OVERLAP[size], className)}>
       {visible.map((m) => {
         const bot = bots.find((b) => b.id === m.botId)
-        const isSpeaking = speakingName === m.name
+        const isSpeaking = speakingNames?.length
+          ? speakingNames.includes(m.name)
+          : speakingName === m.name
         return (
           <span
             key={m.botId}

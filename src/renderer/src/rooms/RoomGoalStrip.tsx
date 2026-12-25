@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Check, ChevronDown, ChevronUp, CircleDashed, Loader2, Target, XCircle } from 'lucide-react'
+import { Check, ChevronDown, ChevronUp, CircleDashed, Crown, ExternalLink, Loader2, Target, XCircle } from 'lucide-react'
 import { ArkConsensusSealSvg } from '@/components/ui/ArkGlyphs'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
@@ -13,9 +13,9 @@ import {
   type RoomTaskSnapshot,
   type RoomTaskState
 } from '@/workspace/roomTasks'
-import type { CollabRoom, RoomMember } from './model'
+import type { CollabRoom, RoomBoardItemStatus, RoomBoardPhase, RoomMember } from './model'
 import { focusRoomMessage } from './roomFocus'
-import { useRooms } from './roomStore'
+import { setRoomTaskLead, useRooms } from './roomStore'
 
 export const MAX_VISIBLE_ROOM_TASKS = 8
 
@@ -248,6 +248,229 @@ function RoomTaskRow({
   )
 }
 
+function teamPhaseLabel(phase: RoomBoardPhase): string {
+  switch (phase) {
+    case 'kickoff':
+      return desktopCopy('启动提案', 'Kickoff')
+    case 'executing':
+      return desktopCopy('并行执行', 'Executing')
+    case 'reviewing':
+      return desktopCopy('交叉评审', 'Reviewing')
+    case 'done':
+      return desktopCopy('已完成', 'Done')
+  }
+}
+
+function teamStatusChip(status: RoomBoardItemStatus): { label: string; className: string } {
+  switch (status) {
+    case 'running':
+      return {
+        label: desktopCopy('运行中', 'running'),
+        className: 'bg-accent-50 text-accent-600'
+      }
+    case 'background':
+      return {
+        label: desktopCopy('后台中', 'bg'),
+        className: 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+      }
+    case 'done':
+      return {
+        label: desktopCopy('完成', 'done'),
+        className: 'bg-status-online/10 text-status-online-ink'
+      }
+    case 'failed':
+      return {
+        label: desktopCopy('失败', 'failed'),
+        className: 'bg-status-error/10 text-status-error'
+      }
+    case 'skipped':
+      return {
+        label: desktopCopy('跳过', 'skipped'),
+        className: 'bg-sunken text-ink-muted'
+      }
+    case 'pending':
+      return {
+        label: desktopCopy('待定', 'pending'),
+        className: 'bg-hover text-ink-secondary'
+      }
+  }
+}
+
+function TeamBoardStrip({ room }: { room: CollabRoom }) {
+  useDesktopLocale()
+  const activeSpeakers = useRooms((s) => s.activeSpeakers[room.id])
+  const board = room.board
+  const [toggle, setToggle] = useState<{ roomId: string; collapsed: boolean } | null>(null)
+  const collapsed =
+    toggle?.roomId === room.id
+      ? toggle.collapsed
+      : (stripCollapsedByRoom.get(room.id) ?? false)
+
+  if (!board && room.messages.length === 0) return null
+
+  const toggleCollapsed = () => {
+    const next = !collapsed
+    stripCollapsedByRoom.set(room.id, next)
+    setToggle({ roomId: room.id, collapsed: next })
+  }
+
+  const leadMember = board?.leadBotId
+    ? room.members.find((m) => m.botId === board.leadBotId)
+    : undefined
+  const artifacts = (board?.items ?? [])
+    .filter((item): item is typeof item & { artifactUrl: string } => Boolean(item.artifactUrl))
+    .map((item) => ({ ownerName: item.ownerName, url: item.artifactUrl }))
+
+  return (
+    <div className="shrink-0 px-6">
+      <div
+        data-testid="team-board-strip"
+        className="mx-auto mt-2 w-full max-w-[780px] rounded-xl border border-line bg-surface/80 text-[12.5px]"
+      >
+        <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+          <button
+            type="button"
+            onClick={toggleCollapsed}
+            aria-expanded={!collapsed}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          >
+            <Target aria-hidden className="size-3.5 shrink-0 text-accent-600" />
+            <span className="shrink-0 font-medium text-ink">
+              {desktopCopy('团队看板', 'Team Board')}
+            </span>
+            {board && (
+              <span className="inline-flex shrink-0 items-center rounded-full bg-hover px-2 py-0.5 text-[11px] font-medium text-ink-secondary tabular-nums">
+                {desktopCopy('第 {0} 波 · {1}', 'Wave {0} · {1}', [board.wave, teamPhaseLabel(board.phase)])}
+              </span>
+            )}
+            {activeSpeakers && activeSpeakers.length >= 2 && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-accent-50 px-2 py-0.5 text-[11px] font-medium text-accent-600">
+                <span aria-hidden className="size-1.5 animate-pulse rounded-full bg-accent-600" />
+                <span className="shimmer-text">
+                  {desktopCopy('并行: {0}', 'Parallel: {0}', [activeSpeakers.join(', ')])}
+                </span>
+              </span>
+            )}
+            <span className="min-w-0 flex-1 truncate text-[12px] text-ink-muted">
+              {board?.brief || room.brief || room.title}
+            </span>
+            {collapsed ? (
+              <ChevronDown aria-hidden className="size-3.5 shrink-0 text-ink-muted" />
+            ) : (
+              <ChevronUp aria-hidden className="size-3.5 shrink-0 text-ink-muted" />
+            )}
+          </button>
+
+          <label
+            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-line bg-main px-2 py-0.5 text-[11px] text-ink-secondary"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <Crown aria-hidden className="size-3 text-accent-600" />
+            <span className="font-medium">{desktopCopy('主控', 'Lead')}:</span>
+            <select
+              aria-label={desktopCopy('选择团队主控', 'Select task lead')}
+              value={leadMember?.botId ?? ''}
+              onChange={(e) => {
+                if (e.target.value) setRoomTaskLead(room.id, e.target.value)
+              }}
+              className="bg-transparent text-[11px] font-medium text-ink outline-none"
+            >
+              {!leadMember && (
+                <option value="">{desktopCopy('待选举', 'Pending')}</option>
+              )}
+              {room.members.map((m) => (
+                <option key={m.botId} value={m.botId}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        {!collapsed && board && (
+          <div className="space-y-2 border-t border-line px-3 py-2">
+            {board.items.length > 0 && (
+              <div className="flex flex-wrap gap-1.5" aria-label={desktopCopy('成员任务状态', 'Member task statuses')}>
+                {board.items.map((item) => {
+                  const chip = teamStatusChip(item.status)
+                  return (
+                    <span
+                      key={item.id}
+                      title={item.summary}
+                      className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-line/70 bg-main/70 px-2 py-1 text-[11.5px]"
+                    >
+                      <span className="font-medium text-ink">{item.ownerName}</span>
+                      <span className={`rounded-full px-1.5 py-0.2 text-[10.5px] font-medium ${chip.className}`}>
+                        {chip.label}
+                      </span>
+                      {item.summary && (
+                        <span className="max-w-[200px] truncate text-ink-muted">{item.summary}</span>
+                      )}
+                    </span>
+                  )
+                })}
+              </div>
+            )}
+
+            {board.decisions.length > 0 && (
+              <div className="text-[11.5px]">
+                <p className="font-medium text-ink-secondary">{desktopCopy('已达成决策', 'Decisions')}</p>
+                <ul className="mt-0.5 space-y-0.5 pl-3 text-ink">
+                  {board.decisions.slice(-5).map((d, i) => (
+                    <li key={i} className="list-disc break-words">
+                      {d}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {board.openQuestions.length > 0 && (
+              <div className="text-[11.5px]">
+                <p className="font-medium text-ink-secondary">{desktopCopy('待确认问题', 'Open questions')}</p>
+                <ul className="mt-0.5 space-y-0.5 pl-3 text-ink-secondary">
+                  {board.openQuestions.slice(-4).map((q, i) => (
+                    <li key={i} className="list-disc break-words">
+                      {q}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {artifacts.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                <span className="font-medium text-ink-secondary">{desktopCopy('产出物', 'Artifacts')}:</span>
+                {artifacts.map((art, i) =>
+                  /^https?:\/\//i.test(art.url) ? (
+                    <a
+                      key={i}
+                      href={art.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 rounded-md bg-hover px-1.5 py-0.5 font-mono text-[11px] text-accent-600 hover:underline"
+                    >
+                      <span>{art.ownerName}</span>
+                      <ExternalLink className="size-3" />
+                    </a>
+                  ) : (
+                    <span
+                      key={i}
+                      className="inline-flex items-center gap-1 rounded-md bg-hover px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary"
+                    >
+                      {art.ownerName}: {art.url}
+                    </span>
+                  )
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export function RoomGoalStrip({ room }: { room: CollabRoom }) {
   useDesktopLocale()
   const speaker = useRooms((s) => s.speakers[room.id])
@@ -268,6 +491,10 @@ export function RoomGoalStrip({ room }: { room: CollabRoom }) {
     toggle?.roomId === room.id
       ? toggle.collapsed
       : (stripCollapsedByRoom.get(room.id) ?? snapshot.tasks.length === 0)
+
+  if (room.mode === 'team' && !room.coordinatorId) {
+    return <TeamBoardStrip room={room} />
+  }
 
   if (room.messages.length === 0) return null
 

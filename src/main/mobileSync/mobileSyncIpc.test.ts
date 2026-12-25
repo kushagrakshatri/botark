@@ -282,3 +282,93 @@ it('applies a renderer snapshot that arrives after the refresh timeout instead o
     vi.useRealTimers()
   }
 })
+
+it('dispatches mobile commands to the primary desktop renderer window instead of a secondary external auth popup', async () => {
+  class UrlRenderer extends Renderer {
+    constructor(private readonly url: string) {
+      super()
+    }
+    getURL() {
+      return this.url
+    }
+  }
+
+  const popup = new UrlRenderer('https://muse.ai/login')
+  const main = new UrlRenderer('file:///Applications/BotArk.app/Contents/Resources/app/out/renderer/index.html')
+  const popupCreateSpy = vi.fn()
+  const popupSendSpy = vi.fn()
+  popup.on(MOBILE_SYNC_CHANNELS.createRoomCommand, popupCreateSpy)
+  popup.on(MOBILE_SYNC_CHANNELS.sendRoomCommand, popupSendSpy)
+
+  // Secondary auth popup appears FIRST in BrowserWindow.getAllWindows()
+  fixture.windows = [
+    { isDestroyed: () => false, webContents: popup },
+    { isDestroyed: () => false, webContents: main }
+  ]
+
+  // Case 1: Even before any snapshot push, URL fallback prefers the local renderer over https:// auth popup.
+  const state = await fixture.handle.get(MOBILE_SYNC_CHANNELS.start)!() as MobileSyncStateView
+  const base = `http://127.0.0.1:${state.port}/api/mobile/v1`
+  const paired = await fetch(`${base}/pair`, {
+    method: 'POST',
+    body: JSON.stringify({ pairToken: parsePairingUri(state.pairUri!)?.token })
+  }).then((res) => res.json() as Promise<{ deviceId: string; deviceToken: string }>)
+
+  main.on(MOBILE_SYNC_CHANNELS.createRoomCommand, (requestId: string) => {
+    fixture.on.get(MOBILE_SYNC_CHANNELS.createRoomCommandResult)!({ sender: main }, requestId, {
+      ok: true,
+      roomId: 'room_main_win'
+    })
+  })
+  const created = await fetch(`${base}/rooms`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${paired.deviceToken}` },
+    body: JSON.stringify({ title: 'Mobile Room', memberIds: ['bot_1', 'bot_2'], clientRequestId: 'req_win_1' })
+  })
+  expect(created.status).toBe(201)
+  expect(await created.json()).toEqual({ ok: true, roomId: 'room_main_win' })
+  expect(popupCreateSpy).not.toHaveBeenCalled()
+
+  // Case 2: After main registers via pushSnapshot, room send also routes strictly to main (never popup),
+  // even when BrowserWindow.fromWebContents resolves main directly.
+  const electron = await import('electron')
+  const fromWcSpy = vi.spyOn(electron.BrowserWindow, 'fromWebContents').mockImplementation((wc) => {
+    const found = (fixture.windows as Array<{ webContents: unknown }>).find((w) => w.webContents === wc)
+    return found as ReturnType<typeof electron.BrowserWindow.fromWebContents>
+  })
+  try {
+    fixture.on.get(MOBILE_SYNC_CHANNELS.pushSnapshot)!({ sender: main }, {
+      ...snapshot,
+      rooms: [{
+        id: 'room_main_win',
+        title: 'Mobile Room',
+        mode: 'auto',
+        goal: '',
+        isFinal: false,
+        running: false,
+        turnLimit: 8,
+        taskCounts: { open: 0, working: 0, done: 0, failed: 0, total: 0 },
+        members: [],
+        tasks: [],
+        messages: [],
+        updatedAtMs: 1
+      }]
+    })
+    main.on(MOBILE_SYNC_CHANNELS.sendRoomCommand, (requestId: string) => {
+      fixture.on.get(MOBILE_SYNC_CHANNELS.sendCommandResult)!({ sender: main }, requestId, {
+        ok: true,
+        messageId: 'msg_main_1'
+      })
+    })
+    const sent = await fetch(`${base}/rooms/room_main_win/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${paired.deviceToken}` },
+      body: JSON.stringify({ text: 'hello from phone', clientMessageId: 'msg_main_1' })
+    })
+    expect(sent.status).toBe(200)
+    expect(await sent.json()).toMatchObject({ ok: true, messageId: 'msg_main_1' })
+    expect(popupSendSpy).not.toHaveBeenCalled()
+  } finally {
+    fromWcSpy.mockRestore()
+  }
+})

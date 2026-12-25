@@ -117,12 +117,13 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
     const parentTitle = room.branchOrigin
       ? (roomsById.get(room.branchOrigin.parentRoomId)?.title || room.branchOrigin.parentRoomTitle || undefined)
       : undefined
+    const wireCoordinatorId = room.board?.leadBotId ?? room.coordinatorId
     return {
       id: room.id,
       title: room.title,
       ...(room.pinned ? { pinned: true } : {}),
-      mode: room.mode,
-      ...(room.coordinatorId ? { coordinatorId: room.coordinatorId } : {}),
+      mode: room.mode === 'manual' ? 'manual' : 'auto',
+      ...(wireCoordinatorId ? { coordinatorId: wireCoordinatorId } : {}),
       goal: taskSnapshot.goal,
       isFinal: taskSnapshot.isFinal,
       running: Boolean(speaker || liveReply || turnProgress),

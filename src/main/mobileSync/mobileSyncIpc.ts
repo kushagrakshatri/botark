@@ -40,6 +40,7 @@ import {
 
 let syncServer: MobileSyncServer | null = null
 let registered = false
+let primaryRendererContents: WebContents | null = null
 const pendingSends = new Map<string, { contents: WebContents; finish: (result: MobileSendResult) => void }>()
 const pendingConclusions = new Map<string, { contents: WebContents; finish: (result: MobileRoomSendConclusionResult) => void }>()
 const pendingRoomCreates = new Map<string, { contents: WebContents; finish: (result: MobileRoomCreateResult) => void }>()
@@ -159,6 +160,56 @@ export function validateTranscriptExportCommandResult(
 }
 const pendingSnapshots = new Map<WebContents, { id: string; promise: Promise<void>; finish: () => void }>()
 
+function isLocalRendererUrl(url: string | undefined): boolean {
+  if (!url) return false
+  return /^(?:file:|https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$))/i.test(url)
+}
+
+function getWindowUrl(win: BrowserWindow): string | undefined {
+  try {
+    return typeof win.webContents.getURL === 'function' ? win.webContents.getURL() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function rememberPrimaryRenderer(contents: WebContents | undefined): void {
+  if (!contents || contents.isDestroyed()) return
+  if (primaryRendererContents === contents) return
+  primaryRendererContents = contents
+  if (typeof contents.once === 'function') {
+    contents.once('destroyed', () => {
+      if (primaryRendererContents === contents) primaryRendererContents = null
+    })
+  }
+}
+
+/**
+ * Resolves the primary desktop renderer BrowserWindow for mobile-sync commands.
+ * Prefers the WebContents that registered/pushed mobile snapshots (via IPC sender),
+ * falling back to a non-destroyed window loading a local URL (`file:` / `localhost`)
+ * over external `https://` auth popups (e.g., Muse sign-in window).
+ */
+export function getPrimaryRendererWindow(): BrowserWindow | undefined {
+  const windows = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed() && !w.webContents.isDestroyed())
+  if (primaryRendererContents && !primaryRendererContents.isDestroyed()) {
+    const fromContents = BrowserWindow.fromWebContents(primaryRendererContents)
+    if (fromContents && !fromContents.isDestroyed() && !fromContents.webContents.isDestroyed()) {
+      return fromContents
+    }
+    const matched = windows.find((w) => w.webContents === primaryRendererContents)
+    if (matched) return matched
+  }
+  if (windows.length === 0) return undefined
+  const localWin = windows.find((w) => isLocalRendererUrl(getWindowUrl(w)))
+  if (localWin) return localWin
+  const nonExternalWin = windows.find((w) => {
+    const url = getWindowUrl(w)
+    return !url || !/^https?:\/\//i.test(url)
+  })
+  return nonExternalWin ?? windows[0]
+}
+
 function broadcastState(state: MobileSyncStateView): void {
   for (const win of BrowserWindow.getAllWindows()) {
     if (win.isDestroyed() || win.webContents.isDestroyed()) continue
@@ -171,7 +222,7 @@ function broadcastState(state: MobileSyncStateView): void {
 }
 
 function dispatchCommandToRenderer(command: MobileRelayCommand): void {
-  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && !w.webContents.isDestroyed())
+  const win = getPrimaryRendererWindow()
   if (!win) return
   win.webContents.send(MOBILE_SYNC_CHANNELS.command, command)
 }
@@ -180,7 +231,7 @@ function dispatchSendToRenderer(
   channel: string,
   command: MobileSendCommand | MobileRoomSendCommand
 ): Promise<MobileSendResult> {
-  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && !w.webContents.isDestroyed())
+  const win = getPrimaryRendererWindow()
   const unavailable = { ok: false, status: 503, message: 'Desktop renderer is unavailable' } as const
   if (!win) return Promise.resolve(unavailable)
   const contents = win.webContents
@@ -209,7 +260,7 @@ function dispatchSendToRenderer(
 function dispatchSendConclusionToRenderer(
   command: MobileRoomSendConclusionCommand
 ): Promise<MobileRoomSendConclusionResult> {
-  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && !w.webContents.isDestroyed())
+  const win = getPrimaryRendererWindow()
   const unavailable: MobileRoomSendConclusionResult = {
     ok: false,
     status: 503,
@@ -239,7 +290,7 @@ function dispatchSendConclusionToRenderer(
 }
 
 function dispatchCreateRoomToRenderer(command: MobileRoomCreateCommand): Promise<MobileRoomCreateResult> {
-  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && !w.webContents.isDestroyed())
+  const win = getPrimaryRendererWindow()
   const unavailable = {
     ok: false,
     status: 503,
@@ -269,7 +320,7 @@ function dispatchCreateRoomToRenderer(command: MobileRoomCreateCommand): Promise
 }
 
 function dispatchDecideDecisionToRenderer(command: MobileDecisionDecideCommand): Promise<MobileDecisionDecideResult> {
-  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && !w.webContents.isDestroyed())
+  const win = getPrimaryRendererWindow()
   const unavailable: MobileDecisionDecideResult = {
     ok: false,
     status: 503,
@@ -306,7 +357,7 @@ function dispatchDecideDecisionToRenderer(command: MobileDecisionDecideCommand):
 function dispatchExportTranscriptToRenderer(
   command: MobileTranscriptExportCommand
 ): Promise<MobileTranscriptExportResult> {
-  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && !w.webContents.isDestroyed())
+  const win = getPrimaryRendererWindow()
   const unavailable: MobileTranscriptExportResult = {
     ok: false,
     status: 503,
@@ -341,8 +392,7 @@ function listPromptTemplatesForMobile() {
 }
 
 function requestRendererSnapshot(preferred?: WebContents): Promise<void> {
-  const contents = preferred ?? BrowserWindow.getAllWindows()
-    .find((win) => !win.isDestroyed() && !win.webContents.isDestroyed())?.webContents
+  const contents = preferred ?? getPrimaryRendererWindow()?.webContents
   if (!contents || contents.isDestroyed()) return Promise.resolve()
   const pending = pendingSnapshots.get(contents)
   if (pending) return pending.promise
@@ -491,13 +541,18 @@ export function registerMobileSyncIpc(): void {
     pending.finish(validated ?? MOBILE_TRANSCRIPT_EXPORT_UNCONFIRMED)
   })
 
-  ipcMain.handle(MOBILE_SYNC_CHANNELS.getState, () => ensureServer().getState())
-  ipcMain.handle(MOBILE_SYNC_CHANNELS.start, async () => {
+  ipcMain.handle(MOBILE_SYNC_CHANNELS.getState, (event) => {
+    rememberPrimaryRenderer(event?.sender)
+    return ensureServer().getState()
+  })
+  ipcMain.handle(MOBILE_SYNC_CHANNELS.start, async (event) => {
+    rememberPrimaryRenderer(event?.sender)
     const next = await ensureServer().start()
     rememberEnabled(true)
     return next
   })
-  ipcMain.handle(MOBILE_SYNC_CHANNELS.stop, async () => {
+  ipcMain.handle(MOBILE_SYNC_CHANNELS.stop, async (event) => {
+    rememberPrimaryRenderer(event?.sender)
     rememberEnabled(false)
     return stopServer()
   })
@@ -551,19 +606,23 @@ export function registerMobileSyncIpc(): void {
     if (snapshotRequestId) {
       const pending = pendingSnapshots.get(event.sender)
       if (pending && pending.id !== snapshotRequestId) return
+      if (pending || pendingSnapshots.size === 0) rememberPrimaryRenderer(event?.sender)
       ensureServer().updateSnapshot(workspace, pending ? Boolean(publishSnapshot) : true, sync)
       pending?.finish()
     } else {
+      rememberPrimaryRenderer(event?.sender)
       ensureServer().updateSnapshot(workspace, true, sync)
     }
   })
 
-  ipcMain.on(MOBILE_SYNC_CHANNELS.pushSnapshotPatch, (_event, patch: unknown) => {
+  ipcMain.on(MOBILE_SYNC_CHANNELS.pushSnapshotPatch, (event, patch: unknown) => {
     if (!patch || typeof patch !== 'object') return
+    rememberPrimaryRenderer(event?.sender)
     ensureServer().applySnapshotPatch(patch as MobileWorkspaceSnapshotPatch)
   })
 
-  ipcMain.on(MOBILE_SYNC_CHANNELS.pushEvent, (_event, payload: unknown) => {
+  ipcMain.on(MOBILE_SYNC_CHANNELS.pushEvent, (event, payload: unknown) => {
+    rememberPrimaryRenderer(event?.sender)
     if (!syncServer || !payload || typeof payload !== 'object') return
     syncServer.broadcastLiveEvent(payload as MobileBridgeLiveEvent)
   })

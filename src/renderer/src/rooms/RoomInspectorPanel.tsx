@@ -56,6 +56,7 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
   const accounts = useBotStore((s) => s.accounts)
   const selectBot = useBotStore((s) => s.selectBot)
   const speaker = useRooms((s) => s.speakers[room.id])
+  const activeSpeakers = useRooms((s) => s.activeSpeakers[room.id])
   const audience = useRooms((s) => s.externalAudiences[room.id])
   const slackDestination = roomSlackDestination(room)
   const allRooms = useRooms((s) => s.rooms)
@@ -116,6 +117,7 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
             <RoomAvatarCluster
               members={room.members}
               speakingName={speaker}
+              speakingNames={activeSpeakers}
               size="md"
               ringClassName="ring-main"
               seed={room.id}
@@ -164,11 +166,13 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
                 )}
               />
               <span className="shrink-0">
-                {speaker
-                  ? `@${speaker} ${desktopCopy("正在回复…", "Replying…")}`
-                  : room.finalId
-                    ? desktopCopy("已定稿", "Finalized")
-                    : desktopCopy("协作群聊", "Group chat")}
+                {activeSpeakers && activeSpeakers.length >= 2
+                  ? desktopCopy("并行协作中：{0}", "Working in parallel: {0}", [activeSpeakers.join(', ')])
+                  : speaker
+                    ? `@${speaker} ${desktopCopy("正在回复…", "Replying…")}`
+                    : room.finalId
+                      ? desktopCopy("已定稿", "Finalized")
+                      : desktopCopy("协作群聊", "Group chat")}
               </span>
               <span className="truncate text-ink-muted">· {room.members.length}{desktopCopy(" 位成员", " Members")}</span>
             </p>
@@ -206,6 +210,7 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
                     size="xs"
                     options={[
                       { value: 'auto', label: desktopCopy("自主接力", "Automatic handoff"), icon: <ArkPromptSparkSvg /> },
+                      { value: 'team', label: desktopCopy("团队（选举主控）", "Team (Elected Lead)") },
                       { value: 'manual', label: desktopCopy("手动 @", "Manual @mentions") }
                     ]}
                   />}
@@ -249,7 +254,10 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
                         : adapterStatus && adapterStatus !== 'offline'
                           ? adapterStatus
                           : (acc?.status ?? 'offline')
-                    const isSpeaking = speaker === m.name
+                    const isSpeaking = activeSpeakers?.length
+                      ? activeSpeakers.includes(m.name)
+                      : speaker === m.name
+                    const isElectedLead = room.mode === 'team' && room.board?.leadBotId === m.botId
                     const platform = getPlatform(m.platform)
                     const memberTaskStatus = memberStatusByBot.get(m.botId)
                     const liveStatusText = memberTaskStatus ? memberLiveStatusText(memberTaskStatus) : undefined
@@ -298,6 +306,11 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
                               {memberTaskStatus?.role === 'coordinator' && (
                                 <span className="shrink-0 rounded-full bg-accent-50 px-1.5 py-0.5 text-[10px] font-medium text-accent-600">
                                   {desktopCopy("管理员", "Coordinator")}
+                                </span>
+                              )}
+                              {isElectedLead && (
+                                <span className="shrink-0 rounded-full bg-accent-50 px-1.5 py-0.5 text-[10px] font-medium text-accent-600">
+                                  {desktopCopy("主控 Lead", "Elected Lead")}
                                 </span>
                               )}
                             </div>

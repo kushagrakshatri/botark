@@ -12,13 +12,18 @@ import { isSupersededTurnError, SEND_HARD_TIMEOUT_MS, SEND_TIMEOUT_TEXT, SendTim
 import { registerLocalRoomsProvider } from '@/lib/workspaceNavigation'
 import type { Bot } from '@/types'
 import {
+  applyReplyUpdatesToBoard,
   classifyRoomReply,
   cleanRoomReplyText,
+  electTaskLead,
   freshRoomSession,
   isFinal,
   isHumanRoomMessage,
   mentions,
+  normalizeLeadHistory,
   normalizeMentionName,
+  normalizeRoomBoard,
+  recordLeadHistory,
   refusesRoomFrame,
   roomBriefKey,
   roomFailureNotice,
@@ -27,7 +32,11 @@ import {
   stripFinalPrefix,
   supportsCollabRooms,
   turnPrompt,
+  upsertBoardItem,
   type CollabRoom,
+  type LeadPitch,
+  type RoomBoard,
+  type RoomBoardPhase,
   type RoomMember,
   type RoomMessage,
   type RoomReference
@@ -91,6 +100,7 @@ interface RoomState {
   slackDestinations: Record<string, SlackDestination | undefined>
   rooms: CollabRoom[]
   speakers: Record<string, string | undefined>
+  activeSpeakers: Record<string, string[] | undefined>
   liveReplies: Record<string, RoomMessage | undefined>
   turnProgress: Record<string, RoomTurnProgress | undefined>
   errors: Record<string, string | undefined>
@@ -133,6 +143,7 @@ export const useRooms = create<RoomState>()(
     (): RoomState => ({
       rooms: [],
       speakers: {},
+      activeSpeakers: {},
       liveReplies: {},
       turnProgress: {},
       errors: {},
@@ -156,6 +167,8 @@ export const useRooms = create<RoomState>()(
                 const memory = r.memory !== undefined ? normalizeRoomMemory(r.memory) : undefined
                 const promptBudget = r.promptBudget !== undefined ? normalizeRoomPromptBudget(r.promptBudget) : undefined
                 const branchOrigin = r.branchOrigin !== undefined ? normalizeRoomBranchOrigin(r.branchOrigin) : undefined
+                const board = r.board !== undefined ? normalizeRoomBoard(r.board) : undefined
+                const leadHistory = r.leadHistory !== undefined ? normalizeLeadHistory(r.leadHistory) : undefined
                 return {
                   id: String(r.id),
                   title: typeof r.title === 'string' && r.title.trim() ? r.title : '协作讨论',
@@ -172,7 +185,7 @@ export const useRooms = create<RoomState>()(
                   messages: Array.isArray(r.messages) ? (r.messages as RoomMessage[]).map((m) =>
                     r.finalId && m?.id === r.finalId ? { ...m, final: true } : m
                   ) : [],
-                  mode: r.mode === 'manual' ? ('manual' as const) : ('auto' as const),
+                  mode: r.mode === 'manual' ? ('manual' as const) : r.mode === 'team' ? ('team' as const) : ('auto' as const),
                   limit: typeof r.limit === 'number' && r.limit > 0 ? r.limit : 6,
                   brief: typeof r.brief === 'string' ? r.brief : '',
                   coordinatorId: typeof r.coordinatorId === 'string' ? r.coordinatorId : undefined,
@@ -183,7 +196,9 @@ export const useRooms = create<RoomState>()(
                   createdAt: typeof r.createdAt === 'number' ? r.createdAt : undefined,
                   ...(memory ? { memory } : {}),
                   ...(promptBudget ? { promptBudget } : {}),
-                  ...(branchOrigin ? { branchOrigin } : {})
+                  ...(branchOrigin ? { branchOrigin } : {}),
+                  ...(board ? { board } : {}),
+                  ...(leadHistory ? { leadHistory } : {})
                 }
               })
           : []
@@ -414,7 +429,8 @@ function emitRoomRun(event: RoomRunLifecycleEvent): void {
 
 /** True while a room loop is active (used by scheduled prompts to avoid interrupting a turn). */
 export function isRoomRunning(id: string): boolean {
-  return runs.has(id) || Boolean(useRooms.getState().speakers[id])
+  const state = useRooms.getState()
+  return runs.has(id) || Boolean(state.speakers[id]) || Boolean(state.activeSpeakers[id]?.length)
 }
 const activeAccounts = new Set<string>()
 
@@ -460,7 +476,18 @@ export function appendSpontaneousBotMessage(botId: string, text: string, refId?:
       id: createId('post'), author: member.name, authorBotId: botId, text: body,
       ...(refId ? { sourceMessageId: refId } : {}), createdAt: Date.now()
     }
-    update(room.id, (r) => advanceRoomMemory({ ...r, messages: [...r.messages, post] }))
+    update(room.id, (r) => {
+      const next = advanceRoomMemory({ ...r, messages: [...r.messages, post] })
+      if (!next.board) return next
+      const hasBackground = next.board.items.some(
+        (item) => item.ownerBotId === botId && item.status === 'background'
+      )
+      if (!hasBackground) return next
+      return {
+        ...next,
+        board: applyReplyUpdatesToBoard(next.board, botId, member.name, body, 'done')
+      }
+    })
   }
 }
 
@@ -574,10 +601,61 @@ export function stopRoom(id: string) {
   void useOutboxStore.getState().pauseRoom(id, 'room-stopped').catch(() => undefined)
   useRooms.setState((s) => ({
     speakers: { ...s.speakers, [id]: undefined },
+    activeSpeakers: { ...s.activeSpeakers, [id]: undefined },
     liveReplies: { ...s.liveReplies, [id]: undefined },
     turnProgress: { ...s.turnProgress, [id]: undefined },
     roundLimitPauses: { ...s.roundLimitPauses, [id]: undefined }
   }))
+}
+
+function setRoomActiveSpeakers(id: string, names: readonly string[]) {
+  const unique = [...new Set(names.filter(Boolean))]
+  useRooms.setState((s) => ({
+    activeSpeakers: { ...s.activeSpeakers, [id]: unique.length ? unique : undefined },
+    speakers: { ...s.speakers, [id]: unique.length ? unique.join(', ') : undefined }
+  }))
+}
+
+function removeRoomActiveSpeakerPatch(
+  state: RoomState,
+  id: string,
+  memberName: string
+): Pick<RoomState, 'speakers' | 'activeSpeakers'> {
+  const prevList = state.activeSpeakers[id]
+  if (prevList?.length) {
+    const nextList = prevList.filter((name) => name !== memberName)
+    return {
+      activeSpeakers: { ...state.activeSpeakers, [id]: nextList.length ? nextList : undefined },
+      speakers: { ...state.speakers, [id]: nextList.length ? nextList.join(', ') : undefined }
+    }
+  }
+  return {
+    activeSpeakers: state.activeSpeakers,
+    speakers: clearRoomSpeaker(state, id, memberName)
+  }
+}
+
+export function setRoomTaskLead(roomId: string, botId: string): void {
+  update(roomId, (r) => {
+    const member = r.members.find((m) => m.botId === botId)
+    if (!member) return r
+    const now = Date.now()
+    const leadHistory = recordLeadHistory(r.leadHistory, botId)
+    const board: RoomBoard = r.board
+      ? { ...r.board, leadBotId: botId, updatedAt: now }
+      : {
+          taskId: createId('task'),
+          brief: r.brief || r.title,
+          leadBotId: botId,
+          phase: 'executing',
+          wave: 1,
+          items: [],
+          decisions: [],
+          openQuestions: [],
+          updatedAt: now
+        }
+    return { ...r, board, leadHistory }
+  })
 }
 
 function setError(id: string, error?: string) {
@@ -683,6 +761,7 @@ export function clearRoomTranscript(id: string) {
     finalId: undefined,
     brief: '',
     memory: undefined,
+    board: undefined,
     members: r.members.map((m) => ({ ...m, ...freshRoomSession(m.platform) }))
   }))
 }
@@ -1556,6 +1635,7 @@ async function runRoomLoop(
       emitRoomRun({ type: 'phase', roomId: id, phase: 'connecting', botId: member.botId })
       useRooms.setState((s) => ({
         speakers: { ...s.speakers, [id]: member.name },
+        activeSpeakers: { ...s.activeSpeakers, [id]: [member.name] },
         turnProgress: { ...s.turnProgress, [id]: { turn: turn + 1, limit } }
       }))
       const postId = createId('post')
@@ -1637,7 +1717,7 @@ async function runRoomLoop(
           }
           emitRoomRun({ type: 'phase', roomId: id, phase: 'retrying', botId: member.botId })
           useRooms.setState((s) => ({
-            speakers: clearRoomSpeaker(s, id, member.name),
+            ...removeRoomActiveSpeakerPatch(s, id, member.name),
             liveReplies: { ...s.liveReplies, [id]: undefined }
           }))
           continue
@@ -1647,7 +1727,7 @@ async function runRoomLoop(
             options.onTurnSettled?.({ ok: false, accepted: true, failureKind: 'superseded' })
           }
           useRooms.setState((s) => ({
-            speakers: clearRoomSpeaker(s, id, member.name),
+            ...removeRoomActiveSpeakerPatch(s, id, member.name),
             liveReplies: { ...s.liveReplies, [id]: undefined }
           }))
           break
@@ -1675,7 +1755,7 @@ async function runRoomLoop(
         }
         useRooms.setState((s) => ({
           rooms: s.rooms.map((r) => r.id === id ? { ...r, messages: [...r.messages, notice] } : r),
-          speakers: clearRoomSpeaker(s, id, member.name),
+          ...removeRoomActiveSpeakerPatch(s, id, member.name),
           liveReplies: { ...s.liveReplies, [id]: undefined }
         }))
         if (isCoordinator) break
@@ -1739,7 +1819,7 @@ async function runRoomLoop(
           messages: appendPost ? [...r.messages, post] : r.messages,
           members
         })) : r),
-        speakers: clearRoomSpeaker(s, id, member.name),
+        ...removeRoomActiveSpeakerPatch(s, id, member.name),
         liveReplies: { ...s.liveReplies, [id]: undefined }
       }))
       if (done) break
@@ -1799,12 +1879,607 @@ async function runRoomLoop(
       emitRoomRun({ type: 'end', roomId: id })
       useRooms.setState((s) => ({
         speakers: { ...s.speakers, [id]: undefined },
+        activeSpeakers: { ...s.activeSpeakers, [id]: undefined },
         liveReplies: { ...s.liveReplies, [id]: undefined },
         turnProgress: { ...s.turnProgress, [id]: undefined }
       }))
     }
     run.finish()
   }
+}
+
+const REVIEW_WAVE_RE = /\b(?:review|critique|audit|verify|check|inspect)\b|审阅|评审|复核|核实|挑刺/iu
+
+function isMemberHealthyForTeamWave(member: RoomMember): boolean {
+  if (activeAccounts.has(turnLockKey(member)) || isAccountBusyInStore(member.accountId)) return false
+  const state = useBotStore.getState()
+  const bot = state.bots.find((b) => b.id === member.botId && b.accountIds.includes(member.accountId))
+  const adapter = adapterRegistry.get(member.platform)
+  if (!bot || !adapter) return false
+  const account = state.accounts[member.accountId]
+  if (account?.pending) return false
+  const adapterStatus = adapter.getStatus(member.accountId)
+  const storeStatus = account?.status
+  if (adapterStatus === 'busy' || storeStatus === 'busy') return false
+  if (adapterStatus === 'offline' || adapterStatus === 'error') return false
+  if (storeStatus === 'offline' || storeStatus === 'error') return false
+  return (
+    adapterStatus === 'online' ||
+    adapterStatus === 'attention' ||
+    storeStatus === 'online' ||
+    storeStatus === 'attention'
+  )
+}
+
+type TeamTurnOutcome =
+  | {
+      ok: true
+      member: RoomMember
+      post: RoomMessage
+      classified: ReturnType<typeof classifyRoomReply>
+      reply: Awaited<ReturnType<typeof memberReply>>
+    }
+  | { ok: false; member: RoomMember; kind: 'background'; delivered: true }
+  | { ok: false; member: RoomMember; kind: 'failed'; delivered: false; error: string }
+  | { ok: false; member: RoomMember; kind: 'superseded' }
+
+async function executeTeamMemberTurn(
+  id: string,
+  member: RoomMember,
+  trigger: RoomMessage,
+  signal: AbortSignal,
+  opts: {
+    isLeadTurn: boolean
+    waveStartCursor?: number
+    timeouts?: RoomRunTimeouts
+  }
+): Promise<TeamTurnOutcome> {
+  const pendingKey = JSON.stringify([id, turnLockKey(member)])
+  const postId = createId('post')
+  let pending: ReturnType<typeof memberReply> | undefined
+  let reply: Awaited<ReturnType<typeof memberReply>>
+
+  try {
+    const previous = pendingTurns.get(pendingKey)
+    if (previous) {
+      const settled = await waitForPreviousTurn(
+        previous,
+        signal,
+        opts.timeouts?.predecessorGraceMs ?? ROOM_PREDECESSOR_GRACE_MS
+      )
+      if (!settled) {
+        throw new RoomTurnError(`@${member.name} 上一轮仍未结束，请停止后重试`, false)
+      }
+    }
+    signal.throwIfAborted()
+    const active = roomById(id)
+    if (!active) return { ok: false, member, kind: 'superseded' }
+    const currentMember = active.members.find((m) => m.botId === member.botId)
+    if (!currentMember) return { ok: false, member, kind: 'superseded' }
+
+    emitRoomRun({ type: 'phase', roomId: id, phase: 'streaming', botId: currentMember.botId })
+    pending = memberReply(active, currentMember, trigger, postId, signal, {
+      prepMs: opts.timeouts?.prepMs ?? ROOM_PREP_TIMEOUT_MS,
+      turnMs: opts.timeouts?.turnMs ?? ROOM_TURN_TIMEOUT_MS
+    })
+    pendingTurns.set(pendingKey, pending)
+    reply = await pending
+  } catch (error) {
+    if (signal.aborted) signal.throwIfAborted()
+    if (isSupersededTurnError(error)) {
+      useRooms.setState((s) => ({
+        ...removeRoomActiveSpeakerPatch(s, id, member.name),
+        liveReplies: s.liveReplies[id]?.authorBotId === member.botId
+          ? { ...s.liveReplies, [id]: undefined }
+          : s.liveReplies
+      }))
+      return { ok: false, member, kind: 'superseded' }
+    }
+    const detail = error instanceof Error ? error.message : String(error)
+    const delivered = error instanceof RoomTurnError && error.delivered
+    if (delivered) {
+      // Slow cloud agent received the message but timed out waiting for a reply:
+      // isolate as 'background' without failing siblings or pausing outboxes.
+      useRooms.setState((s) => ({
+        rooms: s.rooms.map((r) => {
+          if (r.id !== id || !r.board) return r
+          return {
+            ...r,
+            board: upsertBoardItem(r.board, {
+              ownerBotId: member.botId,
+              ownerName: member.name,
+              summary: 'Working in background (delivered, awaiting reply)',
+              status: 'background'
+            })
+          }
+        }),
+        ...removeRoomActiveSpeakerPatch(s, id, member.name),
+        liveReplies: s.liveReplies[id]?.authorBotId === member.botId
+          ? { ...s.liveReplies, [id]: undefined }
+          : s.liveReplies
+      }))
+      return { ok: false, member, kind: 'background', delivered: true }
+    }
+
+    // Failure isolation: mark ONLY this peer failed and append a compact notice without aborting siblings.
+    const notice: RoomMessage = {
+      id: createId('post'),
+      author: 'BotArk',
+      notice: true,
+      text: roomFailureNotice(member.name, false),
+      createdAt: Date.now()
+    }
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) => {
+        if (r.id !== id) return r
+        return {
+          ...r,
+          messages: [...r.messages, notice],
+          ...(r.board
+            ? {
+                board: upsertBoardItem(r.board, {
+                  ownerBotId: member.botId,
+                  ownerName: member.name,
+                  summary: detail || 'Failed',
+                  status: 'failed'
+                })
+              }
+            : {})
+        }
+      }),
+      ...removeRoomActiveSpeakerPatch(s, id, member.name),
+      liveReplies: s.liveReplies[id]?.authorBotId === member.botId
+        ? { ...s.liveReplies, [id]: undefined }
+        : s.liveReplies
+    }))
+    return { ok: false, member, kind: 'failed', delivered: false, error: detail }
+  } finally {
+    if (pending && pendingTurns.get(pendingKey) === pending) pendingTurns.delete(pendingKey)
+  }
+
+  signal.throwIfAborted()
+  const latest = roomById(id)
+  if (!latest) return { ok: false, member, kind: 'superseded' }
+
+  const finalBubble =
+    reply.finalBubble && reply.text.endsWith(reply.finalBubble) ? reply.finalBubble : undefined
+  const classified = classifyRoomReply(
+    finalBubble ?? reply.text,
+    member.botId,
+    latest.members,
+    latest,
+    reply.media.length > 0
+  )
+  const done = opts.isLeadTurn && classified.kind === 'final'
+  const toolRequest = classified.kind === 'tool'
+  const targets = classified.kind === 'post' ? classified.botIds : []
+  const postText = finalBubble
+    ? [
+        done ? '[FINAL]' : '',
+        reply.text.slice(0, -finalBubble.length).trimEnd(),
+        done ? stripFinalPrefix(classified.text) : classified.text
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+    : classified.text
+
+  const post: RoomMessage = {
+    id: postId,
+    author: member.name,
+    authorBotId: member.botId,
+    ...(done ? { final: true } : {}),
+    ...(toolRequest || (reply.media.length && !stripFinalPrefix(postText).trim())
+      ? { localOnly: true }
+      : {}),
+    ...(reply.media.length ? { media: reply.media } : {}),
+    ...(reply.mediaSource ? { mediaSource: reply.mediaSource } : {}),
+    text: postText,
+    createdAt: Date.now()
+  }
+  const appendPost = Boolean(post.text || post.media?.length || targets.length)
+  const hasSession = Boolean(reply.sessionId || reply.hermesSessionKey)
+
+  // Atomic merge via setState updater so concurrent wave replies never clobber sibling updates.
+  useRooms.setState((s) => ({
+    rooms: s.rooms.map((r) => {
+      if (r.id !== id) return r
+      const nextMessages = appendPost ? [...r.messages, post] : r.messages
+      const cursor = reply.sessionRotated
+        ? 0
+        : hasSession
+          ? (opts.waveStartCursor ?? nextMessages.length)
+          : 0
+      const briefKey = hasSession && !reply.sessionRotated ? roomBriefKey(r) : undefined
+      const members = r.members.map((m) =>
+        m.botId === member.botId
+          ? {
+              ...m,
+              cursor,
+              briefKey,
+              sessionId: reply.sessionId,
+              hermesSessionKey: reply.hermesSessionKey
+            }
+          : m
+      )
+      let board = r.board
+      if (board) {
+        board = applyReplyUpdatesToBoard(board, member.botId, member.name, post.text, 'done')
+        if (done) board = { ...board, phase: 'done', updatedAt: Date.now() }
+      }
+      return withRoomUnread(
+        r,
+        advanceRoomMemory({
+          ...r,
+          ...(done ? { finalId: post.id } : opts.isLeadTurn ? { finalId: undefined } : {}),
+          messages: nextMessages,
+          members,
+          ...(board ? { board } : {})
+        })
+      )
+    }),
+    ...removeRoomActiveSpeakerPatch(s, id, member.name),
+    liveReplies: s.liveReplies[id]?.authorBotId === member.botId
+      ? { ...s.liveReplies, [id]: undefined }
+      : s.liveReplies
+  }))
+
+  return { ok: true, member, post, classified, reply }
+}
+
+async function runTeamLeadLoop(
+  id: string,
+  run: RoomRun,
+  options: {
+    initialLeadBotId: string
+    initialTrigger: RoomMessage
+    startWave: number
+    startRound: number
+    limitOverride?: number
+    timeouts?: RoomRunTimeouts
+  }
+): Promise<void> {
+  const { signal } = run.controller
+  const destination = run.slackDestination
+  const effectiveLimit = (room: CollabRoom) => options.limitOverride ?? room.limit
+  let waveCount = options.startWave
+  let roundStep = options.startRound
+  let currentTrigger = options.initialTrigger
+  let consecutiveAllSkipped = 0
+
+  while (true) {
+    signal.throwIfAborted()
+    const current = roomById(id)
+    if (!current) break
+    const activeLeadId = current.board?.leadBotId ?? options.initialLeadBotId
+    const lead = current.members.find((m) => m.botId === activeLeadId)
+    if (!lead) break
+
+    const limit = effectiveLimit(current)
+    if (roundStep >= limit) {
+      const mergedPause = mergeRoundLimitPause(id, {
+        limit,
+        pending: [{ botId: lead.botId, triggerId: currentTrigger.id }]
+      })
+      pauseRoomOutboxForRoundLimit(id)
+      setError(id, formatRoundLimitError(id, limit, mergedPause.pending))
+      break
+    }
+
+    roundStep++
+    useRooms.setState((s) => ({
+      turnProgress: { ...s.turnProgress, [id]: { turn: roundStep, limit } }
+    }))
+    setRoomActiveSpeakers(id, [lead.name])
+    update(id, (r) =>
+      r.board
+        ? {
+            ...r,
+            board: upsertBoardItem(r.board, {
+              ownerBotId: lead.botId,
+              ownerName: lead.name,
+              summary: 'Coordinating next step',
+              status: 'running'
+            })
+          }
+        : r
+    )
+
+    const outcome = await executeTeamMemberTurn(id, lead, currentTrigger, signal, {
+      isLeadTurn: true,
+      timeouts: options.timeouts
+    })
+
+    if (!outcome.ok) {
+      if (outcome.kind === 'failed') {
+        setError(id, `@${lead.name}：${outcome.error}`)
+      }
+      break
+    }
+
+    const { post, classified } = outcome
+    if (classified.kind === 'final') break
+
+    if (classified.kind === 'tool') {
+      const latest = roomById(id)
+      if (!latest) break
+      let parsedTool: { name: string; args: Record<string, unknown> } | undefined
+      let parseError: unknown
+      try {
+        signal.throwIfAborted()
+        parsedTool = requestedTool(post.text)
+        if (!parsedTool) throw new Error('无效的工具请求')
+      } catch (error) {
+        signal.throwIfAborted()
+        parsedTool = undefined
+        parseError = error
+      }
+      if (!parsedTool) {
+        const executed = await executeWorkspaceTool(
+          id, latest, lead, undefined, {}, signal, destination, parseError ?? new Error('无效的工具请求')
+        )
+        currentTrigger = executed.result
+        continue
+      }
+      if (roundStep >= effectiveLimit(latest)) {
+        mergeRoundLimitPause(id, {
+          limit: effectiveLimit(latest),
+          pending: [],
+          pendingTool: { botId: lead.botId, name: parsedTool.name, args: parsedTool.args, postId: post.id }
+        })
+        pauseRoomOutboxForRoundLimit(id)
+        setError(id, `已达 ${effectiveLimit(latest)} 轮上限，工具 ${parsedTool.name} 尚未执行。`)
+        break
+      }
+      const executed = await executeWorkspaceTool(
+        id, latest, lead, parsedTool.name, parsedTool.args, signal, destination
+      )
+      currentTrigger = executed.result
+      continue
+    }
+
+    // Lead dispatched one or more peers for the next parallel wave.
+    const latest = roomById(id)
+    if (!latest) break
+    const targetIds = [...new Set(classified.botIds)].filter((bid) => bid !== lead.botId)
+    const targetMembers = targetIds
+      .map((bid) => latest.members.find((m) => m.botId === bid))
+      .filter((m): m is RoomMember => Boolean(m))
+    if (targetMembers.length === 0) break
+
+    const latestLimit = effectiveLimit(latest)
+    if (roundStep >= latestLimit) {
+      const pending = targetMembers.map((m) => ({
+        botId: m.botId,
+        triggerId: post.id,
+        handoffId: post.id
+      }))
+      const mergedPause = mergeRoundLimitPause(id, { limit: latestLimit, pending })
+      pauseRoomOutboxForRoundLimit(id)
+      setError(id, formatRoundLimitError(id, latestLimit, mergedPause.pending))
+      break
+    }
+
+    for (const target of targetMembers) {
+      recordHandoff(id, post, target.botId)
+    }
+
+    const healthyTargets: RoomMember[] = []
+    const skippedTargets: RoomMember[] = []
+    for (const target of targetMembers) {
+      if (isMemberHealthyForTeamWave(target)) healthyTargets.push(target)
+      else skippedTargets.push(target)
+    }
+
+    waveCount++
+    roundStep++
+    const nextPhase: RoomBoardPhase = REVIEW_WAVE_RE.test(post.text) ? 'reviewing' : 'executing'
+    update(id, (r) => {
+      if (!r.board) return r
+      let board: RoomBoard = { ...r.board, wave: waveCount, phase: nextPhase, updatedAt: Date.now() }
+      for (const skipped of skippedTargets) {
+        board = upsertBoardItem(board, {
+          ownerBotId: skipped.botId,
+          ownerName: skipped.name,
+          summary: 'Offline or unavailable — skipped',
+          status: 'skipped'
+        })
+      }
+      for (const target of healthyTargets) {
+        board = upsertBoardItem(board, {
+          ownerBotId: target.botId,
+          ownerName: target.name,
+          summary: nextPhase === 'reviewing' ? 'Peer critique wave' : 'Executing assigned task',
+          status: 'running'
+        })
+      }
+      return { ...r, board }
+    })
+
+    if (healthyTargets.length === 0) {
+      consecutiveAllSkipped++
+      if (consecutiveAllSkipped >= 2) break
+      currentTrigger = post
+      continue
+    }
+    consecutiveAllSkipped = 0
+
+    const preWaveCursor = roomById(id)?.messages.length ?? 0
+    useRooms.setState((s) => ({
+      turnProgress: { ...s.turnProgress, [id]: { turn: roundStep, limit: latestLimit } }
+    }))
+    setRoomActiveSpeakers(id, healthyTargets.map((m) => m.name))
+
+    // Run ALL dispatched peers concurrently and return control to the Elected Lead ONLY ONCE after all settle.
+    const settled = await Promise.allSettled(
+      healthyTargets.map((peer) =>
+        executeTeamMemberTurn(id, peer, post, signal, {
+          isLeadTurn: false,
+          waveStartCursor: preWaveCursor,
+          timeouts: options.timeouts
+        })
+      )
+    )
+    signal.throwIfAborted()
+
+    let lastReplyPost: RoomMessage | undefined
+    for (const res of settled) {
+      if (res.status === 'fulfilled' && res.value.ok) {
+        lastReplyPost = res.value.post
+      }
+    }
+    currentTrigger = lastReplyPost ?? post
+  }
+}
+
+async function runTeamModeBrief(
+  id: string,
+  run: RoomRun,
+  room: CollabRoom,
+  message: RoomMessage,
+  text: string,
+  timeouts?: RoomRunTimeouts,
+  onAccepted?: () => void
+): Promise<void> {
+  const { signal } = run.controller
+  const healthyMembers: RoomMember[] = []
+  const skippedMembers: RoomMember[] = []
+  for (const member of room.members) {
+    if (isMemberHealthyForTeamWave(member)) healthyMembers.push(member)
+    else skippedMembers.push(member)
+  }
+  if (healthyMembers.length === 0) {
+    setError(id, '当前没有在线可用的成员')
+    return
+  }
+
+  const healthyIds = new Set(healthyMembers.map((m) => m.botId))
+  const now = Date.now()
+  let initialBoard: RoomBoard = {
+    taskId: message.id,
+    brief: text,
+    phase: 'kickoff',
+    wave: 1,
+    items: skippedMembers.map((m) => ({
+      id: createId('item'),
+      ownerBotId: m.botId,
+      ownerName: m.name,
+      summary: 'Offline or unavailable — skipped',
+      status: 'skipped',
+      updatedAt: now
+    })),
+    decisions: [],
+    openQuestions: [],
+    updatedAt: now
+  }
+
+  const mentioned = mentions(text, room.members)
+  const mentionedHealthy = mentioned.filter((m) => healthyIds.has(m.botId))
+
+  // Case A: User explicitly @mentions exactly one healthy member -> elect immediately as Lead.
+  if (mentioned.length === 1 && mentionedHealthy.length === 1) {
+    const lead = mentionedHealthy[0]!
+    initialBoard = upsertBoardItem(
+      { ...initialBoard, leadBotId: lead.botId, phase: 'executing', wave: 1 },
+      {
+        ownerBotId: lead.botId,
+        ownerName: lead.name,
+        summary: 'Elected Lead (direct @mention)',
+        status: 'running',
+        updatedAt: now
+      }
+    )
+    update(id, (r) => ({
+      ...r,
+      board: initialBoard,
+      leadHistory: recordLeadHistory(r.leadHistory, lead.botId)
+    }))
+    onAccepted?.()
+    await runTeamLeadLoop(id, run, {
+      initialLeadBotId: lead.botId,
+      initialTrigger: message,
+      startWave: 1,
+      startRound: 0,
+      timeouts
+    })
+    return
+  }
+
+  // Case B: 0 mentions or multiple mentions -> Parallel Wave 1 Kickoff, then elect Lead.
+  const kickoffParticipants = mentionedHealthy.length >= 2 ? mentionedHealthy : healthyMembers
+  for (const member of kickoffParticipants) {
+    initialBoard = upsertBoardItem(initialBoard, {
+      ownerBotId: member.botId,
+      ownerName: member.name,
+      summary: 'Kickoff pitch',
+      status: 'running',
+      updatedAt: now
+    })
+  }
+  update(id, (r) => ({ ...r, board: initialBoard }))
+  onAccepted?.()
+
+  const preWaveCursor = roomById(id)?.messages.length ?? 0
+  useRooms.setState((s) => ({
+    turnProgress: { ...s.turnProgress, [id]: { turn: 1, limit: room.limit } }
+  }))
+  setRoomActiveSpeakers(id, kickoffParticipants.map((m) => m.name))
+
+  const settled = await Promise.allSettled(
+    kickoffParticipants.map((member) =>
+      executeTeamMemberTurn(id, member, message, signal, {
+        isLeadTurn: false,
+        waveStartCursor: preWaveCursor,
+        timeouts
+      })
+    )
+  )
+  signal.throwIfAborted()
+
+  const pitches: LeadPitch[] = []
+  const hardFailedIds = new Set<string>()
+  let lastKickoffPost: RoomMessage | undefined
+  for (const res of settled) {
+    if (res.status === 'fulfilled') {
+      if (res.value.ok) {
+        pitches.push({ botId: res.value.member.botId, text: res.value.post.text })
+        lastKickoffPost = res.value.post
+      } else if (res.value.kind === 'failed') {
+        hardFailedIds.add(res.value.member.botId)
+      }
+    }
+  }
+
+  const latest = roomById(id)
+  if (!latest) return
+  const eligibleIds = kickoffParticipants
+    .filter((m) => !hardFailedIds.has(m.botId))
+    .map((m) => m.botId)
+  const leadCandidates = eligibleIds.length > 0 ? eligibleIds : healthyMembers.map((m) => m.botId)
+  const electedLead = electTaskLead(latest.members, pitches, leadCandidates, latest.leadHistory)
+  if (!electedLead) return
+
+  update(id, (r) => ({
+    ...r,
+    leadHistory: recordLeadHistory(r.leadHistory, electedLead.botId),
+    ...(r.board
+      ? {
+          board: {
+            ...r.board,
+            leadBotId: electedLead.botId,
+            phase: 'executing',
+            updatedAt: Date.now()
+          }
+        }
+      : {})
+  }))
+
+  await runTeamLeadLoop(id, run, {
+    initialLeadBotId: electedLead.botId,
+    initialTrigger: lastKickoffPost ?? message,
+    startWave: 1,
+    startRound: 1,
+    timeouts
+  })
 }
 
 /**
@@ -1877,6 +2552,30 @@ export async function continueRoom(id: string, extraRounds?: number): Promise<vo
   const limitOverride = typeof extraRounds === 'number' && Number.isFinite(extraRounds)
     ? Math.max(1, Math.min(24, Math.round(extraRounds)))
     : undefined
+  if (room.mode === 'team' && !room.coordinatorId && room.board?.leadBotId && fallbackTrigger) {
+    try {
+      await runTeamLeadLoop(id, run, {
+        initialLeadBotId: room.board.leadBotId,
+        initialTrigger: fallbackTrigger,
+        startWave: room.board.wave,
+        startRound: 0,
+        limitOverride
+      })
+    } finally {
+      if (runs.get(id) === run) {
+        runs.delete(id)
+        emitRoomRun({ type: 'end', roomId: id })
+        useRooms.setState((s) => ({
+          speakers: { ...s.speakers, [id]: undefined },
+          activeSpeakers: { ...s.activeSpeakers, [id]: undefined },
+          liveReplies: { ...s.liveReplies, [id]: undefined },
+          turnProgress: { ...s.turnProgress, [id]: undefined }
+        }))
+      }
+      run.finish()
+    }
+    return
+  }
   await runRoomLoop(id, run, queue, { limitOverride, pendingTool: pause?.pendingTool })
 }
 
@@ -1968,6 +2667,14 @@ export async function submitBrief(
   }
   try {
     update(id, (r) => advanceRoomMemory({ ...r, brief: text, finalId: undefined, messages: [...r.messages, message] }))
+    if (room.members.length === 0) {
+      setError(id, '群聊没有可对话的成员')
+      return
+    }
+    if (room.mode === 'team' && !room.coordinatorId) {
+      await runTeamModeBrief(id, run, room, message, text, timeouts, onAccepted)
+      return
+    }
     const coordinator = room.members.find((m) => m.botId === room.coordinatorId)
     const initial = coordinator ? [coordinator] : mentions(text, room.members)
     if (!initial.length && room.mode === 'auto') {
@@ -1980,10 +2687,6 @@ export async function submitBrief(
       if (first) initial.push(first)
     }
     const queue: QueuedRoomTurn[] = initial.map((member) => ({ member, trigger: message }))
-    if (room.members.length === 0) {
-      setError(id, '群聊没有可对话的成员')
-      return
-    }
     if (!queue.length && room.mode === 'manual') {
       setError(
         id,
@@ -2001,6 +2704,7 @@ export async function submitBrief(
       emitRoomRun({ type: 'end', roomId: id })
       useRooms.setState((s) => ({
         speakers: { ...s.speakers, [id]: undefined },
+        activeSpeakers: { ...s.activeSpeakers, [id]: undefined },
         liveReplies: { ...s.liveReplies, [id]: undefined },
         turnProgress: { ...s.turnProgress, [id]: undefined }
       }))

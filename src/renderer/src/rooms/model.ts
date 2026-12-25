@@ -15,9 +15,26 @@ import {
   type TurnPromptOptions
 } from './roomMemory'
 import type { ChatMediaPart } from '@/types'
+import { formatTeamBoardBlock } from './teamBoard'
 
 export { advanceRoomMemory } from './roomMemory'
 export type { RoomMemory, RoomPromptBudget, RoomPromptBudgetPreset, TurnPromptOptions } from './roomMemory'
+export {
+  applyReplyUpdatesToBoard,
+  electTaskLead,
+  extractBoardUpdates,
+  formatTeamBoardBlock,
+  MAX_LEAD_HISTORY,
+  normalizeLeadHistory,
+  normalizeRoomBoard,
+  parseLeadNomination,
+  recordLeadHistory,
+  stripTeamControlLines,
+  summarizeReplyForBoard,
+  upsertBoardItem,
+  type ExtractedBoardUpdates,
+  type LeadPitch
+} from './teamBoard'
 
 export interface RoomMember {
   botId: string
@@ -83,6 +100,32 @@ export interface RoomMessage {
   createdAt?: number
 }
 
+export type RoomMode = 'manual' | 'auto' | 'team'
+export type RoomBoardItemStatus = 'pending' | 'running' | 'background' | 'done' | 'failed' | 'skipped'
+export type RoomBoardPhase = 'kickoff' | 'executing' | 'reviewing' | 'done'
+
+export interface RoomBoardItem {
+  id: string
+  ownerBotId: string
+  ownerName: string
+  summary: string
+  status: RoomBoardItemStatus
+  artifactUrl?: string
+  updatedAt: number
+}
+
+export interface RoomBoard {
+  taskId: string
+  brief: string
+  leadBotId?: string
+  phase: RoomBoardPhase
+  wave: number
+  items: RoomBoardItem[]
+  decisions: string[]
+  openQuestions: string[]
+  updatedAt: number
+}
+
 export interface CollabRoom {
   id: string
   title: string
@@ -95,7 +138,7 @@ export interface CollabRoom {
   avatarColor?: string
   members: RoomMember[]
   messages: RoomMessage[]
-  mode: 'manual' | 'auto'
+  mode: RoomMode
   limit: number
   brief: string
   /** Present on a native coordination room owned by this administrator. */
@@ -111,6 +154,10 @@ export interface CollabRoom {
   promptBudget?: RoomPromptBudget
   /** Present on a local room branched from a parent room message; never injected into prompts (mirrored to mobile as `MobileSyncedRoom.branchOrigin`). */
   branchOrigin?: RoomBranchOrigin
+  /** Structured Living Task Board for `mode: 'team'` rooms. */
+  board?: RoomBoard
+  /** Ordered list of recently elected Lead botIds (most recent last, capped at 32). */
+  leadHistory?: string[]
 }
 
 export function normalizeMentionName(name: string): string {
@@ -316,11 +363,14 @@ type RoomReply =
 export function classifyRoomReply(reply: string, speakerId: string, roster: RoomMember[], room: CollabRoom, hasMedia = false): RoomReply {
   if (isToolRequest(reply)) return { kind: 'tool', text: reply }
   const isCoordinator = speakerId === room.coordinatorId
-  const canDelegate = isCoordinator || (!room.coordinatorId && room.mode === 'auto')
+  const isTeam = !room.coordinatorId && room.mode === 'team'
+  const isTeamLead = isTeam && Boolean(room.board?.leadBotId) && speakerId === room.board?.leadBotId
+  const canDelegate = isCoordinator || isTeamLead || (!room.coordinatorId && room.mode === 'auto')
+  const canFinalize = isCoordinator || isTeamLead || (!room.coordinatorId && !isTeam)
   const handoff = explicitHandoff(reply)
   let text = handoff?.text ?? reply
 
-  if ((!room.coordinatorId || isCoordinator) && isFinal(reply)) {
+  if (canFinalize && isFinal(reply)) {
     const body = stripFinalPrefix(reply)
     if (!body.trim() && !hasMedia) return { kind: 'post', text: body, botIds: [] }
     const target = canDelegate ? directHandoff(body, roster) : undefined
@@ -331,6 +381,7 @@ export function classifyRoomReply(reply: string, speakerId: string, roster: Room
   }
 
   if (room.coordinatorId && !isCoordinator) return { kind: 'post', text, botIds: [room.coordinatorId] }
+  if (isTeam && !isTeamLead) return { kind: 'post', text, botIds: [] }
   if (!canDelegate) return { kind: 'post', text, botIds: [] }
   const botIds = handoff
     ? handoff.botIds.filter((id) => roster.some((m) => m.botId === id))
@@ -456,8 +507,13 @@ export function turnPrompt(
 ): string {
   const opts = normalizeTurnPromptOptions(options, room.promptBudget)
   const isCoordinator = member.botId === room.coordinatorId
+  const isTeam = !room.coordinatorId && room.mode === 'team'
+  const teamPhase = isTeam ? room.board?.phase : undefined
+  const teamLeadId = isTeam ? room.board?.leadBotId : undefined
+  const isTeamLead = isTeam && Boolean(teamLeadId) && member.botId === teamLeadId
+  const teamLeadMember = teamLeadId ? room.members.find((m) => m.botId === teamLeadId) : undefined
   const plainAssistant = refusesRoomFrame(member.platform) && !isCoordinator
-  const canDelegate = isCoordinator || (!room.coordinatorId && room.mode === 'auto')
+  const canDelegate = isCoordinator || isTeamLead || (!room.coordinatorId && room.mode === 'auto')
 
   // Repair un-rebased cursors (e.g. after legacy front-trimming): replay the retained
   // window with full framing and memory instead of silently dropping unseen messages.
@@ -481,7 +537,30 @@ export function turnPrompt(
   const isContextMessage = (m: RoomMessage) => !m.authorBotId || !isToolRequest(m.text)
 
   const botIds = room.members.map((m) => `@${m.name} = ${JSON.stringify(m.botId)}`).join(', ')
-  const frame = plainAssistant
+  const teamFrame = isTeam
+    ? plainAssistant
+      ? teamPhase === 'kickoff'
+        ? 'Please help with the user’s request below. Share your sharpest angle, risks, or evidence concisely, and state the concrete part you propose to own. Skip filler pleasantries.'
+        : isTeamLead
+          ? 'You are leading this task for the team. Coordinate teammates by @Name when parallel input or review is needed, or provide a clear final synthesis covering consensus, disagreements, artifacts, and next action.'
+          : 'Please focus directly on executing or critiquing your assigned part of the user’s request using the team status and discussion below. Skip filler pleasantries; your output will be folded into the lead’s next review.'
+      : [
+          `Collaboration room: ${room.title}. You are @${member.name}.`,
+          `Members: ${room.members.map((m) => '@' + m.name).join(', ')}.`,
+          teamPhase === 'kickoff'
+            ? 'Kickoff wave (parallel): respond concisely with (a) your sharpest angle, key risk, or evidence, (b) the concrete piece you propose to own, and optionally a [LEAD] @ExactName line if a peer should lead this task. Do not write filler pleasantries ("I agree with X", "Over to you").'
+            : isTeamLead
+              ? [
+                  'You are the Elected Lead for this task. Coordinate parallel waves by addressing multiple peers at once (@A @B or [HANDOFF] ["<idA>", "<idB>"] on line 1) so they run concurrently; their outputs return to you together after the wave settles.',
+                  'Run a parallel peer-critique wave on actual artifacts when warranted. Record key takeaways with optional [DECISION] / [QUESTION] / [ARTIFACT] lines.',
+                  `Bot IDs: ${botIds}.`,
+                  'Emit [FINAL] on its own first line ONLY when synthesizing the final output (Consensus · Disagreements · Artifacts · Next Action).'
+                ].join('\n\n')
+              : `Focus directly on executing or critiquing your assigned piece (no filler pleasantries). Your output returns automatically to the Elected Lead${teamLeadMember ? ` (@${teamLeadMember.name})` : ''} once this parallel wave settles. Optional board lines: [DECISION] ..., [QUESTION] ..., [ARTIFACT] <url>.`
+        ].filter(Boolean).join('\n\n')
+    : undefined
+
+  const frame = teamFrame ?? (plainAssistant
     ? 'Please help with the user’s request using the discussion and references below.'
     : [
         `Collaboration room: ${room.title}. You are @${member.name}.`,
@@ -500,7 +579,11 @@ export function turnPrompt(
           (compactFrame
             ? 'Use [FINAL] on its own first line only when no teammate needs to speak and you are giving the final answer.'
             : 'Use [FINAL] on its own first line only when no teammate needs to speak anymore and you are giving the final answer to the user.')
-      ].filter(Boolean).join('\n\n')
+      ].filter(Boolean).join('\n\n'))
+
+  const teamBoardSection = isTeam && room.board
+    ? formatTeamBoardBlock(room, plainAssistant, Math.min(1_800, Math.max(320, Math.floor(opts.maxChars * 0.25))))
+    : ''
 
   const briefIndex = room.messages.findLastIndex(isHumanRoomMessage)
   const currentBriefKey = roomBriefKey(room)
@@ -544,7 +627,7 @@ export function turnPrompt(
   let briefSection = buildBriefSection(provisionalBrief)
   let triggerSection = buildTriggerSection(provisionalTrigger)
   const reservedMemory = wantsMemory(windowStart) ? memoryCap + 2 : 0
-  const reservedFixed = frame.length + briefSection.length + triggerSection.length + reservedMemory + 16
+  const reservedFixed = frame.length + teamBoardSection.length + briefSection.length + triggerSection.length + reservedMemory + 20
 
   let chosen: Array<{ index: number; message: RoomMessage; formatted: string }> = []
   const selectRecent = (budget: number, startIndex = windowStart) => {
@@ -602,7 +685,7 @@ export function turnPrompt(
   const assemble = (): string => {
     const joined = chosen.map((c) => c.formatted).join('\n')
     const context = joined ? (plainAssistant ? `Recent discussion:\n${joined}` : joined) : ''
-    return [frame, briefSection, triggerSection, memorySection, context].filter(Boolean).join('\n\n')
+    return [frame, teamBoardSection, briefSection, triggerSection, memorySection, context].filter(Boolean).join('\n\n')
   }
 
   selectRecent(Math.max(120, opts.maxChars - reservedFixed))
