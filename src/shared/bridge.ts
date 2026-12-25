@@ -116,6 +116,7 @@ import type {
   MobileRoomSendConclusionResult,
   MobileSendCommand,
   MobileSendResult,
+  MobileSyncBindMode,
   MobileSyncStateView,
   MobileTranscriptExportCommand,
   MobileTranscriptExportResult,
@@ -354,6 +355,7 @@ export interface MobileSyncBridge {
   start(): Promise<MobileSyncStateView>
   stop(): Promise<MobileSyncStateView>
   rotatePairing(): Promise<MobileSyncStateView>
+  setBindMode(mode: MobileSyncBindMode): Promise<MobileSyncStateView>
   setIncludeDirectCredentials(enabled: boolean): Promise<MobileSyncStateView>
   revokeDevice(deviceId: string): Promise<MobileSyncStateView>
   exportOfflineBundle(): Promise<

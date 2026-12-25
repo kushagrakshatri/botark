@@ -542,6 +542,7 @@ const bridge: BotHubBridge = {
     start: () => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.start),
     stop: () => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.stop),
     rotatePairing: () => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.rotatePairing),
+    setBindMode: (mode) => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.setBindMode, mode),
     setIncludeDirectCredentials: (enabled) =>
       ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.setIncludeDirectCredentials, enabled),
     revokeDevice: (deviceId) => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.revokeDevice, deviceId),

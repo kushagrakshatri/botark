@@ -1,9 +1,9 @@
 import { nativeDisplayCopy } from '../nativeDisplayCopy'
-import { readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { app, BrowserWindow, dialog, ipcMain, type WebContents } from 'electron'
 import {
+  isMobileSyncBindMode,
   MOBILE_SYNC_CHANNELS,
   type DirectHermesCredential,
   type MobileBridgeLiveEvent,
@@ -17,6 +17,7 @@ import {
   type MobileRoomSendConclusionResult,
   type MobileSendCommand,
   type MobileSendResult,
+  type MobileSyncBindMode,
   type MobileSyncStateView,
   type MobileTranscriptExportCommand,
   type MobileTranscriptExportResult,
@@ -28,6 +29,11 @@ import { getHermesAccount, listHermesAccountRecords } from '../hermes/hermesStor
 import { stopMobileLiveRun } from '../mcp/liveRunsIpc'
 import { getPromptTemplateStoreForMobile } from '../promptTemplates/promptTemplatesIpc'
 import { toMobilePromptTemplates } from './mobilePromptTemplates'
+import {
+  defaultMobileSyncEnabledPath,
+  readMobileSyncPrefs,
+  writeMobileSyncPrefs
+} from './mobileSyncPrefs'
 import {
   defaultMobileSyncDevicesPath,
   MOBILE_DECISION_DECIDE_UNCONFIRMED,
@@ -392,11 +398,30 @@ function collectDirectHermesCredentials(): DirectHermesCredential[] {
   return out
 }
 
+function mobileSyncPrefsPath(): string {
+  return defaultMobileSyncEnabledPath(app.getPath('userData'))
+}
+
+function rememberPrefs(prefs: { enabled: boolean; bindMode: MobileSyncBindMode }): void {
+  try {
+    writeMobileSyncPrefs(mobileSyncPrefsPath(), prefs)
+  } catch {
+    /* best effort */
+  }
+}
+
+function rememberedEnabled(): boolean {
+  return readMobileSyncPrefs(mobileSyncPrefsPath(), () => 'all').enabled
+}
+
 function ensureServer(): MobileSyncServer {
   if (!syncServer) {
+    const prefs = readMobileSyncPrefs(mobileSyncPrefsPath())
     syncServer = new MobileSyncServer({
       storePath: defaultMobileSyncDevicesPath(app.getPath('userData')),
       appVersion: app.getVersion(),
+      bindMode: prefs.bindMode,
+      recommendTailscaleBind: prefs.recommendTailscaleBind,
       getDirectCredentials: collectDirectHermesCredentials,
       onCommand: dispatchCommandToRenderer,
       onSendMessage: (command) => dispatchSendToRenderer(MOBILE_SYNC_CHANNELS.sendCommand, command),
@@ -412,26 +437,6 @@ function ensureServer(): MobileSyncServer {
     })
   }
   return syncServer
-}
-
-
-const MOBILE_SYNC_ENABLED_FILE = 'mobile-sync-enabled.json'
-
-function rememberEnabled(enabled: boolean): void {
-  try {
-    writeFileSync(join(app.getPath('userData'), MOBILE_SYNC_ENABLED_FILE), `${JSON.stringify({ enabled })}\n`, { mode: 0o600 })
-  } catch {
-    /* best effort */
-  }
-}
-
-function rememberedEnabled(): boolean {
-  try {
-    const raw: unknown = JSON.parse(readFileSync(join(app.getPath('userData'), MOBILE_SYNC_ENABLED_FILE), 'utf8'))
-    return Boolean(raw && typeof raw === 'object' && (raw as { enabled?: boolean }).enabled)
-  } catch {
-    return false
-  }
 }
 
 /** Restart the mobile sync server the user left running before the app quit. */
@@ -494,14 +499,22 @@ export function registerMobileSyncIpc(): void {
   ipcMain.handle(MOBILE_SYNC_CHANNELS.getState, () => ensureServer().getState())
   ipcMain.handle(MOBILE_SYNC_CHANNELS.start, async () => {
     const next = await ensureServer().start()
-    rememberEnabled(true)
+    rememberPrefs({ enabled: true, bindMode: next.bindMode })
     return next
   })
   ipcMain.handle(MOBILE_SYNC_CHANNELS.stop, async () => {
-    rememberEnabled(false)
+    rememberPrefs({ enabled: false, bindMode: ensureServer().getBindMode() })
     return stopServer()
   })
   ipcMain.handle(MOBILE_SYNC_CHANNELS.rotatePairing, () => ensureServer().rotatePairing())
+
+  ipcMain.handle(MOBILE_SYNC_CHANNELS.setBindMode, (_event, mode: unknown) => {
+    if (!isMobileSyncBindMode(mode)) throw new TypeError('bindMode must be "tailscale-localhost" or "all"')
+    const next = ensureServer().setBindMode(mode)
+    // Preserve the user's auto-start preference; persisting bindMode also clears the one-time upgrade hint.
+    rememberPrefs({ enabled: rememberedEnabled(), bindMode: next.bindMode })
+    return next
+  })
 
   ipcMain.handle(MOBILE_SYNC_CHANNELS.setIncludeDirectCredentials, (_event, enabled: unknown) => {
     return ensureServer().setIncludeDirectCredentials(Boolean(enabled))
