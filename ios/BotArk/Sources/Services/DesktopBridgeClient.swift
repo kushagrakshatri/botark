@@ -700,6 +700,8 @@ public actor DesktopBridgeClient {
         return payload.templates ?? []
     }
 
+    /// Advertises `syncCapabilities` so the desktop's per-request `allowedPlatforms` includes Orca and
+    /// extended platforms (qwen, doubao, today, gemini, gemini-web) instead of failing closed with 404.
     private static func makeExportRequest(
         desktop: PairedDesktopInfo,
         collection: String,
@@ -707,7 +709,7 @@ public actor DesktopBridgeClient {
         format: TranscriptExportFormat
     ) throws -> URLRequest {
         let encodedId = encodePathSegment(id)
-        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/\(collection)/\(encodedId)/export?format=\(format.rawValue)") else {
+        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/\(collection)/\(encodedId)/export?format=\(format.rawValue)&caps=\(Self.syncCapabilities)") else {
             throw DesktopBridgeError.invalidResponse("Invalid URL")
         }
         var req = URLRequest(url: url)
@@ -716,7 +718,7 @@ public actor DesktopBridgeClient {
         return req
     }
 
-    /// `GET /api/mobile/v1/bots/:botId/export?format=md|json` with Bearer auth.
+    /// `GET /api/mobile/v1/bots/:botId/export?format=md|json&caps=...` with Bearer auth.
     static func makeExportBotRequest(
         desktop: PairedDesktopInfo,
         botId: String,
@@ -725,7 +727,7 @@ public actor DesktopBridgeClient {
         try makeExportRequest(desktop: desktop, collection: "bots", id: botId, format: format)
     }
 
-    /// `GET /api/mobile/v1/rooms/:roomId/export?format=md|json` with Bearer auth.
+    /// `GET /api/mobile/v1/rooms/:roomId/export?format=md|json&caps=...` with Bearer auth.
     static func makeExportRoomRequest(
         desktop: PairedDesktopInfo,
         roomId: String,

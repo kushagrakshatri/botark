@@ -199,19 +199,57 @@ final class MobileP1Tests: XCTestCase {
         XCTAssertEqual(botMd.value(forHTTPHeaderField: "Authorization"), "Bearer secret-token")
         let botMdComponents = try XCTUnwrap(URLComponents(url: XCTUnwrap(botMd.url), resolvingAgainstBaseURL: false))
         XCTAssertEqual(botMdComponents.percentEncodedPath, "/api/mobile/v1/bots/bot%201%2Fx/export")
-        XCTAssertEqual(botMdComponents.queryItems, [URLQueryItem(name: "format", value: "md")])
+        XCTAssertEqual(botMdComponents.queryItems?.first(where: { $0.name == "format" })?.value, "md")
 
         let botJson = try DesktopBridgeClient.makeExportBotRequest(desktop: desktop, botId: "bot_1", format: .json)
         let botJsonComponents = try XCTUnwrap(URLComponents(url: XCTUnwrap(botJson.url), resolvingAgainstBaseURL: false))
         XCTAssertEqual(botJsonComponents.path, "/api/mobile/v1/bots/bot_1/export")
-        XCTAssertEqual(botJsonComponents.queryItems, [URLQueryItem(name: "format", value: "json")])
+        XCTAssertEqual(botJsonComponents.queryItems?.first(where: { $0.name == "format" })?.value, "json")
 
         let roomMd = try DesktopBridgeClient.makeExportRoomRequest(desktop: desktop, roomId: "room/9", format: .md)
         XCTAssertEqual(roomMd.httpMethod, "GET")
         XCTAssertEqual(roomMd.value(forHTTPHeaderField: "Authorization"), "Bearer secret-token")
         let roomComponents = try XCTUnwrap(URLComponents(url: XCTUnwrap(roomMd.url), resolvingAgainstBaseURL: false))
         XCTAssertEqual(roomComponents.percentEncodedPath, "/api/mobile/v1/rooms/room%2F9/export")
-        XCTAssertEqual(roomComponents.queryItems, [URLQueryItem(name: "format", value: "md")])
+        XCTAssertEqual(roomComponents.queryItems?.first(where: { $0.name == "format" })?.value, "md")
+    }
+
+    /// Desktop #312 derives `allowedPlatforms` per export request from `?caps=`; omitting it fails
+    /// closed with 404 for Orca / Qwen / Doubao / Today / Gemini / Gemini Web bots and room members.
+    func testExportRequestsAdvertiseAllEightSyncCapabilities() throws {
+        let desktop = Self.makeDesktop()
+        let expectedCaps = [
+            "orca-platform-v1",
+            "room-create-v1",
+            "decisions-v1",
+            "secret-input-v1",
+            "extended-platforms-v1",
+            "room-memory-v1",
+            "snapshot-patch-v1",
+            "live-runs-v1"
+        ]
+        XCTAssertEqual(DesktopBridgeClient.syncCapabilityList, expectedCaps)
+
+        let requests: [(String, TranscriptExportFormat, URLRequest)] = [
+            ("/api/mobile/v1/bots/bot_orca/export", .md, try DesktopBridgeClient.makeExportBotRequest(desktop: desktop, botId: "bot_orca", format: .md)),
+            ("/api/mobile/v1/bots/bot_qwen/export", .json, try DesktopBridgeClient.makeExportBotRequest(desktop: desktop, botId: "bot_qwen", format: .json)),
+            ("/api/mobile/v1/rooms/room_1/export", .md, try DesktopBridgeClient.makeExportRoomRequest(desktop: desktop, roomId: "room_1", format: .md)),
+            ("/api/mobile/v1/rooms/room_1/export", .json, try DesktopBridgeClient.makeExportRoomRequest(desktop: desktop, roomId: "room_1", format: .json))
+        ]
+        for (path, format, request) in requests {
+            XCTAssertEqual(
+                request.url?.absoluteString,
+                "http://127.0.0.1:19472\(path)?format=\(format.rawValue)&caps=\(expectedCaps.joined(separator: ","))"
+            )
+            let components = try XCTUnwrap(URLComponents(url: XCTUnwrap(request.url), resolvingAgainstBaseURL: false))
+            XCTAssertEqual(components.path, path)
+            XCTAssertEqual(components.queryItems?.first(where: { $0.name == "format" })?.value, format.rawValue)
+            let caps = try XCTUnwrap(components.queryItems?.first(where: { $0.name == "caps" })?.value, "export URL must carry ?caps=")
+            XCTAssertEqual(caps.split(separator: ",").map(String.init), expectedCaps)
+            XCTAssertTrue(caps.split(separator: ",").contains("orca-platform-v1"))
+            XCTAssertTrue(caps.split(separator: ",").contains("extended-platforms-v1"))
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer secret-token")
+        }
     }
 
     // MARK: - Endpoint response decoding (through URLSession with a stub protocol)
@@ -262,7 +300,7 @@ final class MobileP1Tests: XCTestCase {
         XCTAssertEqual(templates[1].variables, ["topic"], "Missing server variables fall back to body extraction")
 
         StubURLProtocol.handler = { request in
-            XCTAssertEqual(request.url?.query, "format=json")
+            XCTAssertEqual(request.url?.query, "format=json&caps=\(DesktopBridgeClient.syncCapabilities)")
             return (200, #"{"ok":true,"format":"json","filename":"Qwen.json","mimeType":"application/json","content":"{\"messages\":[]}","truncated":true}"#)
         }
         let exported = try await client.exportBot(desktop: desktop, botId: "bot_1", format: .json)
