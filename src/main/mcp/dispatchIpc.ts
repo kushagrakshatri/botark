@@ -51,6 +51,7 @@ import {
   type DispatchAuthResult,
   type RunningDispatchServer
 } from './dispatchServer'
+import { registerLiveRunsIpc, resetLiveRunsIpcForTests } from './liveRunsIpc'
 import {
   loadDispatchMcpConfig,
   sanitizeDispatchMiniAppIds,
@@ -877,6 +878,7 @@ function sanitizeNewTokenLabel(raw: unknown): string {
 export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void {
   currentOwner = owner
   registerDispatchRuntimeIpc(owner)
+  registerLiveRunsIpc(owner, { stopLocalRun: (runId) => active?.server.stopLocalRun(runId) === true })
   if (registered) return
   registered = true
 
@@ -1208,6 +1210,7 @@ export function resetDispatchMcpForTests(): void {
   miniAppService = undefined
   auditLog = undefined
   clearDispatchRuntimeState()
+  resetLiveRunsIpcForTests()
   hasVaultTunnelToken = false
   vaultTunnelTokenLoaded = false
   accessVerifier = undefined

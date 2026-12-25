@@ -11,6 +11,10 @@ import {
   DISPATCH_MCP_RUN_EVENT_CHANNEL,
   DISPATCH_MCP_RUNTIME_REQUEST_CHANNEL,
   DISPATCH_MCP_RUNTIME_RESULT_CHANNEL,
+  DISPATCH_RUNS_CHANGED_CHANNEL,
+  DISPATCH_RUNS_LIST_CHANNEL,
+  DISPATCH_RUNS_STOP_CHANNEL,
+  type DesktopLiveRunsSnapshot,
   type DispatchRendererRuntimeRequest,
   type DispatchRendererRuntimeResponse
 } from '@shared/dispatchMcp'
@@ -427,6 +431,15 @@ const bridge: BotHubBridge = {
       }
       ipcRenderer.on(DISPATCH_MCP_RUNTIME_REQUEST_CHANNEL, handler)
       return () => { ipcRenderer.removeListener(DISPATCH_MCP_RUNTIME_REQUEST_CHANNEL, handler) }
+    }
+  },
+  dispatchRuns: {
+    list: () => ipcRenderer.invoke(DISPATCH_RUNS_LIST_CHANNEL),
+    stop: (runId) => ipcRenderer.invoke(DISPATCH_RUNS_STOP_CHANNEL, runId),
+    onChanged: (listener) => {
+      const handler = (_event: unknown, snapshot: DesktopLiveRunsSnapshot) => listener(snapshot)
+      ipcRenderer.on(DISPATCH_RUNS_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(DISPATCH_RUNS_CHANGED_CHANNEL, handler) }
     }
   },
   peerSync: {

@@ -88,7 +88,7 @@ export const RoomSidebarItem = memo(function RoomSidebarItem({
 }) {
   useDesktopLocale()
   const t = useT()
-  const selected = useBotStore((s) => s.selectedBotId === room.id && !s.settingsOpen && !s.canvasOpen)
+  const selected = useBotStore((s) => s.selectedBotId === room.id && !s.settingsOpen && !s.canvasOpen && !s.liveRunsOpen)
   const speaker = useRooms((s) => s.speakers[room.id])
   const [renaming, setRenaming] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)

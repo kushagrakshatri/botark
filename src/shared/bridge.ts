@@ -413,6 +413,7 @@ export interface BotHubBridge {
   readonly workspacePortal?: PortalBridge
   readonly dispatchMcp?: DispatchMcpBridge
   readonly dispatchRuntime?: import('./dispatchMcp').DispatchRuntimeBridge
+  readonly dispatchRuns?: import('./dispatchMcp').DispatchRunsBridge
   readonly credentialVault?: CredentialVaultBridge
   readonly notifications?: NotificationsBridge
   readonly schedules?: SchedulesBridge

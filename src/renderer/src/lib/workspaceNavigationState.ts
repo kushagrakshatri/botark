@@ -22,6 +22,7 @@ export function selectWorkspaceNavigationItem(item: WorkspaceNavigationItem): vo
       selectedBotId: null,
       settingsOpen: false,
       canvasOpen: false,
+      liveRunsOpen: false,
       webSessionOpen: false,
       webSessionTargetUrl: null
     })

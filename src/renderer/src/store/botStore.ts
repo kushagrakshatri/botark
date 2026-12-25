@@ -168,6 +168,8 @@ export interface BotHubState {
   canvasOpen: boolean
   /** Active Workspace lens; notifications use it to know whether the Decision Inbox is visible. */
   canvasLens: 'overview' | 'artifacts'
+  /** Open the desktop Live Runs overview panel (Active Runs Registry) in the main pane. */
+  liveRunsOpen: boolean
   /** Open the dedicated Grok Bot-style Settings view in the main pane. */
   settingsOpen: boolean
   settingsTab:
@@ -235,6 +237,8 @@ export interface BotHubState {
   openCanvas: () => void
   closeCanvas: () => void
   setCanvasLens: (lens: 'overview' | 'artifacts') => void
+  openLiveRuns: () => void
+  closeLiveRuns: () => void
   setSettingsOpen: (
     open: boolean,
     tab?:
@@ -635,7 +639,7 @@ export const useBotStore = create<BotHubState>()(
 
   const isBotChatVisible = (state: BotHubState, botId: string): boolean => {
     if (state.selectedBotId !== botId) return false
-    if (state.settingsOpen || state.canvasOpen || state.webSessionOpen) return false
+    if (state.settingsOpen || state.canvasOpen || state.liveRunsOpen || state.webSessionOpen) return false
     if (typeof document === 'undefined') return true
     if (document.visibilityState === 'hidden') return false
     if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false
@@ -1396,6 +1400,7 @@ export const useBotStore = create<BotHubState>()(
     webSessionTargetUrl: null,
     canvasOpen: false,
     canvasLens: 'overview',
+    liveRunsOpen: false,
     settingsOpen: false,
     settingsTab: 'overview',
     activeDocument: null,
@@ -1458,6 +1463,7 @@ export const useBotStore = create<BotHubState>()(
           selectedBotId: botId,
           settingsOpen: false,
           canvasOpen: false,
+          liveRunsOpen: false,
           webSessionOpen: nextWebSessionOpen,
           webSessionByBot: rememberedMap,
           webSessionTargetUrl: state.selectedBotId === botId ? state.webSessionTargetUrl : null,
@@ -1643,16 +1649,21 @@ export const useBotStore = create<BotHubState>()(
       }
     },
 
-    openCanvas: () => set({ canvasOpen: true, settingsOpen: false, canvasLens: 'overview' }),
+    openCanvas: () => set({ canvasOpen: true, liveRunsOpen: false, settingsOpen: false, canvasLens: 'overview' }),
 
     closeCanvas: () => set({ canvasOpen: false }),
 
     setCanvasLens: (canvasLens) => set({ canvasLens }),
 
+    openLiveRuns: () => set({ liveRunsOpen: true, canvasOpen: false, settingsOpen: false }),
+
+    closeLiveRuns: () => set({ liveRunsOpen: false }),
+
     setSettingsOpen: (open, tab) =>
       set((state) => ({
         settingsOpen: open,
         canvasOpen: open ? false : state.canvasOpen,
+        liveRunsOpen: open ? false : state.liveRunsOpen,
         settingsTab: tab ?? state.settingsTab
       })),
 
@@ -1685,6 +1696,7 @@ export const useBotStore = create<BotHubState>()(
           selectedBotId: null,
           settingsOpen: false,
           canvasOpen: false,
+          liveRunsOpen: false,
           webSessionOpen: false,
           webSessionTargetUrl: null
         })

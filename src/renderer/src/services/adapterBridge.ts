@@ -55,7 +55,7 @@ function isDocumentVisible(): boolean {
 function refreshOpenBot(reason: HistoryRefreshReason): void {
   const store = useBotStore.getState()
   if (usePeerSelection.getState().selectedPeerId) return
-  if (!store.selectedBotId || store.settingsOpen || store.canvasOpen || store.webSessionOpen) return
+  if (!store.selectedBotId || store.settingsOpen || store.canvasOpen || store.liveRunsOpen || store.webSessionOpen) return
   const bot = store.bots.find((b) => b.id === store.selectedBotId)
   if (!bot) return
   void store.refreshBotHistory(bot.id, { reason })

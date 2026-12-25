@@ -13,7 +13,8 @@ export function PeerList({ compact = false }: { compact?: boolean }) {
   const setPairingOpen = usePeerSelection((s) => s.setPairingOpen)
   const settingsOpen = useBotStore((s) => s.settingsOpen)
   const canvasOpen = useBotStore((s) => s.canvasOpen)
-  const peerDmActive = !settingsOpen && !canvasOpen
+  const liveRunsOpen = useBotStore((s) => s.liveRunsOpen)
+  const peerDmActive = !settingsOpen && !canvasOpen && !liveRunsOpen
   const peers = (state?.peers ?? []).filter((peer) => peer.status !== 'revoked')
   const highlighted = (peerId: string) => peerDmActive && selectedPeerId === peerId
   const openPeer = (peerId: string) => {
@@ -22,6 +23,7 @@ export function PeerList({ compact = false }: { compact?: boolean }) {
       infoPanelOpen: false,
       settingsOpen: false,
       canvasOpen: false,
+      liveRunsOpen: false,
       webSessionOpen: false,
       webSessionTargetUrl: null
     })

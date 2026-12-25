@@ -299,6 +299,11 @@ export interface RunningDispatchServer {
   /** Immediately aborts all in-flight executions started by `credentialKey` (SHA-256 hash or token id) and marks it revoked for this server lifetime. */
   abortToken(credentialKey: string): void
   isCredentialRevoked(credentialKey: string): boolean
+  /**
+   * Abort a main-process-owned delegated run by `runId` and drop it from the Active Runs Registry.
+   * Shared by the MCP `stop_run` tool and the local desktop Live Runs panel; returns false when unknown.
+   */
+  stopLocalRun(runId: string): boolean
   close(): Promise<void>
 }
 
@@ -390,6 +395,15 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
   const activeRuns = deps.activeRuns ?? new ActiveRunsRegistry()
   /** Main-process-owned delegated runs that `stop_run` can abort directly without a renderer round-trip. */
   const localRunAborts = new Map<string, { controller: AbortController; stoppedByUser: boolean }>()
+  const stopLocalRun = (runId: string): boolean => {
+    const localRun = localRunAborts.get(runId)
+    if (!localRun) return false
+    localRun.stoppedByUser = true
+    localRun.controller.abort()
+    localRunAborts.delete(runId)
+    activeRuns.end(runId)
+    return true
+  }
   const maxWaitMs = deps.maxWaitMs ?? DISPATCH_MAX_WAIT_MS
   const defaultWaitMs = Math.min(maxWaitMs, deps.defaultWaitMs ?? DISPATCH_DEFAULT_WAIT_MS)
   const confirmTimeoutMs = deps.confirmTimeoutMs ?? DISPATCH_CONFIRM_TIMEOUT_MS
@@ -1327,12 +1341,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       const record = recheck.record
       const stopSummary = `Stop ${record.kind} run (${record.botName})`
 
-      const localRun = localRunAborts.get(runId)
-      if (localRun) {
-        localRun.stoppedByUser = true
-        localRun.controller.abort()
-        localRunAborts.delete(runId)
-        activeRuns.end(runId)
+      if (stopLocalRun(runId)) {
         deps.onActivity?.()
         emitAudit({ ...auditBase, target: runId, summary: stopSummary, decision, outcome: 'ok' })
         return jsonResult({ ok: true, run_id: runId, stopped: true, message: 'Delegated task stopped.' })
@@ -1610,6 +1619,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
     isCredentialRevoked(credentialId: string): boolean {
       return revokedCredentialIds.has(credentialId)
     },
+    stopLocalRun,
     async close(): Promise<void> {
       closed = true
       for (const controller of inFlight.values()) controller.abort()

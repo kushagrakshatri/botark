@@ -7,6 +7,11 @@ export const DISPATCH_MCP_RUN_EVENT_CHANNEL = 'botark:dispatch-mcp:run-event'
 /** Main -> renderer: request/response bridge for room listings, room messages, and stop_run. */
 export const DISPATCH_MCP_RUNTIME_REQUEST_CHANNEL = 'botark:dispatch-mcp:runtime-request'
 export const DISPATCH_MCP_RUNTIME_RESULT_CHANNEL = 'botark:dispatch-mcp:runtime-result'
+/** Local desktop Live Runs panel (primary window main frame only; not gated by external Dispatch tokens). */
+export const DISPATCH_RUNS_LIST_CHANNEL = 'dispatch:runs:list'
+export const DISPATCH_RUNS_STOP_CHANNEL = 'dispatch:runs:stop'
+/** Main -> renderer push carrying a fresh `DesktopLiveRunsSnapshot` whenever the Active Runs Registry changes. */
+export const DISPATCH_RUNS_CHANGED_CHANNEL = 'dispatch:runs:changed'
 
 export const DISPATCH_DOT_INSTRUCTION =
   'When I ask you to delegate to a BotArk/Grok agent, call delegate_task with only the current task content.'
@@ -354,4 +359,49 @@ export interface DispatchRuntimeBridge {
       request: DispatchRendererRuntimeRequest
     ) => Promise<DispatchRendererRuntimeResponse> | DispatchRendererRuntimeResponse
   ): () => void
+}
+
+/* -------------------------------------------------------------------------- */
+/* Desktop Live Runs overview panel (local IPC over the Active Runs Registry) */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Whitelisted live-run row for the local desktop Live Runs panel. Mirrors `ActiveRunView`
+ * minus internal correlation fields (`accountId`, `agentId`, `sessionId`, owner ids); the
+ * renderer computes ticking `elapsedMs` / `stuck` from `startedAt` / `lastActivityAt`.
+ */
+export interface DesktopLiveRunView {
+  runId: string
+  kind: DispatchActiveRunKind
+  botId: string
+  botName: string
+  platformId: string
+  roomId?: string
+  phase: DispatchActiveRunPhase
+  startedAt: number
+  lastActivityAt: number
+  stuck: boolean
+  lastSummary: string
+}
+
+export interface DesktopLiveRunsSnapshot {
+  runs: DesktopLiveRunView[]
+  stuckThresholdMs: number
+  /** Main-process clock reading when the snapshot was produced. */
+  now: number
+}
+
+export type DesktopLiveRunStopCode = 'invalid_run_id' | 'not_found' | 'unavailable'
+
+export interface DesktopLiveRunStopResult {
+  ok: boolean
+  stopped: boolean
+  code?: DesktopLiveRunStopCode
+  message?: string
+}
+
+export interface DispatchRunsBridge {
+  list(): Promise<DesktopLiveRunsSnapshot>
+  stop(runId: string): Promise<DesktopLiveRunStopResult>
+  onChanged(listener: (snapshot: DesktopLiveRunsSnapshot) => void): () => void
 }

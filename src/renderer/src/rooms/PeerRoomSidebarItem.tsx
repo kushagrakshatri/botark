@@ -20,6 +20,7 @@ function openSidebarPeerRoom(roomId: string, lastAt?: number) {
     selectedBotId: null,
     settingsOpen: false,
     canvasOpen: false,
+    liveRunsOpen: false,
     webSessionOpen: false,
     webSessionTargetUrl: null
   })
@@ -42,7 +43,8 @@ export const PeerRoomSidebarItem = memo(function PeerRoomSidebarItem({
   const selectedRoomId = usePeerSelection((s) => s.selectedRoomId)
   const settingsOpen = useBotStore((s) => s.settingsOpen)
   const canvasOpen = useBotStore((s) => s.canvasOpen)
-  const selected = selectedRoomId === room.roomId && !settingsOpen && !canvasOpen
+  const liveRunsOpen = useBotStore((s) => s.liveRunsOpen)
+  const selected = selectedRoomId === room.roomId && !settingsOpen && !canvasOpen && !liveRunsOpen
   const pinned = usePeerRoomPrefs((s) => s.pinned[room.roomId] === true)
   const lastRead = usePeerRoomPrefs((s) => s.lastRead[room.roomId] ?? 0)
   const appearance = usePeerRoomPrefs((s) => s.appearance[room.roomId])

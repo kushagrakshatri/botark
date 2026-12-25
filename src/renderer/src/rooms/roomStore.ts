@@ -477,7 +477,7 @@ export function roomSlackDestination(room: CollabRoom): SlackDestination | undef
 
 export function isViewingRoom(id: string): boolean {
   const state = useBotStore.getState()
-  if (state.selectedBotId !== id || state.settingsOpen || state.canvasOpen || state.webSessionOpen) return false
+  if (state.selectedBotId !== id || state.settingsOpen || state.canvasOpen || state.liveRunsOpen || state.webSessionOpen) return false
   if (typeof document === 'undefined') return true
   if (document.visibilityState === 'hidden') return false
   if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false

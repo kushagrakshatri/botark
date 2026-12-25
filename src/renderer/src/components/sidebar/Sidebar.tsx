@@ -15,6 +15,7 @@ import { cn } from '@/lib/cn'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useBotStore } from '@/store/botStore'
 import { WorkspaceNavButton } from '@/components/sidebar/WorkspaceNavButton'
+import { LiveRunsNavButton } from '@/components/sidebar/LiveRunsNavButton'
 import { defaultSettingsTabForPlatform } from '@/components/settings/settingsTabs'
 import { BotList } from './BotList'
 import { PeerList } from '@/components/peers/PeerList'
@@ -62,6 +63,7 @@ export function Sidebar({ onAddBot }: SidebarProps) {
         <div className="drag-region h-[42px] w-full shrink-0" />
         <div className="flex min-h-0 w-full flex-1 flex-col items-center px-1.5 pt-1 pb-2">
           <WorkspaceNavButton compact />
+          <LiveRunsNavButton compact />
           <BotList />
           <PeerList compact />
           <RoomDndNotice />
@@ -133,6 +135,7 @@ export function Sidebar({ onAddBot }: SidebarProps) {
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-2">
         <WorkspaceNavButton />
+        <LiveRunsNavButton />
         <BotList />
         <PeerList />
         <RoomDndNotice />

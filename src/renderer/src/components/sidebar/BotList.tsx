@@ -148,7 +148,7 @@ const BotRow = memo(function BotRow({ bot, layout }: { bot: Bot; layout: 'collap
   const activity = useBotStore((s) => s.activity[bot.activeAccountId])
   const last = useBotStore((s) => layout === 'expanded' && !typing && !activity?.busy
     ? lastMessage(s.messages[bot.id]) : undefined)
-  const selected = useBotStore((s) => s.selectedBotId === bot.id && !s.settingsOpen && !s.canvasOpen)
+  const selected = useBotStore((s) => s.selectedBotId === bot.id && !s.settingsOpen && !s.canvasOpen && !s.liveRunsOpen)
   const selectBot = useBotStore((s) => s.selectBot)
   return (
     <BotListItem bot={bot} layout={layout} status={status} last={last} typing={typing}
@@ -168,6 +168,7 @@ function openNewPeerRoom() {
     infoPanelOpen: false,
     settingsOpen: false,
     canvasOpen: false,
+    liveRunsOpen: false,
     webSessionOpen: false,
     webSessionTargetUrl: null
   })

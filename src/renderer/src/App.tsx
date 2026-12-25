@@ -19,6 +19,7 @@ import { useRooms } from '@/rooms/roomStore'
 import { applySlackConnection } from '@/rooms/slackRooms'
 import { startAdapterBridge } from '@/services/adapterBridge'
 import { startDesktopNotifications } from '@/services/desktopNotifications'
+import { acquireDesktopLiveRunsSync } from '@/services/desktopLiveRunsSync'
 import { startDispatchRuntimeBridge } from '@/services/dispatchRuntimeBridge'
 import { startMobileSyncBridge } from '@/services/mobileSyncBridge'
 import { startSchedulesBridge } from '@/services/schedulesBridge'
@@ -41,6 +42,9 @@ const PeerRoomInspectorPanel = lazy(() =>
   import('@/components/peers/PeerRoomInspectorPanel').then(({ PeerRoomInspectorPanel }) => ({ default: PeerRoomInspectorPanel }))
 )
 const WorkspaceCanvas = lazy(() => import('@/components/canvas/WorkspaceCanvas').then(({ WorkspaceCanvas }) => ({ default: WorkspaceCanvas })))
+const LiveRunsOverviewPanel = lazy(() =>
+  import('@/components/workspace/LiveRunsOverviewPanel').then(({ LiveRunsOverviewPanel }) => ({ default: LiveRunsOverviewPanel }))
+)
 const AddBotDialog = lazy(() => import('@/components/add-bot/AddBotDialog').then(({ AddBotDialog }) => ({ default: AddBotDialog })))
 const OnboardingDialog = lazy(() =>
   import('@/components/onboarding/OnboardingGuide').then(({ OnboardingDialog }) => ({ default: OnboardingDialog }))
@@ -63,6 +67,7 @@ export default function App() {
   usePrefsStore((s) => s.locale)
   const settingsOpen = useBotStore((s) => s.settingsOpen)
   const canvasOpen = useBotStore((s) => s.canvasOpen)
+  const liveRunsOpen = useBotStore((s) => s.liveRunsOpen)
   const addBotOpen = useBotStore((s) => s.addBotOpen)
   const onboardingOpen = useBotStore((s) => s.onboardingOpen)
   const libraryOpen = usePromptStore((s) => s.libraryOpen)
@@ -80,6 +85,7 @@ export default function App() {
     (s) =>
       !s.settingsOpen &&
       !s.canvasOpen &&
+      !s.liveRunsOpen &&
       s.infoPanelOpen &&
       (s.bots.some((b) => b.id === s.selectedBotId) || Boolean(activeRoom) || peerRoomSelected)
   )
@@ -90,6 +96,7 @@ export default function App() {
     const stopNotifications = startDesktopNotifications()
     const stopMobileSync = startMobileSyncBridge()
     const stopDispatchRuntime = startDispatchRuntimeBridge()
+    const stopLiveRunsSync = acquireDesktopLiveRunsSync()
     const stopSchedules = startSchedulesBridge()
     const stopOutbox = startOutboxBridge()
     const stopPromptTemplates = startPromptTemplatesBridge()
@@ -203,6 +210,7 @@ export default function App() {
       stopOutbox()
       stopPromptTemplates()
       stopSchedules()
+      stopLiveRunsSync()
       stopDispatchRuntime()
       stopMobileSync()
       stopNotifications()
@@ -300,9 +308,13 @@ export default function App() {
           asideOpen={infoOpen}
           sidebar={<Sidebar onAddBot={() => setAddBotOpen(true)} />}
           main={
-            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : canvasOpen ? 'canvas' : selectedPeerRoomId ? `peer-room:${selectedPeerRoomId}` : selectedPeerId ?? selectedBotId}>
+            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : liveRunsOpen ? 'live-runs' : canvasOpen ? 'canvas' : selectedPeerRoomId ? `peer-room:${selectedPeerRoomId}` : selectedPeerId ?? selectedBotId}>
               <Suspense fallback={null}>
-                {settingsOpen ? <SettingsView /> : canvasOpen ? (
+                {settingsOpen ? <SettingsView /> : liveRunsOpen ? (
+                  <ErrorBoundary surface={desktopCopy("实时运行", "Live runs")} resetKey="live-runs">
+                    <LiveRunsOverviewPanel />
+                  </ErrorBoundary>
+                ) : canvasOpen ? (
                   <ErrorBoundary surface={desktopCopy("工作台", "Workspace")} resetKey="canvas">
                     <WorkspaceCanvas />
                   </ErrorBoundary>

@@ -45,6 +45,7 @@ function openNewPeerRoom() {
     infoPanelOpen: false,
     settingsOpen: false,
     canvasOpen: false,
+    liveRunsOpen: false,
     webSessionOpen: false,
     webSessionTargetUrl: null
   })
@@ -56,6 +57,7 @@ function openPeerRoom(roomId: string, lastAt?: number) {
     selectedBotId: null,
     settingsOpen: false,
     canvasOpen: false,
+    liveRunsOpen: false,
     webSessionOpen: false,
     webSessionTargetUrl: null
   })

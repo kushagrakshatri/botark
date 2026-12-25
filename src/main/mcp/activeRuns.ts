@@ -122,6 +122,7 @@ export function isValidActiveRunId(raw: unknown): raw is string {
  */
 export class ActiveRunsRegistry {
   private readonly entries = new Map<string, ActiveRunRecord>()
+  private readonly listeners = new Set<() => void>()
   private readonly maxEntries: number
   private readonly stuckThresholdMs: number
   private readonly clock: () => number
@@ -139,6 +140,24 @@ export class ActiveRunsRegistry {
 
   get size(): number {
     return this.entries.size
+  }
+
+  /** Subscribe to registry mutations (upsert, update, end, clearOwner, clear). Returns an unsubscribe function. */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private emitChange(): void {
+    for (const listener of [...this.listeners]) {
+      try {
+        listener()
+      } catch {
+        /* a faulty subscriber must never break run tracking */
+      }
+    }
   }
 
   private now(): number {
@@ -182,6 +201,7 @@ export class ActiveRunsRegistry {
       existing.phase = input.phase
       existing.lastActivityAt = now
       existing.lastSummary = sanitizeActiveRunSummary(input.lastSummary, input.phase)
+      this.emitChange()
       return this.toView(existing, now)
     }
 
@@ -214,6 +234,7 @@ export class ActiveRunsRegistry {
       seq: ++this.seq
     }
     this.entries.set(runId, record)
+    this.emitChange()
     return this.toView(record, now)
   }
 
@@ -225,12 +246,15 @@ export class ActiveRunsRegistry {
     if (patch.phase && VALID_PHASES.has(patch.phase)) existing.phase = patch.phase
     existing.lastActivityAt = now
     existing.lastSummary = sanitizeActiveRunSummary(patch.lastSummary, existing.phase)
+    this.emitChange()
     return this.toView(existing, now)
   }
 
   end(runId: string): boolean {
     if (typeof runId !== 'string') return false
-    return this.entries.delete(runId.trim())
+    const removed = this.entries.delete(runId.trim())
+    if (removed) this.emitChange()
+    return removed
   }
 
   /** Internal record lookup (includes scope ids); never return this directly to MCP callers. */
@@ -261,11 +285,14 @@ export class ActiveRunsRegistry {
       this.entries.delete(runId)
       removed++
     }
+    if (removed > 0) this.emitChange()
     return removed
   }
 
   clear(): void {
+    if (this.entries.size === 0) return
     this.entries.clear()
+    this.emitChange()
   }
 
   toView(record: ActiveRunRecord, now = this.now()): ActiveRunView {
