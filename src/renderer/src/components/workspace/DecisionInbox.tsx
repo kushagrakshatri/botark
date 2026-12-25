@@ -51,6 +51,10 @@ import {
   miniAppDecisionSource,
   miniAppDecisionSourceName
 } from '@/workspace/miniAppDecisionSource'
+import {
+  peerSyncDecisionSource,
+  peerSyncDecisionSourceName
+} from '@/workspace/peerSyncDecisionSource'
 import type { DsBotSecretRequestView, DsBotSecretScopeChoice } from '@shared/ipc'
 import { DsBotSecretCard } from '@/components/dsbot/DsBotSecretCard'
 
@@ -770,7 +774,8 @@ const DEFAULT_EXTRA_DECISION_SOURCES: readonly DecisionSource[] = [
   dispatchDecisionSource,
   miniAppDecisionSource,
   credentialDecisionSource,
-  dsBotSecretDecisionSource
+  dsBotSecretDecisionSource,
+  peerSyncDecisionSource
 ]
 
 export function collectWorkspaceDecisionItems(
@@ -882,6 +887,7 @@ export function WorkspaceDecisionInbox({
     const bridge = getBridge()
     const unsubscribeDispatch = bridge?.dispatchMcp?.onDecisionsChanged?.(pull)
     const unsubscribeVault = bridge?.credentialVault?.onDecisionsChanged?.(pull)
+    const unsubscribePeerSync = bridge?.peerSync?.onStateChanged?.(() => pull())
     const unsubscribeSecrets = useDsBotSecretsStore.subscribe((state, prev) => {
       if (state.byAccount !== prev.byAccount) pull()
     })
@@ -890,6 +896,7 @@ export function WorkspaceDecisionInbox({
       clearInterval(timer)
       unsubscribeDispatch?.()
       unsubscribeVault?.()
+      unsubscribePeerSync?.()
       unsubscribeSecrets()
     }
   }, [registry, shouldPullExternal, applyExternalItems])
@@ -939,6 +946,8 @@ export function WorkspaceDecisionInbox({
       if (credentialLabel) return credentialLabel
       const dispatchLabel = dispatchDecisionSourceName(item)
       if (dispatchLabel) return dispatchLabel
+      const peerSyncLabel = peerSyncDecisionSourceName(item)
+      if (peerSyncLabel) return peerSyncLabel
       if (item.roomId) return rooms.find((room) => room.id === item.roomId)?.title ?? item.roomId
       if (item.botId) return bots.find((bot) => bot.id === item.botId)?.name ?? item.botId
       return undefined

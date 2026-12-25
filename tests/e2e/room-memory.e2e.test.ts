@@ -329,14 +329,14 @@ describe('Issue #238 E2E: bounded per-room memory & sliding prompt window', () =
       const pair = parsePairingUri(started.pairUri!)!
       const base = `http://127.0.0.1:${started.port}`
 
-      const pairRes = await fetch(`${base}/api/mobile/v1/pair?caps=orca-platform-v1,room-create-v1,snapshot-patch-v1`, {
+      const pairRes = await fetch(`${base}/api/mobile/v1/pair?caps=orca-platform-v1,extended-platforms-v1,room-create-v1,room-memory-v1,snapshot-patch-v1`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pairToken: pair.token, deviceName: 'Memory Phone', deviceModel: 'iPhone' })
       })
       const paired = (await pairRes.json()) as { deviceToken: string }
 
-      const ws = new WebSocket(`ws://127.0.0.1:${started.port}/api/mobile/v1/ws?token=${encodeURIComponent(paired.deviceToken)}&caps=orca-platform-v1,room-create-v1,snapshot-patch-v1`)
+      const ws = new WebSocket(`ws://127.0.0.1:${started.port}/api/mobile/v1/ws?token=${encodeURIComponent(paired.deviceToken)}&caps=orca-platform-v1,extended-platforms-v1,room-create-v1,room-memory-v1,snapshot-patch-v1`)
       let phoneSnapshot: MobileWorkspaceSnapshot | undefined
       let revision = 0
       try {
@@ -402,6 +402,9 @@ describe('Issue #238 E2E: bounded per-room memory & sliding prompt window', () =
         expect(syncedRoom?.memory?.decisions).toContain('[Grok] Mobile rooms sync local memory.')
         expect(syncedRoom?.memory?.artifacts).toContain('docs/mobile-memory.md')
         expect(syncedRoom?.memory?.notes).toBeUndefined()
+        // Compact `room-memory-v1` wire form omits verbose digest / archivedDecisions.
+        expect(syncedRoom?.memory && 'digest' in syncedRoom.memory).toBe(false)
+        expect(syncedRoom?.memory && 'archivedDecisions' in syncedRoom.memory).toBe(false)
         for (const msg of [...grok.prompts, ...muse.prompts]) {
           expect(msg.text.length).toBeLessThanOrEqual(DEFAULT_PROMPT_MAX_CHARS)
         }

@@ -9,6 +9,7 @@ import {
 } from './decisionsModel'
 
 export { MINI_APP_DECISION_ID_PREFIX }
+export const MINI_APP_DECISION_SOURCE_NAME = 'Mini App'
 
 export function isMiniAppDecision(item: Pick<DecisionItem, 'id' | 'source' | 'miniApp'>): boolean {
   return item.source === 'internal' && (Boolean(item.miniApp) || item.id.startsWith(MINI_APP_DECISION_ID_PREFIX))
@@ -27,6 +28,7 @@ export function mapMiniAppApprovalToDecision(
   return {
     id: card.id,
     source: 'internal',
+    sourceName: MINI_APP_DECISION_SOURCE_NAME,
     accountId: '',
     platformId: 'grok',
     callerLabel: card.tokenLabel,

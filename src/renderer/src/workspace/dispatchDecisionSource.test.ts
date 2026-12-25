@@ -3,10 +3,12 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DispatchApprovalDecisionView, DispatchMcpBridge } from '@shared/dispatchMcp'
 import { DecisionInbox } from '@/components/workspace/DecisionInbox'
+import { useRooms } from '@/rooms/roomStore'
 import { usePrefsStore, type Locale } from '@/store/prefsStore'
-import { createDecisionSourceRegistry, type DecisionItem } from './decisionsModel'
+import { createDecisionSourceRegistry, toMobileSyncedDecision, type DecisionItem } from './decisionsModel'
 import {
   createDispatchDecisionSource,
+  DISPATCH_DECISION_SOURCE_NAME,
   dispatchDecisionSourceName,
   mapDispatchApprovalToDecision
 } from './dispatchDecisionSource'
@@ -56,7 +58,72 @@ describe('dispatchDecisionSource', () => {
     expect(item.detail).toContain('Summarize today\'s AI news in 5 bullets')
     expect(item.detail).toContain('researcher@example.com')
     expect(item.options.map((o) => o.id)).toEqual(['allow_once', 'deny'])
+    expect(item.sourceName).toBe(DISPATCH_DECISION_SOURCE_NAME)
+    expect(toMobileSyncedDecision(item)).toMatchObject({
+      sourceName: 'Dispatch MCP',
+      callerLabel: 'Claude Desktop'
+    })
     expect(dispatchDecisionSourceName(item)).toContain('Claude Desktop')
+  })
+
+  it('resolves room:<id> targets to the room title and roomId without accountId="room" or a hardcoded grok platform', () => {
+    usePrefsStore.setState({ locale: 'en' })
+    useRooms.setState({
+      rooms: [
+        {
+          id: 'room-a',
+          title: 'Release Review',
+          mode: 'auto',
+          limit: 8,
+          brief: '',
+          coordinatorId: 'bot_h',
+          members: [
+            { botId: 'bot_h', accountId: 'acc_h', platform: 'hermes', name: 'Hermes', cursor: 0 },
+            { botId: 'bot_q', accountId: 'acc_q', platform: 'qwen', name: 'Qwen', cursor: 0 }
+          ],
+          messages: []
+        }
+      ]
+    })
+    const item = mapDispatchApprovalToDecision({
+      ...sampleCard(),
+      id: 'dispatch:req_room',
+      tool: 'stop_run',
+      category: 'manage',
+      target: 'room:room-a',
+      agentName: undefined,
+      accountLabel: undefined,
+      summary: 'Stop run room:room-a'
+    }, NOW)
+
+    expect(item.roomId).toBe('room-a')
+    expect(item.accountId).toBe('')
+    expect(item.botId).toBeUndefined()
+    expect(item.platformId).toBe('hermes')
+    expect(item.title).toContain('Release Review')
+    expect(item.title).not.toContain('room-a')
+    expect(item.detail).toContain('Release Review')
+    expect(toMobileSyncedDecision(item)).toMatchObject({
+      roomId: 'room-a',
+      accountId: '',
+      platformId: 'hermes',
+      sourceName: 'Dispatch MCP',
+      callerLabel: 'Claude Desktop'
+    })
+
+    // Unknown room falls back to the raw room id for the label, still without accountId="room".
+    const orphan = mapDispatchApprovalToDecision({
+      ...sampleCard(),
+      id: 'dispatch:req_orphan',
+      tool: 'stop_run',
+      category: 'manage',
+      target: 'room:deleted-room',
+      agentName: undefined
+    }, NOW)
+    expect(orphan.roomId).toBe('deleted-room')
+    expect(orphan.accountId).toBe('')
+    expect(orphan.title).toContain('deleted-room')
+    useRooms.setState({ rooms: [] })
   })
 
   it('localizes approval card copy across all six supported locales', () => {

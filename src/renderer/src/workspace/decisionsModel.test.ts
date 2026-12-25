@@ -219,6 +219,52 @@ describe('decisionsModel: mobile wire conversion', () => {
       decisionOptionDetails: [{ kind: 'allow_always', scope: 'destination_domain', label: 'Always allow' }]
     })
   })
+
+  it('carries callerLabel, sourceName, and a 4,096-char miniApp codePreview on internal decisions', () => {
+    const code = `${'a'.repeat(4_095)}🚀${'b'.repeat(100)}`
+    const item: DecisionItem = {
+      id: 'miniapp:req_1',
+      source: 'internal',
+      sourceName: 'Mini App',
+      callerLabel: 'Claude Desktop',
+      accountId: '',
+      platformId: 'grok',
+      title: 'Approve mini app',
+      createdAt: NOW,
+      status: 'pending',
+      options: [{ id: 'approve', label: 'Approve', style: 'primary' }],
+      miniApp: {
+        appId: 'word-count',
+        name: 'Word Counter',
+        description: 'Counts words',
+        digest: 'abc',
+        isUpdate: true,
+        inputSchema: {},
+        outputSchema: {},
+        code,
+        permissions: ['compute']
+      }
+    }
+    const wire = toMobileSyncedDecision(item)
+    expect(wire.callerLabel).toBe('Claude Desktop')
+    expect(wire.sourceName).toBe('Mini App')
+    expect(wire.miniApp).toEqual({
+      appId: 'word-count',
+      name: 'Word Counter',
+      description: 'Counts words',
+      digest: 'abc',
+      isUpdate: true,
+      permissions: ['compute'],
+      // Truncated at 4,095 to avoid splitting the surrogate pair at index 4,095..4,096.
+      codePreview: 'a'.repeat(4_095)
+    })
+    expect(wire.miniApp && 'inputSchema' in wire.miniApp).toBe(false)
+    expect(wire.miniApp && 'code' in wire.miniApp).toBe(false)
+
+    const restored = fromMobileSyncedDecision(wire)
+    expect(restored.callerLabel).toBe('Claude Desktop')
+    expect(restored.sourceName).toBe('Mini App')
+  })
 })
 
 describe('decisionsModel: DecisionSource registry', () => {

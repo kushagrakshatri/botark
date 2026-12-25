@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useRooms } from '@/rooms/roomStore'
-import { createMobileSnapshotBuilder, isDesktopOnlyMobilePlatform } from '@/services/mobileSnapshotBuilder'
+import {
+  mobilePlatformsForCapabilities,
+  MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY,
+  stripUnsupportedPlatformsFromMobileSnapshot
+} from '@shared/mobileSync'
+import { createMobileSnapshotBuilder } from '@/services/mobileSnapshotBuilder'
 import { useBotStore } from '@/store/botStore'
 import { geminiWebHistory } from '@/store/historyNormalizers'
 import { AdapterRegistry, registerBuiltInAdapters } from '../index'
@@ -133,10 +138,8 @@ describe('Gemini Web registration & Gemini API Key coexistence', () => {
     expect(useBotStore.getState().messages.bot_multi).toEqual([])
   })
 
-  it('gates gemini-web as desktop-only for v1 mobile closed-enum companions while keeping room membership', () => {
-    expect(isDesktopOnlyMobilePlatform('gemini')).toBe(true)
-    expect(isDesktopOnlyMobilePlatform('gemini-web')).toBe(true)
-    expect(isDesktopOnlyMobilePlatform('antigravity')).toBe(false)
+  it('syncs gemini-web into full snapshots and strips it only for clients without extended-platforms-v1', () => {
+    expect(MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY).toBe('extended-platforms-v1')
 
     useBotStore.setState({
       accounts: {
@@ -167,9 +170,20 @@ describe('Gemini Web registration & Gemini API Key coexistence', () => {
 
     const buildSnapshot = createMobileSnapshotBuilder()
     const snap = buildSnapshot()
-    expect(Object.keys(snap.accounts)).toEqual(['acc_ag'])
-    expect(snap.bots.map((b) => b.id)).toEqual(['bot_ag'])
+    expect(Object.keys(snap.accounts)).toEqual(['acc_gw', 'acc_ag'])
+    expect(snap.bots.map((b) => b.id)).toEqual(['bot_gw', 'bot_ag'])
     expect(snap.rooms?.[0]?.members).toEqual([
+      { botId: 'bot_gw', name: 'Gemini Web', platformId: 'gemini-web', role: 'member', state: 'idle' },
+      { botId: 'bot_ag', name: 'Antigravity', platformId: 'antigravity', role: 'member', state: 'idle' }
+    ])
+
+    const legacy = stripUnsupportedPlatformsFromMobileSnapshot(
+      snap,
+      mobilePlatformsForCapabilities({ supportsOrcaPlatform: true })
+    )
+    expect(Object.keys(legacy.accounts)).toEqual(['acc_ag'])
+    expect(legacy.bots.map((b) => b.id)).toEqual(['bot_ag'])
+    expect(legacy.rooms?.[0]?.members).toEqual([
       { botId: 'bot_gw', name: 'Gemini Web', role: 'member', state: 'idle' },
       { botId: 'bot_ag', name: 'Antigravity', platformId: 'antigravity', role: 'member', state: 'idle' }
     ])

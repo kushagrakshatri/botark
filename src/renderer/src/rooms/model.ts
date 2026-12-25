@@ -109,7 +109,7 @@ export interface CollabRoom {
   memory?: RoomMemory
   /** Optional per-room per-turn prompt injection budget (defaults to the `default` preset). */
   promptBudget?: RoomPromptBudget
-  /** Present on a local room branched from a parent room message; never injected into prompts or mobile snapshots. */
+  /** Present on a local room branched from a parent room message; never injected into prompts (mirrored to mobile as `MobileSyncedRoom.branchOrigin`). */
   branchOrigin?: RoomBranchOrigin
 }
 

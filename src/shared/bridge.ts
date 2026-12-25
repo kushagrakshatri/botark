@@ -112,6 +112,8 @@ import type {
   MobileRoomCreateCommand,
   MobileRoomCreateResult,
   MobileRoomSendCommand,
+  MobileRoomSendConclusionCommand,
+  MobileRoomSendConclusionResult,
   MobileSendCommand,
   MobileSendResult,
   MobileSyncStateView,
@@ -363,6 +365,9 @@ export interface MobileSyncBridge {
   onCommand(listener: (command: MobileRelayCommand) => void): () => void
   onSendCommand(listener: (command: MobileSendCommand) => MobileSendResult): () => void
   onSendRoomCommand(listener: (command: MobileRoomSendCommand) => MobileSendResult): () => void
+  onSendConclusionCommand?(
+    listener: (command: MobileRoomSendConclusionCommand) => MobileRoomSendConclusionResult
+  ): () => void
   onCreateRoomCommand?(listener: (command: MobileRoomCreateCommand) => MobileRoomCreateResult): () => void
   onDecideDecisionCommand?(
     listener: (

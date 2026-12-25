@@ -1,6 +1,8 @@
+import type { PlatformId } from '@adapters/types'
 import type { DispatchApprovalDecisionView, DispatchOperationCategory } from '@shared/dispatchMcp'
 import { getBridge } from '@/lib/bridge'
 import { t, type TFn } from '@/lib/i18n'
+import { useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
 import {
   isDecisionExpired,
@@ -10,6 +12,8 @@ import {
 } from './decisionsModel'
 
 export const DISPATCH_DECISION_ID_PREFIX = 'dispatch:'
+export const DISPATCH_DECISION_SOURCE_NAME = 'Dispatch MCP'
+const DISPATCH_ROOM_TARGET_PREFIX = 'room:'
 
 export function isDispatchDecision(item: Pick<DecisionItem, 'id' | 'source'>): boolean {
   return item.source === 'internal' && item.id.startsWith(DISPATCH_DECISION_ID_PREFIX)
@@ -57,16 +61,28 @@ export function mapDispatchApprovalToDecision(
   now = Date.now(),
   tr: TFn = t
 ): DecisionItem {
-  const [accountId = '', agentId = ''] = (card.target ?? '').split(':')
-  const targetName = card.agentName || agentId || card.target || card.tool
+  const rawTarget = card.target ?? ''
+  // Room-scoped operations (e.g. `stop_run` on `room:<roomId>`) carry a room ID,
+  // not an `accountId:agentId` pair.
+  const isRoomTarget = rawTarget.startsWith(DISPATCH_ROOM_TARGET_PREFIX)
+  const roomId = isRoomTarget ? rawTarget.slice(DISPATCH_ROOM_TARGET_PREFIX.length).trim() : ''
+  const matchedRoom = roomId ? useRooms.getState().rooms.find((room) => room.id === roomId) : undefined
+  const [accountId = '', agentId = ''] = isRoomTarget ? [] : rawTarget.split(':')
   const bots = useBotStore.getState().bots
-  const matchedBot = accountId
+  const matchedBot = !isRoomTarget && accountId
     ? bots.find((bot) =>
         bot.platformId === 'grok' &&
         (bot.activeAccountId === accountId || bot.accountIds.includes(accountId)) &&
         (!agentId || !bot.selectedAgentId || bot.selectedAgentId === agentId)
       )
     : undefined
+  const targetName = isRoomTarget
+    ? (matchedRoom?.title || card.agentName || roomId || card.tool)
+    : (card.agentName || agentId || rawTarget || card.tool)
+  const roomPlatform =
+    matchedRoom?.members.find((member) => member.botId === matchedRoom.coordinatorId)?.platform ??
+    matchedRoom?.members[0]?.platform
+  const platformId: PlatformId = matchedBot?.platformId ?? roomPlatform ?? 'grok'
   const categoryText = dispatchCategoryLabel(card.category, tr)
   const header = card.accountLabel
     ? tr('Category: {category} · Target: {target} ({account})', {
@@ -80,9 +96,11 @@ export function mapDispatchApprovalToDecision(
   return {
     id: card.id,
     source: 'internal',
+    sourceName: DISPATCH_DECISION_SOURCE_NAME,
     ...(matchedBot ? { botId: matchedBot.id } : {}),
+    ...(roomId ? { roomId } : {}),
     accountId,
-    platformId: 'grok',
+    platformId,
     callerLabel: card.tokenLabel,
     title: dispatchCardTitle(card, matchedBot?.name || targetName, tr),
     detail: card.summary ? `${header}\n\n${card.summary}` : header,

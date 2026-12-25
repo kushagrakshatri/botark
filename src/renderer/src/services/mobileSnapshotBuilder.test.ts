@@ -3,8 +3,12 @@ import type { HermesApprovalView } from '@shared/ipc'
 import {
   applyMobileSnapshotPatch,
   diffMobileSnapshots,
+  MOBILE_ALL_PLATFORM_IDS,
+  mobilePlatformsForCapabilities,
   stripDecisionsFromMobileSnapshot,
   stripOrcaFromMobileSnapshot,
+  stripRoomMemoryFromMobileSnapshot,
+  stripUnsupportedPlatformsFromMobileSnapshot,
   type MobilePlatformId,
   type MobileSyncedAccount,
   type MobileSyncedRoom,
@@ -18,9 +22,13 @@ import { clearRoomTranscript, updateRoomMemoryNotes, useRooms } from '@/rooms/ro
 import { useBotStore } from '@/store/botStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 import { deriveRoomTasks } from '@/workspace/roomTasks'
-import { createMobileSnapshotBuilder, isDesktopOnlyMobilePlatform, resolveMediaForMobile } from './mobileSnapshotBuilder'
+import {
+  createMobileSnapshotBuilder,
+  mapRoomReferencesForMobile,
+  resolveMediaForMobile
+} from './mobileSnapshotBuilder'
 
-const MOBILE_PLATFORMS = new Set(['meta-muse', 'grok', 'hark', 'dot', 'hermes', 'antigravity', 'cue', 'ds-bot', 'orca'])
+const MOBILE_PLATFORMS = new Set<string>(MOBILE_ALL_PLATFORM_IDS)
 const IMAGE_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
 
 /** Unoptimized reference mapping preserved from the original full-rebuild snapshot builder. */
@@ -28,23 +36,16 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
   const s = useBotStore.getState()
   const accounts: Record<string, MobileSyncedAccount> = {}
   for (const [id, acc] of Object.entries(s.accounts)) {
-    const pid = acc.platformId
-    if (isDesktopOnlyMobilePlatform(pid)) continue
     accounts[id] = {
       id: acc.id,
-      platformId: pid,
+      platformId: acc.platformId,
       displayName: acc.displayName,
       handle: acc.handle,
       status: acc.status,
       statusDetail: acc.statusDetail
     }
   }
-  const desktopOnlyBots = new Set<string>()
-  const bots = s.bots.flatMap((b) => {
-    if (isDesktopOnlyMobilePlatform(b.platformId)) {
-      desktopOnlyBots.add(b.id)
-      return []
-    }
+  const bots = s.bots.map((b) => {
     const botMsgs = s.messages[b.id] ?? []
     const lastMsgAt = botMsgs.length ? botMsgs[botMsgs.length - 1]!.createdAt : b.createdAt
     return {
@@ -64,7 +65,6 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
   })
   const messages: MobileWorkspaceSnapshot['messages'] = {}
   for (const [botId, list] of Object.entries(s.messages)) {
-    if (desktopOnlyBots.has(botId)) continue
     messages[botId] = list.slice(-60).map((m) => ({
       id: m.id,
       botId: m.botId,
@@ -80,6 +80,7 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
   }
 
   const roomState = useRooms.getState()
+  const roomsById = new Map(roomState.rooms.map((r) => [r.id, r]))
   const onlineBotIds = new Set(
     s.bots
       .filter((bot) => {
@@ -92,6 +93,7 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
     const media = message.media?.length
       ? resolveMediaForMobile(message.mediaSource?.accountId ?? '', message.media, undefined)
       : undefined
+    const references = mapRoomReferencesForMobile(message.references)
     return {
       id: message.id,
       author: message.author,
@@ -101,7 +103,8 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
       ...(message.notice ? { notice: true } : {}),
       ...(message.final ? { final: true } : {}),
       ...(message.handoffBotIds?.length ? { handoffBotIds: message.handoffBotIds } : {}),
-      ...(media ? { media } : {})
+      ...(media ? { media } : {}),
+      ...(references ? { references } : {})
     }
   }
   const rooms: MobileSyncedRoom[] = roomState.rooms.map((room) => {
@@ -111,6 +114,9 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
     const liveReply = roomState.liveReplies[room.id]
     const taskSnapshot = deriveRoomTasks(room, { speaker, error, onlineBotIds })
     const lastMessage = room.messages.at(-1)
+    const parentTitle = room.branchOrigin
+      ? (roomsById.get(room.branchOrigin.parentRoomId)?.title || room.branchOrigin.parentRoomTitle || undefined)
+      : undefined
     return {
       id: room.id,
       title: room.title,
@@ -148,13 +154,19 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
           foldedCount: room.memory.foldedCount,
           decisions: room.memory.decisions.map((d) => `[${d.author}] ${d.text}`),
           artifacts: room.memory.artifacts.map((a) => a.ref),
-          digest: room.memory.digest.map((d) => `#${d.index} ${d.author}: ${d.text}`),
-          ...(room.memory.archive?.length ? { archivedDecisions: room.memory.archive.map((d) => `[${d.author}] ${d.text}`) } : {}),
           ...(room.memory.notes ? { notes: room.memory.notes } : {}),
           updatedAtMs: room.memory.updatedAt
         }
       } : {}),
       ...(room.promptBudget ? { promptBudget: { ...room.promptBudget, preset: room.promptBudget.preset ?? 'default' } } : {}),
+      ...(room.branchOrigin ? {
+        branchOrigin: {
+          parentRoomId: room.branchOrigin.parentRoomId,
+          parentMessageId: room.branchOrigin.parentMessageId,
+          ...(parentTitle ? { parentRoomTitle: parentTitle } : {}),
+          branchedAt: room.branchOrigin.branchedAt
+        }
+      } : {}),
       updatedAtMs: lastMessage?.createdAt ?? room.createdAt ?? 0
     }
   })
@@ -163,7 +175,7 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
     version: 1,
     updatedAtMs: Date.now(),
     hostName: 'BotArk Desktop',
-    selectedBotId: s.selectedBotId && desktopOnlyBots.has(s.selectedBotId) ? null : s.selectedBotId,
+    selectedBotId: s.selectedBotId,
     groups: s.groups.map((g) => ({ id: g.id, name: g.name, collapsed: Boolean(s.collapsedGroups[g.id]) })),
     bots,
     accounts,
@@ -347,33 +359,38 @@ describe('createMobileSnapshotBuilder', () => {
     expect(applyMobileSnapshotPatch(first, patch!)).toEqual(second)
   })
 
-  it('syncs orca bots, accounts, messages and room member platformId while gemini stays desktop-only', () => {
-    expect(isDesktopOnlyMobilePlatform('orca')).toBe(false)
-    expect(isDesktopOnlyMobilePlatform('gemini')).toBe(true)
-
+  it('syncs orca and all five extended platforms, leaving per-client stripping to the server', () => {
     useBotStore.setState((s) => ({
       accounts: {
         ...s.accounts,
         acc_orca: { id: 'acc_orca', platformId: 'orca', displayName: 'Orcy', handle: 'Orcy @ local', status: 'online' },
-        acc_gem: { id: 'acc_gem', platformId: 'gemini', displayName: 'Gem', handle: '@gem', status: 'online' }
+        acc_gem: { id: 'acc_gem', platformId: 'gemini', displayName: 'Gem', handle: '@gem', status: 'online' },
+        acc_gw: { id: 'acc_gw', platformId: 'gemini-web', displayName: 'GW', handle: '@gw', status: 'online' },
+        acc_qwen: { id: 'acc_qwen', platformId: 'qwen', displayName: 'Qwen', handle: '@qwen', status: 'online' },
+        acc_doubao: { id: 'acc_doubao', platformId: 'doubao', displayName: 'Doubao', handle: '@doubao', status: 'online' },
+        acc_today: { id: 'acc_today', platformId: 'today', displayName: 'Today', handle: '@today', status: 'online' }
       },
       bots: [
         ...s.bots,
-        {
-          id: 'bot_orca', name: 'Orcy', emoji: '', description: '', platformId: 'orca', groupId: 'grp',
-          accountIds: ['acc_orca'], activeAccountId: 'acc_orca', memory: [], notes: '', createdAt: 1, unread: 0
-        },
-        {
-          id: 'bot_gem', name: 'Gem', emoji: '', description: '', platformId: 'gemini', groupId: 'grp',
-          accountIds: ['acc_gem'], activeAccountId: 'acc_gem', memory: [], notes: '', createdAt: 1, unread: 0
-        }
+        ...([
+          ['bot_orca', 'acc_orca', 'orca', 'Orcy'],
+          ['bot_gem', 'acc_gem', 'gemini', 'Gem'],
+          ['bot_gw', 'acc_gw', 'gemini-web', 'GW'],
+          ['bot_qwen', 'acc_qwen', 'qwen', 'Qwen'],
+          ['bot_doubao', 'acc_doubao', 'doubao', 'Doubao'],
+          ['bot_today', 'acc_today', 'today', 'Today']
+        ] as const).map(([id, accountId, platformId, name]) => ({
+          id, name, emoji: '', description: '', platformId, groupId: 'grp',
+          accountIds: [accountId], activeAccountId: accountId, memory: [], notes: '', createdAt: 1, unread: 0
+        }))
       ],
       messages: {
         ...s.messages,
         bot_orca: [{ id: 'om1', botId: 'bot_orca', accountId: 'acc_orca', role: 'bot', text: 'From Orca', createdAt: 600 }],
-        bot_gem: [{ id: 'gm1', botId: 'bot_gem', accountId: 'acc_gem', role: 'bot', text: 'From Gemini', createdAt: 600 }]
+        bot_gem: [{ id: 'gm1', botId: 'bot_gem', accountId: 'acc_gem', role: 'bot', text: 'From Gemini', createdAt: 600 }],
+        bot_qwen: [{ id: 'qm1', botId: 'bot_qwen', accountId: 'acc_qwen', role: 'bot', text: 'From Qwen', createdAt: 600 }]
       },
-      selectedBotId: 'bot_orca'
+      selectedBotId: 'bot_qwen'
     }))
     useRooms.setState((s) => ({
       rooms: s.rooms.map((room, index) =>
@@ -383,7 +400,8 @@ describe('createMobileSnapshotBuilder', () => {
               members: [
                 ...room.members,
                 { botId: 'bot_orca', accountId: 'acc_orca', platform: 'orca' as const, name: 'Orcy', cursor: 0 },
-                { botId: 'bot_gem', accountId: 'acc_gem', platform: 'gemini' as const, name: 'Gem', cursor: 0 }
+                { botId: 'bot_gem', accountId: 'acc_gem', platform: 'gemini' as const, name: 'Gem', cursor: 0 },
+                { botId: 'bot_qwen', accountId: 'acc_qwen', platform: 'qwen' as const, name: 'Qwen', cursor: 0 }
               ]
             }
           : room
@@ -392,20 +410,30 @@ describe('createMobileSnapshotBuilder', () => {
 
     const snapshot = createMobileSnapshotBuilder()(undefined, {})
     expect(snapshot).toEqual(buildReferenceSnapshot({}))
-    expect(snapshot.bots.find((bot) => bot.id === 'bot_orca')).toMatchObject({
-      platformId: 'orca',
-      name: 'Orcy',
-      activeAccountId: 'acc_orca'
-    })
-    expect(snapshot.bots.some((bot) => bot.id === 'bot_gem')).toBe(false)
+    expect(snapshot.bots.map((bot) => bot.platformId)).toEqual(expect.arrayContaining([
+      'orca', 'gemini', 'gemini-web', 'qwen', 'doubao', 'today'
+    ]))
     expect(snapshot.accounts['acc_orca']).toMatchObject({ platformId: 'orca', status: 'online' })
-    expect(snapshot.accounts['acc_gem']).toBeUndefined()
+    expect(snapshot.accounts['acc_gem']).toMatchObject({ platformId: 'gemini' })
     expect(snapshot.messages['bot_orca']?.[0]?.text).toBe('From Orca')
-    expect(snapshot.messages['bot_gem']).toBeUndefined()
-    expect(snapshot.selectedBotId).toBe('bot_orca')
+    expect(snapshot.messages['bot_gem']?.[0]?.text).toBe('From Gemini')
+    expect(snapshot.selectedBotId).toBe('bot_qwen')
     const members = snapshot.rooms?.[0]?.members ?? []
     expect(members.find((member) => member.botId === 'bot_orca')?.platformId).toBe('orca')
-    expect(members.find((member) => member.botId === 'bot_gem')?.platformId).toBeUndefined()
+    expect(members.find((member) => member.botId === 'bot_gem')?.platformId).toBe('gemini')
+    expect(members.find((member) => member.botId === 'bot_qwen')?.platformId).toBe('qwen')
+
+    // A client with orca-platform-v1 but without extended-platforms-v1 keeps Orca only.
+    const orcaOnly = stripUnsupportedPlatformsFromMobileSnapshot(
+      snapshot,
+      mobilePlatformsForCapabilities({ supportsOrcaPlatform: true })
+    )
+    expect(orcaOnly.bots.some((b) => b.platformId === 'orca')).toBe(true)
+    expect(orcaOnly.bots.some((b) => ['qwen', 'doubao', 'today', 'gemini', 'gemini-web'].includes(b.platformId))).toBe(false)
+    expect(orcaOnly.selectedBotId).toBeNull()
+    expect(orcaOnly.rooms?.[0]?.members.find((m) => m.botId === 'bot_gem')?.platformId).toBeUndefined()
+    expect(orcaOnly.rooms?.[0]?.members.find((m) => m.botId === 'bot_qwen')?.platformId).toBeUndefined()
+    expect(orcaOnly.rooms?.[0]?.members.find((m) => m.botId === 'bot_orca')?.platformId).toBe('orca')
   })
 
   it('syncs bounded per-room memory across snapshot patches, legacy strips, and transcript resets', () => {
@@ -425,9 +453,12 @@ describe('createMobileSnapshotBuilder', () => {
         : r)
     }))
     updateRoomMemoryNotes('room_0', 'Preserve mobile compatibility')
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) => r.id === 'room_0' ? { ...r, promptBudget: { preset: 'compact', maxChars: 4_000 } } : r)
+    }))
     const withMemory = build(undefined, {})
     const syncedMemory = withMemory.rooms?.[0]?.memory
-    expect(syncedMemory).toMatchObject({
+    expect(syncedMemory).toEqual({
       coveredCount: 4,
       foldedCount: 4,
       decisions: ['[Bot 0] Keep schema v1.'],
@@ -435,15 +466,25 @@ describe('createMobileSnapshotBuilder', () => {
       notes: 'Preserve mobile compatibility',
       updatedAtMs: 1_760_000_000_000
     })
+    // Compact wire form omits verbose digest / archivedDecisions.
+    expect(syncedMemory && 'digest' in syncedMemory).toBe(false)
+    expect(syncedMemory && 'archivedDecisions' in syncedMemory).toBe(false)
+    expect(withMemory.rooms?.[0]?.promptBudget).toEqual({ preset: 'compact', maxChars: 4_000 })
     expect(withMemory).toEqual(buildReferenceSnapshot({}))
 
     const patch1 = diffMobileSnapshots(initial, withMemory, 'epoch', 1, 2)
     expect(patch1?.rooms?.upsert[0]).toMatchObject({ id: 'room_0', memory: syncedMemory })
     expect(applyMobileSnapshotPatch(initial, patch1!)).toEqual(withMemory)
 
-    // Legacy clients without orca/decisions capabilities keep valid room objects (and ignore unknown memory key).
-    const legacyStripped = stripDecisionsFromMobileSnapshot(stripOrcaFromMobileSnapshot(withMemory))
-    expect(legacyStripped.rooms?.[0]?.memory).toBe(syncedMemory)
+    // Legacy clients without room-memory-v1 get rooms with both memory and promptBudget omitted.
+    const legacyStripped = stripRoomMemoryFromMobileSnapshot(
+      stripDecisionsFromMobileSnapshot(stripOrcaFromMobileSnapshot(withMemory))
+    )
+    expect(legacyStripped.rooms?.[0]?.memory).toBeUndefined()
+    expect(legacyStripped.rooms?.[0]?.promptBudget).toBeUndefined()
+    expect(legacyStripped.rooms?.[0] && 'memory' in legacyStripped.rooms[0]).toBe(false)
+    expect(legacyStripped.rooms?.[0] && 'promptBudget' in legacyStripped.rooms[0]).toBe(false)
+    expect(legacyStripped.rooms?.[1]).toBe(withMemory.rooms?.[1])
 
     // Streaming-only update reuses the exact mapped room object and memory reference.
     useRooms.setState((s) => ({ speakers: { ...s.speakers, room_0: 'Bot 1' } }))
@@ -468,5 +509,87 @@ describe('createMobileSnapshotBuilder', () => {
     const patch2 = diffMobileSnapshots(afterNotes, cleared, 'epoch', 3, 4)
     expect(patch2?.rooms?.upsert[0]).toMatchObject({ id: 'room_0', title: 'Room 0' })
     expect(applyMobileSnapshotPatch(afterNotes, patch2!)).toEqual(cleared)
+  })
+
+  it('mirrors room message references bounded to 12 items and 2,000 chars each', () => {
+    const longText = `${'x'.repeat(1_999)}🚀tail`
+    const references = [
+      { label: 'spec.md', text: longText },
+      { label: 'blank.txt', text: '   ' },
+      ...Array.from({ length: 15 }, (_, i) => ({ label: `note-${i}.txt`, text: `body ${i}` }))
+    ]
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) => r.id === 'room_0'
+        ? {
+            ...r,
+            messages: [
+              { id: 'rm_ref', author: 'User', text: 'Review these', createdAt: 25, references },
+              ...r.messages.slice(1)
+            ]
+          }
+        : r)
+    }))
+    const build = createMobileSnapshotBuilder()
+    const snap = build(undefined, {})
+    const mapped = snap.rooms?.[0]?.messages[0]?.references
+    expect(mapped).toHaveLength(12)
+    expect(mapped?.[0]?.label).toBe('spec.md')
+    // 2,000 UTF-16 code units without splitting the surrogate pair at the boundary.
+    expect(mapped?.[0]?.text).toBe('x'.repeat(1_999))
+    expect(mapped?.some((ref) => ref.label === 'blank.txt')).toBe(false)
+    expect(mapped?.at(-1)?.label).toBe('note-10.txt')
+    expect(snap).toEqual(buildReferenceSnapshot({}))
+    expect(mapRoomReferencesForMobile([])).toBeUndefined()
+    expect(mapRoomReferencesForMobile(undefined)).toBeUndefined()
+  })
+
+  it('maps branchOrigin with the live parent title, updates on parent rename, and falls back after parent deletion', () => {
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) => r.id === 'room_1'
+        ? {
+            ...r,
+            branchOrigin: {
+              parentRoomId: 'room_0',
+              parentMessageId: 'rm_0_1',
+              branchedAtMessageCount: 2,
+              branchedAt: 1234,
+              parentRoomTitle: 'Stale title'
+            }
+          }
+        : r)
+    }))
+    const build = createMobileSnapshotBuilder()
+    const first = build(undefined, {})
+    expect(first.rooms?.[1]?.branchOrigin).toEqual({
+      parentRoomId: 'room_0',
+      parentMessageId: 'rm_0_1',
+      parentRoomTitle: 'Room 0',
+      branchedAt: 1234
+    })
+    expect(first).toEqual(buildReferenceSnapshot({}))
+    // Unrelated update reuses the exact branchOrigin and room object references.
+    useBotStore.getState().toggleGroup('grp')
+    const unchanged = build(undefined, {})
+    expect(unchanged.rooms?.[1]).toBe(first.rooms?.[1])
+    expect(unchanged.rooms?.[1]?.branchOrigin).toBe(first.rooms?.[1]?.branchOrigin)
+
+    // Renaming the parent updates only branchOrigin on the branch and diffs cleanly.
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) => r.id === 'room_0' ? { ...r, title: 'Room 0 Renamed' } : r)
+    }))
+    const renamed = build(undefined, {})
+    expect(renamed.rooms?.[1]?.branchOrigin?.parentRoomTitle).toBe('Room 0 Renamed')
+    const patch = diffMobileSnapshots(first, renamed, 'epoch', 1, 2)
+    expect(patch?.rooms?.upsert.find((u) => u.id === 'room_1')).toEqual({
+      id: 'room_1',
+      branchOrigin: renamed.rooms?.[1]?.branchOrigin
+    })
+    expect(applyMobileSnapshotPatch(first, patch!)).toEqual(renamed)
+
+    // Deleting the parent falls back to the title captured at branch time.
+    useRooms.setState((s) => ({ rooms: s.rooms.filter((r) => r.id !== 'room_0') }))
+    const orphaned = build(undefined, {})
+    expect(orphaned.rooms?.[0]?.branchOrigin?.parentRoomTitle).toBe('Stale title')
+    expect(orphaned).toEqual(buildReferenceSnapshot({}))
   })
 })

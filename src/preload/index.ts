@@ -93,6 +93,8 @@ import {
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
   type MobileRoomSendCommand,
+  type MobileRoomSendConclusionCommand,
+  type MobileRoomSendConclusionResult,
   type MobileSendCommand,
   type MobileSendResult,
   type MobileSyncStateView
@@ -582,6 +584,24 @@ const bridge: BotHubBridge = {
       }
       ipcRenderer.on(MOBILE_SYNC_CHANNELS.sendRoomCommand, handler)
       return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.sendRoomCommand, handler)
+    },
+    onSendConclusionCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: MobileRoomSendConclusionCommand) => {
+        let result: MobileRoomSendConclusionResult
+        try {
+          result = listener(command)
+        } catch {
+          result = {
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: 'Desktop could not send the conclusion'
+          }
+        }
+        ipcRenderer.send(MOBILE_SYNC_CHANNELS.sendConclusionCommandResult, requestId, result)
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.sendConclusionCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.sendConclusionCommand, handler)
     },
     onCreateRoomCommand: (listener) => {
       const handler = (_event: unknown, requestId: string, command: MobileRoomCreateCommand) => {

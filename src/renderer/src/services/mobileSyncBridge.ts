@@ -2,7 +2,6 @@ import { belongsToSelectedSession } from './sessionEvents'
 import {
   clearFailedMediaForAccount,
   createMobileSnapshotBuilder,
-  isDesktopOnlyMobilePlatform,
   resolveMediaForMobile
 } from './mobileSnapshotBuilder'
 import { adapterRegistry } from '@adapters/registry'
@@ -17,6 +16,8 @@ import {
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
   type MobileRoomSendCommand,
+  type MobileRoomSendConclusionCommand,
+  type MobileRoomSendConclusionResult,
   type MobileSendCommand,
   type MobileSendResult,
   type MobileSyncedApproval,
@@ -27,7 +28,7 @@ import {
 } from '@shared/mobileSync'
 import { getBridge } from '@/lib/bridge'
 import { isHumanRoomMessage, supportsCollabRooms } from '@/rooms/model'
-import { addRoom, stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
+import { addRoom, sendBranchConclusionToParent, stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
 import {
   collectApprovalDecisions,
@@ -45,6 +46,8 @@ import {
 import { credentialDecisionSource } from '@/workspace/credentialDecisionSource'
 import { dispatchDecisionSource } from '@/workspace/dispatchDecisionSource'
 import { dsBotSecretDecisionSource } from '@/workspace/dsBotSecretDecisionSource'
+import { miniAppDecisionSource } from '@/workspace/miniAppDecisionSource'
+import { peerSyncDecisionSource } from '@/workspace/peerSyncDecisionSource'
 import { useDsBotSecretsStore } from '@/store/dsBotSecretsStore'
 
 const SNAPSHOT_DEBOUNCE_MS = 750
@@ -52,8 +55,10 @@ const SNAPSHOT_MAX_WAIT_MS = 3_000
 const MAX_RECENT_ROOM_CREATES = 256
 const DEFAULT_MOBILE_DECISION_SOURCES: readonly DecisionSource[] = [
   dispatchDecisionSource,
+  miniAppDecisionSource,
   credentialDecisionSource,
-  dsBotSecretDecisionSource
+  dsBotSecretDecisionSource,
+  peerSyncDecisionSource
 ]
 
 let latestApprovals: Record<string, MobileSyncedApproval[]> = {}
@@ -105,6 +110,7 @@ function recomputeDecisions(extra: readonly DecisionItem[] = []): MobileSyncedDe
       return (
         prev !== undefined &&
         prev.id === item.id &&
+        prev.source === item.source &&
         prev.status === item.status &&
         prev.resolvedOptionId === item.resolvedOptionId &&
         prev.title === item.title &&
@@ -113,6 +119,12 @@ function recomputeDecisions(extra: readonly DecisionItem[] = []): MobileSyncedDe
         prev.expiresAt === item.expiresAt &&
         prev.botId === item.botId &&
         prev.roomId === item.roomId &&
+        prev.accountId === item.accountId &&
+        prev.platformId === item.platformId &&
+        prev.approvalId === item.approvalId &&
+        prev.callerLabel === item.callerLabel &&
+        prev.sourceName === item.sourceName &&
+        JSON.stringify(prev.miniApp) === JSON.stringify(item.miniApp) &&
         JSON.stringify(prev.secretInput) === JSON.stringify(item.secretInput) &&
         prev.options.length === item.options.length &&
         prev.options.every((opt, i) => {
@@ -174,6 +186,26 @@ function queueCompanionRoomMessage(command: MobileRoomSendCommand): MobileSendRe
   return { ok: true, messageId: command.clientMessageId }
 }
 
+function sendCompanionBranchConclusion(command: MobileRoomSendConclusionCommand): MobileRoomSendConclusionResult {
+  const room = useRooms.getState().rooms.find((r) => r.id === command.roomId)
+  if (!room) {
+    return { ok: false, status: 404, code: 'room_not_found', message: 'Room no longer exists on the desktop' }
+  }
+  if (!room.branchOrigin?.parentRoomId) {
+    return { ok: false, status: 400, code: 'not_a_branch', message: 'This room was not branched from another room' }
+  }
+  const result = sendBranchConclusionToParent(command.roomId, command.messageId)
+  if (result.ok) return { ok: true }
+  switch (result.reason) {
+    case 'not-a-branch':
+      return { ok: false, status: 400, code: 'not_a_branch', message: 'This room was not branched from another room' }
+    case 'parent-missing':
+      return { ok: false, status: 409, code: 'parent_missing', message: 'The parent room no longer exists on the desktop' }
+    default:
+      return { ok: false, status: 400, code: 'invalid_message', message: 'Choose a non-empty assistant reply from this branch' }
+  }
+}
+
 function createCompanionRoom(
   command: MobileRoomCreateCommand,
   publishNow: () => MobileWorkspaceSnapshot
@@ -213,7 +245,7 @@ function createCompanionRoom(
     if (!bot) {
       return { ok: false, status: 404, code: 'unknown_bot', message: `Bot "${id}" was not found on the desktop` }
     }
-    if (isDesktopOnlyMobilePlatform(bot.platformId) || !supportsCollabRooms(bot.platformId)) {
+    if (!supportsCollabRooms(bot.platformId)) {
       return {
         ok: false,
         status: 400,
@@ -460,8 +492,8 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
   })
 
   // Forward real-time streaming deltas, typing, status, and approvals immediately
+  // for every platform; the main-process server filters per client capability.
   const handleAdapterEvent = (platformId: PlatformId, event: AdapterEvent) => {
-    if (isDesktopOnlyMobilePlatform(platformId)) return
     const store = useBotStore.getState()
     const accountId = event.type === 'message' ? event.message.accountId : event.accountId
     const account = store.accounts[accountId]
@@ -534,6 +566,7 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
 
   const unsubscribeSend = mobileSync.onSendCommand(queueCompanionMessage)
   const unsubscribeRoomSend = mobileSync.onSendRoomCommand?.(queueCompanionRoomMessage)
+  const unsubscribeSendConclusion = mobileSync.onSendConclusionCommand?.(sendCompanionBranchConclusion)
   const unsubscribeRoomCreate = mobileSync.onCreateRoomCommand?.((command) =>
     createCompanionRoom(command, () => {
       cancelSnapshotPush()
@@ -556,6 +589,10 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
       if (bot.platformId === 'meta-muse') void store.startNewMuseSession(bot.id)
       else if (bot.platformId === 'hermes') void store.startNewHermesSession(bot.id)
       else if (bot.platformId === 'antigravity') store.startNewAntigravitySession(bot.id)
+      else if (bot.platformId === 'qwen') void store.startNewQwenSession(bot.id)
+      else if (bot.platformId === 'doubao') void store.startNewDoubaoSession(bot.id)
+      else if (bot.platformId === 'gemini') void store.startNewGeminiSession(bot.id)
+      else if (bot.platformId === 'gemini-web') store.startNewGeminiWebSession(bot.id)
       else if (bot.platformId === 'grok' && bot.activeAccountId && bot.selectedAgentId) {
         void getBridge()
           ?.grok?.rpc({
@@ -618,6 +655,11 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
         void refreshExternalDecisions()
       })
     : undefined
+  const unsubPeerSyncDecisions = externalSources.length > 0
+    ? getBridge()?.peerSync?.onStateChanged?.(() => {
+        void refreshExternalDecisions()
+      })
+    : undefined
   const unsubDsBotSecretStore = externalSources.length > 0
     ? useDsBotSecretsStore.subscribe((state, prev) => {
         if (state.byAccount !== prev.byAccount) void refreshExternalDecisions()
@@ -645,12 +687,14 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     unsubRooms()
     unsubscribeSend()
     unsubscribeRoomSend?.()
+    unsubscribeSendConclusion?.()
     unsubscribeRoomCreate?.()
     unsubscribeDecisionDecide?.()
     unsubCommands()
     unsubState()
     unsubDispatchDecisions?.()
     unsubCredentialDecisions?.()
+    unsubPeerSyncDecisions?.()
     unsubDsBotSecretStore?.()
     unsubDsBotSecretEvents?.()
     for (const u of adapterUnsubs) u()

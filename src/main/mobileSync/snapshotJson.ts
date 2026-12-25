@@ -1,6 +1,7 @@
 import type {
   MobileSyncedMessage,
   MobileSyncedRoom,
+  MobileSyncedRoomBranchOrigin,
   MobileSyncedRoomMember,
   MobileSyncedRoomMemory,
   MobileSyncedRoomMessage,
@@ -44,9 +45,10 @@ const CANONICAL_ROOM_KEYS = [
   'liveReply',
   'memory',
   'promptBudget',
+  'branchOrigin',
   'updatedAtMs'
 ] as const
-const OPTIONAL_ROOM_KEYS = new Set<string>(['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory', 'promptBudget'])
+const OPTIONAL_ROOM_KEYS = new Set<string>(['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory', 'promptBudget', 'branchOrigin'])
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
@@ -135,6 +137,7 @@ export class MobileSnapshotJsonEncoder {
   private readonly roomMessagesJson = new WeakMap<MobileSyncedRoomMessage[], string>()
   private readonly roomLiveReplyJson = new WeakMap<MobileSyncedRoomMessage, string>()
   private readonly roomMemoryJson = new WeakMap<MobileSyncedRoomMemory, string>()
+  private readonly roomBranchOriginJson = new WeakMap<MobileSyncedRoomBranchOrigin, string>()
 
   private canFastPath(snapshot: MobileWorkspaceSnapshot): boolean {
     if (
@@ -204,6 +207,9 @@ export class MobileSnapshotJsonEncoder {
         ? `,"memory":${isPlainRecord(room.memory) ? this.encodeWeak(this.roomMemoryJson, room.memory) : JSON.stringify(room.memory)}`
         : '') +
       (room.promptBudget !== undefined ? `,"promptBudget":${JSON.stringify(room.promptBudget)}` : '') +
+      (room.branchOrigin !== undefined
+        ? `,"branchOrigin":${isPlainRecord(room.branchOrigin) ? this.encodeWeak(this.roomBranchOriginJson, room.branchOrigin) : JSON.stringify(room.branchOrigin)}`
+        : '') +
       `,"updatedAtMs":${room.updatedAtMs}}`
     this.roomJson.set(room, json)
     return json

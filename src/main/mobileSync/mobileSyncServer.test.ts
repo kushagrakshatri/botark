@@ -613,7 +613,7 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
       const { base, deviceToken } = await pairTestDevice(server)
       const wsBase = `${base.replace('http:', 'ws:')}/api/mobile/v1/ws?token=${deviceToken}`
       const legacy = new WebSocket(wsBase)
-      const patched = new WebSocket(`${wsBase}&caps=snapshot-patch-v1,orca-platform-v1`)
+      const patched = new WebSocket(`${wsBase}&caps=snapshot-patch-v1,orca-platform-v1,extended-platforms-v1`)
       const upgraded = new WebSocket(wsBase)
       sockets.push(legacy, patched, upgraded)
 
@@ -623,7 +623,7 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
       patched.on('message', (raw) => patchedFrames.push(JSON.parse(String(raw))))
       await Promise.all([once(legacy, 'message'), once(patched, 'message'), once(upgraded, 'message')])
 
-      upgraded.send(JSON.stringify({ type: 'hello', capabilities: ['snapshot-patch-v1', 'orca-platform-v1'] }))
+      upgraded.send(JSON.stringify({ type: 'hello', capabilities: ['snapshot-patch-v1', 'orca-platform-v1', 'extended-platforms-v1'] }))
       await once(upgraded, 'message')
 
       server.updateSnapshot({
@@ -794,7 +794,7 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
       }
       const legacy = connect()
       const patchOnly = connect('snapshot-patch-v1')
-      const orcaPatch = connect('snapshot-patch-v1,orca-platform-v1')
+      const orcaPatch = connect('snapshot-patch-v1,orca-platform-v1,extended-platforms-v1')
       const hello = connect()
       const clients = [legacy, patchOnly, orcaPatch, hello]
       await Promise.all(clients.map((c) => waitForFrames(c.frames, 1)))
@@ -1208,7 +1208,7 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
 
       const legacy = await connect('')
       const patchOnly = await connect('snapshot-patch-v1')
-      const modern = await connect('snapshot-patch-v1,orca-platform-v1,room-create-v1,decisions-v1')
+      const modern = await connect('snapshot-patch-v1,orca-platform-v1,extended-platforms-v1,room-create-v1,decisions-v1')
 
       server.applySnapshotPatch({
         epoch: 'ep1',

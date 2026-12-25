@@ -133,8 +133,8 @@ describe('MobileSyncServer secret-input-v1 secure decisions', () => {
           })
         })
       await Promise.all([
-        openWs(decisionsOnly.deviceToken, 'orca-platform-v1,decisions-v1,snapshot-patch-v1', 'decisionsOnly'),
-        openWs(secretCapable.deviceToken, 'orca-platform-v1,decisions-v1,secret-input-v1,snapshot-patch-v1', 'secretCapable')
+        openWs(decisionsOnly.deviceToken, 'orca-platform-v1,extended-platforms-v1,decisions-v1,snapshot-patch-v1', 'decisionsOnly'),
+        openWs(secretCapable.deviceToken, 'orca-platform-v1,extended-platforms-v1,decisions-v1,secret-input-v1,snapshot-patch-v1', 'secretCapable')
       ])
 
       // Live decisions fan-out strips secretInput only for decisionsOnly.

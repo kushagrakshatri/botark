@@ -4,9 +4,15 @@ import {
   diffMobileSnapshots,
   MOBILE_ROOM_GOAL_MAX_CHARS,
   MOBILE_ROOM_TITLE_MAX_CHARS,
+  MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY,
   MOBILE_SYNC_ORCA_PLATFORM_CAPABILITY,
   MOBILE_SYNC_ROOM_CREATE_CAPABILITY,
+  MOBILE_SYNC_ROOM_MEMORY_CAPABILITY,
+  mobilePlatformsForCapabilities,
   stripOrcaFromMobileSnapshot,
+  stripRoomMemoryFromMobileSnapshot,
+  stripRoomMemoryFromMobileSnapshotPatch,
+  stripUnsupportedPlatformsFromMobileSnapshot,
   validateMobileRoomCreateInput,
   type MobileWorkspaceSnapshot,
   type MobileWorkspaceSnapshotPatch
@@ -302,6 +308,188 @@ describe('stripOrcaFromMobileSnapshot', () => {
     expect(filtered.selectedBotId).toBe('bot_1')
     expect(filtered.rooms).toBeUndefined()
     expect('rooms' in filtered).toBe(false)
+  })
+})
+
+describe('extended platforms & room memory gating', () => {
+  function extendedSnapshot(): MobileWorkspaceSnapshot {
+    const base = baseSnapshot()
+    const extended = ['qwen', 'doubao', 'today', 'gemini', 'gemini-web'] as const
+    return {
+      ...base,
+      selectedBotId: 'bot_qwen',
+      bots: [
+        ...base.bots,
+        ...extended.map((platformId) => ({
+          id: `bot_${platformId}`,
+          platformId,
+          name: platformId,
+          groupId: 'g1',
+          activeAccountId: `acc_${platformId}`,
+          lastActivityAt: 40
+        }))
+      ],
+      accounts: {
+        ...base.accounts,
+        ...Object.fromEntries(
+          extended.map((platformId) => [
+            `acc_${platformId}`,
+            { id: `acc_${platformId}`, platformId, displayName: platformId, handle: `@${platformId}`, status: 'online' as const }
+          ])
+        )
+      },
+      messages: {
+        ...base.messages,
+        ...Object.fromEntries(
+          extended.map((platformId) => [
+            `bot_${platformId}`,
+            [{ id: `m_${platformId}`, botId: `bot_${platformId}`, accountId: `acc_${platformId}`, role: 'bot' as const, text: 'hi', createdAt: 4 }]
+          ])
+        )
+      },
+      approvals: {
+        acc_1: [{ id: 'ap1', status: 'pending', title: 'Allow' }],
+        acc_qwen: [{ id: 'apq', status: 'pending', title: 'Qwen allow' }]
+      },
+      rooms: [
+        {
+          ...base.rooms![0]!,
+          members: [
+            ...base.rooms![0]!.members,
+            ...extended.map((platformId) => ({
+              botId: `bot_${platformId}`,
+              name: platformId,
+              platformId,
+              role: 'member' as const,
+              state: 'idle' as const
+            }))
+          ],
+          memory: {
+            coveredCount: 3,
+            foldedCount: 3,
+            decisions: ['[Hermes] Ship'],
+            artifacts: ['docs/a.md'],
+            notes: 'note',
+            updatedAtMs: 9
+          },
+          promptBudget: { preset: 'compact' as const, maxChars: 4_000 }
+        },
+        base.rooms![1]!
+      ],
+      decisions: [
+        {
+          id: 'hermes:acc_qwen:apq',
+          source: 'hermes',
+          accountId: 'acc_qwen',
+          platformId: 'qwen',
+          approvalId: 'apq',
+          title: 'Qwen approval',
+          createdAt: 1,
+          status: 'pending',
+          options: []
+        },
+        {
+          id: 'credential:qwen-1',
+          source: 'internal',
+          sourceName: 'Password Vault',
+          botId: 'bot_qwen',
+          accountId: 'acc_qwen',
+          platformId: 'qwen',
+          title: 'Fill password for Qwen',
+          createdAt: 2,
+          status: 'pending',
+          options: []
+        },
+        {
+          id: 'miniapp:1',
+          source: 'internal',
+          sourceName: 'Mini App',
+          accountId: '',
+          platformId: 'grok',
+          title: 'Approve mini app',
+          createdAt: 3,
+          status: 'pending',
+          options: []
+        }
+      ]
+    }
+  }
+
+  it('advertises the extended-platforms-v1 and room-memory-v1 capability names', () => {
+    expect(MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY).toBe('extended-platforms-v1')
+    expect(MOBILE_SYNC_ROOM_MEMORY_CAPABILITY).toBe('room-memory-v1')
+  })
+
+  it('strips all five extended platforms for orca-platform-v1 clients while keeping internal decisions without targets', () => {
+    const snapshot = extendedSnapshot()
+    const filtered = stripUnsupportedPlatformsFromMobileSnapshot(
+      snapshot,
+      mobilePlatformsForCapabilities({ supportsOrcaPlatform: true })
+    )
+    expect(filtered.bots.map((b) => b.id)).toEqual(['bot_1', 'bot_2'])
+    expect(Object.keys(filtered.accounts)).toEqual(['acc_1', 'acc_2'])
+    expect(Object.keys(filtered.messages)).toEqual(['bot_1', 'bot_2'])
+    expect(Object.keys(filtered.approvals)).toEqual(['acc_1'])
+    expect(filtered.selectedBotId).toBeNull()
+    expect(filtered.rooms?.[0]?.members.map((m) => m.platformId)).toEqual(['hermes', undefined, undefined, undefined, undefined, undefined])
+    expect(filtered.decisions?.map((d) => d.id)).toEqual(['miniapp:1'])
+    // Untouched room keeps its reference; memory is preserved until room-memory stripping runs.
+    expect(filtered.rooms?.[1]).toBe(snapshot.rooms?.[1])
+    expect(filtered.rooms?.[0]?.memory).toBe(snapshot.rooms?.[0]?.memory)
+
+    const withExtended = stripUnsupportedPlatformsFromMobileSnapshot(
+      snapshot,
+      mobilePlatformsForCapabilities({ supportsOrcaPlatform: true, supportsExtendedPlatforms: true })
+    )
+    expect(withExtended).toBe(snapshot)
+  })
+
+  it('strips memory and promptBudget from snapshots and patches for clients without room-memory-v1', () => {
+    const snapshot = extendedSnapshot()
+    const stripped = stripRoomMemoryFromMobileSnapshot(snapshot)
+    expect(stripped.rooms?.[0] && 'memory' in stripped.rooms[0]).toBe(false)
+    expect(stripped.rooms?.[0] && 'promptBudget' in stripped.rooms[0]).toBe(false)
+    expect(stripped.rooms?.[1]).toBe(snapshot.rooms?.[1])
+    expect(stripRoomMemoryFromMobileSnapshot(stripped)).toBe(stripped)
+
+    const prev = baseSnapshot()
+    const patch: MobileWorkspaceSnapshotPatch = {
+      epoch: 'e',
+      baseRevision: 1,
+      revision: 2,
+      updatedAtMs: 2,
+      rooms: {
+        upsert: [
+          { id: 'room_1', memory: snapshot.rooms![0]!.memory, promptBudget: { preset: 'large' } },
+          { id: 'room_2', title: 'Renamed' }
+        ],
+        remove: []
+      }
+    }
+    const strippedPatch = stripRoomMemoryFromMobileSnapshotPatch(patch)
+    expect(strippedPatch.rooms?.upsert).toEqual([{ id: 'room_1' }, { id: 'room_2', title: 'Renamed' }])
+    expect(applyMobileSnapshotPatch(prev, strippedPatch).rooms?.[0]?.title).toBe('Launch')
+    const untouchedPatch: MobileWorkspaceSnapshotPatch = { epoch: 'e', baseRevision: 2, revision: 3, updatedAtMs: 3 }
+    expect(stripRoomMemoryFromMobileSnapshotPatch(untouchedPatch)).toBe(untouchedPatch)
+  })
+
+  it('diffs branchOrigin additions and falls back to a full room upsert when branchOrigin clears', () => {
+    const prev = baseSnapshot()
+    const branchOrigin = { parentRoomId: 'room_2', parentMessageId: 'rm2', parentRoomTitle: 'Research', branchedAt: 50 }
+    const withBranch: MobileWorkspaceSnapshot = {
+      ...prev,
+      updatedAtMs: 200,
+      rooms: [{ ...prev.rooms![0]!, branchOrigin }, prev.rooms![1]!]
+    }
+    const added = roundTripPatch(prev, withBranch)
+    expect(added.patch?.rooms?.upsert).toEqual([{ id: 'room_1', branchOrigin }])
+    expect(added.applied).toEqual(withBranch)
+
+    const cleared: MobileWorkspaceSnapshot = { ...prev, updatedAtMs: 300 }
+    const removed = roundTripPatch(withBranch, cleared, 2, 3)
+    expect(removed.patch?.rooms?.upsert[0]).toMatchObject({ id: 'room_1', title: 'Launch' })
+    expect(removed.applied.rooms?.[0]?.branchOrigin).toBeUndefined()
+    expect(removed.applied).toEqual(cleared)
   })
 })
 

@@ -13,6 +13,8 @@ import {
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
   type MobileRoomSendCommand,
+  type MobileRoomSendConclusionCommand,
+  type MobileRoomSendConclusionResult,
   type MobileSendCommand,
   type MobileSendResult,
   type MobileSyncStateView,
@@ -32,6 +34,7 @@ import {
 let syncServer: MobileSyncServer | null = null
 let registered = false
 const pendingSends = new Map<string, { contents: WebContents; finish: (result: MobileSendResult) => void }>()
+const pendingConclusions = new Map<string, { contents: WebContents; finish: (result: MobileRoomSendConclusionResult) => void }>()
 const pendingRoomCreates = new Map<string, { contents: WebContents; finish: (result: MobileRoomCreateResult) => void }>()
 const pendingDecisionDecides = new Map<
   string,
@@ -136,6 +139,38 @@ function dispatchSendToRenderer(
     contents.once('destroyed', onDestroyed)
     try {
       contents.send(channel, id, command)
+    } catch {
+      finish(unavailable)
+    }
+  })
+}
+
+function dispatchSendConclusionToRenderer(
+  command: MobileRoomSendConclusionCommand
+): Promise<MobileRoomSendConclusionResult> {
+  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && !w.webContents.isDestroyed())
+  const unavailable: MobileRoomSendConclusionResult = {
+    ok: false,
+    status: 503,
+    code: 'unavailable',
+    message: 'Desktop renderer is unavailable'
+  }
+  if (!win) return Promise.resolve(unavailable)
+  const contents = win.webContents
+  const id = randomUUID()
+  return new Promise((resolve) => {
+    const onDestroyed = () => finish(unavailable)
+    const timer = setTimeout(onDestroyed, SEND_RETRY_TTL_MS).unref()
+    const finish = (result: MobileRoomSendConclusionResult) => {
+      clearTimeout(timer)
+      pendingConclusions.delete(id)
+      contents.removeListener('destroyed', onDestroyed)
+      resolve(result)
+    }
+    pendingConclusions.set(id, { contents, finish })
+    contents.once('destroyed', onDestroyed)
+    try {
+      contents.send(MOBILE_SYNC_CHANNELS.sendConclusionCommand, id, command)
     } catch {
       finish(unavailable)
     }
@@ -268,6 +303,7 @@ function ensureServer(): MobileSyncServer {
       onCommand: dispatchCommandToRenderer,
       onSendMessage: (command) => dispatchSendToRenderer(MOBILE_SYNC_CHANNELS.sendCommand, command),
       onSendRoomMessage: (command) => dispatchSendToRenderer(MOBILE_SYNC_CHANNELS.sendRoomCommand, command),
+      onSendConclusion: dispatchSendConclusionToRenderer,
       onCreateRoom: dispatchCreateRoomToRenderer,
       onDecideDecision: dispatchDecideDecisionToRenderer,
       refreshSnapshot: requestRendererSnapshot,
@@ -321,6 +357,14 @@ export function registerMobileSyncIpc(): void {
     const pending = pendingSends.get(requestId)
     if (pending?.contents === event.sender) pending.finish(result)
   })
+
+  ipcMain.on(
+    MOBILE_SYNC_CHANNELS.sendConclusionCommandResult,
+    (event, requestId: string, result: MobileRoomSendConclusionResult) => {
+      const pending = pendingConclusions.get(requestId)
+      if (pending?.contents === event.sender) pending.finish(result)
+    }
+  )
 
   ipcMain.on(MOBILE_SYNC_CHANNELS.createRoomCommandResult, (event, requestId: string, result: MobileRoomCreateResult) => {
     const pending = pendingRoomCreates.get(requestId)

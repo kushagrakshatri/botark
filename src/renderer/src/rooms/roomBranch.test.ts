@@ -521,7 +521,7 @@ describe('Room branching (#272)', () => {
     expect(normalizeRoomBranchOrigin('bad')).toBeUndefined()
   })
 
-  it('keeps branchOrigin out of mobile snapshots and produces zero snapshot churn', () => {
+  it('mirrors a compact branchOrigin into mobile snapshots while leaving the parent snapshot untouched', () => {
     const parent = seedParentRoom()
     useRooms.setState({ rooms: [parent] })
     const build = createMobileSnapshotBuilder()
@@ -536,20 +536,30 @@ describe('Room branching (#272)', () => {
 
     // Parent snapshot object is structurally shared (untouched by branching).
     expect(parentSnapAfter).toBe(parentSnapBefore)
+    expect(parentSnapAfter).not.toHaveProperty('branchOrigin')
     expect(branchSnap).toBeDefined()
-    expect(branchSnap).not.toHaveProperty('branchOrigin')
-    expect(branchSnap).not.toHaveProperty('parentRoomId')
-    expect(JSON.stringify(branchSnap)).not.toContain(parent.id)
+    expect(branchSnap?.branchOrigin).toEqual({
+      parentRoomId: parent.id,
+      parentMessageId: 'm2',
+      parentRoomTitle: parent.title,
+      branchedAt: branched.branchOrigin!.branchedAt
+    })
+    // Desktop-internal fields stay off the mobile wire.
+    expect(branchSnap?.branchOrigin).not.toHaveProperty('branchedAtMessageCount')
     expect(branchSnap?.mode).toBe('manual')
 
-    // Updating only branchOrigin on an existing room does not alter its mobile snapshot output.
+    // Adding branchOrigin to an existing room updates only that room's branchOrigin field.
     const sameRoomWithOrigin: CollabRoom = {
       ...useRooms.getState().rooms.find((r) => r.id === parent.id)!,
       branchOrigin: { parentRoomId: 'other-room', parentMessageId: 'x', branchedAtMessageCount: 1, branchedAt: 1 }
     }
     useRooms.setState((s) => ({ rooms: s.rooms.map((r) => r.id === parent.id ? sameRoomWithOrigin : r) }))
     const afterOriginEdit = build(undefined, {})
-    expect(afterOriginEdit.rooms?.find((r) => r.id === parent.id)).toEqual(parentSnapBefore)
+    expect(afterOriginEdit.rooms?.find((r) => r.id === parent.id)).toEqual({
+      ...parentSnapBefore,
+      branchOrigin: { parentRoomId: 'other-room', parentMessageId: 'x', branchedAt: 1 }
+    })
+    expect(afterOriginEdit.rooms?.find((r) => r.id === parent.id)?.messages).toBe(parentSnapBefore?.messages)
   })
 
   it('rebuildRoomMemory matches branch memory for the same truncated slice', () => {

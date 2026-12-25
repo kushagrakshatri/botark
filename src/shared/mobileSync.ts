@@ -10,7 +10,64 @@ export type MobilePlatformId =
   | 'cue'
   | 'ds-bot'
   | 'orca'
+  | 'qwen'
+  | 'doubao'
+  | 'today'
+  | 'gemini'
+  | 'gemini-web'
 export type MobileConnectionStatus = 'online' | 'busy' | 'attention' | 'offline' | 'error'
+
+/**
+ * Platform IDs decoded by every shipped v1 companion build (closed enum).
+ * `'orca'` requires `orca-platform-v1`; the five extended platforms require
+ * `extended-platforms-v1`.
+ */
+export const MOBILE_LEGACY_PLATFORM_IDS = [
+  'meta-muse',
+  'grok',
+  'hark',
+  'dot',
+  'hermes',
+  'antigravity',
+  'cue',
+  'ds-bot'
+] as const satisfies readonly MobilePlatformId[]
+
+export const MOBILE_EXTENDED_PLATFORM_IDS = [
+  'qwen',
+  'doubao',
+  'today',
+  'gemini',
+  'gemini-web'
+] as const satisfies readonly MobilePlatformId[]
+
+export const MOBILE_ALL_PLATFORM_IDS = [
+  ...MOBILE_LEGACY_PLATFORM_IDS,
+  'orca',
+  ...MOBILE_EXTENDED_PLATFORM_IDS
+] as const satisfies readonly MobilePlatformId[]
+
+const LEGACY_PLATFORM_SET: ReadonlySet<MobilePlatformId> = new Set(MOBILE_LEGACY_PLATFORM_IDS)
+const LEGACY_WITH_ORCA_PLATFORM_SET: ReadonlySet<MobilePlatformId> = new Set([
+  ...MOBILE_LEGACY_PLATFORM_IDS,
+  'orca'
+])
+const LEGACY_WITH_EXTENDED_PLATFORM_SET: ReadonlySet<MobilePlatformId> = new Set([
+  ...MOBILE_LEGACY_PLATFORM_IDS,
+  ...MOBILE_EXTENDED_PLATFORM_IDS
+])
+const ALL_PLATFORM_SET: ReadonlySet<MobilePlatformId> = new Set(MOBILE_ALL_PLATFORM_IDS)
+
+/** Platforms a client may safely decode in closed-enum fields, given its advertised capabilities. */
+export function mobilePlatformsForCapabilities(capabilities: {
+  supportsOrcaPlatform?: boolean
+  supportsExtendedPlatforms?: boolean
+}): ReadonlySet<MobilePlatformId> {
+  if (capabilities.supportsExtendedPlatforms) {
+    return capabilities.supportsOrcaPlatform ? ALL_PLATFORM_SET : LEGACY_WITH_EXTENDED_PLATFORM_SET
+  }
+  return capabilities.supportsOrcaPlatform ? LEGACY_WITH_ORCA_PLATFORM_SET : LEGACY_PLATFORM_SET
+}
 
 export const MOBILE_SYNC_CHANNELS = {
   getState: 'bothub:mobile-sync:get-state',
@@ -31,7 +88,9 @@ export const MOBILE_SYNC_CHANNELS = {
   createRoomCommand: 'bothub:mobile-sync:create-room-command',
   createRoomCommandResult: 'bothub:mobile-sync:create-room-command-result',
   decideDecisionCommand: 'bothub:mobile-sync:decide-decision-command',
-  decideDecisionCommandResult: 'bothub:mobile-sync:decide-decision-command-result'
+  decideDecisionCommandResult: 'bothub:mobile-sync:decide-decision-command-result',
+  sendConclusionCommand: 'bothub:mobile-sync:send-conclusion-command',
+  sendConclusionCommandResult: 'bothub:mobile-sync:send-conclusion-command-result'
 } as const
 
 export interface MobileSyncedAccount {
@@ -81,15 +140,25 @@ export interface MobileSyncedRoomMember {
   botId: string
   name: string
   /**
-   * Omitted for platforms companion clients do not decode: gemini and gemini-web
-   * always, and orca for clients that have not advertised `orca-platform-v1`
-   * (the server strips it from their snapshots; see `stripOrcaFromMobileSnapshot`).
+   * Omitted for platforms this client cannot decode: `'orca'` without
+   * `orca-platform-v1`, and `qwen`/`doubao`/`today`/`gemini`/`gemini-web`
+   * without `extended-platforms-v1` (the server strips them per client; see
+   * `stripUnsupportedPlatformsFromMobileSnapshot`). The member itself stays.
    */
   platformId?: MobilePlatformId
   role: 'coordinator' | 'member'
   state: 'working' | 'waiting' | 'done' | 'failed' | 'idle'
   detail?: string
 }
+
+/** Text file / reference attached to a room brief or message (#254). */
+export interface MobileSyncedRoomReference {
+  label: string
+  text: string
+}
+
+export const MOBILE_ROOM_REFERENCE_MAX_ITEMS = 12
+export const MOBILE_ROOM_REFERENCE_MAX_CHARS = 2_000
 
 export interface MobileSyncedRoomMessage {
   id: string
@@ -101,6 +170,8 @@ export interface MobileSyncedRoomMessage {
   final?: boolean
   handoffBotIds?: string[]
   media?: MuseMediaPartView[]
+  /** Bounded text attachments (at most 12 items, 2,000 chars each). Legacy clients ignore this key. */
+  references?: MobileSyncedRoomReference[]
 }
 
 export interface MobileSyncedRoomTask {
@@ -122,16 +193,18 @@ export interface MobileSyncedRoomTaskCounts {
 }
 
 /**
- * Optional bounded per-room local memory mirrored into workspace snapshots so
- * companion clients retain earlier decisions and artifact references beyond
- * the 60-message mobile transcript tail. Legacy clients ignore unknown keys.
+ * Compact per-room local memory mirrored to clients that advertise
+ * `room-memory-v1`: decisions, artifact references, and pinned notes beyond the
+ * 60-message mobile transcript tail. Verbose `digest` / `archivedDecisions`
+ * are omitted on the wire to keep snapshots small; clients without
+ * `room-memory-v1` receive neither `memory` nor `promptBudget`.
  */
 export interface MobileSyncedRoomMemory {
   coveredCount: number
   foldedCount: number
   decisions: string[]
   artifacts: string[]
-  digest: string[]
+  digest?: string[]
   archivedDecisions?: string[]
   notes?: string
   updatedAtMs: number
@@ -143,6 +216,15 @@ export interface MobileSyncedRoomPromptBudget {
   memoryMaxChars?: number
   recentWindow?: number
   maxMessageChars?: number
+}
+
+/** Parent-room link for a room branched from another local room (#272/#299). */
+export interface MobileSyncedRoomBranchOrigin {
+  parentRoomId: string
+  parentMessageId: string
+  /** Live parent title when the parent still exists, else the title captured at branch time. */
+  parentRoomTitle?: string
+  branchedAt: number
 }
 
 export interface MobileSyncedRoom {
@@ -165,6 +247,7 @@ export interface MobileSyncedRoom {
   liveReply?: MobileSyncedRoomMessage
   memory?: MobileSyncedRoomMemory
   promptBudget?: MobileSyncedRoomPromptBudget
+  branchOrigin?: MobileSyncedRoomBranchOrigin
   updatedAtMs: number
 }
 
@@ -218,6 +301,20 @@ export interface MobileSyncedDecisionOption {
   serviceName?: string
 }
 
+export const MOBILE_DECISION_MINI_APP_CODE_PREVIEW_MAX_CHARS = 4_096
+
+/** Read-only mini app review metadata carried on internal mini-app approval decisions (#301). */
+export interface MobileSyncedDecisionMiniApp {
+  appId: string
+  name: string
+  description: string
+  digest: string
+  isUpdate: boolean
+  permissions: string[]
+  /** Leading source preview, capped at `MOBILE_DECISION_MINI_APP_CODE_PREVIEW_MAX_CHARS`. */
+  codePreview?: string
+}
+
 export interface MobileSyncedDecision {
   id: string
   source: MobileDecisionSource
@@ -234,6 +331,11 @@ export interface MobileSyncedDecision {
   resolvedOptionId?: string
   options: MobileSyncedDecisionOption[]
   secretInput?: MobileDecisionSecretInput
+  /** Token label or peer display name for internal approvals (optional; legacy clients ignore). */
+  callerLabel?: string
+  /** Stable source badge for internal approvals: 'Dispatch MCP' | 'Password Vault' | 'Mini App' | 'Peer Sync'. */
+  sourceName?: string
+  miniApp?: MobileSyncedDecisionMiniApp
 }
 
 export interface MobileWorkspaceSnapshot {
@@ -296,6 +398,23 @@ export const MOBILE_SYNC_DECISIONS_CAPABILITY = 'decisions-v1' as const
  * Clients without this capability receive a safe desktop-only notice + Cancel.
  */
 export const MOBILE_SYNC_SECRET_INPUT_CAPABILITY = 'secret-input-v1' as const
+
+/**
+ * Companion clients advertise this (pair body / `?caps=` / `X-Botark-Capabilities`
+ * / WS `hello`) once their platform enum decodes `'qwen'`, `'doubao'`, `'today'`,
+ * `'gemini'`, and `'gemini-web'`. Clients without it receive snapshots with those
+ * platforms stripped (`stripUnsupportedPlatformsFromMobileSnapshot`), never
+ * receive snapshot patches, and never receive live events for those platforms.
+ */
+export const MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY = 'extended-platforms-v1' as const
+
+/**
+ * Companion clients advertise this once they render `MobileSyncedRoom.memory`
+ * (compact form) and `MobileSyncedRoom.promptBudget`. Clients without it receive
+ * rooms with both fields omitted so full snapshots do not carry unrendered
+ * memory blobs.
+ */
+export const MOBILE_SYNC_ROOM_MEMORY_CAPABILITY = 'room-memory-v1' as const
 
 export function serverCapabilitiesForMobileClient(capabilities: {
   supportsRoomCreate?: boolean
@@ -377,14 +496,15 @@ export function stripDecisionsFromMobileSnapshot(
   }
 }
 
-function isOrcaDecision(
+export function isDecisionForUnsupportedPlatform(
   decision: MobileSyncedDecision,
-  orcaBotIds: ReadonlySet<string>,
-  orcaAccountIds: ReadonlySet<string>
+  disallowedBotIds: ReadonlySet<string>,
+  disallowedAccountIds: ReadonlySet<string>,
+  allowedPlatforms: ReadonlySet<MobilePlatformId>
 ): boolean {
-  if (orcaAccountIds.has(decision.accountId)) return true
-  if (decision.botId && orcaBotIds.has(decision.botId)) return true
-  return decision.source !== 'internal' && decision.platformId === 'orca'
+  if (decision.accountId && disallowedAccountIds.has(decision.accountId)) return true
+  if (decision.botId && disallowedBotIds.has(decision.botId)) return true
+  return decision.source !== 'internal' && !allowedPlatforms.has(decision.platformId)
 }
 
 export const MOBILE_ROOM_MIN_MEMBERS = 2
@@ -396,60 +516,68 @@ export const MOBILE_ROOM_TITLE_MAX_CHARS = 120
 export const MOBILE_ROOM_GOAL_MAX_CHARS = 8_000
 
 /**
- * Returns a snapshot with every Orca entry removed, for companion clients
- * that have not advertised `MOBILE_SYNC_ORCA_PLATFORM_CAPABILITY`: Orca bots
- * and accounts are dropped, messages/approvals belonging to them are dropped,
- * a selected Orca bot becomes `null`, and room members lose their
- * `platformId: 'orca'` (the member itself stays). Pure; returns the input
- * unchanged (same reference) when it contains no Orca entries, and otherwise
- * reuses untouched sections/message tails/rooms by reference.
+ * Returns a snapshot containing only platforms in `allowedPlatforms`: bots and
+ * accounts on other platforms are dropped, messages/approvals belonging to them
+ * are dropped, a selected disallowed bot becomes `null`, disallowed non-internal
+ * decisions are dropped, and room members lose a disallowed `platformId` (the
+ * member itself stays). Pure; returns the input unchanged (same reference) when
+ * every platform is allowed, and otherwise reuses untouched sections, message
+ * tails, and rooms by reference.
  */
-export function stripOrcaFromMobileSnapshot(
-  snapshot: MobileWorkspaceSnapshot
+export function stripUnsupportedPlatformsFromMobileSnapshot(
+  snapshot: MobileWorkspaceSnapshot,
+  allowedPlatforms: ReadonlySet<MobilePlatformId>
 ): MobileWorkspaceSnapshot {
-  const orcaBotIds = new Set<string>()
+  const disallowedBotIds = new Set<string>()
   for (const bot of snapshot.bots) {
-    if (bot.platformId === 'orca') orcaBotIds.add(bot.id)
+    if (!allowedPlatforms.has(bot.platformId)) disallowedBotIds.add(bot.id)
   }
-  const orcaAccountIds = new Set<string>()
+  const disallowedAccountIds = new Set<string>()
   for (const account of Object.values(snapshot.accounts)) {
-    if (account.platformId === 'orca') orcaAccountIds.add(account.id)
+    if (!allowedPlatforms.has(account.platformId)) disallowedAccountIds.add(account.id)
   }
-  const hasOrcaRoomMember = (snapshot.rooms ?? []).some((room) =>
-    room.members.some((member) => member.platformId === 'orca')
+  const hasDisallowedRoomMember = (snapshot.rooms ?? []).some((room) =>
+    room.members.some((member) => member.platformId !== undefined && !allowedPlatforms.has(member.platformId))
   )
-  const hasOrcaDecision = (snapshot.decisions ?? []).some((decision) =>
-    isOrcaDecision(decision, orcaBotIds, orcaAccountIds)
+  const hasDisallowedDecision = (snapshot.decisions ?? []).some((decision) =>
+    isDecisionForUnsupportedPlatform(decision, disallowedBotIds, disallowedAccountIds, allowedPlatforms)
   )
-  if (orcaBotIds.size === 0 && orcaAccountIds.size === 0 && !hasOrcaRoomMember && !hasOrcaDecision) {
+  if (
+    disallowedBotIds.size === 0 &&
+    disallowedAccountIds.size === 0 &&
+    !hasDisallowedRoomMember &&
+    !hasDisallowedDecision
+  ) {
     return snapshot
   }
 
   const accounts: Record<string, MobileSyncedAccount> = {}
   for (const [id, account] of Object.entries(snapshot.accounts)) {
-    if (!orcaAccountIds.has(id)) accounts[id] = account
+    if (!disallowedAccountIds.has(id)) accounts[id] = account
   }
 
   const messages: Record<string, MobileSyncedMessage[]> = {}
   for (const [botId, list] of Object.entries(snapshot.messages)) {
-    if (!orcaBotIds.has(botId)) messages[botId] = list
+    if (!disallowedBotIds.has(botId)) messages[botId] = list
   }
 
   let approvals = snapshot.approvals
-  if (Object.keys(approvals).some((accountId) => orcaAccountIds.has(accountId))) {
+  if (Object.keys(approvals).some((accountId) => disallowedAccountIds.has(accountId))) {
     approvals = Object.fromEntries(
-      Object.entries(approvals).filter(([accountId]) => !orcaAccountIds.has(accountId))
+      Object.entries(approvals).filter(([accountId]) => !disallowedAccountIds.has(accountId))
     )
   }
 
   let rooms = snapshot.rooms
-  if (rooms && hasOrcaRoomMember) {
+  if (rooms && hasDisallowedRoomMember) {
     rooms = rooms.map((room) => {
-      if (!room.members.some((member) => member.platformId === 'orca')) return room
+      if (!room.members.some((member) => member.platformId !== undefined && !allowedPlatforms.has(member.platformId))) {
+        return room
+      }
       return {
         ...room,
         members: room.members.map((member) => {
-          if (member.platformId !== 'orca') return member
+          if (member.platformId === undefined || allowedPlatforms.has(member.platformId)) return member
           const { platformId: _omitted, ...rest } = member
           return rest
         })
@@ -458,7 +586,9 @@ export function stripOrcaFromMobileSnapshot(
   }
 
   const decisions = snapshot.decisions
-    ? snapshot.decisions.filter((decision) => !isOrcaDecision(decision, orcaBotIds, orcaAccountIds))
+    ? snapshot.decisions.filter(
+        (decision) => !isDecisionForUnsupportedPlatform(decision, disallowedBotIds, disallowedAccountIds, allowedPlatforms)
+      )
     : undefined
 
   return {
@@ -466,17 +596,49 @@ export function stripOrcaFromMobileSnapshot(
     updatedAtMs: snapshot.updatedAtMs,
     hostName: snapshot.hostName,
     selectedBotId:
-      snapshot.selectedBotId && orcaBotIds.has(snapshot.selectedBotId)
+      snapshot.selectedBotId && disallowedBotIds.has(snapshot.selectedBotId)
         ? null
         : snapshot.selectedBotId,
     groups: snapshot.groups,
-    bots: snapshot.bots.filter((bot) => !orcaBotIds.has(bot.id)),
+    bots: snapshot.bots.filter((bot) => !disallowedBotIds.has(bot.id)),
     accounts,
     messages,
     approvals,
     ...(rooms !== undefined ? { rooms } : {}),
     ...(decisions !== undefined ? { decisions } : {})
   }
+}
+
+/**
+ * Returns a snapshot with every Orca entry removed, for companion clients
+ * that have not advertised `MOBILE_SYNC_ORCA_PLATFORM_CAPABILITY` (or
+ * `MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY`).
+ */
+export function stripOrcaFromMobileSnapshot(
+  snapshot: MobileWorkspaceSnapshot
+): MobileWorkspaceSnapshot {
+  return stripUnsupportedPlatformsFromMobileSnapshot(snapshot, LEGACY_PLATFORM_SET)
+}
+
+function stripRoomMemoryFields(room: MobileSyncedRoom): MobileSyncedRoom {
+  if (room.memory === undefined && room.promptBudget === undefined) return room
+  const { memory: _memory, promptBudget: _promptBudget, ...rest } = room
+  return rest
+}
+
+/**
+ * Returns a snapshot without per-room `memory` and `promptBudget`, for clients
+ * that have not advertised `MOBILE_SYNC_ROOM_MEMORY_CAPABILITY`. Preserves
+ * canonical key order on rewritten rooms and reuses untouched rooms by reference.
+ */
+export function stripRoomMemoryFromMobileSnapshot(
+  snapshot: MobileWorkspaceSnapshot
+): MobileWorkspaceSnapshot {
+  const rooms = snapshot.rooms
+  if (!rooms || !rooms.some((room) => room.memory !== undefined || room.promptBudget !== undefined)) {
+    return snapshot
+  }
+  return { ...snapshot, rooms: rooms.map(stripRoomMemoryFields) }
 }
 
 export type MobileSyncedRoomPatch =
@@ -566,7 +728,31 @@ export function stripSecretInputFromMobileSnapshotPatch(
   return { ...patch, decisions }
 }
 
-const OPTIONAL_ROOM_KEYS = ['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory', 'promptBudget'] as const
+/**
+ * Strips per-room `memory` / `promptBudget` from room upserts for patch clients
+ * that have not advertised `MOBILE_SYNC_ROOM_MEMORY_CAPABILITY`. An upsert whose
+ * only change was memory becomes a harmless `{ id }` no-op, keeping revision
+ * continuity intact.
+ */
+export function stripRoomMemoryFromMobileSnapshotPatch(
+  patch: MobileWorkspaceSnapshotPatch
+): MobileWorkspaceSnapshotPatch {
+  const upsert = patch.rooms?.upsert
+  if (!upsert?.some((room) => room.memory !== undefined || room.promptBudget !== undefined)) return patch
+  return {
+    ...patch,
+    rooms: {
+      upsert: upsert.map((room) => {
+        if (room.memory === undefined && room.promptBudget === undefined) return room
+        const { memory: _memory, promptBudget: _promptBudget, ...rest } = room
+        return rest as MobileSyncedRoomPatch
+      }),
+      remove: patch.rooms!.remove
+    }
+  }
+}
+
+const OPTIONAL_ROOM_KEYS = ['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory', 'promptBudget', 'branchOrigin'] as const
 const ROOM_PATCH_KEYS = [
   'title',
   'pinned',
@@ -586,6 +772,7 @@ const ROOM_PATCH_KEYS = [
   'liveReply',
   'memory',
   'promptBudget',
+  'branchOrigin',
   'updatedAtMs'
 ] as const
 
@@ -1009,6 +1196,30 @@ export function validateMobileRoomCreateInput(
 export type MobileSendResult =
   | { ok: true; messageId: string }
   | { ok: false; status: 400 | 404 | 409 | 503; message: string }
+
+export const MOBILE_ROOM_CONCLUSION_MESSAGE_ID_MAX_CHARS = 256
+
+export interface MobileRoomSendConclusionCommand {
+  roomId: string
+  messageId: string
+}
+
+export type MobileRoomSendConclusionErrorCode =
+  | 'invalid_request'
+  | 'room_not_found'
+  | 'not_a_branch'
+  | 'parent_missing'
+  | 'invalid_message'
+  | 'unavailable'
+
+export type MobileRoomSendConclusionResult =
+  | { ok: true }
+  | {
+      ok: false
+      status: 400 | 404 | 409 | 503
+      code: MobileRoomSendConclusionErrorCode
+      message: string
+    }
 
 export interface MobileDecisionDecideCommand {
   deviceId?: string

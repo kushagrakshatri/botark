@@ -9,6 +9,8 @@ import {
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
   type MobileRoomSendCommand,
+  type MobileRoomSendConclusionCommand,
+  type MobileRoomSendConclusionResult,
   type MobileSendCommand,
   type MobileWorkspaceSnapshot,
   type MobileWorkspaceSnapshotPatch,
@@ -354,7 +356,7 @@ describe('Mobile collaboration rooms continuation (Issue #110)', () => {
         return env.type === 'snapshot' && Boolean(env.snapshot)
       })
 
-      ws = new WebSocket(`${wsUrl}&caps=orca-platform-v1,room-create-v1,snapshot-patch-v1`)
+      ws = new WebSocket(`${wsUrl}&caps=orca-platform-v1,extended-platforms-v1,room-create-v1,snapshot-patch-v1`)
       const patchWs = ws
       await waitForMessage(patchWs, (raw) => {
         const env = JSON.parse(String(raw)) as {
@@ -563,5 +565,172 @@ describe('Mobile collaboration rooms continuation (Issue #110)', () => {
     expect(await iosRetry.json()).toEqual({ ok: true, roomId: iosRoom.roomId })
     expect(androidConflict.status).toBe(409)
     expect(useRooms.getState().rooms.map((r) => r.id).sort()).toEqual([iosRoom.roomId, androidRoom.roomId].sort())
+  })
+
+  it('gates extended platforms & compact room memory per client and sends branch conclusions over HTTP', async () => {
+    const hermes = createMockAgent('hermes', 'Hermes', () => '[FINAL]\nOK', 10)
+    const qwen = createMockAgent('qwen', 'Qwen', () => '[FINAL]\nOK', 10)
+    vi.spyOn(adapterRegistry, 'list').mockReturnValue([hermes, qwen])
+    vi.spyOn(adapterRegistry, 'get').mockImplementation((id) => (id === 'hermes' ? hermes : id === 'qwen' ? qwen : undefined))
+
+    useBotStore.setState({
+      bots: [
+        makeBot('bot_hermes', 'hermes', 'Hermes'),
+        makeBot('bot_qwen', 'qwen', 'Qwen'),
+        makeBot('bot_today', 'today', 'Today')
+      ],
+      accounts: {
+        acc_bot_hermes: { id: 'acc_bot_hermes', platformId: 'hermes', status: 'online', handle: '@h', displayName: 'Hermes' },
+        acc_bot_qwen: { id: 'acc_bot_qwen', platformId: 'qwen', status: 'online', handle: '@q', displayName: 'Qwen' },
+        acc_bot_today: { id: 'acc_bot_today', platformId: 'today', status: 'online', handle: '@t', displayName: 'Today' }
+      }
+    })
+    const members = [
+      { botId: 'bot_hermes', accountId: 'acc_bot_hermes', platform: 'hermes' as const, name: 'Hermes', cursor: 0 },
+      { botId: 'bot_qwen', accountId: 'acc_bot_qwen', platform: 'qwen' as const, name: 'Qwen', cursor: 0 }
+    ]
+    useRooms.setState({
+      rooms: [
+        {
+          id: 'room_parent', title: 'Launch Plan', mode: 'manual', limit: 8, brief: '', createdAt: 1, members,
+          messages: [{ id: 'pm1', author: 'User', text: 'Draft plan', createdAt: 1, references: [{ label: 'spec.md', text: 'Spec text' }] }]
+        },
+        {
+          id: 'room_branch', title: 'Branch of Launch Plan', mode: 'manual', limit: 8, brief: '', createdAt: 2, members,
+          messages: [
+            { id: 'bm1', author: 'User', text: 'Check risks', createdAt: 2 },
+            { id: 'bm2', author: 'Qwen', authorBotId: 'bot_qwen', text: '[FINAL]\nRisks look manageable.', final: true, createdAt: 3 }
+          ],
+          finalId: 'bm2',
+          branchOrigin: { parentRoomId: 'room_parent', parentMessageId: 'pm1', branchedAtMessageCount: 1, branchedAt: 2, parentRoomTitle: 'Launch Plan' },
+          promptBudget: { preset: 'compact', maxChars: 4_000 },
+          memory: { version: 1, coveredCount: 2, foldedCount: 2, digest: [{ index: 1, messageId: 'bm1', author: 'User', text: 'Check risks' }], decisions: [{ messageId: 'bm2', author: 'Qwen', kind: 'decision', source: 'bot', text: 'Ship with rollback' }], artifacts: [{ ref: 'docs/rollback.md', kind: 'file', author: 'Qwen', messageId: 'bm2' }], updatedAt: 3 }
+        }
+      ],
+      speakers: {}, liveReplies: {}, turnProgress: {}, errors: {}
+    })
+
+    let stateListener: ((state: import('@shared/mobileSync').MobileSyncStateView) => void) | undefined
+    let conclusionListener: ((cmd: MobileRoomSendConclusionCommand) => MobileRoomSendConclusionResult) | undefined
+
+    server = new MobileSyncServer({
+      defaultPort: 0,
+      onSendConclusion: async (cmd) => conclusionListener?.(cmd) ?? { ok: false, status: 503, code: 'unavailable', message: 'no renderer' },
+      refreshSnapshot: async () => {
+        stateListener?.({ ...server!.getState(), snapshotRequestId: 'refresh' })
+      },
+      onStateChange: (st) => stateListener?.(st)
+    })
+
+    const { pushSnapshot, pushSnapshotPatch } = createMobileSyncIpcStub(() => server!)
+    vi.stubGlobal('window', {
+      electron: {
+        mobileSync: {
+          getState: async () => server!.getState(),
+          pushSnapshot,
+          pushSnapshotPatch,
+          pushEvent: (ev: import('@shared/mobileSync').MobileBridgeLiveEvent) => server!.broadcastLiveEvent(ev),
+          onStateChanged: (cb: typeof stateListener) => { stateListener = cb; return () => { stateListener = undefined } },
+          onCommand: () => () => undefined,
+          onSendCommand: () => () => undefined,
+          onSendRoomCommand: () => () => undefined,
+          onSendConclusionCommand: (cb: typeof conclusionListener) => { conclusionListener = cb; return () => { conclusionListener = undefined } }
+        }
+      }
+    })
+
+    stopBridge = startMobileSyncBridge()
+    const started = await server.start()
+    stateListener?.(server.getState())
+    const base = `http://127.0.0.1:${started.port}`
+
+    const pairWith = async (caps: string) => {
+      const res = await fetch(`${base}/api/mobile/v1/pair?caps=${caps}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pairToken: parsePairingUri(server!.getState().pairUri!)?.token, deviceName: caps, deviceModel: 'iPhone' })
+      })
+      expect(res.status).toBe(200)
+      return await res.json() as { deviceToken: string; snapshot: MobileWorkspaceSnapshot }
+    }
+    const legacy = await pairWith('orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1')
+    const extended = await pairWith('orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1,extended-platforms-v1,room-memory-v1,snapshot-patch-v1')
+
+    // Legacy shipped build: no qwen/today anywhere, no memory/promptBudget, still gets references + branchOrigin.
+    expect(legacy.snapshot.bots.map((b) => b.id)).toEqual(['bot_hermes'])
+    expect(JSON.stringify(legacy.snapshot)).not.toContain('"qwen"')
+    expect(JSON.stringify(legacy.snapshot)).not.toContain('"today"')
+    const legacyBranch = legacy.snapshot.rooms?.find((r) => r.id === 'room_branch')!
+    expect('memory' in legacyBranch).toBe(false)
+    expect('promptBudget' in legacyBranch).toBe(false)
+    expect(legacyBranch.branchOrigin).toEqual({
+      parentRoomId: 'room_parent', parentMessageId: 'pm1', parentRoomTitle: 'Launch Plan', branchedAt: 2
+    })
+    expect(legacy.snapshot.rooms?.find((r) => r.id === 'room_parent')?.messages[0]?.references).toEqual([
+      { label: 'spec.md', text: 'Spec text' }
+    ])
+
+    // Extended build: all platforms, compact memory (no digest), promptBudget.
+    expect(extended.snapshot.bots.map((b) => b.platformId)).toEqual(['hermes', 'qwen', 'today'])
+    const extBranch = extended.snapshot.rooms?.find((r) => r.id === 'room_branch')!
+    expect(extBranch.memory).toEqual({
+      coveredCount: 2, foldedCount: 2, decisions: ['[Qwen] Ship with rollback'], artifacts: ['docs/rollback.md'], updatedAtMs: 3
+    })
+    expect(extBranch.promptBudget).toEqual({ preset: 'compact', maxChars: 4_000 })
+
+    // Send conclusion over HTTP: auth required, error codes, then success updates the parent room.
+    const sendConclusion = (roomId: string, body: unknown, token?: string) =>
+      fetch(`${base}/api/mobile/v1/rooms/${roomId}/send-conclusion`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify(body)
+      })
+    expect((await sendConclusion('room_branch', { messageId: 'bm2' })).status).toBe(401)
+    expect(await (await sendConclusion('missing', { messageId: 'bm2' }, extended.deviceToken)).json())
+      .toMatchObject({ ok: false, code: 'room_not_found' })
+    expect(await (await sendConclusion('room_parent', { messageId: 'pm1' }, extended.deviceToken)).json())
+      .toMatchObject({ ok: false, code: 'not_a_branch' })
+    expect(await (await sendConclusion('room_branch', { messageId: 'bm1' }, extended.deviceToken)).json())
+      .toMatchObject({ ok: false, code: 'invalid_message' })
+
+    const legacyWs = new WebSocket(`ws://127.0.0.1:${started.port}/api/mobile/v1/ws?token=${encodeURIComponent(legacy.deviceToken)}&caps=orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1,snapshot-patch-v1`)
+    const extendedWs = new WebSocket(`ws://127.0.0.1:${started.port}/api/mobile/v1/ws?token=${encodeURIComponent(extended.deviceToken)}&caps=orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1,extended-platforms-v1,room-memory-v1,snapshot-patch-v1`)
+    const legacyTypes: string[] = []
+    const extendedPatches: MobileWorkspaceSnapshotPatch[] = []
+    legacyWs.on('message', (raw) => {
+      const env = JSON.parse(String(raw)) as { type: string }
+      legacyTypes.push(env.type)
+    })
+    extendedWs.on('message', (raw) => {
+      const env = JSON.parse(String(raw)) as { type: string; patch?: MobileWorkspaceSnapshotPatch }
+      if (env.type === 'snapshot_patch' && env.patch) extendedPatches.push(env.patch)
+    })
+    try {
+      await vi.waitFor(() => {
+        expect(legacyTypes.length).toBeGreaterThanOrEqual(1)
+      })
+      const ok = await sendConclusion('room_branch', { messageId: 'bm2' }, extended.deviceToken)
+      expect(ok.status).toBe(200)
+      expect(await ok.json()).toEqual({ ok: true })
+      const parent = useRooms.getState().rooms.find((r) => r.id === 'room_parent')!
+      expect(parent.messages.at(-1)).toMatchObject({
+        author: 'User',
+        text: '[Branch: Branch of Launch Plan · Qwen]\n\nRisks look manageable.'
+      })
+
+      // Extended client receives a snapshot_patch; legacy (no extended-platforms-v1) receives full snapshots only.
+      await vi.waitFor(() => {
+        expect(extendedPatches.length).toBeGreaterThanOrEqual(1)
+        expect(legacyTypes.length).toBeGreaterThanOrEqual(2)
+      })
+      expect(legacyTypes.every((t) => t === 'snapshot')).toBe(true)
+      let patchedState = extended.snapshot
+      for (const patch of extendedPatches) patchedState = applyMobileSnapshotPatch(patchedState, patch)
+      expect(patchedState.rooms?.find((r) => r.id === 'room_parent')?.messages.at(-1)?.text)
+        .toBe('[Branch: Branch of Launch Plan · Qwen]\n\nRisks look manageable.')
+    } finally {
+      legacyWs.terminate()
+      extendedWs.terminate()
+    }
   })
 })

@@ -15,6 +15,7 @@ import {
 } from './decisionsModel'
 
 export { CREDENTIAL_DECISION_ID_PREFIX }
+export const CREDENTIAL_DECISION_SOURCE_NAME = 'Password Vault'
 
 export function isCredentialDecision(item: Pick<DecisionItem, 'id' | 'source'>): boolean {
   return item.source === 'internal' && item.id.startsWith(CREDENTIAL_DECISION_ID_PREFIX)
@@ -54,6 +55,7 @@ export function mapCredentialApprovalToDecision(
   return {
     id: card.id,
     source: 'internal',
+    sourceName: CREDENTIAL_DECISION_SOURCE_NAME,
     botId: card.botId,
     ...(card.roomId ? { roomId: card.roomId } : {}),
     accountId: card.accountId,

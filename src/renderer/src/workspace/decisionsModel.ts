@@ -1,13 +1,15 @@
 import type { MuseApproval, MuseApprovalOption, PlatformAdapter, PlatformId } from '@adapters/types'
 import { extractApprovalMetadata, isUploadApproval, resolveApprovalOptions } from '@shared/museApprovals'
-import type {
-  MobileApprovalOptionDetailView,
-  MobileDecisionDecideCommand,
-  MobileDecisionDecideResult,
-  MobilePlatformId,
-  MobileSyncedApproval,
-  MobileSyncedDecision,
-  MobileSyncedDecisionOption
+import {
+  MOBILE_DECISION_MINI_APP_CODE_PREVIEW_MAX_CHARS,
+  type MobileApprovalOptionDetailView,
+  type MobileDecisionDecideCommand,
+  type MobileDecisionDecideResult,
+  type MobilePlatformId,
+  type MobileSyncedApproval,
+  type MobileSyncedDecision,
+  type MobileSyncedDecisionMiniApp,
+  type MobileSyncedDecisionOption
 } from '@shared/mobileSync'
 
 export type DecisionSourceKind = 'hermes' | 'muse-sentinel' | 'internal' | 'ds-bot-secret'
@@ -87,6 +89,8 @@ export interface DecisionItem {
   approvalId?: string
   /** Caller / token label for internal connector approvals (e.g. external MCP callers). */
   callerLabel?: string
+  /** Stable, locale-independent source badge synced to mobile (e.g. 'Dispatch MCP', 'Password Vault', 'Mini App', 'Peer Sync'). */
+  sourceName?: string
   resolvedOptionId?: string
   optionRoutes?: Record<string, DecisionOptionRoute>
   secretInput?: DecisionSecretInputMeta
@@ -524,6 +528,28 @@ export function toMobileSyncedApproval(
   }
 }
 
+function toMobileMiniAppPreview(meta: DecisionMiniAppMeta): MobileSyncedDecisionMiniApp {
+  let codePreview: string | undefined
+  if (meta.code) {
+    let end = Math.min(meta.code.length, MOBILE_DECISION_MINI_APP_CODE_PREVIEW_MAX_CHARS)
+    // Never split a UTF-16 surrogate pair at the preview boundary.
+    if (end < meta.code.length) {
+      const tail = meta.code.charCodeAt(end - 1)
+      if (tail >= 0xd800 && tail <= 0xdbff) end--
+    }
+    codePreview = meta.code.slice(0, end)
+  }
+  return {
+    appId: meta.appId,
+    name: meta.name,
+    description: meta.description,
+    digest: meta.digest,
+    isUpdate: meta.isUpdate,
+    permissions: [...meta.permissions],
+    ...(codePreview ? { codePreview } : {})
+  }
+}
+
 export function toMobileSyncedDecision(item: DecisionItem): MobileSyncedDecision {
   const options: MobileSyncedDecisionOption[] = item.options.map((opt) => {
     const route = item.optionRoutes?.[opt.id]
@@ -568,7 +594,10 @@ export function toMobileSyncedDecision(item: DecisionItem): MobileSyncedDecision
             ...(item.secretInput.readOnly ? { readOnly: true } : {})
           }
         }
-      : {})
+      : {}),
+    ...(item.callerLabel ? { callerLabel: item.callerLabel } : {}),
+    ...(item.sourceName ? { sourceName: item.sourceName } : {}),
+    ...(item.miniApp ? { miniApp: toMobileMiniAppPreview(item.miniApp) } : {})
   }
 }
 
@@ -603,7 +632,9 @@ export function fromMobileSyncedDecision(item: MobileSyncedDecision): DecisionIt
       ...(opt.style ? { style: opt.style } : {})
     })),
     optionRoutes,
-    ...(item.secretInput ? { secretInput: { ...item.secretInput } } : {})
+    ...(item.secretInput ? { secretInput: { ...item.secretInput } } : {}),
+    ...(item.callerLabel ? { callerLabel: item.callerLabel } : {}),
+    ...(item.sourceName ? { sourceName: item.sourceName } : {})
   }
 }
 

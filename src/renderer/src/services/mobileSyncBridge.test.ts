@@ -13,6 +13,8 @@ import {
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
   type MobileRoomSendCommand,
+  type MobileRoomSendConclusionCommand,
+  type MobileRoomSendConclusionResult,
   type MobileSendCommand,
   type MobileSendResult,
   type MobileSyncStateView,
@@ -29,6 +31,7 @@ let onCommand: (command: MobileRelayCommand) => void
 let onStateChanged: (status: MobileSyncStateView) => void
 let onSendCommand: (command: MobileSendCommand) => MobileSendResult
 let onSendRoomCommand: (command: MobileRoomSendCommand) => MobileSendResult
+let onSendConclusionCommand: (command: MobileRoomSendConclusionCommand) => MobileRoomSendConclusionResult
 let onCreateRoomCommand: (command: MobileRoomCreateCommand) => MobileRoomCreateResult
 let onDecideDecisionCommand: (command: MobileDecisionDecideCommand) => Promise<MobileDecisionDecideResult> | MobileDecisionDecideResult
 const accountId = 'snapshot-account'
@@ -64,6 +67,7 @@ beforeEach(() => {
     onStateChanged: (listener: typeof onStateChanged) => { onStateChanged = listener; return unsubscribe },
     onSendCommand: (listener: typeof onSendCommand) => { onSendCommand = listener; return unsubscribe },
     onSendRoomCommand: (listener: typeof onSendRoomCommand) => { onSendRoomCommand = listener; return unsubscribe },
+    onSendConclusionCommand: (listener: typeof onSendConclusionCommand) => { onSendConclusionCommand = listener; return unsubscribe },
     onCreateRoomCommand: (listener: typeof onCreateRoomCommand) => { onCreateRoomCommand = listener; return unsubscribe },
     onDecideDecisionCommand: (listener: typeof onDecideDecisionCommand) => { onDecideDecisionCommand = listener; return unsubscribe },
     onCommand: (listener: typeof onCommand) => { onCommand = listener; return unsubscribe }
@@ -548,7 +552,7 @@ describe('mobile collaboration rooms sync', () => {
     })
   }
 
-  it('publishes rooms, task progress, and omits unsupported member platform enums', async () => {
+  it('publishes rooms, task progress, and every synced member platform enum (server strips per client)', async () => {
     seedRoom()
     onStateChanged({ ...connected, snapshotRequestId: 'rooms-snapshot' })
     const snap = snapshots.mock.lastCall?.[0]
@@ -562,13 +566,13 @@ describe('mobile collaboration rooms sync', () => {
       isFinal: true,
       goal: '@Grok 研究员 请检查发布清单'
     })
-    // Orca syncs (the server strips it for clients without `orca-platform-v1`);
-    // gemini remains desktop-only.
-    expect(snap?.accounts && Object.keys(snap.accounts)).toEqual(['acc_grok', 'acc_orca'])
-    expect(snap?.bots?.map((b: { id: string }) => b.id)).toEqual(['bot_grok', 'bot_orca'])
+    // Every platform syncs; the main-process server strips Orca / extended
+    // platforms for clients that did not advertise the matching capability.
+    expect(snap?.accounts && Object.keys(snap.accounts)).toEqual(['acc_grok', 'acc_gem', 'acc_orca'])
+    expect(snap?.bots?.map((b: { id: string }) => b.id)).toEqual(['bot_grok', 'bot_gem', 'bot_orca'])
     expect(room?.members).toEqual([
       { botId: 'bot_grok', name: 'Grok 研究员', platformId: 'grok', role: 'coordinator', state: 'done' },
-      { botId: 'bot_gem', name: 'Gemini 审阅', role: 'member', state: 'idle' },
+      { botId: 'bot_gem', name: 'Gemini 审阅', platformId: 'gemini', role: 'member', state: 'idle' },
       { botId: 'bot_orca', name: 'Orcy', platformId: 'orca', role: 'member', state: 'idle' }
     ])
     expect(room?.taskCounts).toMatchObject({ done: 1, total: 1 })
@@ -622,6 +626,9 @@ describe('mobile collaboration rooms sync', () => {
         acc_off: { id: 'acc_off', platformId: 'hark', status: 'offline', handle: '@hark', displayName: 'Hark' },
         acc_gem: { id: 'acc_gem', platformId: 'gemini', status: 'online', handle: '@gem', displayName: 'Gemini' },
         acc_gemweb: { id: 'acc_gemweb', platformId: 'gemini-web', status: 'online', handle: '@gemweb', displayName: 'Gemini Web' },
+        acc_qwen: { id: 'acc_qwen', platformId: 'qwen', status: 'online', handle: '@qwen', displayName: 'Qwen' },
+        acc_doubao: { id: 'acc_doubao', platformId: 'doubao', status: 'online', handle: '@doubao', displayName: 'Doubao' },
+        acc_today: { id: 'acc_today', platformId: 'today', status: 'online', handle: '@today', displayName: 'Today' },
         acc_orca: { id: 'acc_orca', platformId: 'orca', status: 'online', handle: 'Orcy @ local', displayName: 'Orcy' }
       },
       bots: [
@@ -630,6 +637,9 @@ describe('mobile collaboration rooms sync', () => {
         { id: 'bot_off', name: 'Hark 离线', emoji: '', description: '', platformId: 'hark', groupId: 'group', accountIds: ['acc_off'], activeAccountId: 'acc_off', memory: [], notes: '', createdAt: 1, unread: 0 },
         { id: 'bot_gem', name: 'Gemini', emoji: '', description: '', platformId: 'gemini', groupId: 'group', accountIds: ['acc_gem'], activeAccountId: 'acc_gem', memory: [], notes: '', createdAt: 1, unread: 0 },
         { id: 'bot_gemweb', name: 'Gemini Web', emoji: '', description: '', platformId: 'gemini-web', groupId: 'group', accountIds: ['acc_gemweb'], activeAccountId: 'acc_gemweb', memory: [], notes: '', createdAt: 1, unread: 0 },
+        { id: 'bot_qwen', name: 'Qwen', emoji: '', description: '', platformId: 'qwen', groupId: 'group', accountIds: ['acc_qwen'], activeAccountId: 'acc_qwen', memory: [], notes: '', createdAt: 1, unread: 0 },
+        { id: 'bot_doubao', name: 'Doubao', emoji: '', description: '', platformId: 'doubao', groupId: 'group', accountIds: ['acc_doubao'], activeAccountId: 'acc_doubao', memory: [], notes: '', createdAt: 1, unread: 0 },
+        { id: 'bot_today', name: 'Today', emoji: '', description: '', platformId: 'today', groupId: 'group', accountIds: ['acc_today'], activeAccountId: 'acc_today', memory: [], notes: '', createdAt: 1, unread: 0 },
         { id: 'bot_orca', name: 'Orcy', emoji: '', description: '', platformId: 'orca', groupId: 'group', accountIds: ['acc_orca'], activeAccountId: 'acc_orca', memory: [], notes: '', createdAt: 1, unread: 0 }
       ]
     })
@@ -642,13 +652,23 @@ describe('mobile collaboration rooms sync', () => {
       .toMatchObject({ ok: false, status: 404, code: 'unknown_bot' })
     expect(onCreateRoomCommand({ memberIds: ['bot_grok', 'bot_orca'] }))
       .toMatchObject({ ok: false, status: 400, code: 'ineligible_bot' })
-    expect(onCreateRoomCommand({ memberIds: ['bot_grok', 'bot_gem'] }))
+    expect(onCreateRoomCommand({ memberIds: ['bot_grok', 'bot_today'] }))
       .toMatchObject({ ok: false, status: 400, code: 'ineligible_bot' })
-    expect(onCreateRoomCommand({ memberIds: ['bot_grok', 'bot_gemweb'] }))
+    expect(onCreateRoomCommand({ memberIds: ['bot_qwen', 'bot_today'] }))
       .toMatchObject({ ok: false, status: 400, code: 'ineligible_bot' })
     expect(onCreateRoomCommand({ memberIds: ['bot_grok', 'bot_off'] }))
       .toMatchObject({ ok: false, status: 409, code: 'bot_offline' })
     expect(useRooms.getState().rooms).toHaveLength(0)
+
+    // Extended room-capable platforms (qwen, doubao, gemini, gemini-web) are eligible.
+    const extendedRoom = onCreateRoomCommand({
+      title: 'Extended room',
+      memberIds: ['bot_qwen', 'bot_doubao', 'bot_gem', 'bot_gemweb']
+    })
+    expect(extendedRoom).toMatchObject({ ok: true, room: { title: 'Extended room' } })
+    expect(useRooms.getState().rooms).toHaveLength(1)
+    useRooms.setState({ rooms: [], speakers: {}, liveReplies: {}, turnProgress: {}, errors: {} })
+    snapshots.mockClear()
 
     const created = onCreateRoomCommand({
       title: '  移动端新建评审  ',
@@ -796,6 +816,317 @@ describe('mobile collaboration rooms sync', () => {
     await vi.advanceTimersByTimeAsync(750)
     expect(snapshots).toHaveBeenCalledTimes(2)
     expect(snapshots.mock.lastCall?.[0].syncRevision).toBe(3)
+  })
+})
+
+describe('mobile P0 parity: mini-app & PeerSync decisions, newSession, send-conclusion', () => {
+  const peerApproval = {
+    approvalId: 'appr_peer_1',
+    nonce: 'nonce_1',
+    roomId: 'peer_room_1',
+    rosterEpoch: 2,
+    certId: 'cert_1',
+    displayName: 'Helper',
+    body: 'Proposed outbound reply',
+    expiresAt: Date.now() + 60_000
+  }
+  const peerState = (approvals: Array<typeof peerApproval>) => ({
+    peerId: 'peer_self',
+    running: true,
+    disabledReason: null,
+    port: 19480,
+    hosts: [],
+    inviteToken: null,
+    inviteExpiresAt: null,
+    peers: [{
+      peerId: 'peer_bob', label: 'Studio Mac', status: 'paired' as const, sas: null,
+      remoteAccepted: true, connected: true, endpoints: [], caps: []
+    }],
+    transcripts: {},
+    rooms: [{
+      roomId: 'peer_room_1', title: 'Ops', epoch: 2, joinedEpoch: 1, role: 'admin' as const,
+      muted: false, archived: false, left: false, adminRevoked: false, conflict: null,
+      members: [
+        { peerId: 'peer_self', role: 'admin' as const, joinedEpoch: 1, label: 'Me', linked: true },
+        { peerId: 'peer_bob', role: 'member' as const, joinedEpoch: 2, label: 'Studio Mac', linked: true }
+      ],
+      bots: []
+    }],
+    roomTranscripts: {},
+    localBots: [],
+    pendingBots: [],
+    botApprovals: approvals,
+    relay: { enabled: false, url: null, status: 'off' as const, error: null }
+  })
+
+  it('syncs mini-app and PeerSync approvals with sourceName/callerLabel/miniApp and resolves decide round-trips', async () => {
+    stop?.()
+    const longCode = 'x'.repeat(5_000)
+    let miniAppPending = true
+    let peerApprovals = [peerApproval]
+    let onDecisionsChanged: () => void = () => undefined
+    let onPeerStateChanged: (state: ReturnType<typeof peerState>) => void = () => undefined
+    const dispatchRequest = vi.fn(async (req: { op: string; decisionId?: string; optionId?: string }) => {
+      const base = {
+        config: {
+          allowedTargets: [], confirmEachTask: true,
+          categoryPolicies: { read: 'allow', send: 'ask', manage: 'deny', tools: 'ask', file: 'deny', credentials: 'deny', payment: 'deny' },
+          hasToken: true, tokens: []
+        },
+        runtime: { running: true }
+      }
+      if (req.op === 'listPendingDecisions') return { ...base, decisions: [] }
+      if (req.op === 'listPendingMiniAppDecisions') {
+        return {
+          ...base,
+          miniAppDecisions: miniAppPending
+            ? [{
+                id: 'miniapp:req_1', appId: 'word-count', name: 'Word Counter', description: 'Counts words',
+                tokenId: 'tok_1', tokenLabel: 'Claude Desktop', clientAddress: '127.0.0.1', digest: 'deadbeef',
+                inputSchema: {}, outputSchema: {}, code: longCode, permissions: ['compute'], isUpdate: false,
+                createdAtMs: Date.now(), expiresAtMs: Date.now() + 60_000, status: 'pending'
+              }]
+            : []
+        }
+      }
+      if (req.op === 'decideMiniAppApproval') {
+        miniAppPending = false
+        return { ...base, miniAppDecisionResult: { ok: true, optionId: req.optionId } }
+      }
+      throw new Error(`Unexpected op: ${req.op}`)
+    })
+    const approveBot = vi.fn(async () => {
+      peerApprovals = []
+      return { id: 'sent_1' }
+    })
+    const denyBot = vi.fn(async () => {
+      peerApprovals = []
+      return peerState([])
+    })
+    const unsubscribe = () => undefined
+    vi.stubGlobal('window', {
+      electron: {
+        mobileSync: {
+          pushSnapshot: snapshots,
+          pushEvent: publishEvent,
+          getState: async () => connected,
+          onStateChanged: (listener: typeof onStateChanged) => { onStateChanged = listener; return unsubscribe },
+          onSendCommand: () => unsubscribe,
+          onSendRoomCommand: () => unsubscribe,
+          onCreateRoomCommand: () => unsubscribe,
+          onDecideDecisionCommand: (listener: typeof onDecideDecisionCommand) => { onDecideDecisionCommand = listener; return unsubscribe },
+          onCommand: () => unsubscribe
+        },
+        dispatchMcp: {
+          request: dispatchRequest,
+          onDecisionsChanged: (listener: () => void) => { onDecisionsChanged = listener; return unsubscribe }
+        },
+        peerSync: {
+          getState: async () => peerState(peerApprovals),
+          approveBot,
+          denyBot,
+          onStateChanged: (listener: typeof onPeerStateChanged) => { onPeerStateChanged = listener; return unsubscribe }
+        }
+      }
+    })
+    stop = startMobileSyncBridge()
+    onStateChanged(connected)
+    await vi.advanceTimersByTimeAsync(0)
+
+    const decisionEvents = () => publishEvent.mock.calls
+      .map(([ev]) => ev as { type: string; decisions?: Array<Record<string, any>> })
+      .filter((ev) => ev.type === 'decisions')
+    await vi.waitFor(() => {
+      const ids = decisionEvents().at(-1)?.decisions?.map((d) => d.id) ?? []
+      expect(ids).toEqual(expect.arrayContaining(['miniapp:req_1', 'peer-sync:appr_peer_1']))
+    })
+    const synced = decisionEvents().at(-1)!.decisions!
+    const mini = synced.find((d) => d.id === 'miniapp:req_1')!
+    expect(mini).toMatchObject({
+      source: 'internal',
+      sourceName: 'Mini App',
+      callerLabel: 'Claude Desktop',
+      miniApp: {
+        appId: 'word-count',
+        name: 'Word Counter',
+        description: 'Counts words',
+        digest: 'deadbeef',
+        isUpdate: false,
+        permissions: ['compute']
+      }
+    })
+    expect(mini.miniApp.codePreview).toHaveLength(4_096)
+    const peer = synced.find((d) => d.id === 'peer-sync:appr_peer_1')!
+    expect(peer).toMatchObject({
+      source: 'internal',
+      sourceName: 'Peer Sync',
+      callerLabel: 'Studio Mac',
+      roomId: 'peer_room_1',
+      detail: 'Proposed outbound reply'
+    })
+    expect(peer.options.map((o: { id: string }) => o.id)).toEqual(['approve', 'deny'])
+
+    // Mini-app approve round-trip over the mobile decide command.
+    const miniResult = await onDecideDecisionCommand({
+      decisionId: 'miniapp:req_1',
+      accountId: '',
+      optionId: 'approve',
+      clientRequestId: 'ios_mini_1'
+    })
+    expect(miniResult).toEqual({ ok: true, decisionId: 'miniapp:req_1', optionId: 'approve', status: 'resolved' })
+    expect(dispatchRequest).toHaveBeenCalledWith({ op: 'decideMiniAppApproval', decisionId: 'miniapp:req_1', optionId: 'approve' })
+
+    // PeerSync approve round-trip.
+    const peerApprove = await onDecideDecisionCommand({
+      decisionId: 'peer-sync:appr_peer_1',
+      accountId: '',
+      optionId: 'approve'
+    })
+    expect(peerApprove).toEqual({ ok: true, decisionId: 'peer-sync:appr_peer_1', optionId: 'approve', status: 'resolved' })
+    expect(approveBot).toHaveBeenCalledWith('appr_peer_1', 'nonce_1', 'peer_room_1', 2, 'cert_1', 'Proposed outbound reply')
+
+    // A new PeerSync approval pushed via onStateChanged refreshes decisions, then deny round-trips.
+    peerApprovals = [{ ...peerApproval, approvalId: 'appr_peer_2', nonce: 'nonce_2' }]
+    onPeerStateChanged(peerState(peerApprovals))
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.waitFor(() => {
+      const ids = decisionEvents().at(-1)?.decisions?.map((d) => d.id) ?? []
+      expect(ids).toContain('peer-sync:appr_peer_2')
+    })
+    const peerDeny = await onDecideDecisionCommand({
+      decisionId: 'peer-sync:appr_peer_2',
+      accountId: '',
+      optionId: 'deny'
+    })
+    expect(peerDeny).toEqual({ ok: true, decisionId: 'peer-sync:appr_peer_2', optionId: 'deny', status: 'resolved' })
+    expect(denyBot).toHaveBeenCalledWith('appr_peer_2')
+
+    // drain any pending external-decision notifications
+    onDecisionsChanged()
+    await vi.advanceTimersByTimeAsync(0)
+  })
+
+  it('starts new sessions for qwen, doubao, gemini, and gemini-web and ignores today/orca safely', () => {
+    const startNewQwenSession = vi.fn(async () => undefined)
+    const startNewDoubaoSession = vi.fn(async () => undefined)
+    const startNewGeminiSession = vi.fn(async () => undefined)
+    const startNewGeminiWebSession = vi.fn()
+    const startNewMuseSession = vi.fn(async () => undefined)
+    const startNewHermesSession = vi.fn(async () => true)
+    useBotStore.setState({
+      startNewQwenSession,
+      startNewDoubaoSession,
+      startNewGeminiSession,
+      startNewGeminiWebSession,
+      startNewMuseSession,
+      startNewHermesSession,
+      bots: (['qwen', 'doubao', 'gemini', 'gemini-web', 'today', 'orca'] as const).map((platformId) => ({
+        id: `bot_${platformId}`, name: platformId, emoji: '', description: '', platformId, groupId: 'group',
+        accountIds: [`acc_${platformId}`], activeAccountId: `acc_${platformId}`, memory: [], notes: '', createdAt: 1, unread: 0
+      }))
+    })
+
+    for (const platformId of ['qwen', 'doubao', 'gemini', 'gemini-web', 'today', 'orca', 'missing'] as const) {
+      expect(() => onCommand({ kind: 'newSession', botId: `bot_${platformId}` })).not.toThrow()
+    }
+    expect(startNewQwenSession).toHaveBeenCalledWith('bot_qwen')
+    expect(startNewDoubaoSession).toHaveBeenCalledWith('bot_doubao')
+    expect(startNewGeminiSession).toHaveBeenCalledWith('bot_gemini')
+    expect(startNewGeminiWebSession).toHaveBeenCalledWith('bot_gemini-web')
+    expect(startNewMuseSession).not.toHaveBeenCalled()
+    expect(startNewHermesSession).not.toHaveBeenCalled()
+  })
+
+  it('forwards live events for extended platforms to the server (which filters per client)', () => {
+    stop?.()
+    let onQwenEvent: AdapterListener = () => undefined
+    const qwenAdapter = {
+      id: 'qwen' as const,
+      name: 'Qwen',
+      listAccounts: async () => [],
+      connect: async () => 'online' as const,
+      disconnect: async () => {},
+      sendMessage: async () => ({ messageId: 'q', acceptedAt: 1 }),
+      subscribe: (listener: AdapterListener) => { onQwenEvent = listener; return () => undefined },
+      onMessage: () => () => undefined,
+      getStatus: () => 'online' as const
+    }
+    vi.spyOn(adapterRegistry, 'list').mockReturnValue([adapter, qwenAdapter])
+    vi.spyOn(adapterRegistry, 'get').mockImplementation((id) => (id === 'qwen' ? qwenAdapter : adapter))
+    useBotStore.setState({
+      accounts: {
+        [accountId]: { id: accountId, platformId: 'hermes', status: 'online', handle: '', displayName: 'Fixture' },
+        acc_qwen: { id: 'acc_qwen', platformId: 'qwen', status: 'online', handle: '@q', displayName: 'Qwen' }
+      },
+      bots: [{
+        id: 'bot_qwen', name: 'Qwen', emoji: '', description: '', platformId: 'qwen', groupId: 'group',
+        accountIds: ['acc_qwen'], activeAccountId: 'acc_qwen', memory: [], notes: '', createdAt: 1, unread: 0
+      }]
+    })
+    stop = startMobileSyncBridge()
+    onStateChanged(connected)
+    publishEvent.mockClear()
+
+    onQwenEvent({ type: 'typing', accountId: 'acc_qwen', conversationId: 'bot_qwen', isTyping: true })
+    onQwenEvent({ type: 'status', accountId: 'acc_qwen', status: 'busy' })
+    expect(publishEvent).toHaveBeenCalledWith({ type: 'typing', botId: 'bot_qwen', isTyping: true })
+    expect(publishEvent).toHaveBeenCalledWith({ type: 'status', accountId: 'acc_qwen', status: 'busy', detail: undefined })
+  })
+
+  it('sends branch conclusions to the parent room and maps every failure to a stable error code', () => {
+    const now = Date.now()
+    useRooms.setState({
+      rooms: [
+        {
+          id: 'room_parent', title: 'Parent', mode: 'auto', limit: 8, brief: '', createdAt: 1,
+          members: [
+            { botId: 'bot_a', accountId: accountId, platform: 'hermes', name: 'A', cursor: 0 },
+            { botId: 'bot_b', accountId: accountId, platform: 'hermes', name: 'B', cursor: 0 }
+          ],
+          messages: [{ id: 'pm1', author: 'User', text: 'Plan', createdAt: 1 }]
+        },
+        {
+          id: 'room_plain', title: 'Plain', mode: 'auto', limit: 8, brief: '', createdAt: 1,
+          members: [],
+          messages: [{ id: 'um1', author: 'User', text: 'Hi', createdAt: 1 }]
+        },
+        {
+          id: 'room_orphan', title: 'Orphan branch', mode: 'auto', limit: 8, brief: '', createdAt: 1,
+          members: [],
+          messages: [{ id: 'om1', author: 'A', authorBotId: 'bot_a', text: 'Orphan conclusion', createdAt: 2 }],
+          branchOrigin: { parentRoomId: 'deleted_parent', parentMessageId: 'x', branchedAtMessageCount: 1, branchedAt: now }
+        },
+        {
+          id: 'room_branch', title: 'Branch', mode: 'auto', limit: 8, brief: '', createdAt: 1,
+          members: [],
+          messages: [
+            { id: 'bm_user', author: 'User', text: 'Question', createdAt: 1 },
+            { id: 'bm_bot', author: 'A', authorBotId: 'bot_a', text: '[FINAL]\nConclusion body', final: true, createdAt: 2 }
+          ],
+          branchOrigin: { parentRoomId: 'room_parent', parentMessageId: 'pm1', branchedAtMessageCount: 1, branchedAt: now, parentRoomTitle: 'Parent' }
+        }
+      ],
+      speakers: {}, liveReplies: {}, turnProgress: {}, errors: {}
+    })
+
+    expect(onSendConclusionCommand({ roomId: 'missing', messageId: 'bm_bot' }))
+      .toMatchObject({ ok: false, status: 404, code: 'room_not_found' })
+    expect(onSendConclusionCommand({ roomId: 'room_plain', messageId: 'um1' }))
+      .toMatchObject({ ok: false, status: 400, code: 'not_a_branch' })
+    expect(onSendConclusionCommand({ roomId: 'room_orphan', messageId: 'om1' }))
+      .toMatchObject({ ok: false, status: 409, code: 'parent_missing' })
+    expect(onSendConclusionCommand({ roomId: 'room_branch', messageId: 'nope' }))
+      .toMatchObject({ ok: false, status: 400, code: 'invalid_message' })
+    expect(onSendConclusionCommand({ roomId: 'room_branch', messageId: 'bm_user' }))
+      .toMatchObject({ ok: false, status: 400, code: 'invalid_message' })
+
+    expect(onSendConclusionCommand({ roomId: 'room_branch', messageId: 'bm_bot' })).toEqual({ ok: true })
+    const parent = useRooms.getState().rooms.find((r) => r.id === 'room_parent')!
+    expect(parent.messages.at(-1)).toMatchObject({
+      author: 'User',
+      text: '[Branch: Branch · A]\n\nConclusion body',
+      branchSource: { roomId: 'room_branch', roomTitle: 'Branch', messageId: 'bm_bot', author: 'A' }
+    })
   })
 })
 
