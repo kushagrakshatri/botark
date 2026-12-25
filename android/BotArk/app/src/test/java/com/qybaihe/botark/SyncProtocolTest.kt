@@ -679,6 +679,21 @@ class SyncProtocolTest {
     }
 
     @Test
+    fun quickNewSessionMatchesDesktopAndIosPlatformSupport() {
+        val expected = setOf(
+            PlatformId.META_MUSE, PlatformId.GROK, PlatformId.HERMES, PlatformId.ANTIGRAVITY,
+            PlatformId.QWEN, PlatformId.DOUBAO, PlatformId.GEMINI, PlatformId.GEMINI_WEB
+        )
+        for (platform in PlatformId.entries) {
+            assertEquals(
+                "supportsQuickNewSession mismatch for ${platform.wireId}",
+                platform in expected,
+                platform.supportsQuickNewSession
+            )
+        }
+    }
+
+    @Test
     fun decodesDecisionWithSourceNameCallerLabelAndMiniApp() {
         val json = Json { ignoreUnknownKeys = true }
         val raw = """

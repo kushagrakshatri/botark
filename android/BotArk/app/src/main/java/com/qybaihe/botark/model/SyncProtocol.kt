@@ -71,8 +71,11 @@ enum class PlatformId(
     @SerialName("doubao")
     DOUBAO("doubao", "Doubao", "Doubao");
 
+    // Mirrors desktop `newSession` relay handling (src/renderer/src/services/mobileSyncBridge.ts)
+    // and iOS `supportsQuickNewSession`.
     val supportsQuickNewSession: Boolean
-        get() = this == META_MUSE || this == GROK || this == HERMES || this == ANTIGRAVITY
+        get() = this == META_MUSE || this == GROK || this == HERMES || this == ANTIGRAVITY ||
+            this == QWEN || this == DOUBAO || this == GEMINI || this == GEMINI_WEB
 
     // Mirrors desktop supportsCollabRooms (src/renderer/src/rooms/model.ts):
     // Orca and Today are 1-1 only and cannot join collaboration rooms; qwen,

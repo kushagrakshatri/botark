@@ -184,19 +184,10 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
     internal fun webSocketUrl(desktop: PairedDesktopInfo): String =
         "ws://${desktop.activeHost}:${desktop.port}/api/mobile/v1/ws?token=${desktop.deviceToken}&$CAPS_QUERY"
 
+    // `?caps=` is required on POST /rooms too: the desktop filters the 201 room echo
+    // (extended-platform member platformIds, memory, promptBudget) by advertised caps.
     internal fun createRoomUrl(desktop: PairedDesktopInfo): String =
-        "http://${desktop.activeHost}:${desktop.port}/api/mobile/v1/rooms"
-
-    internal fun sendConclusionUrl(desktop: PairedDesktopInfo, roomId: String): String =
-        HttpUrl.Builder()
-            .scheme("http")
-            .host(desktop.activeHost)
-            .port(desktop.port)
-            .addPathSegments("api/mobile/v1/rooms")
-            .addPathSegment(roomId)
-            .addPathSegment("send-conclusion")
-            .build()
-            .toString()
+        "http://${desktop.activeHost}:${desktop.port}/api/mobile/v1/rooms?$CAPS_QUERY"
 
     internal fun helloFrame(): String =
         json.encodeToString(WsHelloFrame(type = "hello", capabilities = CLIENT_CAPABILITIES))

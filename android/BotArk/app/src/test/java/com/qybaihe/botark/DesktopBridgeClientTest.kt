@@ -62,12 +62,8 @@ class DesktopBridgeClientTest {
             bridge.webSocketUrl(desktop)
         )
         assertEquals(
-            "http://127.0.0.1:19472/api/mobile/v1/rooms",
+            "http://127.0.0.1:19472/api/mobile/v1/rooms?$expectedCaps",
             bridge.createRoomUrl(desktop)
-        )
-        assertEquals(
-            "http://127.0.0.1:19472/api/mobile/v1/rooms/room%2Fbranch/send-conclusion",
-            bridge.sendConclusionUrl(desktop, "room/branch")
         )
         assertEquals(
             "http://127.0.0.1:19472/api/mobile/v1/decisions/hermes:acc_1:req%2F1/decide",
@@ -188,6 +184,12 @@ class DesktopBridgeClientTest {
         val sent = commands.last()
         assertEquals("POST", sent.method)
         assertEquals("Bearer test-token", sent.header("Authorization"))
+        // The 201 room echo is filtered by advertised caps; without ?caps= the desktop
+        // strips extended-platform member platformIds and memory/promptBudget.
+        assertEquals(
+            "orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1,extended-platforms-v1,room-memory-v1,snapshot-patch-v1",
+            sent.url.queryParameter("caps")
+        )
         assertEquals(
             JsonObject(
                 mapOf(
