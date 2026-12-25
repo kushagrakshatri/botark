@@ -360,12 +360,13 @@ class DesktopBridgeClientTest {
 
         val missingBridge = bridgeResponding(
             status = { 404 },
-            responseBody = { """{"ok":false,"code":"run_not_found"}""" }
+            responseBody = { """{"ok":false,"code":"run_not_found","message":"Live run not found"}""" }
         )
         val missing = assertThrows(DesktopBridgeException::class.java) {
             runBlocking { missingBridge.stopLiveRun(desktop, "run_gone") }
         }
         assertEquals("run_not_found", missing.code)
+        assertEquals(UiText.tr("该运行已结束"), missing.message)
         assertTrue(!missing.unauthorized)
 
         val unauthorizedBridge = bridgeResponding(status = { 401 })
@@ -413,7 +414,18 @@ class DesktopBridgeClientTest {
     }
 
     @Test
-    fun exportsBotAndRoomTranscriptsWithFormatQuery() {
+    fun exportsBotAndRoomTranscriptsWithFormatAndCapsQuery() {
+        val expectedCaps = DesktopBridgeClient.CLIENT_CAPABILITIES.joinToString(",")
+        // OkHttp percent-encodes ',' as %2C; Node's URLSearchParams decodes it back before splitting.
+        val encodedCaps = expectedCaps.replace(",", "%2C")
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/bots/bot%2Fone/export?format=md&caps=$encodedCaps",
+            bridgeResponding { 200 }.exportBotUrl(desktop, "bot/one", "md")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room_1/export?format=json&caps=$encodedCaps",
+            bridgeResponding { 200 }.exportRoomUrl(desktop, "room_1", "json")
+        )
         val bridge = bridgeResponding(
             status = { 200 },
             responseBody = { req ->
@@ -430,6 +442,9 @@ class DesktopBridgeClientTest {
         assertEquals("GET", botReq.method)
         assertEquals("/api/mobile/v1/bots/bot%2Fone/export", botReq.url.encodedPath)
         assertEquals("md", botReq.url.queryParameter("format"))
+        // Without all 8 caps flags the desktop strips Orca/Qwen/Doubao/Today/Gemini and 404s.
+        assertEquals(expectedCaps, botReq.url.queryParameter("caps"))
+        assertTrue(botReq.url.queryParameter("caps").orEmpty().contains("live-runs-v1"))
         assertEquals("Bearer test-token", botReq.header("Authorization"))
 
         val roomJson = runBlocking { bridge.exportRoom(desktop, "room 2", "json") }
@@ -438,6 +453,7 @@ class DesktopBridgeClientTest {
         assertEquals("GET", roomReq.method)
         assertEquals("/api/mobile/v1/rooms/room%202/export", roomReq.url.encodedPath)
         assertEquals("json", roomReq.url.queryParameter("format"))
+        assertEquals(expectedCaps, roomReq.url.queryParameter("caps"))
         assertEquals("Bearer test-token", roomReq.header("Authorization"))
 
         val failing = bridgeResponding(status = { 404 }, responseBody = { """{"ok":false,"code":"not_found"}""" })

@@ -235,6 +235,9 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .build()
             .toString()
 
+    // `?caps=` is required on /export: the desktop derives `allowedPlatforms` from the
+    // per-request caps (or X-Botark-Capabilities) and 404s Orca / Qwen / Doubao /
+    // Today / Gemini bots when the client does not advertise those platforms.
     internal fun exportBotUrl(desktop: PairedDesktopInfo, botId: String, format: String): String =
         HttpUrl.Builder()
             .scheme("http")
@@ -244,6 +247,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .addPathSegment(botId)
             .addPathSegment("export")
             .addQueryParameter("format", format)
+            .addQueryParameter("caps", CLIENT_CAPABILITIES.joinToString(","))
             .build()
             .toString()
 
@@ -256,6 +260,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .addPathSegment(roomId)
             .addPathSegment("export")
             .addQueryParameter("format", format)
+            .addQueryParameter("caps", CLIENT_CAPABILITIES.joinToString(","))
             .build()
             .toString()
 
@@ -462,14 +467,15 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
                 json.decodeFromString<StopLiveRunApiResponse>(resp.body?.string().orEmpty())
             }.getOrNull()
             if (resp.code == 404 || payload?.code == "run_not_found") {
+                // Desktop sends an English-only "Live run not found"; keep the UI localized.
                 throw DesktopBridgeException(
-                    payload?.message?.let { tr(it) } ?: tr("该运行已结束"),
+                    tr("该运行已结束"),
                     code = payload?.code ?: "run_not_found"
                 )
             }
             if (!resp.isSuccessful || payload == null || !payload.ok) {
                 throw DesktopBridgeException(
-                    payload?.message?.let { tr(it) } ?: tr("停止运行失败（HTTP ${resp.code}）"),
+                    tr("停止运行失败（HTTP ${resp.code}）"),
                     code = payload?.code
                 )
             }
