@@ -15,15 +15,21 @@ import {
   type TurnPromptOptions
 } from './roomMemory'
 import type { ChatMediaPart } from '@/types'
+import { t, translate } from '@/lib/i18n'
+import type { Locale } from '@/store/prefsStore'
 import { formatTeamBoardBlock } from './teamBoard'
 
 export { advanceRoomMemory } from './roomMemory'
 export type { RoomMemory, RoomPromptBudget, RoomPromptBudgetPreset, TurnPromptOptions } from './roomMemory'
 export {
   applyReplyUpdatesToBoard,
+  boardItemMatchesCorrelation,
+  completeBackgroundBoardItem,
   electTaskLead,
   extractBoardUpdates,
+  findBackgroundBoardItems,
   formatTeamBoardBlock,
+  isTerminalBoardStatus,
   MAX_LEAD_HISTORY,
   normalizeLeadHistory,
   normalizeRoomBoard,
@@ -32,6 +38,7 @@ export {
   stripTeamControlLines,
   summarizeReplyForBoard,
   upsertBoardItem,
+  type BoardItemCorrelation,
   type ExtractedBoardUpdates,
   type LeadPitch
 } from './teamBoard'
@@ -112,6 +119,10 @@ export interface RoomBoardItem {
   status: RoomBoardItemStatus
   artifactUrl?: string
   updatedAt: number
+  /** Optional board task id used to correlate background completions. */
+  taskId?: string
+  /** Optional in-flight attempt id stamped when a turn is parked as background. */
+  attemptId?: string
 }
 
 export interface RoomBoard {
@@ -427,8 +438,16 @@ export function visibleRoomMessages(messages: readonly RoomMessage[]): RoomMessa
   )
 }
 
+const ROOM_NOTICE_LOCALES: readonly Locale[] = ['en', 'zh', 'ja', 'es', 'ko', 'ca']
+const ROOM_NOTICE_DELIVERED_KEY = '{0} received the message but hasn’t replied yet.'
+const ROOM_NOTICE_UNDELIVERED_KEY = 'The message wasn’t delivered to {0}.'
+
+function formatRoomFailureNotice(locale: Locale, name: string, delivered: boolean): string {
+  return translate(locale, delivered ? ROOM_NOTICE_DELIVERED_KEY : ROOM_NOTICE_UNDELIVERED_KEY, { 0: name })
+}
+
 export function roomFailureNotice(name: string, delivered: boolean): string {
-  return delivered ? `${name} 已收到消息，本轮还没有回复。` : `${name} 本轮未送达。`
+  return t(delivered ? ROOM_NOTICE_DELIVERED_KEY : ROOM_NOTICE_UNDELIVERED_KEY, { 0: name })
 }
 
 const ROOM_NOTICE_SUFFIXES = [
@@ -453,6 +472,16 @@ export function roomNoticeMember(text: string, members: ReadonlyArray<RoomMember
     const name = normalizeMentionName(trimmed.slice(enPrefix.length, -1))
     const exact = byLength.find((m) => normalizeMentionName(m.name) === name)
     if (exact) return exact
+  }
+  for (const member of byLength) {
+    for (const locale of ROOM_NOTICE_LOCALES) {
+      if (
+        trimmed === formatRoomFailureNotice(locale, member.name, true) ||
+        trimmed === formatRoomFailureNotice(locale, member.name, false)
+      ) {
+        return member
+      }
+    }
   }
   if (/^[@＠]/u.test(trimmed)) return mentions(trimmed, members)[0]
   for (const member of byLength) {

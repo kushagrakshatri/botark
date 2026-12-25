@@ -19,8 +19,10 @@ import {
   advanceRoomMemory,
   electTaskLead,
   parseLeadNomination,
+  roomFailureNotice,
   turnPrompt,
   type CollabRoom,
+  type RoomBoard,
   type RoomMember
 } from './model'
 import { RoomGoalStrip } from './RoomGoalStrip'
@@ -403,7 +405,10 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(secondLeadPrompt).toContain('[background]')
 
     const afterWave = useRooms.getState().rooms[0]!
-    expect(afterWave.board?.items.find((i) => i.ownerBotId === 'bot_hark')?.status).toBe('background')
+    const parkedHark = afterWave.board?.items.find((i) => i.ownerBotId === 'bot_hark')
+    expect(parkedHark?.status).toBe('background')
+    expect(parkedHark?.taskId).toBe(afterWave.board?.taskId)
+    expect(parkedHark?.attemptId).toBeTruthy()
     expect(afterWave.board?.items.find((i) => i.ownerBotId === 'bot_muse')?.status).toBe('done')
     // No failure notice should be posted for a background continuation
     expect(afterWave.messages.some((m) => m.notice && m.text.includes('Hark'))).toBe(false)
@@ -535,6 +540,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(synced?.mode).toBe('team')
     expect(synced?.coordinatorId).toBe('bot_dot')
     expect(synced?.board?.leadBotId).toBe('bot_dot')
+    expect(synced?.board?.items.every((item) => !('attemptId' in item) && !('taskId' in item))).toBe(true)
 
     // Team Board strip renders Lead selector, Wave/Phase, and statuses
     const prevLocale = usePrefsStore.getState().locale
@@ -544,6 +550,219 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
       expect(html).toContain('Team Board')
       expect(html).toContain('Wave 1')
       expect(html).toContain('Dot')
+    } finally {
+      usePrefsStore.setState({ locale: prevLocale })
+    }
+  })
+
+  function backgroundBoard(taskId: string, itemId: string, attemptId: string, ownerBotId = 'bot_hark'): RoomBoard {
+    return {
+      taskId,
+      brief: 'Investigate',
+      phase: 'executing',
+      wave: 2,
+      items: [
+        {
+          id: itemId,
+          ownerBotId,
+          ownerName: ownerBotId === 'bot_hark' ? 'Hark' : 'Muse',
+          summary: 'Working in background (delivered, awaiting reply)',
+          status: 'background',
+          taskId,
+          attemptId,
+          updatedAt: 10
+        }
+      ],
+      decisions: [],
+      openQuestions: [],
+      updatedAt: 10
+    }
+  }
+
+  it('isolates a correlated late reply to the target room and never completes a sibling room by ownerBotId', () => {
+    const roster = makeRoster().slice(0, 3)
+    const roomA: CollabRoom = {
+      id: 'room_a',
+      title: 'Room A',
+      brief: '',
+      members: roster,
+      mode: 'team',
+      limit: 8,
+      messages: [],
+      board: backgroundBoard('task_a', 'item_a', 'attempt_a')
+    }
+    const roomB: CollabRoom = {
+      id: 'room_b',
+      title: 'Room B',
+      brief: '',
+      members: roster,
+      mode: 'team',
+      limit: 8,
+      messages: [],
+      board: backgroundBoard('task_b', 'item_b', 'attempt_b')
+    }
+    useRooms.setState({
+      rooms: [roomA, roomB],
+      speakers: {},
+      activeSpeakers: {},
+      liveReplies: {},
+      turnProgress: {},
+      errors: {},
+      roundLimitPauses: {},
+      slackDestinations: {}
+    })
+
+    appendSpontaneousBotMessage('bot_hark', 'Uncorrelated late reply from Hark', 'late_uncorrelated')
+    expect(useRooms.getState().rooms.find((r) => r.id === 'room_a')?.board?.items[0]?.status).toBe('background')
+    expect(useRooms.getState().rooms.find((r) => r.id === 'room_b')?.board?.items[0]?.status).toBe('background')
+
+    appendSpontaneousBotMessage(
+      'bot_hark',
+      'Room A result ready.\n[DECISION] Keep room callbacks isolated.',
+      'late_room_a',
+      { roomId: 'room_a', taskId: 'task_a', itemId: 'item_a', attemptId: 'attempt_a' }
+    )
+
+    const afterA = useRooms.getState().rooms.find((r) => r.id === 'room_a')!
+    const afterB = useRooms.getState().rooms.find((r) => r.id === 'room_b')!
+    expect(afterA.board?.items[0]?.status).toBe('done')
+    expect(afterA.board?.decisions).toContain('Keep room callbacks isolated.')
+    expect(afterA.messages.some((m) => m.sourceMessageId === 'late_room_a')).toBe(true)
+    expect(afterB.board?.items[0]?.status).toBe('background')
+    expect(afterB.messages.some((m) => m.sourceMessageId === 'late_room_a')).toBe(false)
+  })
+
+  it('completes only the correlated background item and ignores a sibling bot in the same room', () => {
+    const roster = makeRoster().slice(0, 3)
+    const board: RoomBoard = {
+      taskId: 'task_shared',
+      brief: 'Investigate',
+      phase: 'executing',
+      wave: 2,
+      items: [
+        {
+          id: 'item_hark',
+          ownerBotId: 'bot_hark',
+          ownerName: 'Hark',
+          summary: 'Working in background (delivered, awaiting reply)',
+          status: 'background',
+          taskId: 'task_shared',
+          attemptId: 'attempt_hark',
+          updatedAt: 10
+        },
+        {
+          id: 'item_muse',
+          ownerBotId: 'bot_muse',
+          ownerName: 'Muse',
+          summary: 'Working in background (delivered, awaiting reply)',
+          status: 'background',
+          taskId: 'task_shared',
+          attemptId: 'attempt_muse',
+          updatedAt: 11
+        }
+      ],
+      decisions: [],
+      openQuestions: [],
+      updatedAt: 11
+    }
+    useRooms.setState({
+      rooms: [{
+        id: 'room_shared',
+        title: 'Shared',
+        brief: '',
+        members: roster,
+        mode: 'team',
+        limit: 8,
+        messages: [],
+        board
+      }],
+      speakers: {},
+      activeSpeakers: {},
+      liveReplies: {},
+      turnProgress: {},
+      errors: {},
+      roundLimitPauses: {},
+      slackDestinations: {}
+    })
+
+    appendSpontaneousBotMessage(
+      'bot_hark',
+      'Hark background work finished.',
+      'late_hark_only',
+      { roomId: 'room_shared', taskId: 'task_shared', itemId: 'item_hark', attemptId: 'attempt_hark' }
+    )
+
+    const room = useRooms.getState().rooms[0]!
+    expect(room.board?.items.find((i) => i.id === 'item_hark')?.status).toBe('done')
+    expect(room.board?.items.find((i) => i.id === 'item_muse')?.status).toBe('background')
+  })
+
+  it('keeps duplicate and out-of-order late callbacks idempotent after a background item is done', () => {
+    const roster = makeRoster().slice(0, 3)
+    useRooms.setState({
+      rooms: [{
+        id: 'room_idempotent',
+        title: 'Idempotent',
+        brief: '',
+        members: roster,
+        mode: 'team',
+        limit: 8,
+        messages: [],
+        board: backgroundBoard('task_idem', 'item_idem', 'attempt_idem')
+      }],
+      speakers: {},
+      activeSpeakers: {},
+      liveReplies: {},
+      turnProgress: {},
+      errors: {},
+      roundLimitPauses: {},
+      slackDestinations: {}
+    })
+
+    appendSpontaneousBotMessage(
+      'bot_hark',
+      'First late completion.',
+      'late_first',
+      { roomId: 'room_idempotent', itemId: 'item_idem', attemptId: 'attempt_idem' }
+    )
+    const afterFirst = useRooms.getState().rooms[0]!
+    expect(afterFirst.board?.items[0]?.status).toBe('done')
+    const doneSummary = afterFirst.board?.items[0]?.summary
+
+    appendSpontaneousBotMessage(
+      'bot_hark',
+      'First late completion.',
+      'late_first',
+      { roomId: 'room_idempotent', itemId: 'item_idem', attemptId: 'attempt_idem' }
+    )
+    appendSpontaneousBotMessage(
+      'bot_hark',
+      'Stale out-of-order callback that should not reopen the item.',
+      'late_stale',
+      { roomId: 'room_idempotent', itemId: 'item_idem', attemptId: 'attempt_old' }
+    )
+    appendSpontaneousBotMessage(
+      'bot_hark',
+      'Second distinct late callback after the item is already done.',
+      'late_second',
+      { roomId: 'room_idempotent', itemId: 'item_idem', attemptId: 'attempt_idem' }
+    )
+
+    const afterDupes = useRooms.getState().rooms[0]!
+    expect(afterDupes.board?.items[0]?.status).toBe('done')
+    expect(afterDupes.board?.items[0]?.summary).toBe(doneSummary)
+    expect(afterDupes.messages.filter((m) => m.sourceMessageId === 'late_first')).toHaveLength(1)
+  })
+
+  it('localizes room failure notices for English while preserving Chinese copy', () => {
+    const prevLocale = usePrefsStore.getState().locale
+    try {
+      usePrefsStore.setState({ locale: 'en' })
+      expect(roomFailureNotice('Hark', true)).toBe('Hark received the message but hasn’t replied yet.')
+      expect(roomFailureNotice('Hark', false)).toBe('The message wasn’t delivered to Hark.')
+      usePrefsStore.setState({ locale: 'zh' })
+      expect(roomFailureNotice('Hark', true)).toBe('Hark 已收到消息，本轮还没有回复。')
+      expect(roomFailureNotice('Hark', false)).toBe('Hark 本轮未送达。')
     } finally {
       usePrefsStore.setState({ locale: prevLocale })
     }

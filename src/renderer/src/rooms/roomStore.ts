@@ -14,6 +14,8 @@ import type { Bot } from '@/types'
 import {
   applyReplyUpdatesToBoard,
   classifyRoomReply,
+  completeBackgroundBoardItem,
+  findBackgroundBoardItems,
   cleanRoomReplyText,
   electTaskLead,
   freshRoomSession,
@@ -33,9 +35,11 @@ import {
   supportsCollabRooms,
   turnPrompt,
   upsertBoardItem,
+  type BoardItemCorrelation,
   type CollabRoom,
   type LeadPitch,
   type RoomBoard,
+  type RoomBoardItem,
   type RoomBoardPhase,
   type RoomMember,
   type RoomMessage,
@@ -453,12 +457,42 @@ const roomById = (id: string) => useRooms.getState().rooms.find((r) => r.id === 
 
 const forwardedSpontaneousRefs = new Set<string>()
 
-/** Append a bot-initiated message (not a room turn reply) to every room the bot belongs to. */
-export function appendSpontaneousBotMessage(botId: string, text: string, refId?: string): void {
+export interface SpontaneousRoomCorrelation extends BoardItemCorrelation {
+  roomId?: string
+}
+
+/**
+ * Append a bot-initiated message (not a room turn reply).
+ * Transcript posts still fan out to every room containing the bot unless `roomId`
+ * correlation is known. Background board completion never uses `ownerBotId` alone:
+ * it requires a unique in-flight background item, or explicit room/task/item/attempt correlation.
+ */
+export function appendSpontaneousBotMessage(
+  botId: string,
+  text: string,
+  refId?: string,
+  correlation?: SpontaneousRoomCorrelation
+): void {
   const body = text.trim()
   if (!body) return
   const state = useRooms.getState()
-  for (const room of state.rooms) {
+  const candidateRooms = state.rooms.filter((room) => {
+    if (correlation?.roomId && room.id !== correlation.roomId) return false
+    return room.members.some((m) => m.botId === botId)
+  })
+
+  const backgroundMatches: Array<{ roomId: string; item: RoomBoardItem }> = []
+  for (const room of candidateRooms) {
+    if (!room.board) continue
+    for (const item of findBackgroundBoardItems(room.board, botId, correlation)) {
+      backgroundMatches.push({ roomId: room.id, item })
+    }
+  }
+  // Completing by ownerBotId across rooms is unsafe. Only a unique correlated
+  // (or uniquely pending) background item may flip to done.
+  const completionTarget = backgroundMatches.length === 1 ? backgroundMatches[0] : undefined
+
+  for (const room of candidateRooms) {
     const member = room.members.find((m) => m.botId === botId)
     if (!member) continue
     // Per-room dedupe on the source message id (re-delivered events must not double-post).
@@ -478,14 +512,17 @@ export function appendSpontaneousBotMessage(botId: string, text: string, refId?:
     }
     update(room.id, (r) => {
       const next = advanceRoomMemory({ ...r, messages: [...r.messages, post] })
-      if (!next.board) return next
-      const hasBackground = next.board.items.some(
-        (item) => item.ownerBotId === botId && item.status === 'background'
-      )
-      if (!hasBackground) return next
+      if (!next.board || !completionTarget || completionTarget.roomId !== r.id) return next
       return {
         ...next,
-        board: applyReplyUpdatesToBoard(next.board, botId, member.name, body, 'done')
+        board: completeBackgroundBoardItem(next.board, botId, member.name, body, {
+          itemId: completionTarget.item.id,
+          ...(completionTarget.item.taskId ? { taskId: completionTarget.item.taskId } : {}),
+          ...(completionTarget.item.attemptId ? { attemptId: completionTarget.item.attemptId } : {}),
+          ...(correlation?.taskId ? { taskId: correlation.taskId } : {}),
+          ...(correlation?.itemId ? { itemId: correlation.itemId } : {}),
+          ...(correlation?.attemptId ? { attemptId: correlation.attemptId } : {})
+        })
       }
     })
   }
@@ -1989,7 +2026,8 @@ async function executeTeamMemberTurn(
               ownerBotId: member.botId,
               ownerName: member.name,
               summary: 'Working in background (delivered, awaiting reply)',
-              status: 'background'
+              status: 'background',
+              taskId: r.board.taskId
             })
           }
         }),

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { adapterRegistry } from '@adapters/registry'
 import type { ConnectionStatus, IncomingMessage, OutgoingMessage, PlatformAdapter, SendReceipt } from '@adapters/types'
 import { useBotStore } from '@/store/botStore'
+import { usePrefsStore } from '@/store/prefsStore'
 import { deriveRoomTasks, SUPERSEDED_TASK_DETAIL } from '@/workspace/roomTasks'
 import type { Bot, BotAccount } from '@/types'
 import { roomFailureNotice, roomNoticeMember, type CollabRoom, type RoomMember } from './model'
@@ -98,13 +99,16 @@ function setupRoom(opts: {
 }
 
 describe('collaboration room failure and stall recovery (#128)', () => {
+  const initialLocale = usePrefsStore.getState().locale
   beforeEach(() => {
     vi.stubGlobal('window', { electron: {} })
+    usePrefsStore.setState({ locale: 'zh' })
   })
 
   afterEach(() => {
     for (const room of useRooms.getState().rooms) stopRoom(room.id)
     flushRoomPersistence()
+    usePrefsStore.setState({ locale: initialLocale })
     vi.useRealTimers()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
