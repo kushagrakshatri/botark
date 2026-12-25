@@ -14,13 +14,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Hub
@@ -53,12 +56,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qybaihe.botark.model.DecisionCardFeedback
+import com.qybaihe.botark.model.DecisionIconKind
 import com.qybaihe.botark.model.PendingApprovalItem
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.SyncedDecision
 import com.qybaihe.botark.model.SyncedDecisionOption
 import com.qybaihe.botark.model.SyncedDecisionSecretInput
 import com.qybaihe.botark.model.SyncedMiniAppDecision
+import com.qybaihe.botark.model.iconKind
 import com.qybaihe.botark.ui.components.PlatformBadgePill
 import com.qybaihe.botark.ui.components.PlatformIcon
 import com.qybaihe.botark.ui.theme.ArkColors
@@ -163,6 +168,7 @@ fun ApprovalsScreen(
                             DecisionCard(
                                 decision = decision,
                                 botName = state.botName(decision),
+                                hasMatchedAccount = state.hasMatchedBotOrAccount(decision),
                                 isBusy = decision.id in state.decidingDecisionIds,
                                 submittingOptionId = state.decidingOptionByDecisionId[decision.id],
                                 feedback = state.decisionFeedback[decision.id],
@@ -192,6 +198,7 @@ fun ApprovalsScreen(
 private fun DecisionCard(
     decision: SyncedDecision,
     botName: String,
+    hasMatchedAccount: Boolean,
     isBusy: Boolean,
     submittingOptionId: String?,
     feedback: DecisionCardFeedback?,
@@ -210,7 +217,7 @@ private fun DecisionCard(
             .padding(14.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            DecisionSourceIcon(decision = decision, palette = palette)
+            DecisionSourceIcon(decision = decision, hasMatchedAccount = hasMatchedAccount, palette = palette)
             Text(
                 text = botName,
                 fontSize = 13.sp,
@@ -302,23 +309,25 @@ private fun DecisionCard(
     }
 }
 
-/** Platform mark when the decision belongs to a bot; otherwise a neutral Material icon per source. */
+/**
+ * Platform mark only when the decision resolves to a synced bot/account; internal
+ * sources (Mini App / Password Vault / Dispatch MCP / Peer Sync) carry a wire
+ * placeholder `platformId: "grok"` and get a neutral per-source Material icon.
+ */
 @Composable
-internal fun DecisionSourceIcon(decision: SyncedDecision, palette: ArkPalette) {
-    val platform = decision.platform
-    if (platform != null) {
-        PlatformIcon(platform, size = 17.dp)
-        return
+internal fun DecisionSourceIcon(decision: SyncedDecision, hasMatchedAccount: Boolean, palette: ArkPalette) {
+    val kind = decision.iconKind(hasMatchedAccount)
+    if (kind == DecisionIconKind.PLATFORM) {
+        decision.platform?.let { platform ->
+            PlatformIcon(platform, size = 17.dp)
+            return
+        }
     }
-    val source = decision.sourceName?.trim().orEmpty()
-    val (icon, tint) = when {
-        decision.miniApp != null || source.equals("Mini App", ignoreCase = true) ->
-            Icons.Rounded.Extension to palette.prismViolet
-        source.equals("Password Vault", ignoreCase = true) || decision.source == "ds-bot-secret" ->
-            Icons.Rounded.Key to palette.amber
-        source.equals("Dispatch MCP", ignoreCase = true) || source.equals("Peer Sync", ignoreCase = true) ->
-            Icons.Rounded.Hub to palette.accent
-        else -> Icons.Rounded.Shield to palette.textSecondary
+    val (icon, tint) = when (kind) {
+        DecisionIconKind.MINI_APP -> Icons.Rounded.Extension to palette.prismViolet
+        DecisionIconKind.VAULT_KEY -> Icons.Rounded.Key to palette.amber
+        DecisionIconKind.HUB -> Icons.Rounded.Hub to palette.accent
+        DecisionIconKind.PLATFORM, DecisionIconKind.SHIELD -> Icons.Rounded.Shield to palette.textSecondary
     }
     Icon(
         imageVector = icon,
@@ -445,9 +454,11 @@ private fun MiniAppDecisionBlock(miniApp: SyncedMiniAppDecision, palette: ArkPal
                     color = palette.textPrimary,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(max = 220.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(palette.surface)
                         .border(0.6.dp, palette.hairline, RoundedCornerShape(8.dp))
+                        .verticalScroll(rememberScrollState())
                         .padding(8.dp)
                 )
             }

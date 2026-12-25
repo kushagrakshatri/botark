@@ -388,6 +388,28 @@ data class SyncedDecision(
     }
 }
 
+/**
+ * Which leading icon a decision card renders. Internal sources (Mini App,
+ * Peer Sync, Dispatch MCP) carry a placeholder `platformId: "grok"` on the wire
+ * when no bot matched, so the platform mark is used only when a bot/account
+ * actually matched.
+ */
+enum class DecisionIconKind { PLATFORM, MINI_APP, VAULT_KEY, HUB, SHIELD }
+
+fun SyncedDecision.iconKind(hasMatchedAccount: Boolean): DecisionIconKind {
+    val source = sourceName?.trim().orEmpty()
+    return when {
+        miniApp != null || source.equals("Mini App", ignoreCase = true) -> DecisionIconKind.MINI_APP
+        source.equals("Password Vault", ignoreCase = true) || this.source == "ds-bot-secret" ->
+            DecisionIconKind.VAULT_KEY
+        source.equals("Dispatch MCP", ignoreCase = true) || source.equals("Peer Sync", ignoreCase = true) ->
+            DecisionIconKind.HUB
+        this.source == "internal" && !hasMatchedAccount -> DecisionIconKind.SHIELD
+        platform != null -> DecisionIconKind.PLATFORM
+        else -> DecisionIconKind.SHIELD
+    }
+}
+
 sealed interface DecisionCardFeedback {
     data class Resolved(val optionLabel: String) : DecisionCardFeedback
     data object AlreadyResolved : DecisionCardFeedback
@@ -437,7 +459,13 @@ data class SyncedRoomMessage(
 
     /** Assistant replies in a branched room can be sent back to the parent as a conclusion. */
     val isAssistantReply: Boolean
-        get() = !isUser && notice != true && author != "Tool" && text.isNotBlank()
+        get() = !isUser && notice != true && author != "Tool" && text.isNotBlank() && !isToolRequestText(text)
+
+    companion object {
+        // Mirrors desktop `isToolRequest` (src/renderer/src/rooms/toolRequests.ts).
+        private val TOOL_REQUEST_REGEX = Regex("^\\s*\\[TOOL\\]", RegexOption.IGNORE_CASE)
+        fun isToolRequestText(text: String): Boolean = TOOL_REQUEST_REGEX.containsMatchIn(text)
+    }
 }
 
 @Serializable

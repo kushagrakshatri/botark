@@ -92,9 +92,8 @@ class MainActivity : ComponentActivity() {
     private val viewModel: BotArkViewModel by viewModels()
     private lateinit var notificationPoster: LocalNotificationPoster
 
-    private val initialTabState = mutableStateOf(MainTab.CHATS)
-    private val initialOpenBotState = mutableStateOf<String?>(null)
-    private val initialOpenRoomState = mutableStateOf<String?>(null)
+    private val navReducer = NotificationNavReducer()
+    private val navEventState = mutableStateOf<NotificationNavEvent?>(null)
     private val notifPermissionGranted = mutableStateOf(false)
 
     private val foregroundObserver = LifecycleEventObserver { _, event ->
@@ -121,9 +120,7 @@ class MainActivity : ComponentActivity() {
             BotArkTheme {
                 BotArkRoot(
                     viewModel = viewModel,
-                    initialTab = initialTabState.value,
-                    initialOpenBotId = initialOpenBotState.value,
-                    initialOpenRoomId = initialOpenRoomState.value,
+                    navEvent = navEventState.value,
                     notificationPermissionGranted = notifPermissionGranted.value,
                     onNotificationPermissionResult = { granted -> notifPermissionGranted.value = granted }
                 )
@@ -142,64 +139,33 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun emitNav(tab: String?, botId: String? = null, roomId: String? = null) {
+        navReducer.reduce(tab, botId, roomId)?.let { navEventState.value = it }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         val data = intent.data
         if (data != null && data.scheme.equals("botark", ignoreCase = true)) {
             viewModel.pair(data.toString())
         }
-        when (intent.getStringExtra(EXTRA_NOTIF_TAB)) {
-            NOTIF_TAB_APPROVALS -> {
-                initialOpenBotState.value = null
-                initialOpenRoomState.value = null
-                initialTabState.value = MainTab.APPROVALS
-            }
-            NOTIF_TAB_CHATS -> {
-                initialOpenRoomState.value = null
-                initialTabState.value = MainTab.CHATS
-                initialOpenBotState.value = intent.getStringExtra(EXTRA_NOTIF_BOT_ID)?.takeIf { it.isNotBlank() }
-            }
-            NOTIF_TAB_ROOMS -> {
-                initialOpenBotState.value = null
-                initialTabState.value = MainTab.ROOMS
-                initialOpenRoomState.value = intent.getStringExtra(EXTRA_NOTIF_ROOM_ID)?.takeIf { it.isNotBlank() }
-            }
+        intent.getStringExtra(EXTRA_NOTIF_TAB)?.let { tab ->
+            emitNav(
+                tab = tab,
+                botId = intent.getStringExtra(EXTRA_NOTIF_BOT_ID),
+                roomId = intent.getStringExtra(EXTRA_NOTIF_ROOM_ID)
+            )
         }
         if (BuildConfig.DEBUG) {
             intent.getStringExtra("pair_uri")?.takeIf { it.isNotBlank() }?.let { uri ->
                 viewModel.pair(uri)
             }
-            when (intent.getStringExtra("open_tab")) {
-                "approvals" -> {
-                    initialOpenBotState.value = null
-                    initialOpenRoomState.value = null
-                    initialTabState.value = MainTab.APPROVALS
-                }
-                "sync" -> {
-                    initialOpenBotState.value = null
-                    initialOpenRoomState.value = null
-                    initialTabState.value = MainTab.SYNC
-                }
-                "chats" -> {
-                    initialOpenRoomState.value = null
-                    initialOpenBotState.value = null
-                    initialTabState.value = MainTab.CHATS
-                }
-                "rooms" -> {
-                    initialOpenBotState.value = null
-                    initialOpenRoomState.value = null
-                    initialTabState.value = MainTab.ROOMS
-                }
-            }
             intent.getStringExtra("open_bot")?.takeIf { it.isNotBlank() }?.let { botId ->
-                initialTabState.value = MainTab.CHATS
-                initialOpenRoomState.value = null
-                initialOpenBotState.value = botId
-            }
-            intent.getStringExtra("open_room")?.takeIf { it.isNotBlank() }?.let { roomId ->
-                initialTabState.value = MainTab.ROOMS
-                initialOpenBotState.value = null
-                initialOpenRoomState.value = roomId
+                emitNav(NotificationNavReducer.TAB_CHATS, botId = botId)
+            } ?: intent.getStringExtra("open_room")?.takeIf { it.isNotBlank() }?.let { roomId ->
+                emitNav(NotificationNavReducer.TAB_ROOMS, roomId = roomId)
+            } ?: intent.getStringExtra("open_tab")?.let { tab ->
+                emitNav(tab)
             }
         }
     }
@@ -208,10 +174,19 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_NOTIF_TAB = "botark.notif.tab"
         const val EXTRA_NOTIF_BOT_ID = "botark.notif.bot_id"
         const val EXTRA_NOTIF_ROOM_ID = "botark.notif.room_id"
-        const val NOTIF_TAB_APPROVALS = "approvals"
-        const val NOTIF_TAB_CHATS = "chats"
-        const val NOTIF_TAB_ROOMS = "rooms"
+        const val NOTIF_TAB_APPROVALS = NotificationNavReducer.TAB_APPROVALS
+        const val NOTIF_TAB_CHATS = NotificationNavReducer.TAB_CHATS
+        const val NOTIF_TAB_ROOMS = NotificationNavReducer.TAB_ROOMS
+        const val NOTIF_PREFS = "botark_notifications"
+        const val PREF_ASKED_POST_NOTIFICATIONS = "asked_post_notifications"
     }
+}
+
+private fun NavTab.toMainTab(): MainTab = when (this) {
+    NavTab.CHATS -> MainTab.CHATS
+    NavTab.ROOMS -> MainTab.ROOMS
+    NavTab.APPROVALS -> MainTab.APPROVALS
+    NavTab.SYNC -> MainTab.SYNC
 }
 
 @Composable
@@ -222,6 +197,9 @@ private fun RequestNotificationPermissionEffect(
 ) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
     val context = androidx.compose.ui.platform.LocalContext.current
+    val prefs = remember(context) {
+        context.getSharedPreferences(MainActivity.NOTIF_PREFS, android.content.Context.MODE_PRIVATE)
+    }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         onResult(granted)
     }
@@ -233,7 +211,12 @@ private fun RequestNotificationPermissionEffect(
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
             onResult(true)
-        } else if (!alreadyGranted) {
+            return@LaunchedEffect
+        }
+        // Persist across rotation / process recreation so the system prompt is shown at most once.
+        val alreadyAsked = prefs.getBoolean(MainActivity.PREF_ASKED_POST_NOTIFICATIONS, false)
+        if (!alreadyGranted && !alreadyAsked) {
+            prefs.edit().putBoolean(MainActivity.PREF_ASKED_POST_NOTIFICATIONS, true).apply()
             launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
@@ -242,9 +225,7 @@ private fun RequestNotificationPermissionEffect(
 @Composable
 private fun BotArkRoot(
     viewModel: BotArkViewModel,
-    initialTab: MainTab,
-    initialOpenBotId: String?,
-    initialOpenRoomId: String?,
+    navEvent: NotificationNavEvent?,
     notificationPermissionGranted: Boolean,
     onNotificationPermissionResult: (Boolean) -> Unit
 ) {
@@ -258,9 +239,9 @@ private fun BotArkRoot(
         onResult = onNotificationPermissionResult
     )
 
-    var currentTab by remember { mutableStateOf(initialTab) }
-    var activeBotId by remember { mutableStateOf(initialOpenBotId) }
-    var activeRoomId by remember { mutableStateOf(initialOpenRoomId) }
+    var currentTab by remember { mutableStateOf(MainTab.CHATS) }
+    var activeBotId by remember { mutableStateOf<String?>(null) }
+    var activeRoomId by remember { mutableStateOf<String?>(null) }
     var showScanner by remember { mutableStateOf(false) }
     var showCreateRoom by remember { mutableStateOf(false) }
     var showAddHermes by remember { mutableStateOf(false) }
@@ -279,9 +260,14 @@ private fun BotArkRoot(
         }
     }
 
-    LaunchedEffect(initialTab) { currentTab = initialTab }
-    LaunchedEffect(initialOpenBotId) { activeBotId = initialOpenBotId }
-    LaunchedEffect(initialOpenRoomId) { activeRoomId = initialOpenRoomId }
+    // Keyed on the whole event (including its monotonic nonce) so tapping a second
+    // notification with the same target still navigates after the user switched tabs.
+    LaunchedEffect(navEvent) {
+        val event = navEvent ?: return@LaunchedEffect
+        currentTab = event.target.tab.toMainTab()
+        activeBotId = event.target.botId
+        activeRoomId = event.target.roomId
+    }
     LaunchedEffect(currentTab, activeBotId, activeRoomId) {
         val visible: VisibleScreen = when {
             activeBotId != null && currentTab == MainTab.CHATS -> VisibleScreen.BotChat(activeBotId!!)

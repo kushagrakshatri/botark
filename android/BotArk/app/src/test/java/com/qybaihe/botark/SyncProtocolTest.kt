@@ -5,8 +5,10 @@ import com.qybaihe.botark.model.ConnectionStatus
 import com.qybaihe.botark.model.CreateRoomApiResponse
 import com.qybaihe.botark.model.CreateRoomRequest
 import com.qybaihe.botark.model.DecideDecisionApiResponse
+import com.qybaihe.botark.model.DecisionIconKind
 import com.qybaihe.botark.model.DecisionRequestTracker
 import com.qybaihe.botark.model.DirectHermesCredential
+import com.qybaihe.botark.model.iconKind
 import com.qybaihe.botark.model.MOBILE_CAP_DECISIONS
 import com.qybaihe.botark.model.MOBILE_CAP_ROOM_CREATE
 import com.qybaihe.botark.model.MobileWsEnvelope
@@ -696,12 +698,14 @@ class SyncProtocolTest {
     @Test
     fun decodesDecisionWithSourceNameCallerLabelAndMiniApp() {
         val json = Json { ignoreUnknownKeys = true }
+        // Real desktop wire shape (miniAppDecisionSource.ts): internal decisions carry
+        // a placeholder platformId:"grok" and empty accountId when no bot matched.
         val raw = """
             {
               "id": "miniapp:req_1",
               "source": "internal",
               "accountId": "",
-              "platformId": "internal",
+              "platformId": "grok",
               "title": "Install Weather Card?",
               "createdAt": 1700000000000,
               "status": "pending",
@@ -728,7 +732,9 @@ class SyncProtocolTest {
         assertEquals("Mini App", decoded.sourceName)
         assertEquals("Mini App", decoded.sourceBadge)
         assertEquals("Claude Desktop", decoded.callerLabel)
-        assertNull(decoded.platform)
+        // Placeholder wire platformId decodes as GROK, but must not drive icon or attribution.
+        assertEquals(PlatformId.GROK, decoded.platform)
+        assertEquals(DecisionIconKind.MINI_APP, decoded.iconKind(hasMatchedAccount = false))
         val app = decoded.miniApp
         assertNotNull(app)
         assertEquals("weather-card", app!!.appId)
@@ -738,20 +744,61 @@ class SyncProtocolTest {
         assertEquals("sha256:01234…", app.shortDigest)
         assertEquals("export default () => 'hi'", app.boundedCodePreview)
 
-        // Missing sourceName falls back to the existing "BotArk" badge for internal sources.
+        // Unmatched internal cards attribute to their source name (never "Grok Bot") and use neutral icons.
+        val emptyState = BotArkUiState(snapshot = WorkspaceSnapshot(decisions = listOf(decoded)))
+        assertFalse(emptyState.hasMatchedBotOrAccount(decoded))
+        assertEquals("Mini App", emptyState.botName(decoded))
+        val peerSync = decoded.copy(id = "peer:1", sourceName = "Peer Sync", miniApp = null)
+        assertEquals(DecisionIconKind.HUB, peerSync.iconKind(hasMatchedAccount = false))
+        assertEquals("Peer Sync", emptyState.botName(peerSync))
+        val dispatch = decoded.copy(id = "disp:1", sourceName = "Dispatch MCP", miniApp = null)
+        assertEquals(DecisionIconKind.HUB, dispatch.iconKind(hasMatchedAccount = false))
+        assertEquals("Dispatch MCP", emptyState.botName(dispatch))
+        val vault = decoded.copy(id = "vault:1", sourceName = "Password Vault", miniApp = null)
+        assertEquals(DecisionIconKind.VAULT_KEY, vault.iconKind(hasMatchedAccount = false))
+        assertEquals("Password Vault", emptyState.botName(vault))
+
+        // Missing sourceName falls back to the "BotArk" badge and neutral shield icon.
         val fallback = json.decodeFromString<SyncedDecision>(
-            """{"id":"d2","source":"internal","accountId":"","platformId":"internal","title":"t"}"""
+            """{"id":"d2","source":"internal","accountId":"","platformId":"grok","title":"t"}"""
         )
         assertEquals("BotArk", fallback.sourceBadge)
+        assertEquals("BotArk", emptyState.botName(fallback))
+        assertEquals(DecisionIconKind.SHIELD, fallback.iconKind(hasMatchedAccount = false))
         assertNull(fallback.callerLabel)
         assertNull(fallback.miniApp)
 
-        val vault = fallback.copy(sourceName = "Password Vault", callerLabel = "bot-1")
-        assertEquals("Password Vault", vault.sourceBadge)
+        // When a real bot/account matched, the platform mark and bot name win.
+        val matchedState = BotArkUiState(
+            snapshot = WorkspaceSnapshot(
+                bots = listOf(SyncedBot("bot_g", PlatformId.GROK, "Grok Researcher", activeAccountId = "acc_g")),
+                accounts = mapOf("acc_g" to SyncedAccount("acc_g", PlatformId.GROK, displayName = "Grok Acc"))
+            )
+        )
+        val matched = fallback.copy(accountId = "acc_g")
+        assertTrue(matchedState.hasMatchedBotOrAccount(matched))
+        assertEquals("Grok Researcher", matchedState.botName(matched))
+        assertEquals(DecisionIconKind.PLATFORM, matched.iconKind(hasMatchedAccount = true))
+        val hermes = fallback.copy(source = "hermes", accountId = "acc_h", platformId = "hermes")
+        assertEquals(DecisionIconKind.PLATFORM, hermes.iconKind(hasMatchedAccount = false))
+        assertEquals("Hermes", emptyState.botName(hermes))
 
         // Code preview is defensively bounded to 4096 chars.
         val longPreview = SyncedMiniAppDecision(appId = "x", codePreview = "a".repeat(5000))
         assertEquals(SyncedMiniAppDecision.MAX_CODE_PREVIEW_CHARS, longPreview.boundedCodePreview?.length)
+    }
+
+    @Test
+    fun roomAssistantReplyExcludesToolRequestsNoticesAndUsers() {
+        assertTrue(SyncedRoomMessage("m1", "Qwen", authorBotId = "b1", text = "Final answer").isAssistantReply)
+        assertFalse(SyncedRoomMessage("m2", "Qwen", authorBotId = "b1", text = "[TOOL] {\"name\":\"read\",\"args\":{}}").isAssistantReply)
+        assertFalse(SyncedRoomMessage("m3", "Qwen", authorBotId = "b1", text = "  [tool] {\"name\":\"x\"}").isAssistantReply)
+        assertFalse(SyncedRoomMessage("m4", "User", text = "hello").isAssistantReply)
+        assertFalse(SyncedRoomMessage("m5", "System", text = "joined", notice = true).isAssistantReply)
+        assertFalse(SyncedRoomMessage("m6", "Tool", text = "output").isAssistantReply)
+        assertFalse(SyncedRoomMessage("m7", "Qwen", authorBotId = "b1", text = "   ").isAssistantReply)
+        // Mentioning [TOOL] mid-message is still a normal assistant reply.
+        assertTrue(SyncedRoomMessage("m8", "Qwen", authorBotId = "b1", text = "Use [TOOL] blocks").isAssistantReply)
     }
 
     @Test

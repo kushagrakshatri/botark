@@ -42,6 +42,8 @@ import com.qybaihe.botark.service.SecureVault
 import com.qybaihe.botark.service.SyncCrypto
 import com.qybaihe.botark.service.VisibleScreen
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -113,12 +115,29 @@ data class BotArkUiState(
     val inboxBadgeCount: Int
         get() = if (supportsDecisionInbox) pendingDecisions.size + standalonePendingApprovals.size else pendingApprovals.size
 
+    /** True when the decision resolves to a synced bot or account (vs. an unmatched internal card). */
+    fun hasMatchedBotOrAccount(forDecision: SyncedDecision): Boolean {
+        val botId = forDecision.botId
+        if (!botId.isNullOrBlank() && snapshot.bots.any { it.id == botId }) return true
+        if (forDecision.accountId.isBlank()) return false
+        return snapshot.accounts.containsKey(forDecision.accountId) ||
+            snapshot.bots.any { it.activeAccountId == forDecision.accountId }
+    }
+
     fun botName(forDecision: SyncedDecision): String {
         forDecision.botId?.let { botId ->
             snapshot.bots.firstOrNull { it.id == botId }?.let { return it.name }
         }
-        snapshot.bots.firstOrNull { it.activeAccountId == forDecision.accountId }?.let { return it.name }
-        snapshot.accounts[forDecision.accountId]?.displayName?.takeIf { it.isNotBlank() }?.let { return it }
+        if (forDecision.accountId.isNotBlank()) {
+            snapshot.bots.firstOrNull { it.activeAccountId == forDecision.accountId }?.let { return it.name }
+            snapshot.accounts[forDecision.accountId]?.displayName?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        // Internal sources (Mini App / Peer Sync / Dispatch MCP) carry a placeholder
+        // `platformId: "grok"` when no bot matched; attribute them to their source name.
+        if (forDecision.source == "internal") {
+            forDecision.sourceName?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+            return forDecision.sourceBadge
+        }
         return forDecision.platform?.displayName ?: forDecision.sourceBadge
     }
 
@@ -227,6 +246,19 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     private val decisionRequestTracker = DecisionRequestTracker()
     private val feedbackJobs = mutableMapOf<String, Job>()
     private val pendingConclusionKeys = mutableSetOf<String>()
+    /** Monotonic counter bumped on every applied snapshot/patch so a slow HTTP resync never clobbers newer WS state. */
+    private var snapshotSeq: Long = 0L
+    /** Single-parallelism IO lane keeps atomic tmp-file cache writes ordered and off the main thread. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val cacheWriter = Dispatchers.IO.limitedParallelism(1)
+
+    private fun persistSnapshotCache(snapshot: WorkspaceSnapshot) {
+        viewModelScope.launch(cacheWriter) { vault.saveSnapshotCache(snapshot) }
+    }
+
+    private fun clearSnapshotCacheSerialized() {
+        viewModelScope.launch(cacheWriter) { vault.clearSnapshotCache() }
+    }
 
     init {
         val desktop = vault.loadPairedDesktop()
@@ -261,7 +293,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 vault.savePairedDesktop(info)
                 val mergedCreds = mergeDirectCreds(directCreds)
                 val mergedSnap = mergeWithLocalStandalone(_uiState.value.snapshot, initialSnapshot)
-                vault.saveSnapshotCache(mergedSnap)
+                persistSnapshotCache(mergedSnap)
                 _uiState.update {
                     it.copy(
                         pairedDesktop = info,
@@ -332,7 +364,8 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                     vault.savePairedDesktop(withCaps)
                     val previous = _uiState.value.snapshot
                     val fresh = mergeWithLocalStandalone(previous, fetched.snapshot)
-                    vault.saveSnapshotCache(fresh)
+                    snapshotSeq += 1
+                    persistSnapshotCache(fresh)
                     patchTracker.onFullSnapshot(fetched.snapshotRevision, fetched.snapshotEpoch)
                     // HTTP proves reachability only; Connected waits for the WS handshake
                     // and backoff.attempt resets only after a stable WS session.
@@ -368,38 +401,59 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
 
     /**
      * Fallback when a `snapshot_patch` breaks epoch/revision continuity: fetch a
-     * full snapshot over HTTP. If the HTTP response carries no revision cursor,
-     * re-open the WebSocket so the desktop's initial full frame re-anchors it.
+     * full snapshot over HTTP (bounded retries). Never overwrites a newer WS
+     * snapshot/patch that landed while the HTTP request was in flight. Re-arms
+     * [patchTracker] from `snapshotRevision`/`snapshotEpoch` when the desktop
+     * includes them, otherwise re-opens the WebSocket so its initial full frame
+     * re-anchors the cursor.
      */
     private fun resyncSnapshotFromDesktop() {
         if (resyncJob?.isActive == true) return
         val desktop = _uiState.value.pairedDesktop ?: return
         val generation = socketGeneration
+        val seqAtStart = snapshotSeq
         resyncJob = viewModelScope.launch {
-            try {
-                val fetched = bridge.fetchSnapshotState(desktop)
-                if (socketGeneration != generation || _uiState.value.pairedDesktop?.deviceId != desktop.deviceId) {
+            var attempt = 0
+            while (attempt < MAX_RESYNC_ATTEMPTS) {
+                attempt += 1
+                try {
+                    val fetched = bridge.fetchSnapshotState(desktop)
+                    if (socketGeneration != generation || _uiState.value.pairedDesktop?.deviceId != desktop.deviceId) {
+                        return@launch
+                    }
+                    if (snapshotSeq != seqAtStart) {
+                        // A newer WS frame arrived while HTTP was in flight: keep WS state.
+                        if (patchTracker.revision == null && fetched.snapshotRevision != null) {
+                            patchTracker.onFullSnapshot(fetched.snapshotRevision, fetched.snapshotEpoch)
+                        }
+                        return@launch
+                    }
+                    val previous = _uiState.value.snapshot
+                    val fresh = mergeWithLocalStandalone(previous, fetched.snapshot)
+                    snapshotSeq += 1
+                    persistSnapshotCache(fresh)
+                    _uiState.update {
+                        it.copy(
+                            snapshot = fresh,
+                            desktopCapabilities = fetched.capabilities.toSet().ifEmpty { it.desktopCapabilities }
+                        )
+                    }
+                    dispatchNotifications { planSnapshotNotifications(previous, fresh) }
+                    if (fetched.snapshotRevision != null) {
+                        patchTracker.onFullSnapshot(fetched.snapshotRevision, fetched.snapshotEpoch)
+                    } else if (socketGeneration == generation) {
+                        openLiveSocket(desktop)
+                    }
                     return@launch
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    if (attempt >= MAX_RESYNC_ATTEMPTS || socketGeneration != generation) {
+                        // Give up; the live socket reconnect loop will recover.
+                        return@launch
+                    }
+                    delay(RESYNC_RETRY_BASE_MS * attempt)
                 }
-                val previous = _uiState.value.snapshot
-                val fresh = mergeWithLocalStandalone(previous, fetched.snapshot)
-                vault.saveSnapshotCache(fresh)
-                _uiState.update {
-                    it.copy(
-                        snapshot = fresh,
-                        desktopCapabilities = fetched.capabilities.toSet().ifEmpty { it.desktopCapabilities }
-                    )
-                }
-                dispatchNotifications { planSnapshotNotifications(previous, fresh) }
-                if (fetched.snapshotRevision != null) {
-                    patchTracker.onFullSnapshot(fetched.snapshotRevision, fetched.snapshotEpoch)
-                } else {
-                    openLiveSocket(desktop)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Live socket reconnect loop will recover if the HTTP resync fails.
             }
         }
     }
@@ -440,7 +494,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     fun wipeAllLocalData() {
         unpairDesktop()
         vault.clearDirectHermesCredentials()
-        vault.clearSnapshotCache()
+        clearSnapshotCacheSerialized()
         _uiState.value = BotArkUiState()
     }
 
@@ -452,7 +506,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
             val inner = json.decodeFromString<OfflineSyncInnerPayload>(plain)
             val merged = mergeDirectCreds(inner.directCredentials.orEmpty())
             val mergedSnap = mergeWithLocalStandalone(_uiState.value.snapshot, inner.snapshot)
-            vault.saveSnapshotCache(mergedSnap)
+            persistSnapshotCache(mergedSnap)
             _uiState.update {
                 it.copy(
                     snapshot = mergedSnap,
@@ -510,7 +564,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 bots = listOf(newBot) + snap.bots,
                 messages = newMessages
             )
-            vault.saveSnapshotCache(updatedSnap)
+            persistSnapshotCache(updatedSnap)
             state.copy(snapshot = updatedSnap, directHermesCredentials = mergedCreds)
         }
     }
@@ -557,7 +611,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 bots = listOf(resolvedBot) + snap.bots,
                 messages = newMessages
             )
-            vault.saveSnapshotCache(updatedSnap)
+            persistSnapshotCache(updatedSnap)
             state.copy(snapshot = updatedSnap)
         }
         return newBot
@@ -575,7 +629,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 it.botId == botId || it.accountId == removed.activeAccountId
             }
             vault.saveDirectHermesCredentials(updatedCreds)
-            vault.saveSnapshotCache(updatedSnap)
+            persistSnapshotCache(updatedSnap)
             state.copy(snapshot = updatedSnap, directHermesCredentials = updatedCreds)
         }
     }
@@ -686,7 +740,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     )
                     setTyping(bot.id, false)
-                    vault.saveSnapshotCache(_uiState.value.snapshot)
+                    persistSnapshotCache(_uiState.value.snapshot)
                 } catch (e: Exception) {
                     setTyping(bot.id, false)
                     markDelivery(bot.id, clientMsgId, "failed", e.message)
@@ -722,7 +776,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 val msgs = st.snapshot.messages.toMutableMap().apply { put(bot.id, emptyList()) }
                 val updated = st.snapshot.copy(bots = bots, messages = msgs)
-                vault.saveSnapshotCache(updated)
+                persistSnapshotCache(updated)
                 st.copy(snapshot = updated)
             }
         }
@@ -847,7 +901,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                     val nextSnapshot = current.snapshot.copy(rooms = rooms)
-                    vault.saveSnapshotCache(nextSnapshot)
+                    persistSnapshotCache(nextSnapshot)
                     current.copy(snapshot = nextSnapshot, creatingRoom = false)
                 }
                 onSuccess(roomId)
@@ -997,7 +1051,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { st ->
             val next = st.snapshot.decisions?.filterNot { it.id == decisionId }
             val updated = st.copy(snapshot = st.snapshot.copy(decisions = next))
-            vault.saveSnapshotCache(updated.snapshot)
+            persistSnapshotCache(updated.snapshot)
             updated
         }
     }
@@ -1101,6 +1155,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
             "snapshot" -> env.snapshot?.let { snap ->
                 val previous = _uiState.value.snapshot
                 val merged = mergeWithLocalStandalone(previous, snap)
+                snapshotSeq += 1
                 patchTracker.onFullSnapshot(env.snapshotRevision, env.snapshotEpoch)
                 _uiState.update {
                     it.copy(
@@ -1108,7 +1163,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                         desktopCapabilities = env.capabilities?.toSet() ?: it.desktopCapabilities
                     )
                 }
-                vault.saveSnapshotCache(_uiState.value.snapshot)
+                persistSnapshotCache(_uiState.value.snapshot)
                 dispatchNotifications { planSnapshotNotifications(previous, _uiState.value.snapshot) }
             }
             "snapshot_patch" -> {
@@ -1117,8 +1172,9 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 when (val outcome = patchTracker.apply(previous, patch)) {
                     is SnapshotPatchOutcome.Applied -> {
                         val merged = mergeWithLocalStandalone(previous, outcome.snapshot)
+                        snapshotSeq += 1
                         _uiState.update { it.copy(snapshot = merged) }
-                        vault.saveSnapshotCache(_uiState.value.snapshot)
+                        persistSnapshotCache(_uiState.value.snapshot)
                         dispatchNotifications { planSnapshotNotifications(previous, _uiState.value.snapshot) }
                     }
                     SnapshotPatchOutcome.NeedsFullSnapshot -> resyncSnapshotFromDesktop()
@@ -1147,7 +1203,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 val msg = env.message ?: return
                 setTyping(botId, false)
                 appendOrUpdateMessage(botId, msg)
-                vault.saveSnapshotCache(_uiState.value.snapshot)
+                persistSnapshotCache(_uiState.value.snapshot)
                 val botName = _uiState.value.snapshot.bots.firstOrNull { it.id == botId }?.name
                 if (botName != null) {
                     dispatchNotifications {
@@ -1323,5 +1379,10 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         bridge.disconnectWebSocket()
         super.onCleared()
+    }
+
+    companion object {
+        const val MAX_RESYNC_ATTEMPTS = 3
+        const val RESYNC_RETRY_BASE_MS = 1_000L
     }
 }
