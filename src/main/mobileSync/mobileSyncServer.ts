@@ -17,20 +17,25 @@ import { WebSocketServer, WebSocket } from 'ws'
 import {
   applyMobileSnapshotPatch,
   buildPairingUri,
+  MOBILE_LIVE_RUNS_MAX_ENTRIES,
   MOBILE_ROOM_CONCLUSION_MESSAGE_ID_MAX_CHARS,
   MOBILE_SYNC_DECISIONS_CAPABILITY,
   MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY,
+  MOBILE_SYNC_LIVE_RUNS_CAPABILITY,
   MOBILE_SYNC_ORCA_PLATFORM_CAPABILITY,
   MOBILE_SYNC_ROOM_CREATE_CAPABILITY,
   MOBILE_SYNC_ROOM_MEMORY_CAPABILITY,
   MOBILE_SYNC_SECRET_INPUT_CAPABILITY,
   MOBILE_SYNC_SNAPSHOT_PATCH_CAPABILITY,
+  MOBILE_TRANSCRIPT_EXPORT_MAX_BYTES,
   mobilePlatformsForCapabilities,
   sanitizeMobileSyncJson,
   serverCapabilitiesForMobileClient,
   stripDecisionsFromApprovalList,
   stripDecisionsFromMobileSnapshot,
   stripDecisionsFromMobileSnapshotPatch,
+  stripLiveRunsFromMobileSnapshot,
+  stripLiveRunsFromMobileSnapshotPatch,
   stripRoomMemoryFromMobileSnapshot,
   stripRoomMemoryFromMobileSnapshotPatch,
   stripSecretInputFromDecisionList,
@@ -43,7 +48,9 @@ import {
   type MobileBridgeLiveEvent,
   type MobileDecisionDecideCommand,
   type MobileDecisionDecideResult,
+  type MobileLiveRunStopResult,
   type MobilePlatformId,
+  type MobilePromptTemplate,
   type MobileRelayCommand,
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
@@ -53,13 +60,24 @@ import {
   type MobileSendCommand,
   type MobileSendResult,
   type MobileSyncedDecision,
+  type MobileSyncedLiveRun,
   type MobileSyncedRoom,
   type MobileSyncStateView,
+  type MobileTranscriptExportCommand,
+  type MobileTranscriptExportResult,
   type MobileWorkspaceSnapshot,
   type MobileWorkspaceSnapshotPatch,
   type PairedMobileDeviceView
 } from '@shared/mobileSync'
+import {
+  clampTranscriptContentBytes,
+  isTranscriptExportFormat,
+  sanitizeExportFilename,
+  transcriptExportMimeType,
+  type TranscriptExportFormat
+} from '@shared/transcriptExport'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
+import { sanitizeMobilePromptTemplates } from './mobilePromptTemplates'
 import {
   encryptAesGcmCombined,
   fingerprintFromKey,
@@ -119,6 +137,8 @@ interface ClientSocket {
   supportsDecisions: boolean
   /** Advertised `secret-input-v1`: receives masked secret-input decision metadata. */
   supportsSecretInput: boolean
+  /** Advertised `live-runs-v1`: receives `activeRuns` in snapshots and patches. */
+  supportsLiveRuns: boolean
 }
 
 /** Per-client decode/render capabilities that shape snapshot and live-event payloads. */
@@ -128,6 +148,7 @@ interface ClientPayloadCapabilities {
   supportsRoomMemory?: boolean
   supportsDecisions?: boolean
   supportsSecretInput?: boolean
+  supportsLiveRuns?: boolean
 }
 
 /** Parses a `caps=a,b` query value into a capability set. */
@@ -138,6 +159,22 @@ function parseCapabilities(raw: string | null | undefined): Set<string> {
       .map((cap) => cap.trim())
       .filter(Boolean)
   )
+}
+
+/** Bounds `activeRuns` on the wire while keeping the original reference when already within the cap. */
+function capActiveRuns(runs: readonly MobileSyncedLiveRun[] | undefined): MobileSyncedLiveRun[] | undefined {
+  if (runs === undefined) return undefined
+  return runs.length > MOBILE_LIVE_RUNS_MAX_ENTRIES
+    ? runs.slice(0, MOBILE_LIVE_RUNS_MAX_ENTRIES)
+    : (runs as MobileSyncedLiveRun[])
+}
+
+function safeDecodePathSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return null
+  }
 }
 
 interface PendingSend {
@@ -193,6 +230,12 @@ export interface MobileSyncServerOptions {
   onCreateRoom?: (command: MobileRoomCreateCommand) => Promise<MobileRoomCreateResult>
   onSendConclusion?: (command: MobileRoomSendConclusionCommand) => Promise<MobileRoomSendConclusionResult>
   onDecideDecision?: (command: MobileDecisionDecideCommand) => Promise<MobileDecisionDecideResult>
+  /** Stop an in-flight run via the liveness-checked desktop abort path (`POST /live-runs/:runId/stop`). */
+  onStopLiveRun?: (runId: string) => Promise<MobileLiveRunStopResult>
+  /** Read-only prompt template library (`GET /prompt-templates`); absent/throwing yields an empty list. */
+  listPromptTemplates?: () => readonly MobilePromptTemplate[]
+  /** Render a whitelisted transcript export (`GET /bots/:id/export`, `GET /rooms/:id/export`). */
+  onExportTranscript?: (command: MobileTranscriptExportCommand) => Promise<MobileTranscriptExportResult>
   sendAckTimeoutMs?: number
   heartbeatIntervalMs?: number
   refreshSnapshot?: () => Promise<void>
@@ -224,6 +267,13 @@ export const MOBILE_DECISION_DECIDE_UNCONFIRMED = {
   status: 503,
   code: 'unavailable',
   message: 'Desktop did not confirm the decision'
+} as const
+
+export const MOBILE_TRANSCRIPT_EXPORT_UNCONFIRMED = {
+  ok: false,
+  status: 503,
+  code: 'unavailable',
+  message: 'Desktop did not confirm the transcript export'
 } as const
 
 /**
@@ -505,7 +555,8 @@ export class MobileSyncServer {
             supportsRoomMemory: caps.has(MOBILE_SYNC_ROOM_MEMORY_CAPABILITY),
             supportsRoomCreate: caps.has(MOBILE_SYNC_ROOM_CREATE_CAPABILITY),
             supportsDecisions: caps.has(MOBILE_SYNC_DECISIONS_CAPABILITY),
-            supportsSecretInput: caps.has(MOBILE_SYNC_SECRET_INPUT_CAPABILITY)
+            supportsSecretInput: caps.has(MOBILE_SYNC_SECRET_INPUT_CAPABILITY),
+            supportsLiveRuns: caps.has(MOBILE_SYNC_LIVE_RUNS_CAPABILITY)
           })
         })
       } catch {
@@ -647,6 +698,7 @@ export class MobileSyncServer {
       }
       return decision
     })
+    const activeRuns = capActiveRuns(snapshot.activeRuns)
     this.latestSnapshot = {
       version: 1,
       updatedAtMs: Date.now(),
@@ -658,7 +710,8 @@ export class MobileSyncServer {
       messages: snapshot.messages,
       approvals: snapshot.approvals,
       ...(snapshot.rooms !== undefined ? { rooms: snapshot.rooms } : {}),
-      ...(nextDecisions !== undefined ? { decisions: nextDecisions } : {})
+      ...(nextDecisions !== undefined ? { decisions: nextDecisions } : {}),
+      ...(activeRuns !== undefined ? { activeRuns } : {})
     }
     this.syncEpoch = sync?.epoch
     this.syncRevision = sync?.revision ?? this.syncRevision + 1
@@ -682,7 +735,10 @@ export class MobileSyncServer {
       void this.options.refreshSnapshot?.()
       return
     }
-    const applied = applyMobileSnapshotPatch(this.latestSnapshot, patch)
+    const cappedPatch = patch.activeRuns !== undefined
+      ? { ...patch, activeRuns: capActiveRuns(patch.activeRuns)! }
+      : patch
+    const applied = applyMobileSnapshotPatch(this.latestSnapshot, cappedPatch)
     const decisions = applied.decisions?.map((decision) => {
       const resolved = this.resolvedDecisions.get(decision.id)
       if (resolved && resolved.expiresAt > Date.now() && decision.status === 'pending') {
@@ -698,7 +754,7 @@ export class MobileSyncServer {
     }
     this.syncRevision = patch.revision
     this.rememberKnownDecisions()
-    this.broadcastSnapshot(decisions !== undefined && patch.decisions ? { ...patch, decisions } : patch)
+    this.broadcastSnapshot(decisions !== undefined && cappedPatch.decisions ? { ...cappedPatch, decisions } : cappedPatch)
   }
 
   private rememberKnownDecisions(): void {
@@ -1045,15 +1101,24 @@ export class MobileSyncServer {
       supportsExtendedPlatforms = false,
       supportsRoomMemory = false,
       supportsDecisions = false,
-      supportsSecretInput = false
+      supportsSecretInput = false,
+      supportsLiveRuns = false
     } = capabilities
     const allPlatforms = supportsOrcaPlatform && supportsExtendedPlatforms
-    if (allPlatforms && supportsRoomMemory && supportsDecisions && supportsSecretInput) return source
+    if (
+      allPlatforms &&
+      supportsRoomMemory &&
+      supportsDecisions &&
+      supportsSecretInput &&
+      supportsLiveRuns
+    ) {
+      return source
+    }
     const kind = `${supportsOrcaPlatform ? 'orca' : 'no-orca'}:${
       supportsExtendedPlatforms ? 'ext' : 'no-ext'
     }:${supportsRoomMemory ? 'mem' : 'no-mem'}:${
       supportsDecisions ? (supportsSecretInput ? 'secrets' : 'decisions') : 'legacy'
-    }`
+    }:${supportsLiveRuns ? 'live' : 'no-live'}`
     const cached = this.filteredSnapshotCache.get(kind)
     if (cached?.source === source) return cached.filtered
     let filtered = allPlatforms
@@ -1065,18 +1130,19 @@ export class MobileSyncServer {
     if (!supportsDecisions) filtered = stripDecisionsFromMobileSnapshot(filtered)
     else if (!supportsSecretInput) filtered = stripSecretInputFromMobileSnapshot(filtered)
     if (!supportsRoomMemory) filtered = stripRoomMemoryFromMobileSnapshot(filtered)
+    if (!supportsLiveRuns) filtered = stripLiveRunsFromMobileSnapshot(filtered)
     this.filteredSnapshotCache.set(kind, { source, filtered })
     return filtered
   }
 
-  /** Snapshot as a client may see it: unsupported platforms, decisions, and room memory stripped unless advertised. */
+  /** Snapshot as a client may see it: unsupported platforms, decisions, room memory, and live runs stripped unless advertised. */
   private snapshotForClient(capabilities: ClientPayloadCapabilities = {}): MobileWorkspaceSnapshot {
     return this.filterSnapshotForClient(this.latestSnapshot, capabilities)
   }
 
   /** Full-snapshot frame for one client (revision only for patch-capable clients, as before). */
   private encodeSnapshotForClient(client: ClientSocket): string {
-    const encoder = client.supportsDecisions ? this.snapshotJson : this.legacySnapshotJson
+    const encoder = client.supportsDecisions && client.supportsLiveRuns ? this.snapshotJson : this.legacySnapshotJson
     return encoder.encodeSnapshotEvent(
       this.snapshotForClient(client),
       client.supportsSnapshotPatch ? this.syncRevision : undefined,
@@ -1091,11 +1157,12 @@ export class MobileSyncServer {
 
   private patchForClient(
     patch: MobileWorkspaceSnapshotPatch,
-    client: Pick<ClientSocket, 'supportsDecisions' | 'supportsSecretInput' | 'supportsRoomMemory'>
+    client: Pick<ClientSocket, 'supportsDecisions' | 'supportsSecretInput' | 'supportsRoomMemory' | 'supportsLiveRuns'>
   ): MobileWorkspaceSnapshotPatch {
     let outgoing = client.supportsDecisions ? patch : stripDecisionsFromMobileSnapshotPatch(patch)
     if (!client.supportsSecretInput) outgoing = stripSecretInputFromMobileSnapshotPatch(outgoing)
     if (!client.supportsRoomMemory) outgoing = stripRoomMemoryFromMobileSnapshotPatch(outgoing)
+    if (!client.supportsLiveRuns) outgoing = stripLiveRunsFromMobileSnapshotPatch(outgoing)
     return outgoing
   }
 
@@ -1109,7 +1176,7 @@ export class MobileSyncServer {
       if (this.clientAcceptsPatches(client) && patch) {
         const kind = `patch:${client.supportsDecisions ? (client.supportsSecretInput ? 'secrets' : 'decisions') : 'legacy'}:${
           client.supportsRoomMemory ? 'mem' : 'no-mem'
-        }`
+        }:${client.supportsLiveRuns ? 'live' : 'no-live'}`
         let patchEncoded = encodedByClientKind.get(kind)
         if (patchEncoded === undefined) {
           const outgoing = this.patchForClient(patch, client)
@@ -1124,7 +1191,7 @@ export class MobileSyncServer {
           client.supportsSnapshotPatch ? 'versioned' : 'plain'
         }:${client.supportsRoomCreate ? 'room-create' : 'base'}:${
           client.supportsDecisions ? (client.supportsSecretInput ? 'secrets' : 'decisions') : 'no-decisions'
-        }`
+        }:${client.supportsLiveRuns ? 'live' : 'no-live'}`
         let encoded = encodedByClientKind.get(kind)
         if (encoded === undefined) {
           encoded = { text: this.encodeSnapshotForClient(client) }
@@ -1243,7 +1310,9 @@ export class MobileSyncServer {
           client.supportsExtendedPlatforms ? 'ext' : 'no-ext'
         }:${client.supportsRoomMemory ? 'mem' : 'no-mem'}:${
           client.supportsRoomCreate ? 'room-create' : 'base'
-        }:${client.supportsDecisions ? (client.supportsSecretInput ? 'secrets' : 'decisions') : 'no-decisions'}`
+        }:${client.supportsDecisions ? (client.supportsSecretInput ? 'secrets' : 'decisions') : 'no-decisions'}:${
+          client.supportsLiveRuns ? 'live' : 'no-live'
+        }`
         let encoded = encodedByKind.get(kind)
         if (encoded === undefined) {
           const capabilities = serverCapabilitiesForMobileClient(client)
@@ -1262,7 +1331,7 @@ export class MobileSyncServer {
       if (event.type === 'snapshot_patch') {
         const patchKind = `patch:${!client.supportsDecisions ? 'legacy' : client.supportsSecretInput ? 'secrets' : 'no-secrets'}:${
           client.supportsRoomMemory ? 'mem' : 'no-mem'
-        }`
+        }:${client.supportsLiveRuns ? 'live' : 'no-live'}`
         let encoded = encodedByKind.get(patchKind)
         if (encoded === undefined) {
           const outgoing = this.patchForClient(event.patch, client)
@@ -1318,6 +1387,7 @@ export class MobileSyncServer {
       supportsRoomCreate?: boolean
       supportsDecisions?: boolean
       supportsSecretInput?: boolean
+      supportsLiveRuns?: boolean
     } = {}
   ): Promise<void> {
     const client: ClientSocket = {
@@ -1331,7 +1401,8 @@ export class MobileSyncServer {
       supportsRoomMemory: Boolean(capabilities.supportsRoomMemory),
       supportsRoomCreate: Boolean(capabilities.supportsRoomCreate),
       supportsDecisions: Boolean(capabilities.supportsDecisions),
-      supportsSecretInput: Boolean(capabilities.supportsDecisions && capabilities.supportsSecretInput)
+      supportsSecretInput: Boolean(capabilities.supportsDecisions && capabilities.supportsSecretInput),
+      supportsLiveRuns: Boolean(capabilities.supportsLiveRuns)
     }
     this.recordDeviceCapabilities(deviceId, client)
     ws.on('error', () => this.dropSocket(ws))
@@ -1405,6 +1476,13 @@ export class MobileSyncServer {
             !client.supportsSecretInput
           ) {
             client.supportsSecretInput = true
+            upgraded = true
+          }
+          if (
+            msg.capabilities.includes(MOBILE_SYNC_LIVE_RUNS_CAPABILITY) &&
+            !client.supportsLiveRuns
+          ) {
+            client.supportsLiveRuns = true
             upgraded = true
           }
           if (upgraded) this.recordDeviceCapabilities(client.deviceId, client)
@@ -1632,7 +1710,8 @@ export class MobileSyncServer {
             supportsExtendedPlatforms: pairCaps.has(MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY),
             supportsRoomMemory: pairCaps.has(MOBILE_SYNC_ROOM_MEMORY_CAPABILITY),
             supportsDecisions: pairCaps.has(MOBILE_SYNC_DECISIONS_CAPABILITY),
-            supportsSecretInput: pairCaps.has(MOBILE_SYNC_SECRET_INPUT_CAPABILITY)
+            supportsSecretInput: pairCaps.has(MOBILE_SYNC_SECRET_INPUT_CAPABILITY),
+            supportsLiveRuns: pairCaps.has(MOBILE_SYNC_LIVE_RUNS_CAPABILITY)
           }),
           ...(serverCaps ? { capabilities: serverCaps } : {}),
           ...(directCredentialsEnc ? { directCredentialsEnc } : {})
@@ -1680,7 +1759,8 @@ export class MobileSyncServer {
               supportsExtendedPlatforms: caps.has(MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY),
               supportsRoomMemory: caps.has(MOBILE_SYNC_ROOM_MEMORY_CAPABILITY),
               supportsDecisions: caps.has(MOBILE_SYNC_DECISIONS_CAPABILITY),
-              supportsSecretInput: caps.has(MOBILE_SYNC_SECRET_INPUT_CAPABILITY)
+              supportsSecretInput: caps.has(MOBILE_SYNC_SECRET_INPUT_CAPABILITY),
+              supportsLiveRuns: caps.has(MOBILE_SYNC_LIVE_RUNS_CAPABILITY)
             }),
             ...(includeSyncCursor
               ? { snapshotRevision: this.syncRevision, snapshotEpoch: this.syncEpoch }
@@ -1689,6 +1769,87 @@ export class MobileSyncServer {
           })
         } else {
           sendJson(res, 401, { ok: false, message: '设备未授权或已被电脑端移除' })
+        }
+        return
+      }
+
+      if (method === 'GET' && pathname === '/api/mobile/v1/prompt-templates') {
+        if (!this.devices.has(device.deviceId)) {
+          sendJson(res, 401, { ok: false, message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        sendJson(res, 200, { ok: true, templates: this.readPromptTemplates() })
+        return
+      }
+
+      const liveRunStopMatch = /^\/api\/mobile\/v1\/live-runs\/([^/]+)\/stop$/.exec(pathname)
+      if (method === 'POST' && liveRunStopMatch) {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        const runId = safeDecodePathSegment(liveRunStopMatch[1]!)
+        if (runId === null) {
+          sendJson(res, 404, { ok: false, code: 'run_not_found', message: 'Live run not found' })
+          return
+        }
+        const stop = this.options.onStopLiveRun
+        if (!stop) {
+          sendJson(res, 503, { ok: false, code: 'unavailable', message: 'Desktop is unavailable' })
+          return
+        }
+        const result = await stop(runId)
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else {
+          sendJson(res, 200, { ok: true, stopped: result.stopped })
+        }
+        return
+      }
+
+      const botExportMatch = /^\/api\/mobile\/v1\/bots\/([^/]+)\/export$/.exec(pathname)
+      const roomExportMatch = /^\/api\/mobile\/v1\/rooms\/([^/]+)\/export$/.exec(pathname)
+      if (method === 'GET' && (botExportMatch || roomExportMatch)) {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        const rawFormat = searchParams.get('format')
+        const format = rawFormat === null || rawFormat === '' ? 'md' : rawFormat
+        if (!isTranscriptExportFormat(format)) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'invalid_request',
+            message: 'format must be "md" or "json"'
+          })
+          return
+        }
+        const targetId = safeDecodePathSegment((botExportMatch ?? roomExportMatch)![1]!)?.trim() ?? ''
+        const caps = this.requestCapabilities(req, searchParams)
+        const allowedPlatforms = mobilePlatformsForCapabilities({
+          supportsOrcaPlatform: caps.has(MOBILE_SYNC_ORCA_PLATFORM_CAPABILITY),
+          supportsExtendedPlatforms: caps.has(MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY)
+        })
+        if (botExportMatch) {
+          const platform = targetId ? this.platformOfBot(targetId) : undefined
+          // A bot on a platform this client cannot decode is stripped from its snapshot; treat it as absent.
+          if (!targetId || (platform !== undefined && !allowedPlatforms.has(platform))) {
+            sendJson(res, 404, { ok: false, code: 'not_found', message: 'Bot not found' })
+            return
+          }
+        } else if (!targetId) {
+          sendJson(res, 404, { ok: false, code: 'not_found', message: 'Room not found' })
+          return
+        }
+        const result = await this.exportTranscript({
+          target: botExportMatch ? { kind: 'bot', botId: targetId } : { kind: 'room', roomId: targetId },
+          format,
+          allowedPlatforms: [...allowedPlatforms]
+        })
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else {
+          sendJson(res, 200, result)
         }
         return
       }
@@ -1992,6 +2153,62 @@ export class MobileSyncServer {
       for (const cap of parseCapabilities(headerCaps)) caps.add(cap)
     }
     return caps
+  }
+
+  /** Prompt templates for `GET /prompt-templates`; an unavailable or failing store yields an empty list. */
+  private readPromptTemplates(): MobilePromptTemplate[] {
+    try {
+      return sanitizeMobilePromptTemplates(this.options.listPromptTemplates?.())
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * Dispatches a transcript export to the renderer and re-applies every wire invariant in main:
+   * requested format, sanitized filename, format MIME type, and the surrogate-safe 2 MiB cap.
+   */
+  private async exportTranscript(command: MobileTranscriptExportCommand): Promise<MobileTranscriptExportResult> {
+    const dispatch = this.options.onExportTranscript
+    if (!dispatch) return { ok: false, status: 503, code: 'unavailable', message: 'Desktop is unavailable' }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<MobileTranscriptExportResult>((resolve) => {
+      timer = setTimeout(
+        () => resolve(MOBILE_TRANSCRIPT_EXPORT_UNCONFIRMED),
+        this.options.sendAckTimeoutMs ?? SEND_ACK_TIMEOUT_MS
+      )
+      timer.unref?.()
+    })
+    let raw: MobileTranscriptExportResult
+    try {
+      raw = await Promise.race([
+        Promise.resolve()
+          .then(() => dispatch(command))
+          .catch((): MobileTranscriptExportResult => MOBILE_TRANSCRIPT_EXPORT_UNCONFIRMED),
+        timeout
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    if (!raw || typeof raw !== 'object') return MOBILE_TRANSCRIPT_EXPORT_UNCONFIRMED
+    if (!raw.ok) {
+      const status = raw.status === 400 || raw.status === 404 ? raw.status : 503
+      const code = status === 400 ? 'invalid_request' : status === 404 ? 'not_found' : 'unavailable'
+      return { ok: false, status, code, message: typeof raw.message === 'string' ? raw.message : 'Export failed' }
+    }
+    const format: TranscriptExportFormat = command.format
+    const clamped = clampTranscriptContentBytes(
+      typeof raw.content === 'string' ? raw.content : '',
+      MOBILE_TRANSCRIPT_EXPORT_MAX_BYTES
+    )
+    return {
+      ok: true,
+      format,
+      filename: sanitizeExportFilename(typeof raw.filename === 'string' ? raw.filename : '', format),
+      mimeType: transcriptExportMimeType(format),
+      content: clamped.content,
+      truncated: clamped.truncated || raw.truncated === true
+    }
   }
 
   /** Shapes a single room echoed by `POST /rooms` to what this client can decode/render. */

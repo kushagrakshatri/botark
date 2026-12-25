@@ -1,4 +1,5 @@
 import type { HermesApprovalView, MuseMediaPartView, MuseToolCallView } from './ipc'
+import type { TranscriptExportFormat } from './transcriptExport'
 
 export type MobilePlatformId =
   | 'meta-muse'
@@ -90,7 +91,9 @@ export const MOBILE_SYNC_CHANNELS = {
   decideDecisionCommand: 'bothub:mobile-sync:decide-decision-command',
   decideDecisionCommandResult: 'bothub:mobile-sync:decide-decision-command-result',
   sendConclusionCommand: 'bothub:mobile-sync:send-conclusion-command',
-  sendConclusionCommandResult: 'bothub:mobile-sync:send-conclusion-command-result'
+  sendConclusionCommandResult: 'bothub:mobile-sync:send-conclusion-command-result',
+  exportTranscriptCommand: 'bothub:mobile-sync:export-transcript-command',
+  exportTranscriptCommandResult: 'bothub:mobile-sync:export-transcript-command-result'
 } as const
 
 export interface MobileSyncedAccount {
@@ -338,6 +341,36 @@ export interface MobileSyncedDecision {
   miniApp?: MobileSyncedDecisionMiniApp
 }
 
+export const MOBILE_LIVE_RUNS_MAX_ENTRIES = 64
+export const MOBILE_LIVE_RUN_SUMMARY_MAX_CHARS = 120
+
+/**
+ * Wire view of an in-flight bot request or room turn (`live-runs-v1`), projected from the
+ * main-process `ActiveRunsRegistry`. Internal correlation ids (`accountId`, `agentId`,
+ * `sessionId`, owner ids) never appear; `lastSummary` is a sanitized short phase/tool label.
+ */
+export interface MobileSyncedLiveRun {
+  runId: string
+  kind: 'bot' | 'room'
+  botId?: string
+  botName: string
+  /**
+   * Omitted when the platform is not allowed for this client (see
+   * `stripUnsupportedPlatformsFromMobileSnapshot`) or is not a mobile platform id. The run stays.
+   */
+  platformId?: MobilePlatformId
+  roomId?: string
+  roomTitle?: string
+  phase: 'queued' | 'connecting' | 'streaming' | 'waiting_tool' | 'waiting_approval' | 'retrying'
+  /** Epoch ms. */
+  startedAt: number
+  /** Epoch ms. */
+  lastActivityAt: number
+  stuck: boolean
+  /** Sanitized, at most `MOBILE_LIVE_RUN_SUMMARY_MAX_CHARS` chars; never prompts, message bodies, or secrets. */
+  lastSummary?: string
+}
+
 export interface MobileWorkspaceSnapshot {
   version: 1
   updatedAtMs: number
@@ -350,6 +383,8 @@ export interface MobileWorkspaceSnapshot {
   approvals: Record<string, MobileSyncedApproval[]>
   rooms?: MobileSyncedRoom[]
   decisions?: MobileSyncedDecision[]
+  /** Sent only to clients that advertise `live-runs-v1`; capped at `MOBILE_LIVE_RUNS_MAX_ENTRIES`. */
+  activeRuns?: MobileSyncedLiveRun[]
 }
 
 // Optional metadata used only on the existing desktop snapshot IPC channel.
@@ -415,6 +450,14 @@ export const MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY = 'extended-platforms-v1'
  * memory blobs.
  */
 export const MOBILE_SYNC_ROOM_MEMORY_CAPABILITY = 'room-memory-v1' as const
+
+/**
+ * Companion clients advertise this (pair body / `?caps=` / `X-Botark-Capabilities`
+ * / WS `hello`) once they render `MobileWorkspaceSnapshot.activeRuns` and call
+ * `POST /api/mobile/v1/live-runs/:runId/stop`. Clients without it never receive the
+ * `activeRuns` key in snapshots or patches, keeping legacy payloads byte-identical.
+ */
+export const MOBILE_SYNC_LIVE_RUNS_CAPABILITY = 'live-runs-v1' as const
 
 export function serverCapabilitiesForMobileClient(capabilities: {
   supportsRoomCreate?: boolean
@@ -492,7 +535,8 @@ export function stripDecisionsFromMobileSnapshot(
     accounts: snapshot.accounts,
     messages: snapshot.messages,
     approvals,
-    ...(snapshot.rooms !== undefined ? { rooms: snapshot.rooms } : {})
+    ...(snapshot.rooms !== undefined ? { rooms: snapshot.rooms } : {}),
+    ...(snapshot.activeRuns !== undefined ? { activeRuns: snapshot.activeRuns } : {})
   }
 }
 
@@ -528,10 +572,10 @@ export const MOBILE_ROOM_GOAL_MAX_CHARS = 8_000
  * Returns a snapshot containing only platforms in `allowedPlatforms`: bots and
  * accounts on other platforms are dropped, messages/approvals belonging to them
  * are dropped, a selected disallowed bot becomes `null`, disallowed non-internal
- * decisions are dropped, and room members lose a disallowed `platformId` (the
- * member itself stays). Pure; returns the input unchanged (same reference) when
- * every platform is allowed, and otherwise reuses untouched sections, message
- * tails, and rooms by reference.
+ * decisions are dropped, room members and active runs lose a disallowed
+ * `platformId` (the member / run itself stays). Pure; returns the input unchanged
+ * (same reference) when every platform is allowed, and otherwise reuses untouched
+ * sections, message tails, rooms, and runs by reference.
  */
 export function stripUnsupportedPlatformsFromMobileSnapshot(
   snapshot: MobileWorkspaceSnapshot,
@@ -551,11 +595,15 @@ export function stripUnsupportedPlatformsFromMobileSnapshot(
   const hasDisallowedDecision = (snapshot.decisions ?? []).some((decision) =>
     isDecisionForUnsupportedPlatform(decision, disallowedBotIds, disallowedAccountIds, allowedPlatforms)
   )
+  const hasDisallowedActiveRun = (snapshot.activeRuns ?? []).some(
+    (run) => run.platformId !== undefined && !allowedPlatforms.has(run.platformId)
+  )
   if (
     disallowedBotIds.size === 0 &&
     disallowedAccountIds.size === 0 &&
     !hasDisallowedRoomMember &&
-    !hasDisallowedDecision
+    !hasDisallowedDecision &&
+    !hasDisallowedActiveRun
   ) {
     return snapshot
   }
@@ -600,6 +648,15 @@ export function stripUnsupportedPlatformsFromMobileSnapshot(
       )
     : undefined
 
+  let activeRuns = snapshot.activeRuns
+  if (activeRuns && hasDisallowedActiveRun) {
+    activeRuns = activeRuns.map((run) => {
+      if (run.platformId === undefined || allowedPlatforms.has(run.platformId)) return run
+      const { platformId: _omitted, ...rest } = run
+      return rest
+    })
+  }
+
   return {
     version: 1,
     updatedAtMs: snapshot.updatedAtMs,
@@ -614,7 +671,8 @@ export function stripUnsupportedPlatformsFromMobileSnapshot(
     messages,
     approvals,
     ...(rooms !== undefined ? { rooms } : {}),
-    ...(decisions !== undefined ? { decisions } : {})
+    ...(decisions !== undefined ? { decisions } : {}),
+    ...(activeRuns !== undefined ? { activeRuns } : {})
   }
 }
 
@@ -650,6 +708,19 @@ export function stripRoomMemoryFromMobileSnapshot(
   return { ...snapshot, rooms: rooms.map(stripRoomMemoryFields) }
 }
 
+/**
+ * Returns a snapshot without `activeRuns`, for clients that have not advertised
+ * `MOBILE_SYNC_LIVE_RUNS_CAPABILITY`. Preserves canonical key order and returns the
+ * input unchanged (same reference) when `activeRuns` is absent.
+ */
+export function stripLiveRunsFromMobileSnapshot(
+  snapshot: MobileWorkspaceSnapshot
+): MobileWorkspaceSnapshot {
+  if (snapshot.activeRuns === undefined) return snapshot
+  const { activeRuns: _activeRuns, ...rest } = snapshot
+  return rest
+}
+
 export type MobileSyncedRoomPatch =
   | MobileSyncedRoom
   | (Omit<Partial<MobileSyncedRoom>, 'id'> & { id: string })
@@ -673,6 +744,7 @@ export interface MobileWorkspaceSnapshotPatch {
     remove: string[]
   }
   decisions?: MobileSyncedDecision[]
+  activeRuns?: MobileSyncedLiveRun[]
 }
 
 /** Strips `decisions-v1` fields from a patch while keeping revision continuity for legacy patch clients. */
@@ -692,7 +764,8 @@ export function stripDecisionsFromMobileSnapshotPatch(
     ...(patch.accounts !== undefined ? { accounts: patch.accounts } : {}),
     ...(approvals !== undefined ? { approvals } : {}),
     ...(patch.messages !== undefined ? { messages: patch.messages } : {}),
-    ...(patch.rooms !== undefined ? { rooms: patch.rooms } : {})
+    ...(patch.rooms !== undefined ? { rooms: patch.rooms } : {}),
+    ...(patch.activeRuns !== undefined ? { activeRuns: patch.activeRuns } : {})
   }
 }
 
@@ -759,6 +832,19 @@ export function stripRoomMemoryFromMobileSnapshotPatch(
       remove: patch.rooms!.remove
     }
   }
+}
+
+/**
+ * Strips `activeRuns` from a patch for clients that have not advertised
+ * `MOBILE_SYNC_LIVE_RUNS_CAPABILITY`. A patch whose only change was `activeRuns`
+ * becomes a header-only no-op, keeping revision continuity intact.
+ */
+export function stripLiveRunsFromMobileSnapshotPatch(
+  patch: MobileWorkspaceSnapshotPatch
+): MobileWorkspaceSnapshotPatch {
+  if (patch.activeRuns === undefined) return patch
+  const { activeRuns: _activeRuns, ...rest } = patch
+  return rest
 }
 
 const OPTIONAL_ROOM_KEYS = ['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory', 'promptBudget', 'branchOrigin'] as const
@@ -841,6 +927,10 @@ export function diffMobileSnapshots(
   }
   if (prev.decisions !== next.decisions && next.decisions !== undefined) {
     patch.decisions = next.decisions
+    changed = true
+  }
+  if (prev.activeRuns !== next.activeRuns && next.activeRuns !== undefined) {
+    patch.activeRuns = next.activeRuns
     changed = true
   }
 
@@ -947,6 +1037,7 @@ export function applyMobileSnapshotPatch(
   }
 
   const decisions = patch.decisions !== undefined ? patch.decisions : base.decisions
+  const activeRuns = patch.activeRuns !== undefined ? patch.activeRuns : base.activeRuns
 
   return {
     version: 1,
@@ -959,7 +1050,8 @@ export function applyMobileSnapshotPatch(
     messages,
     approvals: patch.approvals ?? base.approvals,
     ...(rooms !== undefined ? { rooms } : {}),
-    ...(decisions !== undefined ? { decisions } : {})
+    ...(decisions !== undefined ? { decisions } : {}),
+    ...(activeRuns !== undefined ? { activeRuns } : {})
   }
 }
 
@@ -1228,6 +1320,66 @@ export type MobileRoomSendConclusionResult =
       ok: false
       status: 400 | 404 | 409 | 503
       code: MobileRoomSendConclusionErrorCode
+      message: string
+    }
+
+/* -------------------------------------------------------------------------- */
+/* Mobile P1: live runs stop, prompt templates & transcript export            */
+/* -------------------------------------------------------------------------- */
+
+export const MOBILE_PROMPT_TEMPLATES_MAX_COUNT = 200
+export const MOBILE_PROMPT_TEMPLATE_BODY_MAX_BYTES = 16 * 1024
+/** UTF-8 byte cap on `content` returned by the mobile transcript export endpoints. */
+export const MOBILE_TRANSCRIPT_EXPORT_MAX_BYTES = 2 * 1024 * 1024
+
+/** Public prompt template projection for `GET /api/mobile/v1/prompt-templates`. */
+export interface MobilePromptTemplate {
+  id: string
+  title: string
+  description?: string
+  trigger?: string
+  category?: string
+  /** At most `MOBILE_PROMPT_TEMPLATE_BODY_MAX_BYTES` UTF-8 bytes. */
+  body: string
+  /** User-fillable `{{variable}}` names in first-appearance order (built-in cursor/clipboard/date/bot excluded). */
+  variables: string[]
+  /** Epoch ms. */
+  updatedAt: number
+}
+
+export type MobileLiveRunStopErrorCode = 'run_not_found' | 'unavailable'
+
+export type MobileLiveRunStopResult =
+  | { ok: true; stopped: boolean }
+  | { ok: false; status: 404 | 503; code: MobileLiveRunStopErrorCode; message: string }
+
+export type MobileTranscriptExportTarget =
+  | { kind: 'bot'; botId: string }
+  | { kind: 'room'; roomId: string }
+
+/** Main -> renderer request to render a whitelisted transcript export for an authenticated device. */
+export interface MobileTranscriptExportCommand {
+  target: MobileTranscriptExportTarget
+  format: TranscriptExportFormat
+  /** Platforms this client may decode; bots on any other platform must return `not_found`. */
+  allowedPlatforms: readonly MobilePlatformId[]
+}
+
+export type MobileTranscriptExportErrorCode = 'invalid_request' | 'not_found' | 'unavailable'
+
+export type MobileTranscriptExportResult =
+  | {
+      ok: true
+      format: TranscriptExportFormat
+      filename: string
+      mimeType: string
+      content: string
+      truncated: boolean
+    }
+  | {
+      ok: false
+      status: 400 | 404 | 503
+      code: MobileTranscriptExportErrorCode
       message: string
     }
 

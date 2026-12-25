@@ -4,15 +4,26 @@ import {
   createMobileSnapshotBuilder,
   resolveMediaForMobile
 } from './mobileSnapshotBuilder'
+import {
+  acquireDesktopLiveRunsSync,
+  refreshDesktopLiveRuns,
+  useDesktopLiveRunsStore
+} from './desktopLiveRunsSync'
 import { adapterRegistry } from '@adapters/registry'
 import type { AdapterEvent, PlatformId } from '@adapters/types'
+import type { DesktopLiveRunView } from '@shared/dispatchMcp'
 import { createId } from '@shared/id'
 import {
   diffMobileSnapshots,
+  MOBILE_ALL_PLATFORM_IDS,
+  MOBILE_LIVE_RUN_SUMMARY_MAX_CHARS,
+  MOBILE_LIVE_RUNS_MAX_ENTRIES,
   MOBILE_ROOM_DEFAULT_TURN_LIMIT,
+  MOBILE_TRANSCRIPT_EXPORT_MAX_BYTES,
   validateMobileRoomCreateInput,
   type MobileDecisionDecideCommand,
   type MobileDecisionDecideResult,
+  type MobilePlatformId,
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
   type MobileRoomSendCommand,
@@ -22,14 +33,33 @@ import {
   type MobileSendResult,
   type MobileSyncedApproval,
   type MobileSyncedDecision,
+  type MobileSyncedLiveRun,
   type MobileSyncStateView,
+  type MobileTranscriptExportCommand,
+  type MobileTranscriptExportResult,
   type MobileWorkspaceSnapshot,
   type MobileWorkspaceSnapshotUpdate
 } from '@shared/mobileSync'
+import {
+  clampTranscriptContentBytes,
+  sanitizeExportFilename,
+  serializeTranscriptJson,
+  serializeTranscriptMarkdown,
+  toWellFormedText,
+  transcriptExportMimeType,
+  type TranscriptDocument
+} from '@shared/transcriptExport'
 import { getBridge } from '@/lib/bridge'
-import { isHumanRoomMessage, supportsCollabRooms } from '@/rooms/model'
+import {
+  buildBotTranscript,
+  buildRoomTranscript,
+  platformDisplayName,
+  transcriptMarkdownLabels
+} from '@/lib/conversationExport'
+import { isHumanRoomMessage, supportsCollabRooms, type CollabRoom } from '@/rooms/model'
 import { addRoom, sendBranchConclusionToParent, stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
+import { usePrefsStore } from '@/store/prefsStore'
 import {
   collectApprovalDecisions,
   createAdapterApprovalDecisionSource,
@@ -53,6 +83,9 @@ import { useDsBotSecretsStore } from '@/store/dsBotSecretsStore'
 const SNAPSHOT_DEBOUNCE_MS = 750
 const SNAPSHOT_MAX_WAIT_MS = 3_000
 const MAX_RECENT_ROOM_CREATES = 256
+const MOBILE_LIVE_RUN_LABEL_MAX_CHARS = 120
+const MOBILE_PLATFORM_ID_SET: ReadonlySet<string> = new Set(MOBILE_ALL_PLATFORM_IDS)
+const LIVE_RUN_UNSAFE_CHARS_RE = /[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g
 const DEFAULT_MOBILE_DECISION_SOURCES: readonly DecisionSource[] = [
   dispatchDecisionSource,
   miniAppDecisionSource,
@@ -290,6 +323,119 @@ function createCompanionRoom(
   }
 }
 
+function cleanLiveRunLabel(raw: unknown, maxChars: number): string {
+  if (typeof raw !== 'string') return ''
+  const cleaned = toWellFormedText(raw).replace(LIVE_RUN_UNSAFE_CHARS_RE, ' ').replace(/\s+/g, ' ').trim()
+  // Re-apply `toWellFormedText` after slicing so truncation never splits a surrogate pair.
+  return cleaned ? toWellFormedText(cleaned.slice(0, maxChars)) : ''
+}
+
+function sameMobileLiveRun(a: MobileSyncedLiveRun, b: MobileSyncedLiveRun): boolean {
+  return (
+    a.runId === b.runId &&
+    a.kind === b.kind &&
+    a.botId === b.botId &&
+    a.botName === b.botName &&
+    a.platformId === b.platformId &&
+    a.roomId === b.roomId &&
+    a.roomTitle === b.roomTitle &&
+    a.phase === b.phase &&
+    a.startedAt === b.startedAt &&
+    a.lastActivityAt === b.lastActivityAt &&
+    a.stuck === b.stuck &&
+    a.lastSummary === b.lastSummary
+  )
+}
+
+/**
+ * Whitelist projection from the desktop Live Runs store (fed by the main-process
+ * `ActiveRunsRegistry`, whose `lastSummary` is already secret-redacted) to `activeRuns`
+ * (`live-runs-v1`). Caps at 64 entries, omits non-mobile `platformId`s, attaches live room
+ * titles, and reuses `previous` entries/array by reference for structural-sharing diffs.
+ */
+export function mapDesktopRunsToMobileActiveRuns(
+  runs: readonly DesktopLiveRunView[],
+  rooms: readonly CollabRoom[],
+  previous?: readonly MobileSyncedLiveRun[]
+): MobileSyncedLiveRun[] {
+  const roomTitleById = new Map<string, string>()
+  for (const room of rooms) {
+    const title = cleanLiveRunLabel(room.title, MOBILE_LIVE_RUN_LABEL_MAX_CHARS)
+    if (title) roomTitleById.set(room.id, title)
+  }
+  const next: MobileSyncedLiveRun[] = []
+  let identical = previous !== undefined && runs.length <= MOBILE_LIVE_RUNS_MAX_ENTRIES && previous.length === Math.min(runs.length, MOBILE_LIVE_RUNS_MAX_ENTRIES)
+  for (const run of runs) {
+    if (next.length >= MOBILE_LIVE_RUNS_MAX_ENTRIES) break
+    if (!run || typeof run.runId !== 'string' || !run.runId.trim()) continue
+    if (run.kind !== 'bot' && run.kind !== 'room') continue
+    const botId = typeof run.botId === 'string' ? run.botId.trim() : ''
+    const roomId = typeof run.roomId === 'string' ? run.roomId.trim() : ''
+    const roomTitle = roomId ? roomTitleById.get(roomId) : undefined
+    const platformId = MOBILE_PLATFORM_ID_SET.has(run.platformId) ? (run.platformId as MobilePlatformId) : undefined
+    const lastSummary = cleanLiveRunLabel(run.lastSummary, MOBILE_LIVE_RUN_SUMMARY_MAX_CHARS)
+    const mapped: MobileSyncedLiveRun = {
+      runId: run.runId,
+      kind: run.kind,
+      ...(botId ? { botId } : {}),
+      botName: cleanLiveRunLabel(run.botName, MOBILE_LIVE_RUN_LABEL_MAX_CHARS) || run.runId,
+      ...(platformId ? { platformId } : {}),
+      ...(roomId ? { roomId } : {}),
+      ...(roomTitle ? { roomTitle } : {}),
+      phase: run.phase,
+      startedAt: Number.isFinite(run.startedAt) ? run.startedAt : 0,
+      lastActivityAt: Number.isFinite(run.lastActivityAt) ? run.lastActivityAt : 0,
+      stuck: run.stuck === true,
+      ...(lastSummary ? { lastSummary } : {})
+    }
+    const prev = previous?.[next.length]
+    const chosen = prev && sameMobileLiveRun(prev, mapped) ? prev : mapped
+    if (chosen !== prev) identical = false
+    next.push(chosen)
+  }
+  if (identical && previous && previous.length === next.length) return previous as MobileSyncedLiveRun[]
+  return next
+}
+
+/**
+ * Renders a bot or room transcript for `GET /api/mobile/v1/(bots|rooms)/:id/export` using the
+ * desktop whitelist serializers. Bots on platforms outside `command.allowedPlatforms` are
+ * treated as absent so legacy clients never receive stripped-platform transcripts.
+ */
+export function buildMobileTranscriptExport(command: MobileTranscriptExportCommand): MobileTranscriptExportResult {
+  const locale = usePrefsStore.getState().locale
+  let doc: TranscriptDocument
+  if (command.target.kind === 'bot') {
+    const botId = command.target.botId
+    const state = useBotStore.getState()
+    const bot = state.bots.find((candidate) => candidate.id === botId)
+    if (!bot || !command.allowedPlatforms.includes(bot.platformId as MobilePlatformId)) {
+      return { ok: false, status: 404, code: 'not_found', message: 'Bot not found on the desktop' }
+    }
+    doc = buildBotTranscript(bot, platformDisplayName(bot.platformId), state.messages[bot.id] ?? [], locale)
+  } else {
+    const roomId = command.target.roomId
+    const room = useRooms.getState().rooms.find((candidate) => candidate.id === roomId)
+    if (!room) {
+      return { ok: false, status: 404, code: 'not_found', message: 'Room not found on the desktop' }
+    }
+    doc = buildRoomTranscript(room, locale)
+  }
+  const format = command.format
+  const rendered = format === 'md'
+    ? serializeTranscriptMarkdown(doc, transcriptMarkdownLabels(locale))
+    : serializeTranscriptJson(doc)
+  const clamped = clampTranscriptContentBytes(rendered, MOBILE_TRANSCRIPT_EXPORT_MAX_BYTES)
+  return {
+    ok: true,
+    format,
+    filename: sanitizeExportFilename(doc.title, format),
+    mimeType: transcriptExportMimeType(format),
+    content: clamped.content,
+    truncated: clamped.truncated
+  }
+}
+
 export interface MobileSyncBridgeOptions {
   decisionSources?: readonly DecisionSource[]
 }
@@ -332,9 +478,19 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     mobileSync.pushSnapshot(payload)
   }
 
+  let latestActiveRuns: MobileSyncedLiveRun[] = []
+  const recomputeActiveRuns = (): MobileSyncedLiveRun[] => {
+    latestActiveRuns = mapDesktopRunsToMobileActiveRuns(
+      useDesktopLiveRunsStore.getState().runs,
+      useRooms.getState().rooms,
+      latestActiveRuns
+    )
+    return latestActiveRuns
+  }
+
   const pushWorkspaceSnapshot = (): MobileWorkspaceSnapshot => {
     const syncedDecisions = recomputeDecisions()
-    const next = buildSnapshot(scheduleSnapshotPush, latestApprovals, syncedDecisions)
+    const next = buildSnapshot(scheduleSnapshotPush, latestApprovals, syncedDecisions, recomputeActiveRuns())
     if (!lastSyncedSnapshot || !mobileSync.pushSnapshotPatch) {
       sendFullSnapshot(next)
       return next
@@ -491,6 +647,12 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     }
   })
 
+  // Push when the main-process Active Runs Registry reports a new, updated, or finished run.
+  const unsubLiveRuns = useDesktopLiveRunsStore.subscribe((state, prev) => {
+    if (state.runs !== prev.runs) scheduleSnapshotPush()
+  })
+  const releaseLiveRunsSync = acquireDesktopLiveRunsSync()
+
   // Forward real-time streaming deltas, typing, status, and approvals immediately
   // for every platform; the main-process server filters per client capability.
   const handleAdapterEvent = (platformId: PlatformId, event: AdapterEvent) => {
@@ -574,6 +736,9 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     })
   )
   const unsubscribeDecisionDecide = mobileSync.onDecideDecisionCommand?.(handleDecideDecisionCommand)
+  const unsubscribeExportTranscript = mobileSync.onExportTranscriptCommand?.((command) =>
+    buildMobileTranscriptExport(command)
+  )
 
   // Execute the remaining commands sent from paired devices.
   const unsubCommands = mobileSync.onCommand((cmd) => {
@@ -630,15 +795,19 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     else if (!hadClients) {
       refreshApprovalTargets()
       void refreshExternalDecisions()
+      void refreshDesktopLiveRuns()
     }
     if (st.snapshotRequestId) {
       // A pending store update can share the same snapshot as the explicit request.
       const publishSnapshot = timer !== null
       cancelSnapshotPush()
-      sendFullSnapshot(buildSnapshot(scheduleSnapshotPush, latestApprovals, recomputeDecisions()), {
-        snapshotRequestId: st.snapshotRequestId,
-        publishSnapshot
-      })
+      sendFullSnapshot(
+        buildSnapshot(scheduleSnapshotPush, latestApprovals, recomputeDecisions(), recomputeActiveRuns()),
+        {
+          snapshotRequestId: st.snapshotRequestId,
+          publishSnapshot
+        }
+      )
       if (hasClients()) {
         refreshApprovalTargets()
         void refreshExternalDecisions()
@@ -676,6 +845,7 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     if (hasClients()) {
       refreshApprovalTargets()
       void refreshExternalDecisions()
+      void refreshDesktopLiveRuns()
     }
     scheduleSnapshotPush()
   }).catch(() => undefined)
@@ -685,11 +855,14 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     cancelSnapshotPush()
     unsubStore()
     unsubRooms()
+    unsubLiveRuns()
+    releaseLiveRunsSync()
     unsubscribeSend()
     unsubscribeRoomSend?.()
     unsubscribeSendConclusion?.()
     unsubscribeRoomCreate?.()
     unsubscribeDecisionDecide?.()
+    unsubscribeExportTranscript?.()
     unsubCommands()
     unsubState()
     unsubDispatchDecisions?.()

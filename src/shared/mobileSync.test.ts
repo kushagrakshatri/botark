@@ -9,11 +9,16 @@ import {
   MOBILE_SYNC_ROOM_CREATE_CAPABILITY,
   MOBILE_SYNC_ROOM_MEMORY_CAPABILITY,
   mobilePlatformsForCapabilities,
+  stripDecisionsFromMobileSnapshot,
+  stripDecisionsFromMobileSnapshotPatch,
+  stripLiveRunsFromMobileSnapshot,
+  stripLiveRunsFromMobileSnapshotPatch,
   stripOrcaFromMobileSnapshot,
   stripRoomMemoryFromMobileSnapshot,
   stripRoomMemoryFromMobileSnapshotPatch,
   stripUnsupportedPlatformsFromMobileSnapshot,
   validateMobileRoomCreateInput,
+  type MobileSyncedLiveRun,
   type MobileWorkspaceSnapshot,
   type MobileWorkspaceSnapshotPatch
 } from './mobileSync'
@@ -577,5 +582,91 @@ describe('validateMobileRoomCreateInput', () => {
       expect(validateMobileRoomCreateInput({ memberIds: ['b1', 'b2'], clientRequestId }))
         .toMatchObject({ ok: false, code: 'invalid_request' })
     }
+  })
+})
+
+describe('live-runs-v1 snapshot helpers', () => {
+  const runHermes: MobileSyncedLiveRun = {
+    runId: 'bot:bot_1',
+    kind: 'bot',
+    botId: 'bot_1',
+    botName: 'Hermes',
+    platformId: 'hermes',
+    phase: 'streaming',
+    startedAt: 10,
+    lastActivityAt: 20,
+    stuck: false,
+    lastSummary: 'Streaming reply'
+  }
+  const runQwen: MobileSyncedLiveRun = {
+    runId: 'room:room_q',
+    kind: 'room',
+    botName: 'Qwen',
+    platformId: 'qwen',
+    roomId: 'room_q',
+    roomTitle: 'Qwen Room',
+    phase: 'waiting_tool',
+    startedAt: 11,
+    lastActivityAt: 12,
+    stuck: true,
+    lastSummary: 'Waiting on tool'
+  }
+
+  it('diffs and applies activeRuns changes while ignoring identical references', () => {
+    const prev: MobileWorkspaceSnapshot = { ...baseSnapshot(), activeRuns: [runHermes] }
+    expect(diffMobileSnapshots(prev, { ...prev, updatedAtMs: 101 }, 'ep', 1, 2)).toBeNull()
+
+    const nextRuns = [runHermes, runQwen]
+    const next: MobileWorkspaceSnapshot = { ...prev, updatedAtMs: 102, activeRuns: nextRuns }
+    const patch = diffMobileSnapshots(prev, next, 'ep', 1, 2)
+    expect(patch).toMatchObject({ epoch: 'ep', baseRevision: 1, revision: 2, activeRuns: nextRuns })
+    const applied = applyMobileSnapshotPatch(prev, patch!)
+    expect(applied.activeRuns).toBe(nextRuns)
+    expect(Object.keys(applied).at(-1)).toBe('activeRuns')
+
+    const cleared = diffMobileSnapshots(next, { ...next, updatedAtMs: 103, activeRuns: [] }, 'ep', 2, 3)
+    expect(cleared?.activeRuns).toEqual([])
+    expect(applyMobileSnapshotPatch(next, cleared!).activeRuns).toEqual([])
+  })
+
+  it('strips activeRuns for legacy clients without disturbing key order or references', () => {
+    const legacyBase = baseSnapshot()
+    expect(stripLiveRunsFromMobileSnapshot(legacyBase)).toBe(legacyBase)
+
+    const withRuns: MobileWorkspaceSnapshot = { ...legacyBase, decisions: [], activeRuns: [runHermes] }
+    const stripped = stripLiveRunsFromMobileSnapshot(withRuns)
+    expect('activeRuns' in stripped).toBe(false)
+    expect(Object.keys(stripped)).toEqual(Object.keys(legacyBase).concat('decisions'))
+    expect(stripped.rooms).toBe(withRuns.rooms)
+
+    const patch: MobileWorkspaceSnapshotPatch = { epoch: 'ep', baseRevision: 1, revision: 2, updatedAtMs: 2 }
+    expect(stripLiveRunsFromMobileSnapshotPatch(patch)).toBe(patch)
+    const runPatch: MobileWorkspaceSnapshotPatch = { ...patch, activeRuns: [runQwen] }
+    const strippedPatch = stripLiveRunsFromMobileSnapshotPatch(runPatch)
+    expect('activeRuns' in strippedPatch).toBe(false)
+    expect(strippedPatch).toEqual(patch)
+    expect(stripDecisionsFromMobileSnapshotPatch({ ...runPatch, decisions: [] }).activeRuns).toEqual([runQwen])
+  })
+
+  it('omits disallowed platformId from activeRuns while keeping the run itself', () => {
+    const snap: MobileWorkspaceSnapshot = { ...baseSnapshot(), activeRuns: [runHermes, runQwen] }
+    const legacyPlatforms = mobilePlatformsForCapabilities({})
+    const stripped = stripUnsupportedPlatformsFromMobileSnapshot(snap, legacyPlatforms)
+    expect(stripped.activeRuns).toHaveLength(2)
+    expect(stripped.activeRuns?.[0]).toBe(runHermes)
+    const qwen = stripped.activeRuns?.[1]
+    expect(qwen?.runId).toBe('room:room_q')
+    expect(qwen && 'platformId' in qwen).toBe(false)
+    expect(qwen?.roomTitle).toBe('Qwen Room')
+    // Pure: the input snapshot is untouched.
+    expect(snap.activeRuns?.[1]?.platformId).toBe('qwen')
+
+    // Decisions stripping preserves activeRuns (including already-omitted platformId).
+    const noDecisions = stripDecisionsFromMobileSnapshot({ ...stripped, decisions: [] })
+    expect(noDecisions.activeRuns).toBe(stripped.activeRuns)
+    expect('decisions' in noDecisions).toBe(false)
+
+    const extended = mobilePlatformsForCapabilities({ supportsExtendedPlatforms: true })
+    expect(stripUnsupportedPlatformsFromMobileSnapshot(snap, extended)).toBe(snap)
   })
 })

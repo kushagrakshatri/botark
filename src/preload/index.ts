@@ -632,6 +632,23 @@ const bridge: BotHubBridge = {
       }
       ipcRenderer.on(MOBILE_SYNC_CHANNELS.decideDecisionCommand, handler)
       return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.decideDecisionCommand, handler)
+    },
+    onExportTranscriptCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileTranscriptExportCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileTranscriptExportResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not export the transcript'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.exportTranscriptCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.exportTranscriptCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.exportTranscriptCommand, handler)
     }
   },
   vault: {

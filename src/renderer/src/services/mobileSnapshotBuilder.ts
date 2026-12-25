@@ -10,6 +10,7 @@ import {
   type MobileSyncedBot,
   type MobileSyncedDecision,
   type MobileSyncedGroup,
+  type MobileSyncedLiveRun,
   type MobileSyncedMessage,
   type MobileSyncedRoom,
   type MobileSyncedRoomMemory,
@@ -282,7 +283,8 @@ interface CachedMobileRoom {
 export function createMobileSnapshotBuilder(): (
   onMediaResolved?: () => void,
   approvals?: Record<string, MobileSyncedApproval[]>,
-  decisions?: readonly MobileSyncedDecision[]
+  decisions?: readonly MobileSyncedDecision[],
+  activeRuns?: readonly MobileSyncedLiveRun[]
 ) => MobileWorkspaceSnapshot {
   let accountsRef: Record<string, BotAccount> | undefined
   let accountsOut: Record<string, MobileSyncedAccount> = {}
@@ -304,6 +306,9 @@ export function createMobileSnapshotBuilder(): (
   let decisionsSource: readonly MobileSyncedDecision[] | undefined
   let decisionsAccountsRef: Record<string, MobileSyncedAccount> | undefined
   let decisionsOut: MobileSyncedDecision[] = []
+
+  let activeRunsSource: readonly MobileSyncedLiveRun[] | undefined
+  let activeRunsOut: MobileSyncedLiveRun[] = []
 
   let onlineBotsRef: readonly Bot[] | undefined
   let onlineAccountsRef: Record<string, BotAccount> | undefined
@@ -368,7 +373,8 @@ export function createMobileSnapshotBuilder(): (
   return function buildWorkspaceSnapshot(
     onMediaResolved?: () => void,
     approvals: Record<string, MobileSyncedApproval[]> = {},
-    decisions?: readonly MobileSyncedDecision[]
+    decisions?: readonly MobileSyncedDecision[],
+    activeRuns?: readonly MobileSyncedLiveRun[]
   ): MobileWorkspaceSnapshot {
     const s = useBotStore.getState()
     const roomState = useRooms.getState()
@@ -497,6 +503,11 @@ export function createMobileSnapshotBuilder(): (
       const same =
         filtered.length === decisionsOut.length && filtered.every((item, index) => item === decisionsOut[index])
       if (!same) decisionsOut = filtered
+    }
+
+    if (activeRuns !== undefined && activeRunsSource !== activeRuns) {
+      activeRunsSource = activeRuns
+      activeRunsOut = activeRuns as MobileSyncedLiveRun[]
     }
 
     if (onlineBotsRef !== s.bots || onlineAccountsRef !== s.accounts) {
@@ -778,7 +789,8 @@ export function createMobileSnapshotBuilder(): (
       messages: messagesOut,
       approvals: approvalsOut,
       rooms: roomsOut,
-      ...(decisions !== undefined ? { decisions: decisionsOut } : {})
+      ...(decisions !== undefined ? { decisions: decisionsOut } : {}),
+      ...(activeRuns !== undefined ? { activeRuns: activeRunsOut } : {})
     }
   }
 }

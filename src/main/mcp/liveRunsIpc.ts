@@ -7,6 +7,7 @@ import {
   type DesktopLiveRunView,
   type DesktopLiveRunsSnapshot
 } from '@shared/dispatchMcp'
+import type { MobileLiveRunStopResult } from '@shared/mobileSync'
 import { isValidActiveRunId, sanitizeActiveRunSummary, type ActiveRunView, type ActiveRunsRegistry } from './activeRuns'
 import { getActiveRunsRegistry, stopRendererRun } from './dispatchRuntimeBridge'
 
@@ -105,36 +106,78 @@ function ensureRegistrySubscription(): ActiveRunsRegistry {
   return registry
 }
 
-/** Stop a run through the exact same abort path as the MCP `stop_run` tool. */
-export async function stopDesktopLiveRun(rawRunId: unknown): Promise<DesktopLiveRunStopResult> {
-  if (!isValidActiveRunId(rawRunId)) {
-    return { ok: false, stopped: false, code: 'invalid_run_id', message: 'runId must be a non-empty string.' }
-  }
+type LiveRunStopOutcome =
+  | { kind: 'invalid_run_id' }
+  | { kind: 'not_found' }
+  | { kind: 'stopped' }
+  | { kind: 'idle' }
+  | { kind: 'unavailable'; message: string }
+
+/**
+ * Shared abort path for the desktop Live Runs panel and paired mobile devices: main-owned
+ * delegated runs abort via `stopLocalRun`; renderer-owned runs go through the renderer's
+ * liveness-checked `stop_run` (`isRoomRunning` -> `stopRoom`, `isBotRunActive` -> `cancelGeneration`).
+ * Never touches the external MCP `stop_run` token scope or `manage` policy.
+ */
+async function stopLiveRunInternal(rawRunId: unknown): Promise<LiveRunStopOutcome> {
+  if (!isValidActiveRunId(rawRunId)) return { kind: 'invalid_run_id' }
   const runId = rawRunId.trim()
   const registry = ensureRegistrySubscription()
   const record = registry.getRecord(runId)
-  if (!record) return { ok: true, stopped: false, code: 'not_found' }
+  if (!record) return { kind: 'not_found' }
 
   if (record.source === 'main') {
     const stopped = deps.stopLocalRun?.(runId) === true
-    if (stopped) return { ok: true, stopped: true }
+    if (stopped) return { kind: 'stopped' }
     // The delegated run finished between listing and stopping; drop any stale row.
     registry.end(runId)
-    return { ok: true, stopped: false, code: 'not_found' }
+    return { kind: 'idle' }
   }
 
   const stopRenderer = deps.stopRenderer ?? stopRendererRun
   const result = await stopRenderer(record)
   if (!result.ok) {
-    return { ok: false, stopped: false, code: 'unavailable', message: result.message ?? 'Desktop renderer is unavailable' }
+    return { kind: 'unavailable', message: result.message ?? 'Desktop renderer is unavailable' }
   }
-  if (!result.stopped) {
-    // Already idle/finished: mirror `stop_run`, which never calls `cancelGeneration` on an idle bot.
-    registry.end(runId)
-    return { ok: true, stopped: false, code: 'not_found' }
-  }
+  // Already idle/finished: mirror `stop_run`, which never calls `cancelGeneration` on an idle bot.
   registry.end(runId)
-  return { ok: true, stopped: true }
+  return result.stopped ? { kind: 'stopped' } : { kind: 'idle' }
+}
+
+/** Stop a run through the exact same abort path as the MCP `stop_run` tool. */
+export async function stopDesktopLiveRun(rawRunId: unknown): Promise<DesktopLiveRunStopResult> {
+  const outcome = await stopLiveRunInternal(rawRunId)
+  switch (outcome.kind) {
+    case 'invalid_run_id':
+      return { ok: false, stopped: false, code: 'invalid_run_id', message: 'runId must be a non-empty string.' }
+    case 'not_found':
+    case 'idle':
+      return { ok: true, stopped: false, code: 'not_found' }
+    case 'unavailable':
+      return { ok: false, stopped: false, code: 'unavailable', message: outcome.message }
+    case 'stopped':
+      return { ok: true, stopped: true }
+  }
+}
+
+/**
+ * Stop a run for an authenticated paired mobile device (`POST /api/mobile/v1/live-runs/:runId/stop`).
+ * Unknown or malformed ids report `run_not_found` (404); a known run that is already idle
+ * reports `{ ok: true, stopped: false }`.
+ */
+export async function stopMobileLiveRun(rawRunId: unknown): Promise<MobileLiveRunStopResult> {
+  const outcome = await stopLiveRunInternal(rawRunId)
+  switch (outcome.kind) {
+    case 'invalid_run_id':
+    case 'not_found':
+      return { ok: false, status: 404, code: 'run_not_found', message: 'Live run not found' }
+    case 'idle':
+      return { ok: true, stopped: false }
+    case 'stopped':
+      return { ok: true, stopped: true }
+    case 'unavailable':
+      return { ok: false, status: 503, code: 'unavailable', message: outcome.message }
+  }
 }
 
 /** Register local desktop Live Runs IPC handlers (idempotent; rebinds the primary window on every call). */

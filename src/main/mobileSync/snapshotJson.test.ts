@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { MobileSyncedRoom, MobileWorkspaceSnapshot } from '@shared/mobileSync'
+import { stripLiveRunsFromMobileSnapshot, type MobileSyncedRoom, type MobileWorkspaceSnapshot } from '@shared/mobileSync'
 import { MobileSnapshotJsonEncoder } from './snapshotJson'
 
 function makeSnapshot(overrides: Partial<MobileWorkspaceSnapshot> = {}): MobileWorkspaceSnapshot {
@@ -388,6 +388,127 @@ describe('MobileSnapshotJsonEncoder', () => {
     const oddSnap = makeSnapshot({ rooms: [branchFirst] })
     expect(encoder.encodeSnapshotEvent(oddSnap, 14)).toBe(
       JSON.stringify({ type: 'snapshot', snapshot: oddSnap, snapshotRevision: 14 })
+    )
+  })
+
+  it('fast-path stays byte-identical to JSON.stringify with activeRuns present across all optional-key combinations', () => {
+    const encoder = new MobileSnapshotJsonEncoder()
+    const activeRuns = [
+      {
+        runId: 'bot:bot_"1"',
+        kind: 'bot' as const,
+        botId: 'bot_"1"',
+        botName: 'Muse "Bot" 🤖\nline',
+        platformId: 'meta-muse' as const,
+        phase: 'streaming' as const,
+        startedAt: 1_760_000_000_000,
+        lastActivityAt: 1_760_000_000_500,
+        stuck: false,
+        lastSummary: 'Streaming reply'
+      },
+      {
+        runId: 'room:room_1',
+        kind: 'room' as const,
+        botName: '协作 "发布"',
+        platformId: 'qwen' as const,
+        roomId: 'room_1',
+        roomTitle: '协作 "发布"',
+        phase: 'waiting_tool' as const,
+        startedAt: 1_760_000_000_100,
+        lastActivityAt: 1_760_000_000_200,
+        stuck: true,
+        lastSummary: 'Waiting on tool: read_file \\ 中文'
+      },
+      {
+        runId: 'dispatch:delegated',
+        kind: 'bot' as const,
+        botId: 'agent_1',
+        botName: 'Delegated',
+        phase: 'connecting' as const,
+        startedAt: 1_760_000_000_300,
+        lastActivityAt: 1_760_000_000_300,
+        stuck: false
+      }
+    ]
+    const decisions = [
+      {
+        id: 'hermes:acc_1:req_1',
+        source: 'hermes' as const,
+        accountId: 'acc_1',
+        platformId: 'hermes' as const,
+        approvalId: 'req_1',
+        title: 'Allow?',
+        createdAt: 10,
+        status: 'pending' as const,
+        options: [{ id: 'allow_once', label: 'Allow once', style: 'primary' as const }]
+      }
+    ]
+
+    // Non-enumerable `toJSON` trap: the slow path (`JSON.stringify({ type, snapshot })`) would invoke it and throw,
+    // proving the canonical fast path actually handled every combination below.
+    const assertFastPathByteIdentical = (
+      snap: MobileWorkspaceSnapshot,
+      revision?: number,
+      caps?: readonly string[]
+    ) => {
+      const expected = JSON.stringify({
+        type: 'snapshot',
+        snapshot: snap,
+        ...(revision !== undefined ? { snapshotRevision: revision } : {}),
+        ...(caps && caps.length > 0 ? { capabilities: caps } : {})
+      })
+      Object.defineProperty(snap, 'toJSON', {
+        enumerable: false,
+        configurable: true,
+        value: () => {
+          throw new Error('slow path taken')
+        }
+      })
+      expect(encoder.encodeSnapshotEvent(snap, revision, caps)).toBe(expected)
+    }
+
+    const base = makeSnapshot()
+    for (const withRooms of [true, false]) {
+      for (const withDecisions of [true, false]) {
+        const snap: MobileWorkspaceSnapshot = {
+          version: 1,
+          updatedAtMs: base.updatedAtMs,
+          hostName: base.hostName,
+          selectedBotId: base.selectedBotId,
+          groups: base.groups,
+          bots: base.bots,
+          accounts: base.accounts,
+          messages: base.messages,
+          approvals: base.approvals,
+          ...(withRooms ? { rooms: base.rooms } : {}),
+          ...(withDecisions ? { decisions } : {}),
+          activeRuns
+        }
+        assertFastPathByteIdentical(snap, 7, ['room-create-v1'])
+      }
+    }
+
+    // Empty list, reused reference across updates, and replaced list.
+    const emptyRuns: MobileWorkspaceSnapshot = { ...base, decisions, activeRuns: [] }
+    assertFastPathByteIdentical(emptyRuns)
+
+    const first: MobileWorkspaceSnapshot = { ...base, decisions, activeRuns }
+    assertFastPathByteIdentical(first, 8)
+    const reused: MobileWorkspaceSnapshot = { ...first, updatedAtMs: first.updatedAtMs + 1 }
+    expect(reused.activeRuns).toBe(first.activeRuns)
+    assertFastPathByteIdentical(reused, 9)
+    const replaced: MobileWorkspaceSnapshot = { ...reused, updatedAtMs: reused.updatedAtMs + 1, activeRuns: activeRuns.slice(0, 1) }
+    assertFastPathByteIdentical(replaced, 10)
+
+    // Stripped snapshot (no activeRuns key) after a live-runs snapshot on the same encoder.
+    const stripped = stripLiveRunsFromMobileSnapshot(replaced)
+    expect('activeRuns' in stripped).toBe(false)
+    assertFastPathByteIdentical(stripped, 11)
+
+    // Non-canonical optional key order (activeRuns before decisions) falls back safely.
+    const misordered = { ...base, activeRuns, decisions } as MobileWorkspaceSnapshot
+    expect(encoder.encodeSnapshotEvent(misordered, 12)).toBe(
+      JSON.stringify({ type: 'snapshot', snapshot: misordered, snapshotRevision: 12 })
     )
   })
 })

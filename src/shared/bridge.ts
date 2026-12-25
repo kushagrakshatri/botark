@@ -117,6 +117,8 @@ import type {
   MobileSendCommand,
   MobileSendResult,
   MobileSyncStateView,
+  MobileTranscriptExportCommand,
+  MobileTranscriptExportResult,
   MobileWorkspaceSnapshot
 } from './mobileSync'
 
@@ -373,6 +375,11 @@ export interface MobileSyncBridge {
     listener: (
       command: import('./mobileSync').MobileDecisionDecideCommand
     ) => Promise<import('./mobileSync').MobileDecisionDecideResult> | import('./mobileSync').MobileDecisionDecideResult
+  ): () => void
+  onExportTranscriptCommand?(
+    listener: (
+      command: MobileTranscriptExportCommand
+    ) => Promise<MobileTranscriptExportResult> | MobileTranscriptExportResult
   ): () => void
 }
 

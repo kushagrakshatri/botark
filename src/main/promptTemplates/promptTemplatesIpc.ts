@@ -88,6 +88,15 @@ export function registerPromptTemplatesIpc(getWindow: () => BrowserWindow | null
   })
 }
 
+/** Read-only access to the template library for the local mobile sync bridge; `null` when unavailable. */
+export function getPromptTemplateStoreForMobile(): PromptTemplateStore | null {
+  try {
+    return getStore()
+  } catch {
+    return null
+  }
+}
+
 export function resetPromptTemplatesForTests(): void {
   store = null
   registered = false

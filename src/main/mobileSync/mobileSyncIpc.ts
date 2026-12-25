@@ -18,15 +18,22 @@ import {
   type MobileSendCommand,
   type MobileSendResult,
   type MobileSyncStateView,
+  type MobileTranscriptExportCommand,
+  type MobileTranscriptExportResult,
   type MobileWorkspaceSnapshotPatch,
   type MobileWorkspaceSnapshotUpdate
 } from '@shared/mobileSync'
+import type { TranscriptExportFormat } from '@shared/transcriptExport'
 import { getHermesAccount, listHermesAccountRecords } from '../hermes/hermesStore'
+import { stopMobileLiveRun } from '../mcp/liveRunsIpc'
+import { getPromptTemplateStoreForMobile } from '../promptTemplates/promptTemplatesIpc'
+import { toMobilePromptTemplates } from './mobilePromptTemplates'
 import {
   defaultMobileSyncDevicesPath,
   MOBILE_DECISION_DECIDE_UNCONFIRMED,
   MOBILE_ROOM_CREATE_UNCONFIRMED,
   MOBILE_SEND_UNCONFIRMED,
+  MOBILE_TRANSCRIPT_EXPORT_UNCONFIRMED,
   MobileSyncServer,
   SEND_RETRY_TTL_MS
 } from './mobileSyncServer'
@@ -39,6 +46,10 @@ const pendingRoomCreates = new Map<string, { contents: WebContents; finish: (res
 const pendingDecisionDecides = new Map<
   string,
   { contents: WebContents; decisionId: string; optionId: string; finish: (result: MobileDecisionDecideResult) => void }
+>()
+const pendingTranscriptExports = new Map<
+  string,
+  { contents: WebContents; format: TranscriptExportFormat; finish: (result: MobileTranscriptExportResult) => void }
 >()
 
 const ALLOWED_DECISION_ERROR_STATUSES = new Set([400, 401, 404, 409, 410, 503])
@@ -93,6 +104,56 @@ export function validateDecisionDecideCommandResult(
     ok: false,
     status: status as 400 | 401 | 404 | 409 | 410 | 503,
     code: code as Extract<MobileDecisionDecideResult, { ok: false }>['code'],
+    message
+  }
+}
+
+const ALLOWED_EXPORT_ERROR_STATUSES = new Set([400, 404, 503])
+const ALLOWED_EXPORT_ERROR_CODES = new Set(['invalid_request', 'not_found', 'unavailable'])
+
+/** Strict validator for untrusted renderer replies to a transcript export request. */
+export function validateTranscriptExportCommandResult(
+  raw: unknown,
+  expectedFormat: TranscriptExportFormat
+): MobileTranscriptExportResult | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  if (typeof rec['ok'] !== 'boolean') return null
+  if (rec['ok'] === true) {
+    if (
+      rec['format'] !== expectedFormat ||
+      typeof rec['filename'] !== 'string' ||
+      typeof rec['mimeType'] !== 'string' ||
+      typeof rec['content'] !== 'string' ||
+      typeof rec['truncated'] !== 'boolean'
+    ) {
+      return null
+    }
+    return {
+      ok: true,
+      format: expectedFormat,
+      filename: rec['filename'],
+      mimeType: rec['mimeType'],
+      content: rec['content'],
+      truncated: rec['truncated']
+    }
+  }
+  const status = rec['status']
+  const code = rec['code']
+  const message = rec['message']
+  if (
+    typeof status !== 'number' ||
+    !ALLOWED_EXPORT_ERROR_STATUSES.has(status) ||
+    typeof code !== 'string' ||
+    !ALLOWED_EXPORT_ERROR_CODES.has(code) ||
+    typeof message !== 'string'
+  ) {
+    return null
+  }
+  return {
+    ok: false,
+    status: status as 400 | 404 | 503,
+    code: code as Extract<MobileTranscriptExportResult, { ok: false }>['code'],
     message
   }
 }
@@ -242,6 +303,43 @@ function dispatchDecideDecisionToRenderer(command: MobileDecisionDecideCommand):
   })
 }
 
+function dispatchExportTranscriptToRenderer(
+  command: MobileTranscriptExportCommand
+): Promise<MobileTranscriptExportResult> {
+  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && !w.webContents.isDestroyed())
+  const unavailable: MobileTranscriptExportResult = {
+    ok: false,
+    status: 503,
+    code: 'unavailable',
+    message: 'Desktop renderer is unavailable'
+  }
+  if (!win) return Promise.resolve(unavailable)
+  const contents = win.webContents
+  const id = randomUUID()
+  return new Promise((resolve) => {
+    const onDestroyed = () => finish(MOBILE_TRANSCRIPT_EXPORT_UNCONFIRMED)
+    const timer = setTimeout(onDestroyed, SEND_RETRY_TTL_MS).unref()
+    const finish = (result: MobileTranscriptExportResult) => {
+      clearTimeout(timer)
+      pendingTranscriptExports.delete(id)
+      contents.removeListener('destroyed', onDestroyed)
+      resolve(result)
+    }
+    pendingTranscriptExports.set(id, { contents, format: command.format, finish })
+    contents.once('destroyed', onDestroyed)
+    try {
+      contents.send(MOBILE_SYNC_CHANNELS.exportTranscriptCommand, id, command)
+    } catch {
+      finish(unavailable)
+    }
+  })
+}
+
+function listPromptTemplatesForMobile() {
+  const store = getPromptTemplateStoreForMobile()
+  return store ? toMobilePromptTemplates(store.templates) : []
+}
+
 function requestRendererSnapshot(preferred?: WebContents): Promise<void> {
   const contents = preferred ?? BrowserWindow.getAllWindows()
     .find((win) => !win.isDestroyed() && !win.webContents.isDestroyed())?.webContents
@@ -306,6 +404,9 @@ function ensureServer(): MobileSyncServer {
       onSendConclusion: dispatchSendConclusionToRenderer,
       onCreateRoom: dispatchCreateRoomToRenderer,
       onDecideDecision: dispatchDecideDecisionToRenderer,
+      onStopLiveRun: (runId) => stopMobileLiveRun(runId),
+      listPromptTemplates: listPromptTemplatesForMobile,
+      onExportTranscript: dispatchExportTranscriptToRenderer,
       refreshSnapshot: requestRendererSnapshot,
       onStateChange: broadcastState
     })
@@ -380,6 +481,14 @@ export function registerMobileSyncIpc(): void {
       optionId: pending.optionId
     })
     pending.finish(validated ?? MOBILE_DECISION_DECIDE_UNCONFIRMED)
+  })
+
+  ipcMain.on(MOBILE_SYNC_CHANNELS.exportTranscriptCommandResult, (event, requestId: string, result: unknown) => {
+    if (typeof requestId !== 'string') return
+    const pending = pendingTranscriptExports.get(requestId)
+    if (pending?.contents !== event.sender) return
+    const validated = validateTranscriptExportCommandResult(result, pending.format)
+    pending.finish(validated ?? MOBILE_TRANSCRIPT_EXPORT_UNCONFIRMED)
   })
 
   ipcMain.handle(MOBILE_SYNC_CHANNELS.getState, () => ensureServer().getState())

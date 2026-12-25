@@ -110,6 +110,44 @@ export function toWellFormedText(text: string): string {
   return text.replace(LONE_SURROGATE_RE, '\uFFFD')
 }
 
+const TRANSCRIPT_EXPORT_MIME_TYPES: Record<TranscriptExportFormat, string> = {
+  md: 'text/markdown;charset=utf-8',
+  json: 'application/json;charset=utf-8'
+}
+
+export function transcriptExportMimeType(format: TranscriptExportFormat): string {
+  return TRANSCRIPT_EXPORT_MIME_TYPES[format]
+}
+
+function utf8CodePointBytes(codePoint: number): number {
+  if (codePoint <= 0x7f) return 1
+  if (codePoint <= 0x7ff) return 2
+  if (codePoint <= 0xffff) return 3
+  return 4
+}
+
+/**
+ * Clip exported text so its UTF-8 encoding fits within `maxBytes`, cutting only on a code-point
+ * boundary after replacing lone surrogates, so the result is always well-formed UTF-8.
+ */
+export function clampTranscriptContentBytes(
+  text: string,
+  maxBytes: number
+): { content: string; truncated: boolean } {
+  const wellFormed = toWellFormedText(text)
+  if (utf8ByteLength(wellFormed) <= maxBytes) return { content: wellFormed, truncated: false }
+  const limit = Math.max(0, Math.floor(maxBytes))
+  let bytes = 0
+  let end = 0
+  for (const char of wellFormed) {
+    const size = utf8CodePointBytes(char.codePointAt(0)!)
+    if (bytes + size > limit) break
+    bytes += size
+    end += char.length
+  }
+  return { content: wellFormed.slice(0, end), truncated: true }
+}
+
 /** Strip inline base64 data URLs so exports never embed multi-megabyte blobs. */
 export function stripInlineDataUrls(text: string): string {
   return text.replace(INLINE_DATA_URL_RE, '[inline file]')
