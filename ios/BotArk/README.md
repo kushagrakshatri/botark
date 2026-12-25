@@ -27,12 +27,15 @@ Native **SwiftUI (iOS 17+)** companion app for **BotArk Desktop**, designed arou
 
 ## ✨ Two Zero-Server Sync Channels
 
-1. **Channel 1 — Instant QR Pairing over LAN / Hotspot / Tailscale (All 5 Platforms)**
+1. **Channel 1 — Instant QR Pairing over LAN / Hotspot / Tailscale (All 14 Platforms)**
    - On BotArk Desktop, click the **QR icon** in the left sidebar (or open **Settings → iOS 扫码同步 / Mobile Sync**) and turn on the local sync bridge (`0.0.0.0:19472`).
    - Scan the QR code with **BotArk for iOS**.
    - Your iPhone automatically discovers the fastest reachable LAN or Tailscale IP, completes a single-use pairing handshake, stores its device token in **iOS Keychain**, and opens a live WebSocket bridge.
-   - Syncs **Grok Bot**, **Meta Muse**, **ChatGPT Dot**, **Hark**, and **Hermes** bots, history, streaming replies, tool calls, and 1-tap security approvals.
-   - **Collaboration Rooms (协作群)**: open desktop rooms, follow live turns and task progress, send `@mention` briefs, stop a round, or tap **+** in the Rooms tab to create a new room on the paired desktop (2–6 connected desktop bots, optional initial goal, auto/manual reply mode, 1–24 turn limit). Orca bots are 1-1 only and phone-local standalone bots are not room members. Creating rooms requires a desktop that advertises `room-create-v1`; the button is hidden automatically on older desktops.
+   - Syncs **Meta Muse**, **Grok Bot**, **ChatGPT Dot**, **Hark**, **Hermes**, **Antigravity**, **Cue (Manus)**, **Orca**, **DS Bot**, **Qwen**, **Doubao**, **Today**, **Gemini**, and **Gemini Web** bots, history, streaming replies, tool calls, and 1-tap security approvals.
+   - Live updates arrive as incremental `snapshot-patch-v1` deltas with epoch/revision continuity checks and automatic fallback to a full HTTP snapshot resync on any mismatch.
+   - **Decision Inbox**: unified approvals with source-specific badges and icons (Hermes, Muse Sentinel, DS Bot secret inputs, Dispatch MCP, Password Vault, Mini App, Peer Sync), caller subtitles, and expandable Mini App disclosures (digest, permissions, code preview).
+   - **Collaboration Rooms (协作群)**: open desktop rooms, follow live turns and task progress, send `@mention` briefs, stop a round, or tap **+** in the Rooms tab to create a new room on the paired desktop (2–6 connected desktop bots, optional initial goal, auto/manual reply mode, 1–24 turn limit). Orca and Today bots are 1-1 only and phone-local standalone bots are not room members. Creating rooms requires a desktop that advertises `room-create-v1`; the button is hidden automatically on older desktops.
+   - **Branched Rooms & Room Context**: branched rooms show a "Branched from …" banner with jump-to-parent and a "Send conclusion to parent" action on assistant replies; messages render expandable reference chips; the room inspector includes read-only Room Memory (decisions, artifacts, summary, notes) and Prompt Budget sections.
 
 2. **Channel 2 — Encrypted AirDrop Offline Bundle (`.botark-sync`) & Hermes Direct Mode**
    - Even without shared Wi-Fi, export an **AES-256-GCM** encrypted `.botark-sync` file from BotArk Desktop and AirDrop it to your iPhone.

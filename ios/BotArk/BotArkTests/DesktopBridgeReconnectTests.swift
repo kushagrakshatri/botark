@@ -16,6 +16,7 @@ private actor MockDesktopBridge: DesktopBridgeServing {
     var probeCount = 0
     var sockets: [SocketCallbacks] = []
     var fetchCount = 0
+    var sentConclusions: [(roomId: String, messageId: String)] = []
 
     func pair(
         payload: PairingPayload
@@ -59,6 +60,14 @@ private actor MockDesktopBridge: DesktopBridgeServing {
         clientMessageId: String
     ) async throws -> String? { clientMessageId }
     func stopRoom(desktop: PairedDesktopInfo, roomId: String) async {}
+    func sendConclusionToParent(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        messageId: String
+    ) async throws -> SendConclusionApiResponse {
+        sentConclusions.append((roomId: roomId, messageId: messageId))
+        return SendConclusionApiResponse(ok: true, messageId: messageId, parentRoomId: "parent_1")
+    }
     func createRoom(
         desktop: PairedDesktopInfo,
         request requestBody: CreateRoomRequest
@@ -588,6 +597,114 @@ final class DesktopBridgeReconnectTests: XCTestCase {
         let coalescedSocketCount = await mock.sockets.count
         XCTAssertEqual(coalescedSocketCount, 3)
         third.onDisconnect(WebSocketDisconnectDiagnostic(closeCode: 1006, errorDomain: nil, errorCode: nil, summary: "close=1006"))
+    }
+
+    func testAdvertisedSyncCapabilitiesIncludeAllSevenFlagsAndHelloFrame() throws {
+        let expected = [
+            "orca-platform-v1",
+            "room-create-v1",
+            "decisions-v1",
+            "secret-input-v1",
+            "extended-platforms-v1",
+            "room-memory-v1",
+            "snapshot-patch-v1"
+        ]
+        XCTAssertEqual(DesktopBridgeClient.syncCapabilityList, expected)
+        XCTAssertEqual(DesktopBridgeClient.syncCapabilities, expected.joined(separator: ","))
+        for flag in expected {
+            XCTAssertTrue(DesktopBridgeClient.syncCapabilities.split(separator: ",").contains(Substring(flag)))
+        }
+
+        let helloData = Data(DesktopBridgeClient.makeHelloFrame().utf8)
+        let hello = try XCTUnwrap(JSONSerialization.jsonObject(with: helloData) as? [String: Any])
+        XCTAssertEqual(hello["type"] as? String, "hello")
+        XCTAssertEqual(hello["capabilities"] as? [String], expected)
+    }
+
+    func testSendConclusionRequestConstruction() throws {
+        let desktop = Self.makeDesktop()
+        let request = try DesktopBridgeClient.makeSendConclusionRequest(
+            desktop: desktop,
+            roomId: "room branch/1",
+            messageId: "msg_42"
+        )
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(
+            request.url?.absoluteString,
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room%20branch%2F1/send-conclusion"
+        )
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer secret-token")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        let body = try XCTUnwrap(request.httpBody)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(json as? [String: String], ["messageId": "msg_42"])
+    }
+
+    @MainActor
+    func testStoreSendConclusionForwardsToBridgeAndRequiresReachableDesktop() async throws {
+        let mock = MockDesktopBridge()
+        let store = BotArkStore(bridge: mock, autoConnect: false)
+        store.wipeAllLocalData()
+        defer { store.wipeAllLocalData() }
+        store.pairedDesktop = Self.makeDesktop()
+
+        store.connectionState = .offline(hostName: "Test Mac")
+        do {
+            try await store.sendConclusionToParent(roomId: "r_child", messageId: "m_1")
+            XCTFail("Offline send-conclusion should fail")
+        } catch {
+            // expected
+        }
+        let offlineCalls = await mock.sentConclusions
+        XCTAssertTrue(offlineCalls.isEmpty)
+
+        store.connectionState = .connected(hostName: "Test Mac", activeHost: "127.0.0.1")
+        try await store.sendConclusionToParent(roomId: "r_child", messageId: "m_1")
+        let sent = await mock.sentConclusions
+        XCTAssertEqual(sent.map(\.roomId), ["r_child"])
+        XCTAssertEqual(sent.map(\.messageId), ["m_1"])
+    }
+
+    @MainActor
+    func testStoreAppliesSnapshotPatchAndFallsBackToFullSnapshotOnMismatch() async throws {
+        let mock = MockDesktopBridge()
+        let store = BotArkStore(bridge: mock, autoConnect: false)
+        store.wipeAllLocalData()
+        defer { store.wipeAllLocalData() }
+        store.pairedDesktop = Self.makeDesktop()
+
+        func envelope(_ json: String) throws -> MobileWsEnvelope {
+            try JSONDecoder().decode(MobileWsEnvelope.self, from: Data(json.utf8))
+        }
+
+        store.handleWsEnvelope(try envelope("""
+        {"type":"snapshot","snapshotRevision":5,"capabilities":["decisions-v1"],"snapshot":
+          {"version":1,"updatedAtMs":10,"hostName":"Mac","selectedBotId":null,"groups":[],"bots":[],
+           "accounts":{},"messages":{},"approvals":{},
+           "rooms":[{"id":"r1","title":"Room","mode":"auto","goal":"","isFinal":false,"running":true,"turnLimit":6,
+                     "taskCounts":{"open":0,"working":0,"done":0,"failed":0,"total":0},"members":[],"tasks":[],"messages":[],"updatedAtMs":10}]}}
+        """))
+        XCTAssertEqual(store.snapshotRevisionTracker.revision, 5)
+
+        store.handleWsEnvelope(try envelope("""
+        {"type":"snapshot_patch","patch":{"epoch":"e1","baseRevision":5,"revision":6,"updatedAtMs":20,
+          "rooms":{"upsert":[{"id":"r1","running":false,"updatedAtMs":20}],"remove":[]}}}
+        """))
+        XCTAssertEqual(store.snapshot.collaborationRooms.first?.running, false)
+        XCTAssertEqual(store.snapshotRevisionTracker.revision, 6)
+        let fetchesBeforeMismatch = await mock.fetchCount
+
+        // Epoch mismatch triggers an authoritative HTTP snapshot fallback and clears the tracker.
+        store.handleWsEnvelope(try envelope("""
+        {"type":"snapshot_patch","patch":{"epoch":"e2","baseRevision":6,"revision":7,"updatedAtMs":30}}
+        """))
+        XCTAssertNil(store.snapshotRevisionTracker.revision)
+        for _ in 0..<100 {
+            if await mock.fetchCount > fetchesBeforeMismatch { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let fetchesAfterMismatch = await mock.fetchCount
+        XCTAssertEqual(fetchesAfterMismatch, fetchesBeforeMismatch + 1)
     }
 
     private static func makeDesktop() -> PairedDesktopInfo {

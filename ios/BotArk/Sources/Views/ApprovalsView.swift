@@ -96,16 +96,17 @@ struct ApprovalsView: View {
     private func standardDecisionCard(_ decision: SyncedDecision) -> some View {
         let isBusy = store.decidingDecisionIds.contains(decision.id)
         let feedback = store.decisionFeedback[decision.id]
-        let platform = decision.platform ?? (decision.source == "hermes" ? .hermes : .metaMuse)
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
-                PlatformIconView(platform: platform, size: 17)
+                decisionLeadingIcon(decision)
                 Text(store.botName(for: decision))
                     .font(ArkFont.semibold(13))
+                    .lineLimit(1)
                 Text(decision.sourceBadge)
                     .font(ArkFont.medium(10))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(ArkTheme.subtleFill, in: Capsule())
@@ -118,6 +119,16 @@ struct ApprovalsView: View {
             Text(decision.title)
                 .font(ArkFont.semibold(14))
 
+            if let caller = decision.callerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !caller.isEmpty {
+                Label(
+                    String.localizedStringWithFormat(String(localized: "Requested by %@"), caller),
+                    systemImage: "person.crop.circle"
+                )
+                .font(ArkFont.medium(11))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            }
+
             if let detail = decision.detail, !detail.isEmpty {
                 Text(detail)
                     .font(ArkFont.mono(11))
@@ -125,6 +136,10 @@ struct ApprovalsView: View {
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(ArkTheme.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if let miniApp = decision.miniApp {
+                MiniAppDecisionSection(miniApp: miniApp)
             }
 
             if let feedback {
@@ -152,6 +167,20 @@ struct ApprovalsView: View {
                 .strokeBorder(ArkTheme.hairline, lineWidth: 0.8)
         )
         .shadow(color: ArkTheme.cardShadow, radius: 10, y: 4)
+    }
+
+    @ViewBuilder
+    private func decisionLeadingIcon(_ decision: SyncedDecision) -> some View {
+        switch decision.leadingIcon {
+        case .platform(let platform):
+            PlatformIconView(platform: platform, size: 17)
+        case .symbol(let name):
+            Image(systemName: name)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(ArkTheme.accent)
+                .frame(width: 17, height: 17)
+                .background(ArkTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+        }
     }
 
     private func decisionOptionButton(
@@ -589,6 +618,116 @@ private struct SecretInputDecisionCard: View {
             draft = ""
             localSubmitting = false
         }
+    }
+}
+
+/// Expandable metadata card for agent-authored Mini App approvals (digest, permissions, code preview).
+private struct MiniAppDecisionSection: View {
+    let miniApp: SyncedMiniAppDecision
+    @State private var expanded = true
+    @State private var showCode = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "puzzlepiece.extension.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(ArkTheme.prismViolet)
+                    Text(miniApp.name.isEmpty ? String(localized: "Mini App") : miniApp.name)
+                        .font(ArkFont.semibold(12))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(miniApp.isUpdate ? String(localized: "Update") : String(localized: "New"))
+                        .font(ArkFont.semibold(9.5))
+                        .foregroundStyle(miniApp.isUpdate ? ArkTheme.amber : ArkTheme.emerald)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((miniApp.isUpdate ? ArkTheme.amber : ArkTheme.emerald).opacity(0.12), in: Capsule())
+                    Spacer(minLength: 4)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(localized: "Mini App details"))
+
+            if expanded {
+                if !miniApp.description.isEmpty {
+                    Text(miniApp.description)
+                        .font(ArkFont.regular(11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(4)
+                }
+
+                if !miniApp.digest.isEmpty {
+                    Text(String.localizedStringWithFormat(String(localized: "Digest %@"), miniApp.shortDigest))
+                        .font(ArkFont.mono(10))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+
+                if !miniApp.permissions.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(String(localized: "Permissions"))
+                            .font(ArkFont.semibold(10))
+                            .foregroundStyle(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 5) {
+                                ForEach(miniApp.permissions, id: \.self) { permission in
+                                    Text(permission)
+                                        .font(ArkFont.mono(9.5))
+                                        .foregroundStyle(ArkTheme.prismViolet)
+                                        .padding(.horizontal, 6.5)
+                                        .padding(.vertical, 2.5)
+                                        .background(ArkTheme.prismViolet.opacity(0.10), in: Capsule())
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let code = miniApp.codePreview, !code.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) { showCode.toggle() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "chevron.left.forwardslash.chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(showCode ? String(localized: "Hide code preview") : String(localized: "Show code preview"))
+                                .font(ArkFont.medium(11))
+                        }
+                        .foregroundStyle(ArkTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+
+                    if showCode {
+                        ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                            Text(code)
+                                .font(ArkFont.mono(10))
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                                .padding(8)
+                        }
+                        .frame(maxHeight: 180)
+                        .background(ArkTheme.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(ArkTheme.hairline, lineWidth: 0.8)
+                        )
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(ArkTheme.prismViolet.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(ArkTheme.prismViolet.opacity(0.18), lineWidth: 0.8)
+        )
     }
 }
 

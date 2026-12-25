@@ -303,11 +303,14 @@ struct RoomChatView: View {
     @Bindable var store: BotArkStore
     let roomId: String
     let onBack: () -> Void
+    var onSelectRoom: ((String) -> Void)? = nil
 
     @State private var draft = ""
     @State private var showInspector = false
     @State private var showTasks = false
     @State private var sendError: String?
+    @State private var sendingConclusionIds: Set<String> = []
+    @State private var sentConclusionIds: Set<String> = []
 
     private var room: SyncedRoom? {
         store.snapshot.collaborationRooms.first { $0.id == roomId }
@@ -406,6 +409,12 @@ struct RoomChatView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
 
+            if let origin = room.branchOrigin {
+                branchBanner(origin)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+            }
+
             if !room.goal.isEmpty || room.taskCounts.total > 0 {
                 goalStrip(room)
                     .padding(.horizontal, 14)
@@ -463,8 +472,16 @@ struct RoomChatView: View {
                             .padding(.top, 48)
                         } else {
                             ForEach(room.messages) { message in
-                                RoomMessageRow(message: message, members: room.members)
-                                    .id(message.id)
+                                RoomMessageRow(
+                                    message: message,
+                                    members: room.members,
+                                    canSendConclusion: room.branchOrigin != nil,
+                                    conclusionState: conclusionState(for: message),
+                                    onSendConclusion: room.branchOrigin != nil && !message.isUser && message.notice != true
+                                        ? { sendConclusion(roomId: room.id, message: message) }
+                                        : nil
+                                )
+                                .id(message.id)
                             }
                         }
 
@@ -601,6 +618,81 @@ struct RoomChatView: View {
             .padding(.bottom, 10)
         }
         .background(ArkTheme.canvas.ignoresSafeArea())
+    }
+
+    private func branchBanner(_ origin: SyncedRoomBranchOrigin) -> some View {
+        let parent = store.snapshot.collaborationRooms.first { $0.id == origin.parentRoomId }
+        let parentTitle = parent?.title ?? origin.parentRoomTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = (parentTitle?.isEmpty == false)
+            ? String.localizedStringWithFormat(String(localized: "Branched from %@"), parentTitle!)
+            : String(localized: "Branched from a parent room")
+
+        return Group {
+            if parent != nil, let onSelectRoom {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onSelectRoom(origin.parentRoomId)
+                } label: {
+                    branchBannerContent(label: label, canJump: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(String(localized: "Open parent room"))
+            } else {
+                branchBannerContent(label: label, canJump: false)
+            }
+        }
+    }
+
+    private func branchBannerContent(label: String, canJump: Bool) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(ArkTheme.prismViolet)
+            Text(label)
+                .font(ArkFont.medium(11.5))
+                .foregroundStyle(canJump ? .primary : .secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if canJump {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            } else {
+                Text(String(localized: "Unavailable"))
+                    .font(ArkFont.medium(10))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(ArkTheme.prismViolet.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(ArkTheme.prismViolet.opacity(0.18), lineWidth: 0.8)
+        )
+        .opacity(canJump ? 1 : 0.8)
+    }
+
+    private func conclusionState(for message: SyncedRoomMessage) -> RoomConclusionSendState {
+        if sendingConclusionIds.contains(message.id) { return .sending }
+        if sentConclusionIds.contains(message.id) { return .sent }
+        return store.canSendToRooms ? .ready : .disabled
+    }
+
+    private func sendConclusion(roomId: String, message: SyncedRoomMessage) {
+        guard !sendingConclusionIds.contains(message.id), !sentConclusionIds.contains(message.id) else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        sendingConclusionIds.insert(message.id)
+        sendError = nil
+        Task {
+            defer { sendingConclusionIds.remove(message.id) }
+            do {
+                try await store.sendConclusionToParent(roomId: roomId, messageId: message.id)
+                sentConclusionIds.insert(message.id)
+            } catch {
+                sendError = error.localizedDescription
+            }
+        }
     }
 
     private func goalStrip(_ room: SyncedRoom) -> some View {
@@ -839,13 +931,27 @@ struct RoomTaskRow: View {
     }
 }
 
+enum RoomConclusionSendState: Equatable {
+    case disabled
+    case ready
+    case sending
+    case sent
+}
+
 private struct RoomMessageRow: View {
     let message: SyncedRoomMessage
     let members: [SyncedRoomMember]
+    var canSendConclusion: Bool = false
+    var conclusionState: RoomConclusionSendState = .disabled
+    var onSendConclusion: (() -> Void)? = nil
 
     private var platform: PlatformId? {
         guard let botId = message.authorBotId else { return nil }
         return members.first { $0.botId == botId }?.platform
+    }
+
+    private var isAssistantMessage: Bool {
+        !message.isUser && message.notice != true
     }
 
     var body: some View {
@@ -935,6 +1041,44 @@ private struct RoomMessageRow: View {
                             )
                     }
 
+                    if let references = message.references, !references.isEmpty {
+                        RoomMessageReferencesView(references: references)
+                            .frame(maxWidth: 260, alignment: message.isUser ? .trailing : .leading)
+                    }
+
+                    if canSendConclusion, isAssistantMessage, !message.text.isEmpty, let onSendConclusion {
+                        Button(action: onSendConclusion) {
+                            HStack(spacing: 4) {
+                                switch conclusionState {
+                                case .sending:
+                                    ProgressView().controlSize(.mini)
+                                case .sent:
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                case .ready, .disabled:
+                                    Image(systemName: "arrowshape.turn.up.left.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                Text(
+                                    conclusionState == .sent
+                                        ? String(localized: "Sent to parent")
+                                        : String(localized: "Send conclusion to parent")
+                                )
+                                .font(ArkFont.medium(11))
+                            }
+                            .foregroundStyle(conclusionState == .sent ? ArkTheme.emerald : ArkTheme.accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(
+                                (conclusionState == .sent ? ArkTheme.emerald : ArkTheme.accent).opacity(0.10),
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(conclusionState != .ready)
+                        .opacity(conclusionState == .disabled ? 0.5 : 1)
+                    }
+
                     if let error = message.error, !error.isEmpty {
                         Label(error, systemImage: "exclamationmark.circle.fill")
                             .font(ArkFont.medium(11))
@@ -967,6 +1111,67 @@ private struct RoomMessageRow: View {
             return Text(attr)
         }
         return Text(raw)
+    }
+}
+
+/// Expandable chips for the context references attached to a room message.
+private struct RoomMessageReferencesView: View {
+    let references: [SyncedRoomReference]
+    @State private var expandedIndex: Int? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(Array(references.enumerated()), id: \.offset) { idx, reference in
+                        let isOpen = expandedIndex == idx
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                expandedIndex = isOpen ? nil : idx
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "quote.opening")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                Text(reference.label.isEmpty ? String(localized: "Reference") : reference.label)
+                                    .font(ArkFont.medium(10.5))
+                                    .lineLimit(1)
+                                Image(systemName: isOpen ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 8, weight: .semibold))
+                            }
+                            .foregroundStyle(isOpen ? ArkTheme.accent : .secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                isOpen ? ArkTheme.accent.opacity(0.12) : ArkTheme.subtleFill,
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if let idx = expandedIndex, references.indices.contains(idx) {
+                let reference = references[idx]
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(reference.label.isEmpty ? String(localized: "Reference") : reference.label)
+                        .font(ArkFont.semibold(10))
+                        .foregroundStyle(.secondary)
+                    Text(reference.text)
+                        .font(ArkFont.mono(10.5))
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(9)
+                .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(ArkTheme.hairline, lineWidth: 0.8)
+                )
+            }
+        }
     }
 }
 
@@ -1014,6 +1219,50 @@ private struct RoomInspectorSheet: View {
                         }
                     }
                 }
+
+                if let memory = room.memory, !memory.isEmpty {
+                    Section(String(localized: "Room Memory")) {
+                        memoryList(title: String(localized: "Decisions"), items: memory.decisions)
+                        memoryList(title: String(localized: "Artifacts"), items: memory.artifacts)
+                        memoryList(title: String(localized: "Summary"), items: memory.digest)
+                        memoryList(title: String(localized: "Archived Decisions"), items: memory.archivedDecisions)
+                        if let notes = memory.notes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(String(localized: "Notes"))
+                                    .font(ArkFont.semibold(11))
+                                    .foregroundStyle(.secondary)
+                                Text(notes)
+                                    .font(ArkFont.regular(12))
+                                    .foregroundStyle(.primary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        if memory.coveredCount > 0 {
+                            Text(String.localizedStringWithFormat(String(localized: "Covers %lld earlier messages"), memory.coveredCount))
+                                .font(ArkFont.regular(11))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+
+                if let budget = room.promptBudget {
+                    Section(String(localized: "Prompt Budget")) {
+                        LabeledContent(String(localized: "Preset"), value: budget.presetLabel)
+                        if let maxChars = budget.maxChars {
+                            LabeledContent(String(localized: "Max characters"), value: "\(maxChars)")
+                        }
+                        if let memoryMaxChars = budget.memoryMaxChars {
+                            LabeledContent(String(localized: "Memory characters"), value: "\(memoryMaxChars)")
+                        }
+                        if let recentWindow = budget.recentWindow {
+                            LabeledContent(String(localized: "Recent messages"), value: "\(recentWindow)")
+                        }
+                        if let maxMessageChars = budget.maxMessageChars {
+                            LabeledContent(String(localized: "Max message characters"), value: "\(maxMessageChars)")
+                        }
+                    }
+                    .font(ArkFont.regular(13))
+                }
             }
             .navigationTitle(room.title)
             .navigationBarTitleDisplayMode(.inline)
@@ -1024,6 +1273,29 @@ private struct RoomInspectorSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    @ViewBuilder
+    private func memoryList(title: String, items: [String]) -> some View {
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(ArkFont.semibold(11))
+                    .foregroundStyle(.secondary)
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•")
+                            .font(ArkFont.regular(12))
+                            .foregroundStyle(.tertiary)
+                        Text(item)
+                            .font(ArkFont.regular(12))
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
     }
 
     private func stateLabel(_ state: String) -> String {

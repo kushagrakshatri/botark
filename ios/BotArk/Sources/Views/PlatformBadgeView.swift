@@ -94,6 +94,11 @@ extension PlatformId {
         case .cue: return Color(red: 0.26, green: 0.62, blue: 0.98)
         case .orca: return Color(red: 0.13, green: 0.13, blue: 0.14)
         case .dsBot: return Color(red: 0.30, green: 0.42, blue: 0.95)
+        case .qwen: return Color(red: 0.380, green: 0.361, blue: 0.929) // #615CED
+        case .doubao: return Color(red: 0.118, green: 0.435, blue: 1.000) // #1E6FFF
+        case .today: return Color(red: 0.357, green: 0.576, blue: 0.941) // #5B93F0
+        case .gemini: return Color(red: 0.337, green: 0.518, blue: 0.820) // #5684D1
+        case .geminiWeb: return Color(red: 0.569, green: 0.408, blue: 0.753) // #9168C0
         }
     }
 }

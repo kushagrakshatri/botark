@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import BotArk
 
@@ -21,6 +22,12 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertEqual(String.localizedStringWithFormat(format, 4), "已导入 4 个智能体")
         let koreanFormat = korean.localizedString(forKey: "Agents Imported: %lld", value: nil, table: nil)
         XCTAssertEqual(String.localizedStringWithFormat(koreanFormat, 4), "에이전트 4개를 가져왔어요")
+        let membersEn = english.localizedString(forKey: "%@ · %lld members", value: nil, table: nil)
+        let membersZh = chinese.localizedString(forKey: "%@ · %lld members", value: nil, table: nil)
+        let membersKo = korean.localizedString(forKey: "%@ · %lld members", value: nil, table: nil)
+        XCTAssertEqual(String.localizedStringWithFormat(membersEn, "Mac", 3), "Mac · 3 members")
+        XCTAssertEqual(String.localizedStringWithFormat(membersZh, "Mac", 3), "Mac · 3 位成员")
+        XCTAssertEqual(String.localizedStringWithFormat(membersKo, "Mac", 3), "Mac · 멤버 3명")
         XCTAssertEqual(
             chinese.localizedString(forKey: "NSCameraUsageDescription", value: nil, table: "InfoPlist"),
             "扫描 BotArk 电脑端二维码以配对设备。"
@@ -182,7 +189,8 @@ final class SyncProtocolTests: XCTestCase {
             "taskCounts": {"open": 1, "working": 1, "done": 1, "failed": 0, "total": 2},
             "members": [
               {"botId": "bot_grok", "name": "Grok 研究员", "platformId": "grok", "role": "coordinator", "state": "working"},
-              {"botId": "bot_gem", "name": "Gemini 审阅", "platformId": "gemini", "role": "member", "state": "done"}
+              {"botId": "bot_gem", "name": "Gemini 审阅", "platformId": "gemini", "role": "member", "state": "done"},
+              {"botId": "bot_future", "name": "未来平台", "platformId": "future-platform-x", "role": "member", "state": "idle"}
             ],
             "tasks": [
               {"id": "t1", "assigneeBotId": "bot_grok", "assigneeName": "Grok 研究员", "prompt": "审阅方案", "assignedBy": "User", "state": "working"}
@@ -201,7 +209,9 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertEqual(room.taskCounts.working, 1)
         XCTAssertEqual(room.members[0].platform, .grok)
         XCTAssertEqual(room.members[1].platformId, "gemini")
-        XCTAssertNil(room.members[1].platform)
+        XCTAssertEqual(room.members[1].platform, .gemini)
+        XCTAssertEqual(room.members[2].platformId, "future-platform-x")
+        XCTAssertNil(room.members[2].platform)
         XCTAssertTrue(room.messages[0].isUser)
     }
 
@@ -413,13 +423,22 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertNil(legacyDesktop.serverCapabilities)
     }
 
-    func testRoomEligibilityExcludesOrca() {
+    func testRoomEligibilityExcludesOrcaAndToday() {
         for platform in PlatformId.allCases {
-            XCTAssertEqual(platform.supportsCollabRooms, platform != .orca, "Unexpected room eligibility for \(platform)")
+            XCTAssertEqual(
+                platform.supportsCollabRooms,
+                platform != .orca && platform != .today,
+                "Unexpected room eligibility for \(platform)"
+            )
         }
         XCTAssertFalse(PlatformId.orca.supportsCollabRooms)
+        XCTAssertFalse(PlatformId.today.supportsCollabRooms)
         XCTAssertTrue(PlatformId.grok.supportsCollabRooms)
         XCTAssertTrue(PlatformId.metaMuse.supportsCollabRooms)
+        XCTAssertTrue(PlatformId.qwen.supportsCollabRooms)
+        XCTAssertTrue(PlatformId.doubao.supportsCollabRooms)
+        XCTAssertTrue(PlatformId.gemini.supportsCollabRooms)
+        XCTAssertTrue(PlatformId.geminiWeb.supportsCollabRooms)
     }
 
     @MainActor
@@ -827,5 +846,372 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertFalse(lockedMeta.canFillOrAllow)
         XCTAssertFalse(decision.secretInput!.canFillOrAllow)
         XCTAssertFalse(decision.secretInput!.canCancel)
+    }
+
+    func testDecodesExtendedPlatformsAndMetadata() throws {
+        let json = """
+        {
+          "version": 1, "updatedAtMs": 100, "hostName": "Mac", "selectedBotId": "bot_qwen",
+          "groups": [],
+          "bots": [
+            {"id": "bot_qwen", "platformId": "qwen", "name": "千问", "groupId": "g", "activeAccountId": "acc_qwen", "lastActivityAt": 1},
+            {"id": "bot_doubao", "platformId": "doubao", "name": "豆包", "groupId": "g", "activeAccountId": "acc_doubao", "lastActivityAt": 1},
+            {"id": "bot_today", "platformId": "today", "name": "Today", "groupId": "g", "activeAccountId": "acc_today", "lastActivityAt": 1},
+            {"id": "bot_gemini", "platformId": "gemini", "name": "Gemini", "groupId": "g", "activeAccountId": "acc_gemini", "lastActivityAt": 1},
+            {"id": "bot_gw", "platformId": "gemini-web", "name": "Gemini Web", "groupId": "g", "activeAccountId": "acc_gw", "lastActivityAt": 1}
+          ],
+          "accounts": {
+            "acc_qwen": {"id": "acc_qwen", "platformId": "qwen", "displayName": "Qwen", "handle": "dashscope", "status": "online"},
+            "acc_doubao": {"id": "acc_doubao", "platformId": "doubao", "displayName": "Doubao", "handle": "ark", "status": "online"},
+            "acc_today": {"id": "acc_today", "platformId": "today", "displayName": "Today", "handle": "today", "status": "online"},
+            "acc_gemini": {"id": "acc_gemini", "platformId": "gemini", "displayName": "Gemini", "handle": "ai", "status": "online"},
+            "acc_gw": {"id": "acc_gw", "platformId": "gemini-web", "displayName": "Gemini Web", "handle": "google", "status": "online"}
+          },
+          "messages": {},
+          "approvals": {},
+          "rooms": [{
+            "id": "room_ext", "title": "Extended", "mode": "auto", "goal": "", "isFinal": false, "running": false,
+            "turnLimit": 6, "taskCounts": {"open": 0, "working": 0, "done": 0, "failed": 0, "total": 0},
+            "members": [
+              {"botId": "bot_qwen", "name": "千问", "platformId": "qwen", "role": "member", "state": "idle"},
+              {"botId": "bot_doubao", "name": "豆包", "platformId": "doubao", "role": "member", "state": "idle"},
+              {"botId": "bot_gemini", "name": "Gemini", "platformId": "gemini", "role": "member", "state": "idle"},
+              {"botId": "bot_gw", "name": "Gemini Web", "platformId": "gemini-web", "role": "member", "state": "idle"}
+            ],
+            "tasks": [], "messages": [], "updatedAtMs": 50
+          }]
+        }
+        """
+        let decoded = try JSONDecoder().decode(WorkspaceSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(
+            decoded.bots.map(\.platformId),
+            [.qwen, .doubao, .today, .gemini, .geminiWeb]
+        )
+        XCTAssertEqual(decoded.accounts["acc_gw"]?.platformId, .geminiWeb)
+        XCTAssertEqual(decoded.collaborationRooms.first?.members.map(\.platform), [.qwen, .doubao, .gemini, .geminiWeb])
+
+        XCTAssertEqual(PlatformId.qwen.rawValue, "qwen")
+        XCTAssertEqual(PlatformId.doubao.rawValue, "doubao")
+        XCTAssertEqual(PlatformId.today.rawValue, "today")
+        XCTAssertEqual(PlatformId.gemini.rawValue, "gemini")
+        XCTAssertEqual(PlatformId.geminiWeb.rawValue, "gemini-web")
+
+        XCTAssertEqual(PlatformId.qwen.assetImageName, "PlatformQwen")
+        XCTAssertEqual(PlatformId.doubao.assetImageName, "PlatformDoubao")
+        XCTAssertEqual(PlatformId.today.assetImageName, "PlatformToday")
+        XCTAssertEqual(PlatformId.gemini.assetImageName, "PlatformGemini")
+        XCTAssertEqual(PlatformId.geminiWeb.assetImageName, "PlatformGeminiWeb")
+
+        XCTAssertEqual(PlatformId.geminiWeb.displayName, "Gemini Web")
+        XCTAssertEqual(PlatformId.geminiWeb.shortLabel, "Gemini Web")
+        XCTAssertEqual(PlatformId.qwen.defaultHomeUrl, "https://dashscope.console.aliyun.com")
+        XCTAssertEqual(PlatformId.doubao.defaultHomeUrl, "https://ark.volcengine.com")
+        XCTAssertEqual(PlatformId.today.defaultHomeUrl, "https://today.ai")
+        XCTAssertEqual(PlatformId.gemini.defaultHomeUrl, "https://gemini.google.com/app")
+        XCTAssertEqual(PlatformId.geminiWeb.defaultHomeUrl, "https://gemini.google.com/app")
+
+        for platform in [PlatformId.qwen, .doubao, .gemini, .geminiWeb] {
+            XCTAssertTrue(platform.supportsQuickNewSession, "\(platform) should support quick new session")
+        }
+        XCTAssertFalse(PlatformId.today.supportsQuickNewSession)
+
+        // Asset catalogs exist for every platform so icons never render blank.
+        for platform in PlatformId.allCases {
+            XCTAssertNotNil(UIImage(named: platform.assetImageName), "Missing asset \(platform.assetImageName)")
+        }
+    }
+
+    func testDecodesDecisionSourceNameCallerLabelAndMiniApp() throws {
+        let longCode = String(repeating: "x", count: 5_000)
+        let json = """
+        {
+          "id": "mini-app:app_1:1",
+          "source": "internal",
+          "accountId": "",
+          "platformId": "grok",
+          "title": "Approve mini app “Weather” from Claude Desktop?",
+          "createdAt": 100,
+          "status": "pending",
+          "callerLabel": "Claude Desktop",
+          "sourceName": "Mini App",
+          "unknownFutureKey": {"nested": [1, 2, 3]},
+          "miniApp": {
+            "appId": "app_1",
+            "name": "Weather",
+            "description": "Shows a forecast card",
+            "digest": "0123456789abcdef0123456789abcdef",
+            "isUpdate": true,
+            "permissions": ["network:fetch", "storage:read"],
+            "codePreview": "\(longCode)",
+            "extraField": "ignored"
+          },
+          "options": [
+            {"id": "approve", "label": "Approve", "style": "primary", "decision": "approve"},
+            {"id": "reject", "label": "Reject", "style": "danger", "decision": "reject"},
+            {"id": "approve", "label": "Ship it", "style": "primary"}
+          ]
+        }
+        """
+        let decision = try JSONDecoder().decode(SyncedDecision.self, from: Data(json.utf8))
+        XCTAssertEqual(decision.sourceBadge, "Mini App")
+        XCTAssertEqual(decision.callerLabel, "Claude Desktop")
+        XCTAssertEqual(decision.leadingIcon, .symbol("puzzlepiece.extension"))
+        let miniApp = try XCTUnwrap(decision.miniApp)
+        XCTAssertEqual(miniApp.appId, "app_1")
+        XCTAssertEqual(miniApp.name, "Weather")
+        XCTAssertEqual(miniApp.description, "Shows a forecast card")
+        XCTAssertEqual(miniApp.shortDigest, "0123456789ab")
+        XCTAssertTrue(miniApp.isUpdate)
+        XCTAssertEqual(miniApp.permissions, ["network:fetch", "storage:read"])
+        XCTAssertEqual(miniApp.codePreview?.count, SyncedMiniAppDecision.codePreviewMaxChars)
+
+        // Canonical approve/reject labels localize; custom server labels stay verbatim.
+        XCTAssertEqual(decision.options[0].displayLabel, String(localized: "Approve"))
+        XCTAssertEqual(decision.options[1].displayLabel, String(localized: "Reject"))
+        XCTAssertEqual(decision.options[2].displayLabel, "Ship it")
+
+        // Source-specific badges and SF Symbol icons for the other internal sources.
+        let expectations: [(String, String, String)] = [
+            ("Dispatch MCP", "Dispatch MCP", "shield.lefthalf.filled"),
+            ("Password Vault", "Password Vault", "key.fill"),
+            ("Peer Sync", "Peer Sync", "person.2.wave.2"),
+            ("", "BotArk", "shield.lefthalf.filled")
+        ]
+        for (rawSourceName, expectedBadge, expectedSymbol) in expectations {
+            let sourceField = rawSourceName.isEmpty ? "" : ", \"sourceName\": \"\(rawSourceName)\""
+            let payload = """
+            {"id":"d_\(expectedSymbol)","source":"internal","accountId":"","platformId":"unknown-internal",
+             "title":"Confirm","createdAt":1,"status":"pending","options":[]\(sourceField)}
+            """
+            let decoded = try JSONDecoder().decode(SyncedDecision.self, from: Data(payload.utf8))
+            XCTAssertEqual(decoded.sourceBadge, expectedBadge)
+            XCTAssertEqual(decoded.leadingIcon, .symbol(expectedSymbol))
+        }
+
+        // Bot-backed approvals still use their platform icon.
+        let hermes = SyncedDecision(
+            id: "hermes:a:1", source: "hermes", accountId: "a", platformId: "hermes",
+            title: "Run", createdAt: 1, options: []
+        )
+        XCTAssertEqual(hermes.leadingIcon, .platform(.hermes))
+        XCTAssertEqual(hermes.sourceBadge, "Hermes")
+    }
+
+    func testDecodesRoomReferencesBranchOriginMemoryAndPromptBudget() throws {
+        let json = """
+        {
+          "id": "room_branch",
+          "title": "分支讨论",
+          "mode": "auto",
+          "goal": "评估方案",
+          "isFinal": false,
+          "running": false,
+          "turnLimit": 8,
+          "taskCounts": {"open": 0, "working": 0, "done": 0, "failed": 0, "total": 0},
+          "members": [],
+          "tasks": [],
+          "messages": [{
+            "id": "m1",
+            "author": "Grok",
+            "authorBotId": "bot_grok",
+            "text": "结论如下",
+            "createdAt": 10,
+            "references": [
+              {"label": "Requested tool", "text": "web_search", "unknownKey": true},
+              {"label": "Draft", "text": "Line 1\\nLine 2"}
+            ]
+          }],
+          "branchOrigin": {
+            "parentRoomId": "room_parent",
+            "parentMessageId": "pm_1",
+            "parentRoomTitle": "发布评审",
+            "branchedAt": 1700000000000,
+            "branchedAtMessageCount": 3
+          },
+          "memory": {
+            "coveredCount": 42,
+            "foldedCount": 10,
+            "decisions": ["采用方案 B"],
+            "artifacts": ["docs/plan.md"],
+            "digest": ["已完成初稿"],
+            "archivedDecisions": ["旧方案 A"],
+            "notes": "下周复查",
+            "updatedAtMs": 1700000001000
+          },
+          "promptBudget": {
+            "preset": "large",
+            "maxChars": 24000,
+            "memoryMaxChars": 4000,
+            "recentWindow": 20,
+            "maxMessageChars": 2000
+          },
+          "updatedAtMs": 20,
+          "futureRoomKey": "ignored"
+        }
+        """
+        let room = try JSONDecoder().decode(SyncedRoom.self, from: Data(json.utf8))
+        XCTAssertEqual(room.messages.first?.references, [
+            SyncedRoomReference(label: "Requested tool", text: "web_search"),
+            SyncedRoomReference(label: "Draft", text: "Line 1\nLine 2")
+        ])
+        XCTAssertEqual(
+            room.branchOrigin,
+            SyncedRoomBranchOrigin(
+                parentRoomId: "room_parent",
+                parentMessageId: "pm_1",
+                parentRoomTitle: "发布评审",
+                branchedAt: 1_700_000_000_000,
+                branchedAtMessageCount: 3
+            )
+        )
+        let memory = try XCTUnwrap(room.memory)
+        XCTAssertEqual(memory.coveredCount, 42)
+        XCTAssertEqual(memory.foldedCount, 10)
+        XCTAssertEqual(memory.decisions, ["采用方案 B"])
+        XCTAssertEqual(memory.artifacts, ["docs/plan.md"])
+        XCTAssertEqual(memory.digest, ["已完成初稿"])
+        XCTAssertEqual(memory.archivedDecisions, ["旧方案 A"])
+        XCTAssertEqual(memory.notes, "下周复查")
+        XCTAssertFalse(memory.isEmpty)
+        XCTAssertEqual(
+            room.promptBudget,
+            SyncedRoomPromptBudget(
+                preset: "large", maxChars: 24_000, memoryMaxChars: 4_000, recentWindow: 20, maxMessageChars: 2_000
+            )
+        )
+
+        // Compact/partial memory and prompt budget decode with safe defaults.
+        let compactJson = """
+        {"id":"r2","title":"Compact","mode":"auto","goal":"","isFinal":false,"running":false,"turnLimit":6,
+         "taskCounts":{"open":0,"working":0,"done":0,"failed":0,"total":0},"members":[],"tasks":[],"messages":[],
+         "memory":{"decisions":["Ship it"],"notes":"ok"},
+         "promptBudget":{"preset":"custom","maxChars":9000},
+         "branchOrigin":{"parentRoomId":"p","parentMessageId":"m"},
+         "updatedAtMs":1}
+        """
+        let compact = try JSONDecoder().decode(SyncedRoom.self, from: Data(compactJson.utf8))
+        XCTAssertEqual(compact.memory?.decisions, ["Ship it"])
+        XCTAssertEqual(compact.memory?.artifacts, [])
+        XCTAssertEqual(compact.memory?.coveredCount, 0)
+        XCTAssertEqual(compact.memory?.notes, "ok")
+        XCTAssertEqual(compact.promptBudget?.preset, "custom")
+        XCTAssertEqual(compact.promptBudget?.maxChars, 9_000)
+        XCTAssertNil(compact.promptBudget?.recentWindow)
+        XCTAssertEqual(compact.branchOrigin?.parentRoomId, "p")
+        XCTAssertNil(compact.branchOrigin?.parentRoomTitle)
+        XCTAssertNil(compact.messages.first?.references)
+    }
+
+    func testApplySnapshotPatchContinuityEpochMismatchAndRevisionGapFallback() throws {
+        let baseJson = """
+        {
+          "version": 1, "updatedAtMs": 100, "hostName": "Mac", "selectedBotId": "bot_1",
+          "groups": [{"id": "g", "name": "Personal Agents", "collapsed": false}],
+          "bots": [{"id": "bot_1", "platformId": "qwen", "name": "Qwen", "groupId": "g", "activeAccountId": "acc_1", "lastActivityAt": 1}],
+          "accounts": {"acc_1": {"id": "acc_1", "platformId": "qwen", "displayName": "Qwen", "handle": "h", "status": "online"}},
+          "messages": {
+            "bot_1": [{"id": "m1", "botId": "bot_1", "accountId": "acc_1", "role": "bot", "text": "v1", "createdAt": 1}],
+            "bot_gone": [{"id": "m9", "botId": "bot_gone", "accountId": "acc_1", "role": "bot", "text": "old", "createdAt": 1}]
+          },
+          "approvals": {},
+          "rooms": [
+            {"id": "r1", "title": "Room 1", "mode": "auto", "goal": "g1", "isFinal": false, "running": true, "turnLimit": 6,
+             "taskCounts": {"open": 0, "working": 0, "done": 0, "failed": 0, "total": 0}, "members": [], "tasks": [], "messages": [], "updatedAtMs": 50},
+            {"id": "r_drop", "title": "Drop", "mode": "auto", "goal": "", "isFinal": false, "running": false, "turnLimit": 6,
+             "taskCounts": {"open": 0, "working": 0, "done": 0, "failed": 0, "total": 0}, "members": [], "tasks": [], "messages": [], "updatedAtMs": 50}
+          ]
+        }
+        """
+        let base = try JSONDecoder().decode(WorkspaceSnapshot.self, from: Data(baseJson.utf8))
+
+        let patchJson = """
+        {
+          "type": "snapshot_patch",
+          "patch": {
+            "epoch": "msync_1",
+            "baseRevision": 1,
+            "revision": 2,
+            "updatedAtMs": 200,
+            "selectedBotId": null,
+            "messages": {
+              "upsert": {"bot_1": [{"id": "m2", "botId": "bot_1", "accountId": "acc_1", "role": "bot", "text": "v2", "createdAt": 2}]},
+              "remove": ["bot_gone"]
+            },
+            "rooms": {
+              "upsert": [
+                {"id": "r1", "running": false, "speaker": "Qwen", "updatedAtMs": 150},
+                {"id": "r_new", "title": "New Room", "mode": "manual", "goal": "g2", "isFinal": false, "running": false, "turnLimit": 4,
+                 "taskCounts": {"open": 0, "working": 0, "done": 0, "failed": 0, "total": 0}, "members": [], "tasks": [], "messages": [],
+                 "memory": {"decisions": ["Keep it simple"]}, "updatedAtMs": 180}
+              ],
+              "remove": ["r_drop"]
+            }
+          }
+        }
+        """
+        let envelope = try JSONDecoder().decode(MobileWsEnvelope.self, from: Data(patchJson.utf8))
+        XCTAssertEqual(envelope.type, "snapshot_patch")
+        let patch = try XCTUnwrap(envelope.patch)
+        XCTAssertTrue(patch.hasSelectedBotId)
+        XCTAssertNil(patch.selectedBotId)
+
+        // Without a versioned base snapshot, a patch cannot be applied.
+        var unversioned = SnapshotRevisionTracker()
+        XCTAssertEqual(unversioned.apply(patch, to: base), .requiresFullSnapshot)
+
+        // Versioned WS snapshot establishes the base revision (epoch is learned from the first patch).
+        let snapshotEnvelope = try JSONDecoder().decode(
+            MobileWsEnvelope.self,
+            from: Data(#"{"type":"snapshot","snapshotRevision":1}"#.utf8)
+        )
+        XCTAssertEqual(snapshotEnvelope.snapshotRevision, 1)
+        var tracker = SnapshotRevisionTracker()
+        tracker.recordFullSnapshot(revision: snapshotEnvelope.snapshotRevision, epoch: snapshotEnvelope.snapshotEpoch)
+
+        guard case .applied(let next) = tracker.apply(patch, to: base) else {
+            return XCTFail("Continuous patch should apply")
+        }
+        XCTAssertEqual(tracker.epoch, "msync_1")
+        XCTAssertEqual(tracker.revision, 2)
+        XCTAssertEqual(next.updatedAtMs, 200)
+        XCTAssertNil(next.selectedBotId, "Explicit null selectedBotId must clear the selection")
+        XCTAssertEqual(next.messages["bot_1"]?.first?.text, "v2")
+        XCTAssertNil(next.messages["bot_gone"])
+        XCTAssertEqual(next.rooms?.map(\.id), ["r1", "r_new"])
+        let patchedRoom = try XCTUnwrap(next.rooms?.first)
+        XCTAssertEqual(patchedRoom.title, "Room 1", "Partial room delta keeps untouched fields")
+        XCTAssertEqual(patchedRoom.goal, "g1")
+        XCTAssertFalse(patchedRoom.running)
+        XCTAssertEqual(patchedRoom.speaker, "Qwen")
+        XCTAssertEqual(next.rooms?.last?.memory?.decisions, ["Keep it simple"])
+        XCTAssertEqual(next.bots.map(\.id), base.bots.map(\.id), "Untouched sections carry over")
+        XCTAssertEqual(base.selectedBotId, "bot_1", "applySnapshotPatch must not mutate the base")
+
+        // Re-delivering the same revision is a harmless duplicate.
+        XCTAssertEqual(tracker.apply(patch, to: next), .ignoredDuplicate)
+
+        // Epoch change (desktop restarted) requires a full snapshot even if revision numbers look sequential.
+        let wrongEpoch = WorkspaceSnapshotPatch(epoch: "msync_2", baseRevision: 2, revision: 3, updatedAtMs: 300)
+        XCTAssertEqual(tracker.apply(wrongEpoch, to: next), .requiresFullSnapshot)
+        XCTAssertEqual(tracker.revision, 2, "Failed patch must not advance the tracker")
+
+        // Revision gap (missed revision 3) requires a full snapshot.
+        let gap = WorkspaceSnapshotPatch(epoch: "msync_1", baseRevision: 3, revision: 4, updatedAtMs: 400)
+        XCTAssertEqual(tracker.apply(gap, to: next), .requiresFullSnapshot)
+
+        // Non-increasing revision in a patch is rejected.
+        let invalid = WorkspaceSnapshotPatch(epoch: "msync_1", baseRevision: 2, revision: 2, updatedAtMs: 400)
+        XCTAssertEqual(tracker.apply(invalid, to: next), .requiresFullSnapshot)
+
+        // Next continuous patch (2 -> 3) applies and keeps the previous selection when the key is omitted.
+        let continuous = try JSONDecoder().decode(
+            WorkspaceSnapshotPatch.self,
+            from: Data(#"{"epoch":"msync_1","baseRevision":2,"revision":3,"updatedAtMs":350,"selectedBotId":"bot_1"}"#.utf8)
+        )
+        guard case .applied(let third) = tracker.apply(continuous, to: next) else {
+            return XCTFail("Next continuous patch should apply")
+        }
+        XCTAssertEqual(third.selectedBotId, "bot_1")
+        XCTAssertEqual(tracker.revision, 3)
     }
 }

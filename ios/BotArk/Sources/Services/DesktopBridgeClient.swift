@@ -127,7 +127,7 @@ public enum DesktopBridgeError: LocalizedError {
 }
 
 public actor DesktopBridgeClient {
-    /// Sync capabilities advertised to the desktop via the `caps` query param.
+    /// Sync capabilities advertised to the desktop via the `caps` query param and WS `hello`.
     /// `orca-platform-v1`: this build can decode platformId "orca" bots,
     /// accounts, and room members, so the desktop may include them in
     /// snapshots. Builds without the capability must never receive them
@@ -137,10 +137,38 @@ public actor DesktopBridgeClient {
     /// `decisions-v1`: this build renders unified Decision Inbox quick replies when
     /// the desktop echoes `decisions-v1`; older desktops omit it and get the legacy UI.
     /// `secret-input-v1`: this build renders masked write-only DS Bot secret inputs.
-    static let syncCapabilities = "orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1"
+    /// `extended-platforms-v1`: this build decodes qwen, doubao, today, gemini, and gemini-web.
+    /// `room-memory-v1`: this build renders room memory, prompt budget, branch origin, and references.
+    /// `snapshot-patch-v1`: this build applies versioned `snapshot_patch` frames with full-snapshot fallback.
+    public static let orcaPlatformCapability = "orca-platform-v1"
     public static let roomCreateCapability = "room-create-v1"
     public static let decisionsCapability = "decisions-v1"
     public static let secretInputCapability = "secret-input-v1"
+    public static let extendedPlatformsCapability = "extended-platforms-v1"
+    public static let roomMemoryCapability = "room-memory-v1"
+    public static let snapshotPatchCapability = "snapshot-patch-v1"
+
+    public static let syncCapabilityList: [String] = [
+        orcaPlatformCapability,
+        roomCreateCapability,
+        decisionsCapability,
+        secretInputCapability,
+        extendedPlatformsCapability,
+        roomMemoryCapability,
+        snapshotPatchCapability
+    ]
+
+    static let syncCapabilities = syncCapabilityList.joined(separator: ",")
+
+    /// Capability announcement sent once the live WebSocket handshake completes.
+    static func makeHelloFrame() -> String {
+        let payload: [String: Any] = ["type": "hello", "capabilities": syncCapabilityList]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return #"{"type":"hello"}"#
+        }
+        return text
+    }
 
     /// Well above the desktop's largest inline-media snapshot frame (`MAX_WS_BUFFERED_BYTES` is 16 MiB,
     /// and an 8 MiB inline video base64-encodes to ~10.7 MiB). Apple's 1 MiB default kills large snapshots with EMSGSIZE.
@@ -467,6 +495,42 @@ public actor DesktopBridgeClient {
         _ = try? await session.data(for: req)
     }
 
+    static func makeSendConclusionRequest(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        messageId: String
+    ) throws -> URLRequest {
+        let pathSegment = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#%"))
+        let encodedRoom = roomId.addingPercentEncoding(withAllowedCharacters: pathSegment) ?? roomId
+        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/rooms/\(encodedRoom)/send-conclusion") else {
+            throw DesktopBridgeError.invalidResponse("Invalid URL")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(desktop.deviceToken)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONEncoder().encode(SendConclusionRequest(messageId: messageId))
+        return req
+    }
+
+    public func sendConclusionToParent(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        messageId: String
+    ) async throws -> SendConclusionApiResponse {
+        let req = try Self.makeSendConclusionRequest(desktop: desktop, roomId: roomId, messageId: messageId)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw DesktopBridgeError.invalidResponse("No status") }
+        if http.statusCode == 401 { throw DesktopBridgeError.unauthorized }
+        let payload = try? JSONDecoder().decode(SendConclusionApiResponse.self, from: data)
+        guard (200..<300).contains(http.statusCode), payload?.ok != false else {
+            throw DesktopBridgeError.serverError(
+                payload?.message ?? String.localizedStringWithFormat(String(localized: "Sending conclusion failed (HTTP %lld)"), http.statusCode)
+            )
+        }
+        return payload ?? SendConclusionApiResponse(ok: true)
+    }
+
     public func decideApproval(
         desktop: PairedDesktopInfo,
         accountId: String,
@@ -692,6 +756,8 @@ public actor DesktopBridgeClient {
         guard isCurrentWebSocket(task, generation: generation), !didNotifyOpen else { return }
         didNotifyOpen = true
         lastActivityAt = Date()
+        let hello = Self.makeHelloFrame()
+        Task { try? await task.send(.string(hello)) }
         onOpen?()
     }
 

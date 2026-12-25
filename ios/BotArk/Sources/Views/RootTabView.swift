@@ -86,6 +86,11 @@ struct RootTabView: View {
                             withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                 activeRoomId = nil
                             }
+                        },
+                        onSelectRoom: { targetRoomId in
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                activeRoomId = targetRoomId
+                            }
                         }
                     )
                     .transition(.move(edge: .trailing).combined(with: .opacity))

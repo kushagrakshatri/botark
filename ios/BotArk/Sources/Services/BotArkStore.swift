@@ -147,6 +147,11 @@ internal protocol DesktopBridgeServing: Sendable {
         clientMessageId: String
     ) async throws -> String?
     func stopRoom(desktop: PairedDesktopInfo, roomId: String) async
+    func sendConclusionToParent(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        messageId: String
+    ) async throws -> SendConclusionApiResponse
     func createRoom(
         desktop: PairedDesktopInfo,
         request requestBody: CreateRoomRequest
@@ -208,6 +213,8 @@ public final class BotArkStore {
     private var decisionRequestTracker = DecisionRequestTracker()
     private var decisionFeedbackTasks: [String: Task<Void, Never>] = [:]
     private var notifiedPendingDecisionIds: Set<String> = []
+    internal private(set) var snapshotRevisionTracker = SnapshotRevisionTracker()
+    private var snapshotResyncInFlight = false
 
     private static var cacheUrl: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -303,11 +310,22 @@ public final class BotArkStore {
         if let botId = decision.botId, let bot = snapshot.bots.first(where: { $0.id == botId }) {
             return bot.name
         }
-        if let bot = snapshot.bots.first(where: { $0.activeAccountId == decision.accountId }) {
-            return bot.name
+        if !decision.accountId.isEmpty {
+            if let bot = snapshot.bots.first(where: { $0.activeAccountId == decision.accountId }) {
+                return bot.name
+            }
+            if let acc = snapshot.accounts[decision.accountId], !acc.displayName.isEmpty {
+                return acc.displayName
+            }
         }
-        if let acc = snapshot.accounts[decision.accountId], !acc.displayName.isEmpty {
-            return acc.displayName
+        if let sourceName = decision.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines), !sourceName.isEmpty {
+            return sourceName
+        }
+        if let appName = decision.miniApp?.name, !appName.isEmpty {
+            return appName
+        }
+        if decision.source == "internal" {
+            return decision.sourceBadge
         }
         return decision.platform?.displayName ?? decision.sourceBadge
     }
@@ -388,6 +406,7 @@ public final class BotArkStore {
         do {
             let (info, initialSnapshot, directCreds) = try await bridge.pair(payload: payload)
             backoff.reset()
+            snapshotRevisionTracker.reset()
             lastDisconnectDiagnostic = nil
             self.pairedDesktop = info
             self.desktopCapabilities = Set(info.serverCapabilities ?? [])
@@ -438,6 +457,7 @@ public final class BotArkStore {
                 KeychainStore.savePairedDesktop(desktop)
                 desktopCapabilities = Set(capabilities)
                 applySnapshot(fresh)
+                snapshotRevisionTracker.reset()
                 // HTTP proves reachability only; `.connected` waits for the WS handshake
                 // and `backoff.attempt` resets only after a stable WS session.
                 connectionState = .syncing(hostName: desktop.hostName, activeHost: best)
@@ -466,6 +486,7 @@ public final class BotArkStore {
         stabilityTask = nil
         liveSocketGeneration &+= 1
         backoff.reset()
+        snapshotRevisionTracker.reset()
         lastDisconnectDiagnostic = nil
         Task { await bridge.disconnectWebSocket() }
         KeychainStore.clearPairedDesktop()
@@ -504,6 +525,7 @@ public final class BotArkStore {
             mergeDirectHermesCredentials(creds)
         }
         applySnapshot(inner.snapshot)
+        snapshotRevisionTracker.reset()
         lastError = nil
     }
 
@@ -917,6 +939,16 @@ public final class BotArkStore {
         Task { await bridge.stopRoom(desktop: desktop, roomId: roomId) }
     }
 
+    /// Posts an assistant message from a branched room back into its parent room on the desktop.
+    public func sendConclusionToParent(roomId: String, messageId: String) async throws {
+        guard let desktop = pairedDesktop, connectionState.isDesktopReachable else {
+            throw DesktopBridgeError.serverError(
+                String(localized: "Connect to the desktop app to send conclusions to the parent room.")
+            )
+        }
+        _ = try await bridge.sendConclusionToParent(desktop: desktop, roomId: roomId, messageId: messageId)
+    }
+
     private func upsertRoomMessage(roomId: String, message: SyncedRoomMessage) {
         guard var currentRooms = snapshot.rooms,
               let roomIdx = currentRooms.firstIndex(where: { $0.id == roomId }) else { return }
@@ -1140,6 +1172,20 @@ public final class BotArkStore {
             }
             if let snap = env.snapshot {
                 applySnapshot(snap)
+                snapshotRevisionTracker.recordFullSnapshot(
+                    revision: env.snapshotRevision,
+                    epoch: env.snapshotEpoch
+                )
+            }
+        case "snapshot_patch":
+            guard let patch = env.patch else { return }
+            switch snapshotRevisionTracker.apply(patch, to: snapshot) {
+            case .applied(let next):
+                applySnapshot(next)
+            case .ignoredDuplicate:
+                break
+            case .requiresFullSnapshot:
+                resyncFullSnapshotAfterPatchMismatch()
             }
         case "message_delta":
             if let botId = env.botId, let msgId = env.messageId {
@@ -1192,6 +1238,30 @@ public final class BotArkStore {
             }
         default:
             break
+        }
+    }
+
+    /// Epoch change or revision gap: drop back to an authoritative HTTP snapshot (which also
+    /// prompts the desktop to broadcast a fresh versioned WS snapshot). Coalesced so a burst
+    /// of mismatched patches triggers at most one request.
+    private func resyncFullSnapshotAfterPatchMismatch() {
+        snapshotRevisionTracker.reset()
+        guard !snapshotResyncInFlight, let desktop = pairedDesktop else { return }
+        snapshotResyncInFlight = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.snapshotResyncInFlight = false }
+            do {
+                let (fresh, capabilities) = try await self.bridge.fetchSnapshotState(desktop: desktop)
+                guard self.pairedDesktop?.deviceId == desktop.deviceId else { return }
+                self.desktopCapabilities = Set(capabilities)
+                self.applySnapshot(fresh)
+            } catch DesktopBridgeError.unauthorized {
+                self.lastError = DesktopBridgeError.unauthorized.localizedDescription
+                self.connectionState = .offline(hostName: desktop.hostName)
+            } catch {
+                self.lastError = error.localizedDescription
+            }
         }
     }
 
