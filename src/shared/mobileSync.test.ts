@@ -410,6 +410,19 @@ describe('extended platforms & room memory gating', () => {
           createdAt: 3,
           status: 'pending',
           options: []
+        },
+        {
+          // Room-targeted stop_run on a Qwen-coordinated room: internal, no accountId/botId.
+          id: 'dispatch:stop_qwen_room',
+          source: 'internal',
+          sourceName: 'Dispatch MCP',
+          roomId: 'room_qwen',
+          accountId: '',
+          platformId: 'qwen',
+          title: 'Allow Claude to manage Qwen Room?',
+          createdAt: 4,
+          status: 'pending',
+          options: []
         }
       ]
     }
@@ -420,7 +433,7 @@ describe('extended platforms & room memory gating', () => {
     expect(MOBILE_SYNC_ROOM_MEMORY_CAPABILITY).toBe('room-memory-v1')
   })
 
-  it('strips all five extended platforms for orca-platform-v1 clients while keeping internal decisions without targets', () => {
+  it('strips all five extended platforms for orca-platform-v1 clients, including internal decisions on extended platforms', () => {
     const snapshot = extendedSnapshot()
     const filtered = stripUnsupportedPlatformsFromMobileSnapshot(
       snapshot,
@@ -433,6 +446,7 @@ describe('extended platforms & room memory gating', () => {
     expect(filtered.selectedBotId).toBeNull()
     expect(filtered.rooms?.[0]?.members.map((m) => m.platformId)).toEqual(['hermes', undefined, undefined, undefined, undefined, undefined])
     expect(filtered.decisions?.map((d) => d.id)).toEqual(['miniapp:1'])
+    expect(JSON.stringify(filtered)).not.toContain('"platformId":"qwen"')
     // Untouched room keeps its reference; memory is preserved until room-memory stripping runs.
     expect(filtered.rooms?.[1]).toBe(snapshot.rooms?.[1])
     expect(filtered.rooms?.[0]?.memory).toBe(snapshot.rooms?.[0]?.memory)

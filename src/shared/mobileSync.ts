@@ -496,6 +496,15 @@ export function stripDecisionsFromMobileSnapshot(
   }
 }
 
+/**
+ * True when a decision must be hidden from a client limited to `allowedPlatforms`.
+ * The `platformId` check applies to internal sources too (e.g. a `stop_run`
+ * approval targeting a Qwen-coordinated room carries `platformId: 'qwen'` with
+ * no accountId/botId), so legacy clients never see or act on platforms hidden
+ * from them. Internal sources that are platform-neutral emit legacy platforms
+ * (`'grok'` for Mini App / Peer Sync / Dispatch, `'hermes'` fallback for Vault,
+ * `'ds-bot'` for DS Bot secrets) and therefore stay visible to every client.
+ */
 export function isDecisionForUnsupportedPlatform(
   decision: MobileSyncedDecision,
   disallowedBotIds: ReadonlySet<string>,
@@ -504,7 +513,7 @@ export function isDecisionForUnsupportedPlatform(
 ): boolean {
   if (decision.accountId && disallowedAccountIds.has(decision.accountId)) return true
   if (decision.botId && disallowedBotIds.has(decision.botId)) return true
-  return decision.source !== 'internal' && !allowedPlatforms.has(decision.platformId)
+  return !allowedPlatforms.has(decision.platformId)
 }
 
 export const MOBILE_ROOM_MIN_MEMBERS = 2
@@ -1210,6 +1219,7 @@ export type MobileRoomSendConclusionErrorCode =
   | 'not_a_branch'
   | 'parent_missing'
   | 'invalid_message'
+  | 'duplicate_request'
   | 'unavailable'
 
 export type MobileRoomSendConclusionResult =

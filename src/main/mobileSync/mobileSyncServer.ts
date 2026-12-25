@@ -78,6 +78,7 @@ export const SEND_RETRY_TTL_MS = 2 * 60 * 1000
 const SEND_ACK_TIMEOUT_MS = 5_000
 const MAX_SEND_RECORDS = 512
 const MAX_ROOM_CREATE_RECORDS = 256
+const MAX_CONCLUSION_RECORDS = 256
 const MAX_DECISION_RECORDS = 256
 const RESOLVED_DECISION_TTL_MS = 10 * 60 * 1000
 const MAX_WS_BUFFERED_BYTES = 16 * 1024 * 1024
@@ -150,6 +151,13 @@ interface PendingRoomCreate {
   fingerprint: string
   result?: MobileRoomCreateResult
   waiters: Set<(result: MobileRoomCreateResult) => void>
+  expiresAt: number
+}
+
+interface PendingConclusion {
+  fingerprint: string
+  result?: MobileRoomSendConclusionResult
+  waiters: Set<(result: MobileRoomSendConclusionResult) => void>
   expiresAt: number
 }
 
@@ -305,6 +313,7 @@ export class MobileSyncServer {
   private readonly sockets = new Map<WebSocket, ClientSocket>()
   private readonly sends = new Map<string, PendingSend>()
   private readonly roomCreates = new Map<string, PendingRoomCreate>()
+  private readonly conclusionRequests = new Map<string, PendingConclusion>()
   private readonly decisionRequests = new Map<string, PendingDecision>()
   private readonly inFlightDecisions = new Map<
     string,
@@ -1166,7 +1175,9 @@ export class MobileSyncServer {
     allowedPlatforms: ReadonlySet<MobilePlatformId>
   ): boolean {
     if (this.hasUnsupportedTarget(allowedPlatforms, [decision.botId], [decision.accountId])) return false
-    return decision.source === 'internal' || allowedPlatforms.has(decision.platformId)
+    // Applies to internal sources too (e.g. a room-targeted stop_run on a
+    // Qwen-coordinated room carries platformId 'qwen' with no accountId/botId).
+    return allowedPlatforms.has(decision.platformId)
   }
 
   /** True when a live event belongs only to bots/accounts on platforms this client cannot decode. */
@@ -1189,11 +1200,10 @@ export class MobileSyncServer {
       case 'approvals':
         return this.hasUnsupportedTarget(allowedPlatforms, [], [event.accountId])
       case 'decisions':
-        if (event.decisions.length === 0) return false
-        return event.decisions.every((decision) => {
-          if (decision.source === 'internal' && !decision.accountId && !decision.botId) return false
-          return !this.isDecisionSupported(decision, allowedPlatforms)
-        })
+        // Never drop the frame for decisions-v1 clients: filterLiveDecisions
+        // shapes the per-client list (possibly empty) so stale cards clear
+        // immediately when the only remaining decisions are on hidden platforms.
+        return false
       case 'snapshot':
       case 'snapshot_patch':
         return false
@@ -1851,7 +1861,22 @@ export class MobileSyncServer {
           })
           return
         }
-        const result = await this.sendConclusion({ roomId, messageId })
+        // Optional idempotency key (body `clientRequestId` or `Idempotency-Key` header)
+        // so retried requests never append a duplicate conclusion to the parent room.
+        const headerKey = req.headers['idempotency-key']
+        const rawRequestId = body['clientRequestId'] ?? (typeof headerKey === 'string' ? headerKey : undefined)
+        if (
+          rawRequestId !== undefined &&
+          (typeof rawRequestId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(rawRequestId))
+        ) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'invalid_request',
+            message: 'Invalid client request ID'
+          })
+          return
+        }
+        const result = await this.sendConclusion(device.deviceId, { roomId, messageId }, rawRequestId)
         if (!result.ok) {
           sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
         } else {
@@ -1993,23 +2018,75 @@ export class MobileSyncServer {
     return out
   }
 
-  private async sendConclusion(command: MobileRoomSendConclusionCommand): Promise<MobileRoomSendConclusionResult> {
+  private async sendConclusion(
+    deviceId: string,
+    command: MobileRoomSendConclusionCommand,
+    clientRequestId?: string
+  ): Promise<MobileRoomSendConclusionResult> {
     const dispatch = this.options.onSendConclusion
     if (!dispatch) {
       return { ok: false, status: 503, code: 'unavailable', message: 'Desktop is unavailable' }
     }
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const timeout = new Promise<MobileRoomSendConclusionResult>((resolve) => {
-      timer = setTimeout(() => resolve(MOBILE_SEND_CONCLUSION_UNCONFIRMED), this.options.sendAckTimeoutMs ?? SEND_ACK_TIMEOUT_MS)
-    })
-    try {
-      return await Promise.race([
-        Promise.resolve().then(() => dispatch(command)).catch((): MobileRoomSendConclusionResult => MOBILE_SEND_CONCLUSION_UNCONFIRMED),
-        timeout
-      ])
-    } finally {
-      if (timer) clearTimeout(timer)
+    const run = async (): Promise<MobileRoomSendConclusionResult> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<MobileRoomSendConclusionResult>((resolve) => {
+        timer = setTimeout(() => resolve(MOBILE_SEND_CONCLUSION_UNCONFIRMED), this.options.sendAckTimeoutMs ?? SEND_ACK_TIMEOUT_MS)
+      })
+      try {
+        return await Promise.race([
+          Promise.resolve().then(() => dispatch(command)).catch((): MobileRoomSendConclusionResult => MOBILE_SEND_CONCLUSION_UNCONFIRMED),
+          timeout
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
     }
+    if (!clientRequestId) return run()
+
+    const now = Date.now()
+    for (const [id, entry] of this.conclusionRequests) {
+      if (entry.expiresAt <= now) this.conclusionRequests.delete(id)
+    }
+    const key = JSON.stringify([deviceId, command.roomId, clientRequestId])
+    const fingerprint = sha256Hex(JSON.stringify([command.roomId, command.messageId]))
+    const previous = this.conclusionRequests.get(key)
+    if (previous) {
+      return previous.fingerprint === fingerprint
+        ? this.waitForConclusionAcknowledgment(previous)
+        : { ok: false, status: 409, code: 'duplicate_request', message: 'Request ID is already in use' }
+    }
+    if (this.conclusionRequests.size >= MAX_CONCLUSION_RECORDS) {
+      const oldest = this.conclusionRequests.keys().next().value
+      if (oldest !== undefined) this.conclusionRequests.delete(oldest)
+    }
+
+    const entry: PendingConclusion = { fingerprint, waiters: new Set(), expiresAt: Infinity }
+    this.conclusionRequests.set(key, entry)
+    void run().then((result) => {
+      if (result.ok || result === MOBILE_SEND_CONCLUSION_UNCONFIRMED) {
+        entry.result = result
+        entry.expiresAt = Date.now() + SEND_RETRY_TTL_MS
+      } else {
+        this.conclusionRequests.delete(key)
+      }
+      for (const waiter of entry.waiters) waiter(result)
+    })
+    return this.waitForConclusionAcknowledgment(entry)
+  }
+
+  private waitForConclusionAcknowledgment(entry: PendingConclusion): Promise<MobileRoomSendConclusionResult> {
+    if (entry.result) return Promise.resolve(entry.result)
+    return new Promise((resolve) => {
+      const finish = (result: MobileRoomSendConclusionResult) => {
+        clearTimeout(timer)
+        entry.waiters.delete(finish)
+        resolve(result)
+      }
+      const timer = setTimeout(
+        () => finish(MOBILE_SEND_CONCLUSION_UNCONFIRMED), this.options.sendAckTimeoutMs ?? SEND_ACK_TIMEOUT_MS
+      )
+      entry.waiters.add(finish)
+    })
   }
 
   private async createRoom(

@@ -151,6 +151,36 @@ function makeSnapshot(): MobileWorkspaceSnapshot {
         options: [{ id: 'allow_once', label: 'Allow once', style: 'primary' }]
       },
       {
+        id: 'credential:hermes-1',
+        source: 'internal',
+        sourceName: 'Password Vault',
+        callerLabel: 'Hermes Bot',
+        botId: 'bot_hermes',
+        accountId: 'acc_hermes',
+        platformId: 'hermes',
+        title: 'Fill password for Hermes',
+        createdAt: 2,
+        status: 'pending',
+        options: [{ id: 'allow_once', label: 'Allow once', style: 'primary' }]
+      },
+      {
+        // D1: room-targeted stop_run on a Qwen-coordinated room — internal, no accountId/botId.
+        id: 'dispatch:stop_qwen_room',
+        source: 'internal',
+        sourceName: 'Dispatch MCP',
+        callerLabel: 'Claude Desktop',
+        roomId: 'room_qwen',
+        accountId: '',
+        platformId: 'qwen',
+        title: 'Allow Claude Desktop to manage Qwen Room?',
+        createdAt: 2,
+        status: 'pending',
+        options: [
+          { id: 'allow_once', label: 'Allow once', style: 'primary', decision: 'allow_once' },
+          { id: 'deny', label: 'Deny', style: 'danger', decision: 'deny' }
+        ]
+      },
+      {
         id: 'miniapp:req_1',
         source: 'internal',
         sourceName: 'Mini App',
@@ -254,6 +284,7 @@ describe('extended-platforms-v1 & room-memory-v1 capability gating', () => {
       expect(legacyPair.snapshot.selectedBotId).toBeNull()
       expect(legacyPair.snapshot.decisions?.map((d) => d.id)).toEqual([
         'hermes:acc_hermes:ap_h',
+        'credential:hermes-1',
         'miniapp:req_1',
         'peer-sync:ap_1'
       ])
@@ -276,6 +307,8 @@ describe('extended-platforms-v1 & room-memory-v1 capability gating', () => {
       expect(extendedPair.snapshot.decisions?.map((d) => d.id)).toEqual([
         'hermes:acc_hermes:ap_h',
         'credential:gemini-1',
+        'credential:hermes-1',
+        'dispatch:stop_qwen_room',
         'miniapp:req_1',
         'peer-sync:ap_1'
       ])
@@ -380,6 +413,7 @@ describe('extended-platforms-v1 & room-memory-v1 capability gating', () => {
       const legacyDecisionFrame = legacyWs.frames.find((f) => f.type === 'decisions') as { decisions: Array<{ id: string }> }
       expect(legacyDecisionFrame.decisions.map((d) => d.id)).toEqual([
         'hermes:acc_hermes:ap_h',
+        'credential:hermes-1',
         'miniapp:req_1',
         'peer-sync:ap_1'
       ])
@@ -428,6 +462,80 @@ describe('extended-platforms-v1 & room-memory-v1 capability gating', () => {
     expectNoRoomMemory(inner.snapshot)
     expect(inner.snapshot.bots.map((b) => b.id)).toEqual(['bot_hermes'])
   })
+
+  it('D1: hides internal room:<qwen-room> stop_run decisions from legacy clients in snapshots and live frames', async () => {
+    const server = new MobileSyncServer({ defaultPort: 0 })
+    const sockets: WebSocket[] = []
+    try {
+      const snapshot = makeSnapshot()
+      server.updateSnapshot(snapshot, true, { epoch: 'ep-d1', revision: 1 })
+      const legacy = await pair(server, LEGACY_CAPS)
+      const extended = await pair(server, EXTENDED_CAPS)
+
+      // HTTP snapshot: no internal qwen decision for legacy; mini-app / PeerSync / vault stay visible.
+      const legacyHttp = await fetch(`${legacy.base}/api/mobile/v1/snapshot?caps=${LEGACY_CAPS}`, {
+        headers: { Authorization: `Bearer ${legacy.deviceToken}` }
+      }).then((r) => r.json() as Promise<{ snapshot: MobileWorkspaceSnapshot }>)
+      expect(legacyHttp.snapshot.decisions?.map((d) => d.id)).toEqual([
+        'hermes:acc_hermes:ap_h',
+        'credential:hermes-1',
+        'miniapp:req_1',
+        'peer-sync:ap_1'
+      ])
+      expect(JSON.stringify(legacyHttp.snapshot.decisions)).not.toContain('"qwen"')
+      expectNoExtendedPlatforms(legacyHttp.snapshot)
+
+      const connect = async (token: string, caps: string) => {
+        const ws = new WebSocket(`${legacy.base.replace('http:', 'ws:')}/api/mobile/v1/ws?token=${token}&caps=${caps}`)
+        sockets.push(ws)
+        const frames: Array<Record<string, any>> = []
+        ws.on('message', (raw) => frames.push(JSON.parse(String(raw))))
+        await vi.waitFor(() => expect(frames.some((f) => f.type === 'snapshot')).toBe(true))
+        return frames
+      }
+      const legacyFrames = await connect(legacy.deviceToken, LEGACY_CAPS)
+      const extendedFrames = await connect(extended.deviceToken, EXTENDED_CAPS)
+
+      // Initial WS snapshot.
+      const legacyInitial = legacyFrames.find((f) => f.type === 'snapshot')!
+      expect(legacyInitial.snapshot.decisions.map((d: { id: string }) => d.id)).not.toContain('dispatch:stop_qwen_room')
+      expect(JSON.stringify(legacyInitial)).not.toContain('"platformId":"qwen"')
+      const extendedInitial = extendedFrames.find((f) => f.type === 'snapshot')!
+      expect(extendedInitial.snapshot.decisions.map((d: { id: string }) => d.id)).toContain('dispatch:stop_qwen_room')
+
+      // Live frame mixing legacy-visible and qwen-only internal decisions.
+      server.broadcastLiveEvent({ type: 'decisions', decisions: snapshot.decisions! })
+      await vi.waitFor(() => {
+        expect(legacyFrames.some((f) => f.type === 'decisions')).toBe(true)
+        expect(extendedFrames.some((f) => f.type === 'decisions')).toBe(true)
+      })
+      const legacyLive = legacyFrames.filter((f) => f.type === 'decisions').at(-1)!
+      expect(legacyLive.decisions.map((d: { id: string }) => d.id)).toEqual([
+        'hermes:acc_hermes:ap_h',
+        'credential:hermes-1',
+        'miniapp:req_1',
+        'peer-sync:ap_1'
+      ])
+      expect(JSON.stringify(legacyLive)).not.toContain('"platformId":"qwen"')
+      const extendedLive = extendedFrames.filter((f) => f.type === 'decisions').at(-1)!
+      expect(extendedLive.decisions.map((d: { id: string }) => d.id)).toContain('dispatch:stop_qwen_room')
+
+      // Live frame with ONLY the qwen stop_run decision clears legacy clients to []
+      // (instead of leaving stale cards) while extended clients still receive it.
+      const qwenOnly = snapshot.decisions!.filter((d) => d.id === 'dispatch:stop_qwen_room')
+      server.broadcastLiveEvent({ type: 'decisions', decisions: qwenOnly })
+      await vi.waitFor(() => {
+        expect(legacyFrames.filter((f) => f.type === 'decisions')).toHaveLength(2)
+        expect(extendedFrames.filter((f) => f.type === 'decisions')).toHaveLength(2)
+      })
+      expect(legacyFrames.filter((f) => f.type === 'decisions').at(-1)!.decisions).toEqual([])
+      expect(extendedFrames.filter((f) => f.type === 'decisions').at(-1)!.decisions.map((d: { id: string }) => d.id))
+        .toEqual(['dispatch:stop_qwen_room'])
+    } finally {
+      for (const ws of sockets) ws.terminate()
+      await server.stop()
+    }
+  })
 })
 
 describe('POST /api/mobile/v1/rooms/:roomId/send-conclusion', () => {
@@ -468,6 +576,31 @@ describe('POST /api/mobile/v1/rooms/:roomId/send-conclusion', () => {
       expect(ok.status).toBe(200)
       expect(await ok.json()).toEqual({ ok: true })
       expect(calls.at(-1)).toEqual({ roomId: 'room_branch', messageId: 'msg_assistant_1' })
+
+      // Idempotent retries via clientRequestId or Idempotency-Key never append duplicates.
+      const callsBeforeRetry = calls.length
+      const retry1 = await post('room_branch', { messageId: 'msg_assistant_2', clientRequestId: 'concl_1' }, deviceToken)
+      const retry2 = await post('room_branch', { messageId: 'msg_assistant_2', clientRequestId: 'concl_1' }, deviceToken)
+      expect(retry1.status).toBe(200)
+      expect(retry2.status).toBe(200)
+      expect(calls.length).toBe(callsBeforeRetry + 1)
+      const conflict = await post('room_branch', { messageId: 'msg_other', clientRequestId: 'concl_1' }, deviceToken)
+      expect(conflict.status).toBe(409)
+      expect(await conflict.json()).toMatchObject({ ok: false, code: 'duplicate_request' })
+      expect(calls.length).toBe(callsBeforeRetry + 1)
+
+      const withHeader = (key: string) =>
+        fetch(`${base}/api/mobile/v1/rooms/room_branch/send-conclusion`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${deviceToken}`, 'Idempotency-Key': key },
+          body: JSON.stringify({ messageId: 'msg_assistant_3' })
+        })
+      expect((await withHeader('hdr_key_1')).status).toBe(200)
+      expect((await withHeader('hdr_key_1')).status).toBe(200)
+      expect(calls.length).toBe(callsBeforeRetry + 2)
+      const badKey = await post('room_branch', { messageId: 'm1', clientRequestId: 'bad key!' }, deviceToken)
+      expect(badKey.status).toBe(400)
+      expect(await badKey.json()).toMatchObject({ ok: false, code: 'invalid_request' })
 
       const cases: Array<[MobileRoomSendConclusionResult, number, string]> = [
         [{ ok: false, status: 404, code: 'room_not_found', message: 'gone' }, 404, 'room_not_found'],
