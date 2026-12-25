@@ -582,7 +582,7 @@ struct RoomChatView: View {
                 }
             }
 
-            if canSend, let slashQuery = templateState.slashQuery(in: draft) {
+            if canSend, !store.promptTemplates.isEmpty, let slashQuery = templateState.slashQuery(in: draft) {
                 PromptTemplateSlashPopup(
                     suggestions: templateState.suggestions(in: draft, templates: store.promptTemplates),
                     query: slashQuery.query
@@ -591,11 +591,6 @@ struct RoomChatView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 4)
-                .onAppear {
-                    guard !didRequestTemplates, store.promptTemplates.isEmpty else { return }
-                    didRequestTemplates = true
-                    Task { await store.refreshPromptTemplates() }
-                }
             }
 
             HStack(alignment: .bottom, spacing: 6) {
@@ -662,6 +657,13 @@ struct RoomChatView: View {
             .padding(.bottom, 10)
         }
         .background(ArkTheme.canvas.ignoresSafeArea())
+        .onChange(of: draft) { _, newDraft in
+            guard templateState.slashQuery(in: newDraft) != nil,
+                  !didRequestTemplates,
+                  store.promptTemplates.isEmpty else { return }
+            didRequestTemplates = true
+            Task { await store.refreshPromptTemplates() }
+        }
     }
 
     private func branchBanner(_ origin: SyncedRoomBranchOrigin) -> some View {

@@ -1,4 +1,6 @@
 import Foundation
+import SwiftUI
+import UIKit
 import XCTest
 @testable import BotArk
 
@@ -547,6 +549,85 @@ final class MobileP1Tests: XCTestCase {
         TranscriptExportFileWriter.cleanup(url)
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path))
+    }
+
+    // MARK: - Composer IME send clearing & export banner timing
+
+    /// Sending while a Japanese/Chinese/Korean IME has marked text sets `draft = ""`; the text view
+    /// must clear immediately so ending composition cannot resurrect the sent text into the draft.
+    @MainActor
+    func testComposerClearsDraftDuringImeCompositionOnSendWithoutResurrecting() {
+        var boundText = "こんにちは"
+        var composing = false
+        var caret: Int?
+        let composer = ComposerTextView(
+            text: Binding(get: { boundText }, set: { boundText = $0 }),
+            placeholder: "Message",
+            isEnabled: true,
+            isComposing: Binding(get: { composing }, set: { composing = $0 }),
+            pendingCaretUTF16: Binding(get: { caret }, set: { caret = $0 })
+        )
+        let coordinator = composer.makeCoordinator()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 120))
+        let textView = UITextView(frame: window.bounds)
+        window.addSubview(textView)
+        window.isHidden = false
+        _ = textView.becomeFirstResponder()
+        textView.text = "こんにちは"
+        textView.setMarkedText("にほん", selectedRange: NSRange(location: 3, length: 0))
+        XCTAssertNotNil(textView.markedTextRange, "Setup requires active IME marked text")
+
+        // Non-empty programmatic updates during composition still must not clobber marked text.
+        coordinator.apply(text: "こんにちは世界", to: textView, force: false)
+        XCTAssertTrue(textView.text.hasPrefix("こんにちは"))
+        XCTAssertNotNil(textView.markedTextRange)
+
+        // Send clears the draft mid-composition.
+        boundText = ""
+        coordinator.apply(text: "", to: textView, force: false)
+        XCTAssertEqual(textView.text, "")
+        XCTAssertNil(textView.markedTextRange)
+
+        // Ending composition afterwards must keep the draft empty (no double-send resurrection).
+        textView.unmarkText()
+        coordinator.textViewDidChange(textView)
+        XCTAssertEqual(boundText, "")
+        XCTAssertFalse(composing)
+        window.isHidden = true
+    }
+
+    @MainActor
+    func testTruncatedExportBannerShowsAfterShareSheetClosesAndOnlyOnce() throws {
+        let presenter = TranscriptExportPresenter()
+        defer { presenter.cancelBanner() }
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("botark-share-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let result = TranscriptExportResult(format: "md", filename: "Long.md", mimeType: "text/markdown", content: "# long", truncated: true)
+        let url = try TranscriptExportFileWriter.writeTemporaryFile(result: result, format: .md, in: base)
+
+        presenter.shareFile = TranscriptExportPresenter.ShareFile(url: url, truncated: true)
+        XCTAssertNil(presenter.banner, "Truncation notice must not appear underneath the open share sheet")
+
+        presenter.finishSharing()
+        XCTAssertNil(presenter.shareFile)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(presenter.banner?.kind, .info)
+        XCTAssertEqual(presenter.banner?.text, String(localized: "Export was shortened to fit mobile sync limits."))
+
+        // A second dismissal callback must be a no-op.
+        presenter.banner = nil
+        presenter.finishSharing()
+        XCTAssertNil(presenter.banner)
+
+        // Non-truncated exports close quietly.
+        let plainURL = try TranscriptExportFileWriter.writeTemporaryFile(
+            result: TranscriptExportResult(format: "md", filename: "Short.md", mimeType: "text/markdown", content: "# hi"),
+            format: .md,
+            in: base
+        )
+        presenter.shareFile = TranscriptExportPresenter.ShareFile(url: plainURL, truncated: false)
+        presenter.finishSharing()
+        XCTAssertNil(presenter.banner)
     }
 
     // MARK: - Localization parity (en, zh-Hans, ko, ja)

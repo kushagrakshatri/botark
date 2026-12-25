@@ -179,6 +179,8 @@ struct PromptTemplateFillSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var values: [String: String] = [:]
+    /// Captured once when the sheet opens so typing in variable fields never re-reads the pasteboard.
+    @State private var clipboardSnapshot = ""
     @FocusState private var focusedVariable: String?
 
     private var variables: [String] { template.fillableVariables }
@@ -190,7 +192,7 @@ struct PromptTemplateFillSheet: View {
             context: PromptTemplateEngine.FillContext(
                 date: PromptTemplateEngine.isoDateString(),
                 botName: contextName,
-                clipboard: PromptTemplateEngine.usesClipboard(template.body) ? (UIPasteboard.general.string ?? "") : ""
+                clipboard: clipboardSnapshot
             )
         ).text
     }
@@ -279,6 +281,9 @@ struct PromptTemplateFillSheet: View {
                 }
             }
             .onAppear {
+                if PromptTemplateEngine.usesClipboard(template.body) {
+                    clipboardSnapshot = UIPasteboard.general.string ?? ""
+                }
                 focusedVariable = variables.first
             }
         }

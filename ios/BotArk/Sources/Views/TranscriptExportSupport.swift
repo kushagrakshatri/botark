@@ -101,6 +101,7 @@ final class TranscriptExportPresenter {
     struct ShareFile: Identifiable {
         let id = UUID()
         let url: URL
+        let truncated: Bool
     }
 
     struct Banner: Equatable {
@@ -126,10 +127,7 @@ final class TranscriptExportPresenter {
             do {
                 let result = try await loader(format)
                 let url = try TranscriptExportFileWriter.writeTemporaryFile(result: result, format: format)
-                shareFile = ShareFile(url: url)
-                if result.truncated {
-                    showBanner(String(localized: "Export was shortened to fit mobile sync limits."), kind: .info)
-                }
+                shareFile = ShareFile(url: url, truncated: result.truncated)
             } catch {
                 showBanner(
                     String.localizedStringWithFormat(String(localized: "Could not export transcript: %@"), error.localizedDescription),
@@ -166,10 +164,13 @@ final class TranscriptExportPresenter {
     }
 
     func finishSharing() {
-        if let file = shareFile {
-            TranscriptExportFileWriter.cleanup(file.url)
-        }
+        guard let file = shareFile else { return }
+        TranscriptExportFileWriter.cleanup(file.url)
         shareFile = nil
+        // Show the truncation notice after the share sheet closes so it is not covered by it.
+        if file.truncated {
+            showBanner(String(localized: "Export was shortened to fit mobile sync limits."), kind: .info)
+        }
     }
 
     func cancelBanner() {

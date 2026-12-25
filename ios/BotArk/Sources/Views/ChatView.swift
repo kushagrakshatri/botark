@@ -273,7 +273,7 @@ struct ChatView: View {
                 }
             }
 
-            if canSend, let slashQuery = templateState.slashQuery(in: draft) {
+            if canSend, !store.promptTemplates.isEmpty, let slashQuery = templateState.slashQuery(in: draft) {
                 PromptTemplateSlashPopup(
                     suggestions: templateState.suggestions(in: draft, templates: store.promptTemplates),
                     query: slashQuery.query
@@ -282,7 +282,6 @@ struct ChatView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 4)
-                .onAppear { requestTemplatesIfNeeded() }
             }
 
             // Floating tactile pill composer
@@ -389,6 +388,11 @@ struct ChatView: View {
             .padding(.bottom, 10)
         }
         .background(ArkTheme.canvas.ignoresSafeArea())
+        .onChange(of: draft) { _, newDraft in
+            if templateState.slashQuery(in: newDraft) != nil {
+                requestTemplatesIfNeeded()
+            }
+        }
     }
 
     private func requestTemplatesIfNeeded() {

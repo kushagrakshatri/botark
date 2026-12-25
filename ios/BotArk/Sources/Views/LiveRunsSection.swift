@@ -16,32 +16,35 @@ struct LiveRunsSection: View {
 
     var body: some View {
         Group {
-            if !runs.isEmpty {
+            // Keep the notice visible even after stopping the last run empties the card.
+            if !runs.isEmpty || notice != nil {
                 VStack(alignment: .leading, spacing: 7) {
-                    header
+                    if !runs.isEmpty {
+                        header
 
-                    // One shared 1s timeline keeps every elapsed label ticking without per-row timers.
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        let nowMs = context.date.timeIntervalSince1970 * 1000
-                        VStack(spacing: 0) {
-                            ForEach(Array(runs.enumerated()), id: \.element.id) { idx, run in
-                                runRow(run, nowMs: nowMs)
-                                if idx < runs.count - 1 {
-                                    Divider()
-                                        .overlay(ArkTheme.hairline)
-                                        .padding(.leading, 48)
+                        // One shared 1s timeline keeps every elapsed label ticking without per-row timers.
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            let nowMs = context.date.timeIntervalSince1970 * 1000
+                            VStack(spacing: 0) {
+                                ForEach(Array(runs.enumerated()), id: \.element.id) { idx, run in
+                                    runRow(run, nowMs: nowMs)
+                                    if idx < runs.count - 1 {
+                                        Divider()
+                                            .overlay(ArkTheme.hairline)
+                                            .padding(.leading, 48)
+                                    }
                                 }
                             }
+                            .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .strokeBorder(
+                                        runs.contains(where: \.stuck) ? ArkTheme.amber.opacity(0.45) : ArkTheme.hairline,
+                                        lineWidth: runs.contains(where: \.stuck) ? 1.1 : 0.8
+                                    )
+                            )
+                            .shadow(color: ArkTheme.cardShadow, radius: 10, y: 4)
                         }
-                        .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .strokeBorder(
-                                    runs.contains(where: \.stuck) ? ArkTheme.amber.opacity(0.45) : ArkTheme.hairline,
-                                    lineWidth: runs.contains(where: \.stuck) ? 1.1 : 0.8
-                                )
-                        )
-                        .shadow(color: ArkTheme.cardShadow, radius: 10, y: 4)
                     }
 
                     if let notice {

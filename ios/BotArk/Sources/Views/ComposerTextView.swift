@@ -92,9 +92,10 @@ struct ComposerTextView: UIViewRepresentable {
         }
 
         func apply(text: String, to textView: UITextView, force: Bool) {
-            // Never overwrite the text storage while an IME has marked text: doing so cancels
-            // Japanese/Chinese/Korean composition mid-syllable.
-            guard force || textView.markedTextRange == nil else { return }
+            // Never overwrite non-empty text while an IME has marked text: doing so cancels
+            // Japanese/Chinese/Korean composition mid-syllable. Clearing (e.g. after send)
+            // must always apply so sent text cannot resurrect when composition ends.
+            guard force || text.isEmpty || textView.markedTextRange == nil else { return }
             guard textView.text != text else { return }
             let previousSelection = textView.selectedRange
             textView.text = text

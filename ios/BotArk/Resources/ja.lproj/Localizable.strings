@@ -271,8 +271,8 @@
 
 /* P1: Live Runs, transcript export & prompt templates */
 "Live Runs" = "ライブ実行";
-"%lld stuck" = "%lld 件が停止の可能性";
-"Stuck" = "停止の可能性";
+"%lld stuck" = "%lld 件が停滞の可能性";
+"Stuck" = "停滞の可能性";
 "Untitled Run" = "無題の実行";
 "Room" = "ルーム";
 "Streaming" = "応答を生成中";
