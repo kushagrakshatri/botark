@@ -1090,6 +1090,15 @@ export interface PairedMobileDeviceView {
   connected: boolean
 }
 
+/** True when at least one device that was connected in `before` is no longer connected in `after`. */
+export function didBindModeDropConnectedDevice(
+  before: readonly Pick<PairedMobileDeviceView, 'deviceId' | 'connected'>[],
+  after: readonly Pick<PairedMobileDeviceView, 'deviceId' | 'connected'>[]
+): boolean {
+  const connectedAfter = new Set(after.filter((device) => device.connected).map((device) => device.deviceId))
+  return before.some((device) => device.connected && !connectedAfter.has(device.deviceId))
+}
+
 export interface MobileSyncStateView {
   running: boolean
   port: number | null

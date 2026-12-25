@@ -32,6 +32,7 @@ import { toMobilePromptTemplates } from './mobilePromptTemplates'
 import {
   defaultMobileSyncEnabledPath,
   readMobileSyncPrefs,
+  rememberMobileSyncEnabled,
   writeMobileSyncPrefs
 } from './mobileSyncPrefs'
 import {
@@ -402,9 +403,17 @@ function mobileSyncPrefsPath(): string {
   return defaultMobileSyncEnabledPath(app.getPath('userData'))
 }
 
-function rememberPrefs(prefs: { enabled: boolean; bindMode: MobileSyncBindMode }): void {
+function rememberEnabled(enabled: boolean, currentBindMode: MobileSyncBindMode): void {
   try {
-    writeMobileSyncPrefs(mobileSyncPrefsPath(), prefs)
+    rememberMobileSyncEnabled(mobileSyncPrefsPath(), enabled, currentBindMode)
+  } catch {
+    /* best effort */
+  }
+}
+
+function rememberBindMode(bindMode: MobileSyncBindMode): void {
+  try {
+    writeMobileSyncPrefs(mobileSyncPrefsPath(), { enabled: rememberedEnabled(), bindMode })
   } catch {
     /* best effort */
   }
@@ -499,11 +508,11 @@ export function registerMobileSyncIpc(): void {
   ipcMain.handle(MOBILE_SYNC_CHANNELS.getState, () => ensureServer().getState())
   ipcMain.handle(MOBILE_SYNC_CHANNELS.start, async () => {
     const next = await ensureServer().start()
-    rememberPrefs({ enabled: true, bindMode: next.bindMode })
+    rememberEnabled(true, next.bindMode)
     return next
   })
   ipcMain.handle(MOBILE_SYNC_CHANNELS.stop, async () => {
-    rememberPrefs({ enabled: false, bindMode: ensureServer().getBindMode() })
+    rememberEnabled(false, ensureServer().getBindMode())
     return stopServer()
   })
   ipcMain.handle(MOBILE_SYNC_CHANNELS.rotatePairing, () => ensureServer().rotatePairing())
@@ -511,8 +520,8 @@ export function registerMobileSyncIpc(): void {
   ipcMain.handle(MOBILE_SYNC_CHANNELS.setBindMode, (_event, mode: unknown) => {
     if (!isMobileSyncBindMode(mode)) throw new TypeError('bindMode must be "tailscale-localhost" or "all"')
     const next = ensureServer().setBindMode(mode)
-    // Preserve the user's auto-start preference; persisting bindMode also clears the one-time upgrade hint.
-    rememberPrefs({ enabled: rememberedEnabled(), bindMode: next.bindMode })
+    // Explicit choice: persist bindMode (preserving auto-start) and clear the one-time upgrade hint.
+    rememberBindMode(next.bindMode)
     return next
   })
 

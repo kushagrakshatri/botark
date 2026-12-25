@@ -323,3 +323,49 @@ it("upgrades a legacy enabled file to bindMode 'all' with a one-time hint, then 
     bindMode: 'tailscale-localhost'
   })
 })
+
+
+it('keeps the legacy upgrade recommendation across Stop/Start and relaunch until setBindMode is called explicitly', async () => {
+  const prefsPath = join(fixture.directory, 'mobile-sync-enabled.json')
+  writeFileSync(prefsPath, `${JSON.stringify({ enabled: true })}\n`, { mode: 0o600 })
+
+  const relaunch = async () => {
+    await stopServer()
+    vi.resetModules()
+    fixture.on.clear()
+    fixture.handle.clear()
+    const ipc = await import('./mobileSyncIpc')
+    stopServer = ipc.stopMobileSyncServer
+    ipc.registerMobileSyncIpc()
+    return {
+      getState: fixture.handle.get(MOBILE_SYNC_CHANNELS.getState)! as () => MobileSyncStateView,
+      start: fixture.handle.get(MOBILE_SYNC_CHANNELS.start)! as () => Promise<MobileSyncStateView>,
+      stop: fixture.handle.get(MOBILE_SYNC_CHANNELS.stop)! as () => Promise<MobileSyncStateView>,
+      setBindMode: fixture.handle.get(MOBILE_SYNC_CHANNELS.setBindMode)! as (
+        event: unknown,
+        mode: unknown
+      ) => MobileSyncStateView
+    }
+  }
+
+  const first = await relaunch()
+  expect(first.getState().recommendTailscaleBind).toBe(true)
+  await first.stop()
+  expect(JSON.parse(readFileSync(prefsPath, 'utf8'))).toEqual({ enabled: false })
+
+  // Relaunch after Stop: the one-time hint must still be pending.
+  const second = await relaunch()
+  expect(second.getState()).toMatchObject({ bindMode: 'all', recommendTailscaleBind: true })
+  await second.start()
+  expect(JSON.parse(readFileSync(prefsPath, 'utf8'))).toEqual({ enabled: true })
+
+  // Relaunch after Start: still pending.
+  const third = await relaunch()
+  expect(third.getState()).toMatchObject({ bindMode: 'all', recommendTailscaleBind: true })
+
+  // Explicit choice (even keeping 'all') dismisses the hint permanently.
+  third.setBindMode({}, 'all')
+  expect(JSON.parse(readFileSync(prefsPath, 'utf8'))).toEqual({ enabled: true, bindMode: 'all' })
+  const fourth = await relaunch()
+  expect(fourth.getState()).toMatchObject({ bindMode: 'all', recommendTailscaleBind: false })
+})

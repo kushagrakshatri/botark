@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   defaultMobileSyncEnabledPath,
   readMobileSyncPrefs,
+  rememberMobileSyncEnabled,
   writeMobileSyncPrefs
 } from './mobileSyncPrefs'
 
@@ -115,6 +116,46 @@ describe('writeMobileSyncPrefs', () => {
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({
       enabled: true,
       bindMode: 'tailscale-localhost'
+    })
+  })
+})
+
+describe('rememberMobileSyncEnabled', () => {
+  it('keeps bindMode omitted on Start/Stop while a legacy upgrade recommendation is pending', () => {
+    writeFileSync(file, `${JSON.stringify({ enabled: true })}\n`, { mode: 0o600 })
+    rememberMobileSyncEnabled(file, false, 'all')
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ enabled: false })
+    expect(readMobileSyncPrefs(file, withTailscale)).toEqual({
+      enabled: false,
+      bindMode: 'all',
+      recommendTailscaleBind: true
+    })
+
+    rememberMobileSyncEnabled(file, true, 'all')
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ enabled: true })
+    expect(readMobileSyncPrefs(file, withTailscale).recommendTailscaleBind).toBe(true)
+
+    // Explicit choice clears the hint and is then preserved by later Start/Stop writes.
+    writeMobileSyncPrefs(file, { enabled: true, bindMode: 'all' })
+    rememberMobileSyncEnabled(file, false, 'all')
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ enabled: false, bindMode: 'all' })
+    expect(readMobileSyncPrefs(file, withTailscale).recommendTailscaleBind).toBe(false)
+  })
+
+  it('records bindMode on a fresh install or recovered corrupt file so it is not mistaken for an upgrade', () => {
+    rememberMobileSyncEnabled(file, true, 'tailscale-localhost')
+    expect(readMobileSyncPrefs(file, withoutTailscale)).toEqual({
+      enabled: true,
+      bindMode: 'tailscale-localhost',
+      recommendTailscaleBind: false
+    })
+
+    writeFileSync(file, '{corrupt', { mode: 0o600 })
+    rememberMobileSyncEnabled(file, true, 'all')
+    expect(readMobileSyncPrefs(file, withTailscale)).toEqual({
+      enabled: true,
+      bindMode: 'all',
+      recommendTailscaleBind: false
     })
   })
 })

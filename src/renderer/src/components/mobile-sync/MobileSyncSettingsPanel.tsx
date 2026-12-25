@@ -1,7 +1,7 @@
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useCallback, useEffect, useState } from 'react'
 import QRCode from 'qrcode'
-import type { MobileSyncBindMode, MobileSyncStateView } from '@shared/mobileSync'
+import { didBindModeDropConnectedDevice, type MobileSyncBindMode, type MobileSyncStateView } from '@shared/mobileSync'
 import { AlertTriangle, Check, Copy, Power, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react'
 import {
   ArkExportDocSvg,
@@ -107,14 +107,16 @@ export function MobileSyncSettingsPanel() {
     const sync = getBridge()?.mobileSync
     if (!sync) return
     const previousMode = state?.bindMode
-    const hadConnectedDevices = Boolean(state?.devices.some((device) => device.connected))
+    const previousDevices = state?.devices ?? []
     setBusy(true)
     setError(undefined)
     try {
       const next = await sync.setBindMode(mode)
       setState(next)
       setBindModeNotice(
-        previousMode && previousMode !== next.bindMode && hadConnectedDevices
+        previousMode &&
+          previousMode !== next.bindMode &&
+          didBindModeDropConnectedDevice(previousDevices, next.devices)
           ? desktopCopy(
               "已切换网络访问范围，不在允许网络内的设备已断开连接。",
               "Network access updated. Devices on disallowed networks were disconnected."

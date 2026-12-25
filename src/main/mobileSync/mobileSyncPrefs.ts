@@ -6,7 +6,9 @@
  *   pairing works out of the box.
  * - Upgrade (file from an older build with no `bindMode` key): preserves
  *   `'all'` so already-paired LAN devices keep working, and sets
- *   `recommendTailscaleBind` so Settings shows a one-time switch hint.
+ *   `recommendTailscaleBind` so Settings shows a one-time switch hint. Start /
+ *   Stop keep `bindMode` omitted in that state so the hint survives restarts
+ *   until the user explicitly picks a mode via `setBindMode`.
  * - Corrupt JSON or an unknown `bindMode` value: falls back to the safe
  *   host-detected default (`'tailscale-localhost'` when Tailscale exists,
  *   otherwise `'all'`).
@@ -59,14 +61,35 @@ export function readMobileSyncPrefs(
   return { enabled, bindMode: detectDefaultMode(), recommendTailscaleBind: false }
 }
 
-/** Atomic temp-file + rename write with mode `0600`. */
+/** Atomic temp-file + rename write with mode `0600`. Omits `bindMode` when undefined. */
 export function writeMobileSyncPrefs(
   filePath: string,
-  prefs: { enabled: boolean; bindMode: MobileSyncBindMode }
+  prefs: { enabled: boolean; bindMode?: MobileSyncBindMode }
 ): void {
   writeJsonAtomic(
     filePath,
-    { enabled: Boolean(prefs.enabled), bindMode: prefs.bindMode },
+    prefs.bindMode === undefined
+      ? { enabled: Boolean(prefs.enabled) }
+      : { enabled: Boolean(prefs.enabled), bindMode: prefs.bindMode },
     0o600
   )
+}
+
+/**
+ * Persist the auto-start `enabled` flag. While an upgraded legacy file is still
+ * awaiting the user's one-time bind-mode choice (`recommendTailscaleBind`), keep
+ * `bindMode` omitted so Start/Stop never silently dismisses the recommendation.
+ * Every other state (fresh install, explicit choice, recovered corrupt file)
+ * records `currentBindMode` so the next launch does not mistake it for an upgrade.
+ */
+export function rememberMobileSyncEnabled(
+  filePath: string,
+  enabled: boolean,
+  currentBindMode: MobileSyncBindMode
+): void {
+  const existing = readMobileSyncPrefs(filePath, () => currentBindMode)
+  writeMobileSyncPrefs(filePath, {
+    enabled,
+    bindMode: existing.recommendTailscaleBind ? undefined : currentBindMode
+  })
 }
