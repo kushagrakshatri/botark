@@ -342,7 +342,8 @@ export function boardItemMatchesCorrelation(
   correlation?: BoardItemCorrelation
 ): boolean {
   // A reply from a different session than the parked turn is unrelated, even with no other correlation.
-  if (item.sessionId && correlation?.sessionId && item.sessionId !== correlation.sessionId) return false
+  // When the parked turn recorded its session, only a reply on that same session may complete it.
+  if (item.sessionId && correlation?.sessionId !== item.sessionId) return false
   if (!correlation) return true
   if (correlation.itemId && item.id !== correlation.itemId) return false
   if (correlation.attemptId && item.attemptId !== correlation.attemptId) return false
@@ -541,7 +542,7 @@ export function formatTeamBoardBlock(
       }
     }
     if (board.claims?.length) {
-      lines.push('Claimed actions (only the claimer does these; others review):')
+      lines.push('Claimed actions (advisory; only the claimer does these, others review):')
       for (const c of board.claims.slice(-8)) lines.push(`- ${c.label} — ${c.ownerName}`)
     }
     if (board.decisions.length > 0) {
@@ -564,7 +565,7 @@ export function formatTeamBoardBlock(
       }
     }
     if (board.claims?.length) {
-      lines.push('Claims (do not duplicate; review instead):')
+      lines.push('Claims (advisory, not a lock; do not duplicate, review instead):')
       for (const c of board.claims.slice(-8)) lines.push(`- ${c.label} — @${c.ownerName}`)
     }
     if (board.decisions.length > 0) {

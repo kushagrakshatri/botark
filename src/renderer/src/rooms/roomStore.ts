@@ -522,7 +522,8 @@ export function appendSpontaneousBotMessage(
           ...(completionTarget.item.attemptId ? { attemptId: completionTarget.item.attemptId } : {}),
           ...(correlation?.taskId ? { taskId: correlation.taskId } : {}),
           ...(correlation?.itemId ? { itemId: correlation.itemId } : {}),
-          ...(correlation?.attemptId ? { attemptId: correlation.attemptId } : {})
+          ...(correlation?.attemptId ? { attemptId: correlation.attemptId } : {}),
+          ...(completionTarget.item.sessionId ? { sessionId: completionTarget.item.sessionId } : {})
         })
       }
     })

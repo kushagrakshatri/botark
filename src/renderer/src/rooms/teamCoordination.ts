@@ -3,7 +3,9 @@ import type { RoomBoard, RoomBoardClaim, RoomMember, RoomMessage } from './model
 /**
  * Team-mode coordination helpers:
  * - routing short follow-ups to one member instead of a full kickoff wave
- * - claim-before-act, so two members never perform the same action
+ * - claim-before-act: advisory claims parsed from replies and shown on the board.
+ *   They are NOT an atomic lock: two members replying in the same wave can both act
+ *   before either claim is recorded. A pre-action lease tool is the follow-up.
  */
 
 export type TeamBriefKind = 'continue' | 'quick' | 'full'

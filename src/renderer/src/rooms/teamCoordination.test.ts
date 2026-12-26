@@ -136,9 +136,18 @@ describe('late reply session correlation', () => {
     expect(findBackgroundBoardItems(parked, 'bot_hark', { sessionId: 'sess_other_chat' })).toHaveLength(0)
   })
 
-  it('completes it from a reply on the same session, or one with no session info', () => {
+  it('completes it only from a reply on the same session', () => {
     expect(findBackgroundBoardItems(parked, 'bot_hark', { sessionId: 'sess_room' })).toHaveLength(1)
-    expect(findBackgroundBoardItems(parked, 'bot_hark')).toHaveLength(1)
+  })
+
+  it('does not complete a session-bound turn from a reply with no session info', () => {
+    expect(findBackgroundBoardItems(parked, 'bot_hark')).toHaveLength(0)
+    expect(findBackgroundBoardItems(parked, 'bot_hark', { taskId: 'task-1' })).toHaveLength(0)
+  })
+
+  it('keeps the old unique-match rule for turns parked without a session', () => {
+    const legacy = board({ items: [{ ...parked.items[0]!, sessionId: undefined }] })
+    expect(findBackgroundBoardItems(legacy, 'bot_hark')).toHaveLength(1)
   })
 
   it('keeps the session through a reload', () => {

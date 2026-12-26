@@ -444,11 +444,19 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     // No failure notice should be posted for a background continuation
     expect(afterWave.messages.some((m) => m.notice && m.text.includes('Hark'))).toBe(false)
 
-    // Later, Hark's spontaneous late reply arrives!
+    // A late message from Hark on another session (or with no session) is unrelated and must not complete it.
+    appendSpontaneousBotMessage('bot_hark', 'Unrelated reply in another chat', 'hark_other_1', { sessionId: 'sess_elsewhere' })
+    appendSpontaneousBotMessage('bot_hark', 'Progress: still digging', 'hark_progress_1')
+    expect(useRooms.getState().rooms[0]!.board?.items.find((i) => i.ownerBotId === 'bot_hark')?.status).toBe('background')
+
+    // Later, Hark's late reply arrives on the session the turn was sent on.
+    const parkedSession = parkedHark?.sessionId
+    expect(parkedSession).toBeTruthy()
     appendSpontaneousBotMessage(
       'bot_hark',
       'Late deep-research report ready at https://github.com/org/repo/pull/202\n[DECISION] Cache cloud lookups.',
-      'hark_late_msg_1'
+      'hark_late_msg_1',
+      { sessionId: parkedSession }
     )
 
     const afterLateReply = useRooms.getState().rooms[0]!
