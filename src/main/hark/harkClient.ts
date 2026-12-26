@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { session as electronSession, type Cookie, type Session } from 'electron'
 import { HARK_PREVIEW_MAX_BYTES, HARK_PREVIEW_TIMEOUT_MS, harkScreenshotReference } from '@shared/harkBrowserPreview'
 import { harkProjectId } from '@shared/harkProjects'
+import { isHarkToolRunning } from '@shared/harkTools'
 import { createMutex } from '@shared/proxyPool'
 import { applyProxyToPartition } from '../muse/accountProxy'
 import { guessMediaMimeFromName, inferMediaMime } from '../mediaMime'
@@ -1024,7 +1025,6 @@ export class HarkConversationSyncState {
               ? { content: nextContent }
               : {}),
             ...(nextStreaming !== undefined ? { isStreaming: nextStreaming } : {}),
-            ...(typeof fields['jobStatus'] === 'string' ? { jobStatus: fields['jobStatus'] } : {}),
             ...(typeof fields['error'] === 'string' ? { error: fields['error'] } : {}),
             ...(typeof fields['thought'] === 'string' ? { thought: fields['thought'] } : {}),
             ...(typeof fields['narration'] === 'string' ? { narration: fields['narration'] } : {}),
@@ -1040,6 +1040,14 @@ export class HarkConversationSyncState {
                 }
               : {}),
             ...(patched.toolCalls?.length ? { toolCalls: patched.toolCalls } : {})
+          }
+          if ('jobStatus' in fields) {
+            const nextJobStatus = fields['jobStatus']
+            if (nextJobStatus === null || nextJobStatus === '') {
+              delete updated.jobStatus
+            } else if (typeof nextJobStatus === 'string') {
+              updated.jobStatus = nextJobStatus
+            }
           }
           if (nextStreaming === false) {
             delete updated.thought
@@ -1576,6 +1584,23 @@ function harkJobOutcome(status: unknown): Exclude<HarkReplyOutcome, 'timed-out'>
   return undefined
 }
 
+function hasHarkReplyPayload(msg: HarkChatMessage): boolean {
+  return Boolean(
+    msg.content.trim() ||
+    msg.actions?.length ||
+    msg.artifacts?.length ||
+    msg.toolCalls?.length
+  )
+}
+
+function isHarkMessageRunning(msg: HarkChatMessage): boolean {
+  return Boolean(
+    msg.isStreaming === true ||
+    (msg.jobStatus && !harkJobOutcome(msg.jobStatus)) ||
+    msg.toolCalls?.some((tc) => isHarkToolRunning(tc.status))
+  )
+}
+
 function harkReplyOutcome(msg: HarkChatMessage): ReturnType<typeof harkJobOutcome> {
   if (msg.jobStatus) return harkJobOutcome(msg.jobStatus)
   if (msg.isStreaming === true) return undefined
@@ -1586,7 +1611,7 @@ function harkReplyOutcome(msg: HarkChatMessage): ReturnType<typeof harkJobOutcom
     Boolean(msg.artifacts?.length) ||
     Boolean(
       msg.toolCalls?.length &&
-      msg.toolCalls.every((tc) => !/^(running|pending|active|started|waiting_for_input|awaiting_input)$/i.test(tc.status))
+      msg.toolCalls.every((tc) => !isHarkToolRunning(tc.status))
     )
   ) return 'completed'
   return undefined
@@ -1673,6 +1698,7 @@ export async function watchHarkConversationSync(
     afterMessageIds?: Set<string>
     timeoutMs?: number
     idleTimeoutMs?: number
+    resyncAfterIdlePolls?: number
     signal?: AbortSignal
     onUpdate?: (msg: HarkChatMessage, state: HarkConversationSyncState, done: boolean) => void
   } = {}
@@ -1683,7 +1709,9 @@ export async function watchHarkConversationSync(
   const ac = new AbortController()
   const signal = AbortSignal.any([ac.signal, timeout.signal, ...(opts.signal ? [opts.signal] : [])])
   const syncState = new HarkConversationSyncState()
+  const hasAfterIds = opts.afterMessageIds !== undefined
   const afterIds = new Set(opts.afterMessageIds ?? [])
+  const resyncAfterIdlePolls = Math.max(1, opts.resyncAfterIdlePolls ?? 5)
   let targetId = opts.responseMessageId
   let lastText = ''
   let usingPoll = false
@@ -1756,6 +1784,50 @@ export async function watchHarkConversationSync(
       ac.abort()
       return
     }
+    if (hasAfterIds && targetId !== undefined) {
+      const claimed = activeHarkWatches.claimedByOthers(accountId, watchToken)
+      let lastAfterIdx = -1
+      for (let i = 0; i < syncState.order.length; i++) {
+        if (afterIds.has(syncState.order[i]!)) lastAfterIdx = i
+      }
+      const targetIdx = syncState.order.indexOf(targetId)
+      const newerStartIdx = Math.max(targetIdx, lastAfterIdx) + 1
+      const isEligibleAssistant = (id: string): HarkChatMessage | undefined => {
+        if (afterIds.has(id) || claimed.has(id)) return undefined
+        const msg = syncState.messages.get(id)
+        return msg && /^(assistant|bot|hark)$/i.test(msg.role) ? msg : undefined
+      }
+      const newer: HarkChatMessage[] = []
+      for (let i = newerStartIdx; i < syncState.order.length; i++) {
+        const msg = isEligibleAssistant(syncState.order[i]!)
+        if (msg) newer.push(msg)
+      }
+      if (newer.length > 0) {
+        const postAfterStartIdx = lastAfterIdx + 1
+        let anyRunning = newer.some((m) => isHarkMessageRunning(m))
+        if (!anyRunning) {
+          for (let i = postAfterStartIdx; i < syncState.order.length; i++) {
+            const msg = isEligibleAssistant(syncState.order[i]!)
+            if (!msg) continue
+            if (msg.id === targetId && (msg.isStreaming !== true || !hasHarkReplyPayload(msg))) continue
+            if (isHarkMessageRunning(msg)) {
+              anyRunning = true
+              break
+            }
+          }
+        }
+        const latest = newer[newer.length - 1]
+        if (!anyRunning && latest && harkReplyOutcome(latest) === 'completed' && hasHarkReplyPayload(latest)) {
+          targetId = latest.id
+          activeHarkWatches.claim(accountId, watchToken, latest.id)
+          result.outcome = 'completed'
+          result.reply = latest
+          opts.onUpdate?.(latest, syncState, true)
+          ac.abort()
+          return
+        }
+      }
+    }
     if (candidate && hasPayloadOrActivity(candidate) && /^(assistant|bot|hark)$/i.test(candidate.role)) {
       // A first poll snapshot can lag behind the last SSE patch.
       if (usingPoll && candidate.content.length < lastText.length && lastText.startsWith(candidate.content)) {
@@ -1778,20 +1850,38 @@ export async function watchHarkConversationSync(
     let floor: string | undefined
     let first = true
     let failures = 0
-    const pollMgr = randomUUID()
+    let idlePolls = 0
+    let pollMgr = randomUUID()
     while (!signal.aborted) {
       let waitMs = 1200
       try {
+        const wasFirst = first
         const pollRes = await pollHarkConversation(ses, conversationId, pollMgr, { first, cursor, floor, signal })
         if (pollRes && typeof pollRes === 'object') {
           failures = 0
           first = false
           if (pollRes.cursor) cursor = pollRes.cursor
           if (pollRes.floor) floor = pollRes.floor
+          const revBefore = syncState.historyRevision
           for (const frame of Array.isArray(pollRes.frames) ? pollRes.frames : []) {
             onFrame(frame)
             if (signal.aborted) return
           }
+          if (wasFirst || syncState.historyRevision !== revBefore) {
+            idlePolls = 0
+          } else if (++idlePolls >= resyncAfterIdlePolls) {
+            first = true
+            cursor = undefined
+            floor = undefined
+            pollMgr = randomUUID()
+            idlePolls = 0
+          }
+        } else if (!wasFirst && ++idlePolls >= resyncAfterIdlePolls) {
+          first = true
+          cursor = undefined
+          floor = undefined
+          pollMgr = randomUUID()
+          idlePolls = 0
         }
       } catch (error) {
         signal.throwIfAborted()

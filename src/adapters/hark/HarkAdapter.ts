@@ -316,7 +316,7 @@ export class HarkAdapter implements PlatformAdapter {
         botId: message.conversationId,
         responseMessageId: sent?.responseMessageId,
         timezone: timeZone,
-        afterMessageIds: sent?.responseMessageId ? undefined : afterIds,
+        afterMessageIds: afterIds,
         requestId: createId('hark_watch'),
         timeoutMs: HARK_REPLY_TIMEOUT_MS
       }, message.signal)) as {

@@ -312,3 +312,19 @@ it('still recovers the final answer from the snapshot once the turn has finished
   expect(receipt.noReply).toBeUndefined()
   expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ text: 'Here is the audit.' }))
 })
+
+it('always passes afterMessageIds to pollReply even when responseMessageId is returned', async () => {
+  const rpc = vi.fn(async (req: HarkRequest) => {
+    if (req.op === 'conversationSnapshot') return { ok: true, data: { conversationId: 'project', messages: [{ id: 'old-1' }, { id: 'old-2' }] } }
+    if (req.op === 'sendMessage') return { ok: true, data: { responseMessageId: 'resp-1', idempotencyKey: 'user-msg-1' } }
+    if (req.op === 'pollReply') return { ok: true, data: { outcome: 'completed', reply: { id: 'resp-1', role: 'assistant', content: 'Done' } } }
+    return { ok: true, data: null }
+  })
+  const { adapter } = setupHarkAdapter(rpc)
+  await adapter.sendMessage(turn)
+  const poll = rpc.mock.calls.find(([r]) => r.op === 'pollReply')?.[0]
+  expect(poll).toMatchObject({
+    responseMessageId: 'resp-1',
+    afterMessageIds: ['old-1', 'old-2', 'user-msg-1']
+  })
+})

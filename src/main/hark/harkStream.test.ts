@@ -231,3 +231,128 @@ it('backs off on transient poll failures and stops immediately on 401 instead of
     vi.useRealTimers()
   }
 })
+
+it('clears stale jobStatus when message_update sends null or empty string and completes cleanly', async () => {
+  const state = new HarkConversationSyncState()
+  state.applyFrame(snapshot([{ id: 'm1', role: 'assistant', content: 'working', isStreaming: true, jobStatus: 'running' }]))
+  state.applyFrame(patch('m1', { jobStatus: '', isStreaming: false, content: 'Cleared via empty' }))
+  expect(state.messages.get('m1')?.jobStatus).toBeUndefined()
+
+  const sse = openStream([snapshot([
+    { id: 'target', role: 'assistant', content: 'Working…', isStreaming: true, jobStatus: 'running' }
+  ])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+  const onUpdate = vi.fn()
+  const watched = watchHarkConversationSync('account', 'project', {
+    responseMessageId: 'target',
+    onUpdate
+  })
+  await vi.waitFor(() => expect(onUpdate).toHaveBeenCalledOnce())
+  sse.stream.enqueue(encodeEvent(patch('target', { jobStatus: null, isStreaming: false, content: 'Done' })))
+  await expect(watched).resolves.toMatchObject({
+    outcome: 'completed',
+    reply: { id: 'target', content: 'Done' }
+  })
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(1)
+})
+
+it('re-syncs with a fresh first=1 snapshot after consecutive empty incremental polls', async () => {
+  vi.useFakeTimers()
+  try {
+    const sse = openStream([snapshot([
+      { id: 'target', role: 'assistant', content: 'Working…', isStreaming: true, jobStatus: 'running' }
+    ])])
+    sessionFetch.mockResolvedValueOnce(sse.response)
+      // Poll 0: first=1 initial fallback snapshot (still running)
+      .mockResolvedValueOnce(Response.json({
+        cursor: 'c1',
+        floor: 'f1',
+        frames: [snapshot([{ id: 'target', role: 'assistant', content: 'Working…', isStreaming: true, jobStatus: 'running' }])]
+      }))
+      // Poll 1: empty incremental poll (idlePolls = 1)
+      .mockResolvedValueOnce(Response.json({ cursor: 'c1', floor: 'f1', frames: [] }))
+      // Poll 2: empty incremental poll (idlePolls = 2 -> triggers resync on next poll)
+      .mockResolvedValueOnce(Response.json({ cursor: 'c1', floor: 'f1', frames: [] }))
+      // Poll 3: fresh first=1 snapshot recovers completed reply
+      .mockResolvedValueOnce(Response.json({
+        cursor: 'c2',
+        floor: 'f2',
+        frames: [snapshot([{ id: 'target', role: 'assistant', content: 'Recovered reply', jobStatus: 'completed' }])]
+      }))
+
+    const watched = watchHarkConversationSync('account', 'project', {
+      responseMessageId: 'target',
+      idleTimeoutMs: 15,
+      resyncAfterIdlePolls: 2,
+      timeoutMs: 60_000
+    })
+
+    await vi.advanceTimersByTimeAsync(4_000)
+    await expect(watched).resolves.toMatchObject({
+      outcome: 'completed',
+      reply: { id: 'target', content: 'Recovered reply' }
+    })
+
+    const pollUrls = sessionFetch.mock.calls
+      .map(([url]) => new URL(String(url)))
+      .filter((url) => url.pathname === '/api/sync/poll')
+    expect(pollUrls).toHaveLength(4)
+    expect(pollUrls[0]!.searchParams.get('first')).toBe('1')
+    expect(pollUrls[1]!.searchParams.get('first')).toBeNull()
+    expect(pollUrls[1]!.searchParams.get('cursor')).toBe('c1')
+    expect(pollUrls[2]!.searchParams.get('first')).toBeNull()
+    expect(pollUrls[3]!.searchParams.get('first')).toBe('1')
+    expect(pollUrls[3]!.searchParams.get('cursor')).toBeNull()
+    expect(pollUrls[3]!.searchParams.get('floor')).toBeNull()
+    expect(pollUrls[3]!.searchParams.get('manager')).not.toBe(pollUrls[0]!.searchParams.get('manager'))
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('recovers when Hark posts the final completed reply in a newer assistant message after responseMessageId', async () => {
+  const sse = openStream([snapshot([
+    { id: 'old', role: 'assistant', content: 'Old answer', jobStatus: 'completed' },
+    { id: 'target', role: 'assistant', content: '', isStreaming: false },
+    { id: 'progress', role: 'assistant', content: 'Checking repo…', jobStatus: 'completed' },
+    { id: 'working', role: 'assistant', content: '', isStreaming: true, jobStatus: 'running' }
+  ])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+  const onUpdate = vi.fn()
+  const afterIds = new Set(['old'])
+  const watched = watchHarkConversationSync('account', 'project', {
+    responseMessageId: 'target',
+    afterMessageIds: afterIds,
+    onUpdate
+  })
+
+  // While 'working' is still running, do not complete on 'progress' or 'old'.
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(0)
+
+  // Once the newer assistant message finishes, promote and complete cleanly.
+  sse.stream.enqueue(encodeEvent(patch('working', { content: 'Final answer', isStreaming: false, jobStatus: 'completed' })))
+  await expect(watched).resolves.toMatchObject({
+    outcome: 'completed',
+    reply: { id: 'working', content: 'Final answer' }
+  })
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(1)
+  expect([...afterIds]).toEqual(['old'])
+})
+
+it('does not promote an older reply or a running turn progress line when responseMessageId has not completed', async () => {
+  const sse = openStream([snapshot([
+    { id: 'old', role: 'assistant', content: 'Old answer', jobStatus: 'completed' },
+    { id: 'progress', role: 'assistant', content: 'Still working on it', jobStatus: 'completed' },
+    { id: 'target', role: 'assistant', content: 'Streaming…', isStreaming: true, jobStatus: 'running' }
+  ])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+  const onUpdate = vi.fn()
+  await expect(watchHarkConversationSync('account', 'project', {
+    responseMessageId: 'target',
+    afterMessageIds: new Set(['old']),
+    timeoutMs: 30,
+    onUpdate
+  })).resolves.toEqual({ reply: null, outcome: 'timed-out' })
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(0)
+})

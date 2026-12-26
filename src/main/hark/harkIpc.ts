@@ -303,7 +303,7 @@ async function runHarkRpc(req: HarkRequest, signal?: AbortSignal): Promise<HarkR
         if (!harkProjectId(req.conversationId)) {
           return { ok: false, status: 400, message: 'conversationId required' }
         }
-        const afterIds = new Set(Array.isArray(req.afterMessageIds) ? req.afterMessageIds : [])
+        const afterIds = Array.isArray(req.afterMessageIds) ? new Set(req.afterMessageIds) : undefined
         const watched = await watchHarkConversationSync(req.accountId, req.conversationId, {
           responseMessageId: req.responseMessageId === undefined ? undefined : String(req.responseMessageId),
           afterMessageIds: afterIds,
