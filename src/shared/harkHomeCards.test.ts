@@ -3,6 +3,7 @@ import type { HarkProject } from './harkProjects'
 import {
   filterCleanHarkProjects,
   HARK_WIDGET_HTML_MAX_BYTES,
+  isRenderableWidgetHtml,
   parseHarkHomeCards
 } from './harkHomeCards'
 
@@ -227,6 +228,217 @@ describe('parseHarkHomeCards', () => {
     })
 
     expect(cards.map((c) => c.id)).toEqual(['c_real'])
+  })
+
+  it('reads Hark v1 widgets from top-level c.presentation (and payload.presentation) even when payload is empty', () => {
+    const cards = parseHarkHomeCards({
+      cards: [
+        {
+          id: 'card_water_live',
+          kind: 'widget',
+          dedupKey: 'widget:123e4567-e89b-12d3-a456-426614174000',
+          payload: {},
+          presentation: {
+            v: 1,
+            requiredRuntimeVersion: 3,
+            header: {
+              title: 'Water tracker',
+              timestampMs: 1_700_000_000_500,
+              attributions: [{ brand: 'Hark Health' }]
+            },
+            body: '<section><h3>Water</h3><p>0 of 3 bottles</p></section>',
+            actions: [
+              {
+                id: 'log_bottle',
+                placement: 'footer',
+                type: 'prompt',
+                label: 'Log 1 bottle',
+                prompt: 'Log 1 bottle of water'
+              }
+            ],
+            fallback: {
+              title: 'Water tracker',
+              text: '0 of 3 bottles'
+            },
+            refreshable: true
+          }
+        },
+        {
+          id: 'card_nested_presentation',
+          kind: 'widget',
+          payload: {
+            presentation: {
+              v: 1,
+              header: { title: 'Weather Nested' },
+              body: '<div><span>62°F</span></div>',
+              fallback: { title: 'Weather Nested', text: '62°F · Clear' },
+              actions: [
+                {
+                  id: 'open_radar',
+                  type: 'open_url',
+                  label: 'Radar',
+                  url: 'https://weather.example.com'
+                }
+              ]
+            }
+          }
+        }
+      ]
+    })
+
+    expect(cards).toEqual([
+      {
+        id: 'card_water_live',
+        kind: 'widget',
+        cardKind: 'widget',
+        title: 'Water tracker',
+        summary: '0 of 3 bottles',
+        attribution: 'Hark Health',
+        timestampMs: 1_700_000_000_500,
+        widgetHtml: '<section><h3>Water</h3><p>0 of 3 bottles</p></section>',
+        refreshable: true,
+        actions: [
+          {
+            id: 'log_bottle',
+            placement: 'footer',
+            type: 'prompt',
+            label: 'Log 1 bottle',
+            prompt: 'Log 1 bottle of water'
+          }
+        ]
+      },
+      {
+        id: 'card_nested_presentation',
+        kind: 'widget',
+        cardKind: 'widget',
+        title: 'Weather Nested',
+        summary: '62°F · Clear',
+        widgetHtml: '<div><span>62°F</span></div>',
+        actions: [
+          {
+            id: 'open_radar',
+            type: 'open_url',
+            label: 'Radar',
+            url: 'https://weather.example.com/'
+          }
+        ]
+      }
+    ])
+  })
+
+  it('preserves renderable HTML widget bodies while omitting widgetHtml for JSX, React, JS, JSON, and plain text bodies', () => {
+    expect(isRenderableWidgetHtml('<div class="card"><p>Hello</p></div>')).toBe(true)
+    expect(isRenderableWidgetHtml('<svg viewBox="0 0 10 10"><style>.a{fill:red}</style></svg>')).toBe(true)
+    expect(isRenderableWidgetHtml('<!doctype html><html><body><h1>Hi</h1></body></html>')).toBe(true)
+
+    expect(isRenderableWidgetHtml('')).toBe(false)
+    expect(isRenderableWidgetHtml('0 of 3 bottles')).toBe(false)
+    expect(isRenderableWidgetHtml('{"type":"vstack","children":[{"html":"<div>hi</div>"}]}')).toBe(false)
+    expect(isRenderableWidgetHtml('[{"type":"text","value":"<p>hi</p>"}]')).toBe(false)
+    expect(isRenderableWidgetHtml('import React from "react"\nexport default () => <div>Hi</div>')).toBe(false)
+    expect(isRenderableWidgetHtml('export default function Widget() { return <div>Hi</div> }')).toBe(false)
+    expect(isRenderableWidgetHtml('function Widget() { return <div>Hi</div> }')).toBe(false)
+    expect(isRenderableWidgetHtml('const Widget = () => <div>Hi</div>')).toBe(false)
+    expect(isRenderableWidgetHtml('<div><ProgressBar value={0} /></div>')).toBe(false)
+    expect(isRenderableWidgetHtml('<div className="water-card">0 of 3</div>')).toBe(false)
+    expect(isRenderableWidgetHtml('<div><button onClick={handleAdd}>+1</button></div>')).toBe(false)
+
+    const cards = parseHarkHomeCards({
+      cards: [
+        {
+          id: 'card_html',
+          kind: 'widget',
+          dedupKey: 'widget:html-1',
+          payload: {},
+          presentation: {
+            v: 1,
+            requiredRuntimeVersion: 3,
+            header: { title: 'Weather' },
+            body: '<div class="temp"><span>58°F</span></div>',
+            fallback: { title: 'Weather', text: '58°F · Sunny' },
+            actions: [{ id: 'a1', type: 'prompt', label: 'Details', prompt: 'Show weather details' }],
+            refreshable: true
+          }
+        },
+        {
+          id: 'card_jsx',
+          kind: 'widget',
+          dedupKey: 'widget:jsx-1',
+          payload: {},
+          presentation: {
+            v: 1,
+            requiredRuntimeVersion: 3,
+            header: { title: 'Water tracker' },
+            body: 'export default function WaterWidget() { return <VStack><div className="count">0 / 3</div></VStack> }',
+            fallback: { title: 'Water tracker', text: '0 of 3 bottles' },
+            actions: [
+              { id: 'add_1', placement: 'footer', type: 'prompt', label: '+1 bottle', prompt: 'Add 1 bottle' }
+            ],
+            refreshable: true
+          }
+        },
+        {
+          id: 'card_json',
+          kind: 'widget',
+          dedupKey: 'widget:json-1',
+          payload: {},
+          presentation: {
+            v: 1,
+            requiredRuntimeVersion: 3,
+            header: { title: 'Sleep score' },
+            body: '{"type":"metric","value":84}',
+            fallback: { title: 'Sleep score', text: '84 · Good' },
+            actions: [{ id: 'sleep_1', type: 'prompt', label: 'Breakdown', prompt: 'Show sleep breakdown' }]
+          }
+        }
+      ]
+    })
+
+    expect(cards).toHaveLength(3)
+
+    expect(cards[0]).toMatchObject({
+      id: 'card_html',
+      title: 'Weather',
+      summary: '58°F · Sunny',
+      widgetHtml: '<div class="temp"><span>58°F</span></div>',
+      refreshable: true
+    })
+
+    expect(cards[1]).toEqual({
+      id: 'card_jsx',
+      kind: 'widget',
+      cardKind: 'widget',
+      title: 'Water tracker',
+      summary: '0 of 3 bottles',
+      refreshable: true,
+      actions: [
+        {
+          id: 'add_1',
+          placement: 'footer',
+          type: 'prompt',
+          label: '+1 bottle',
+          prompt: 'Add 1 bottle'
+        }
+      ]
+    })
+    expect(cards[1]!.widgetHtml).toBeUndefined()
+
+    expect(cards[2]).toEqual({
+      id: 'card_json',
+      kind: 'widget',
+      cardKind: 'widget',
+      title: 'Sleep score',
+      summary: '84 · Good',
+      actions: [
+        {
+          id: 'sleep_1',
+          type: 'prompt',
+          label: 'Breakdown',
+          prompt: 'Show sleep breakdown'
+        }
+      ]
+    })
+    expect(cards[2]!.widgetHtml).toBeUndefined()
   })
 })
 

@@ -11,6 +11,11 @@ const CHROME_CARD_KINDS = new Set(['create_panel', 'invite_friends', 'setup'])
 const CHROME_TITLES = new Set(['create a new panel'])
 const RAW_WIDGET_KEY_RE = /^widget:[A-Za-z0-9_-]+$/i
 const MULTI_BOT_SEP_RE = /\s+·\s+/g
+const NON_HTML_BODY_START_RE = /^(?:[{[]|(?:import|export|const)\s|function(?:\s|\())/
+const JSX_COMPONENT_TAG_RE = /<[A-Z]/
+const JSX_ATTR_RE = /\b(?:className|on[A-Z][a-zA-Z]*)\s*=/
+const STANDARD_HTML_TAG_RE =
+  /<(?:div|p|span|table|thead|tbody|tr|td|th|ul|ol|li|section|article|header|footer|main|nav|aside|h[1-6]|svg|style|html|body|a|img|br|hr|strong|em|b|i|small|pre|code|dl|dt|dd|figure|figcaption|blockquote|button|canvas|meter|progress)(?=[\s/>])/
 
 export type HarkHomeCardPlacement = 'footer' | 'inline' | 'row'
 
@@ -69,6 +74,19 @@ function isRawWidgetKey(value: string): boolean {
 
 function isChromeTitle(title: string): boolean {
   return CHROME_TITLES.has(title.trim().toLowerCase())
+}
+
+/**
+ * Returns true only when `rawBody` looks like genuine renderable HTML markup
+ * rather than uncompiled JS/JSX/React component code, JSON, or plain text.
+ */
+export function isRenderableWidgetHtml(rawBody: string): boolean {
+  const trimmed = rawBody.trim()
+  if (!trimmed) return false
+  if (NON_HTML_BODY_START_RE.test(trimmed)) return false
+  if (JSX_COMPONENT_TAG_RE.test(trimmed)) return false
+  if (JSX_ATTR_RE.test(trimmed)) return false
+  return STANDARD_HTML_TAG_RE.test(trimmed)
 }
 
 function sanitizeCardActionUrl(raw: unknown): string | undefined {
@@ -188,29 +206,40 @@ export function parseHarkHomeCards(raw: unknown): ParsedHarkHomeCard[] {
 
     const dedupKey = str(c['dedupKey']).trim()
     const payload = asObj(c['payload']) || {}
-    const header = asObj(payload['header'])
-    const fallback = asObj(payload['fallback'])
+    const widgetSource = asObj(c['presentation']) ?? asObj(payload['presentation']) ?? payload
+    const header = asObj(widgetSource['header']) ?? asObj(payload['header'])
+    const fallback = asObj(widgetSource['fallback']) ?? asObj(payload['fallback'])
     const isWidget =
-      (payload['v'] === 1 && header !== null && fallback !== null) ||
-      (payload['v'] === 1 && (header !== null || fallback !== null)) ||
+      (widgetSource['v'] === 1 && (header !== null || fallback !== null)) ||
       dedupKey.toLowerCase().startsWith('widget:')
 
     if (isWidget) {
       const title = (str(header?.['title']).trim() || str(fallback?.['title']).trim()).trim()
       const summary = str(fallback?.['text']).trim() || undefined
-      const rawBody = typeof payload['body'] === 'string' ? payload['body'].trim() : ''
-      const widgetHtml = rawBody ? capUtf8String(rawBody, HARK_WIDGET_HTML_MAX_BYTES).value : undefined
+      const rawBody =
+        (typeof widgetSource['body'] === 'string' ? widgetSource['body'].trim() : '') ||
+        (typeof payload['body'] === 'string' ? payload['body'].trim() : '')
+      const widgetHtml =
+        rawBody && isRenderableWidgetHtml(rawBody)
+          ? capUtf8String(rawBody, HARK_WIDGET_HTML_MAX_BYTES).value
+          : undefined
 
       // Drop unparsed widget stubs or chrome cards with no real title or content.
       if (!title || isChromeTitle(title) || isRawWidgetKey(title)) continue
       if (!summary && !widgetHtml && !header) continue
 
-      const actions = parseCardActions(payload['actions'])
+      const rawActions = Array.isArray(widgetSource['actions'])
+        ? widgetSource['actions']
+        : payload['actions']
+      const actions = parseCardActions(rawActions)
       const attribution = extractAttribution(header)
       const rawTs = header?.['timestampMs']
       const timestampMs =
         typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 0 ? rawTs : undefined
-      const refreshable = payload['refreshable'] === true
+      const refreshable =
+        typeof widgetSource['refreshable'] === 'boolean'
+          ? widgetSource['refreshable']
+          : payload['refreshable'] === true
 
       out.push({
         id,
