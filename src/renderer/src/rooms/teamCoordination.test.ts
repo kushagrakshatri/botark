@@ -12,7 +12,7 @@ import {
   pickRoutedResponder,
   requiredCapability
 } from './teamCoordination'
-import { upsertBoardItem } from './teamBoard'
+import { checkpointMarker, evaluateFinalGate, upsertBoardItem } from './teamBoard'
 
 const member = (botId: string, name: string): RoomMember => ({ botId, name } as RoomMember)
 const hark = member('bot_hark', 'Hark')
@@ -222,5 +222,33 @@ describe('same-agent background and foreground', () => {
     const done = applyReplyUpdatesToBoard(running, 'bot_hark', 'Hark', 'Merged.', 'done', 3)
     expect(done.items.find((i) => i.id === 'bg')?.status).toBe('background')
     expect(done.items.filter((i) => i.ownerBotId === 'bot_hark' && i.status === 'done')).toHaveLength(1)
+  })
+})
+
+describe('final gate', () => {
+  const item = (ownerBotId: string, ownerName: string, status: RoomBoard['items'][number]['status']) =>
+    ({ id: `${ownerBotId}-${status}`, ownerBotId, ownerName, summary: 's', status, updatedAt: 1 })
+
+  it('accepts a final when everything is done or skipped and claims carry proof', () => {
+    const b = board({ items: [item('bot_dot', 'Dot', 'running'), item('bot_hark', 'Hark', 'done'), item('bot_ag', 'Antigravity', 'skipped')] })
+    expect(evaluateFinalGate(b, 'bot_dot', 'Merged in 4ec7d51; 3301 tests passed.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
+    expect(evaluateFinalGate(b, 'bot_dot', 'Here is the answer to your question.').ok).toBe(true)
+  })
+
+  it('refuses a final with background, pending or failed work, or an unproven done claim', () => {
+    const b = board({ items: [item('bot_grok', 'Grok Bot', 'background'), item('bot_muse', 'Muse', 'failed'), item('bot_hark', 'Hark', 'pending')] })
+    expect(evaluateFinalGate(b, 'bot_dot', 'x').reasons).toEqual(['Grok Bot working in background', 'Muse failed a required step', 'Hark has pending work'])
+    expect(evaluateFinalGate(board(), 'bot_dot', 'All verified and deployed.').reasons).toEqual(['done claim without proof'])
+  })
+
+  it('marks waiting-on-user when the only blocker is an open question', () => {
+    expect(evaluateFinalGate(board({ openQuestions: ['Merge PR #4?'] }), 'bot_dot', 'x').kind).toBe('needs_user')
+  })
+
+  it('reads checkpoint markers', () => {
+    expect(checkpointMarker('[CHECKPOINT]\nProgress…')).toBe('checkpoint')
+    expect(checkpointMarker('[STATUS] wave done')).toBe('checkpoint')
+    expect(checkpointMarker('[NEEDS YOU]\nApprove the swap?')).toBe('needs_user')
+    expect(checkpointMarker('[FINAL]\nDone.')).toBeUndefined()
   })
 })

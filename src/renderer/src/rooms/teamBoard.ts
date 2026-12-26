@@ -5,6 +5,7 @@ import {
   refusesRoomFrame,
   type CollabRoom,
   type RoomBoard,
+  type RoomBoardCheckpoint,
   type RoomBoardItem,
   type RoomBoardItemStatus,
   type RoomBoardPhase,
@@ -538,7 +539,8 @@ export function formatTeamBoardBlock(
   const lines: string[] = []
 
   if (plainAssistant) {
-    lines.push(`Team status (Round ${board.wave} · ${PLAIN_PHASE_LABELS[board.phase]}):`)
+    lines.push(`Team status (Round ${board.wave} · ${board.checkpoint ? (board.checkpoint.kind === 'needs_user' ? 'Waiting for the user' : 'Round ended, work continues') : PLAIN_PHASE_LABELS[board.phase]}):`)
+    if (board.checkpoint?.reasons.length) lines.push(`Still open: ${board.checkpoint.reasons.join('; ')}`)
     lines.push(`Goal: ${cleanEntry(board.brief || room.brief || room.title, 220)}`)
     lines.push(
       lead
@@ -565,7 +567,8 @@ export function formatTeamBoardBlock(
       for (const q of board.openQuestions.slice(-6)) lines.push(`- ${q}`)
     }
   } else {
-    lines.push(`Team Board (Wave ${board.wave} · Phase: ${board.phase}):`)
+    lines.push(`Team Board (Wave ${board.wave} · Phase: ${board.checkpoint ? `${board.phase}, ${board.checkpoint.kind}` : board.phase}):`)
+    if (board.checkpoint?.reasons.length) lines.push(`Still open: ${board.checkpoint.reasons.join('; ')}`)
     lines.push(`Goal: ${cleanEntry(board.brief || room.brief || room.title, 220)}`)
     lines.push(lead ? `Elected Lead: @${lead.name}` : 'Elected Lead: Pending kickoff election')
     if (board.items.length > 0) {
@@ -659,6 +662,7 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
     : []
 
   const claims = normalizeClaims(rec.claims)
+  const checkpoint = normalizeCheckpoint(rec.checkpoint)
 
   return {
     taskId,
@@ -670,8 +674,65 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
     decisions,
     openQuestions,
     ...(claims ? { claims } : {}),
+    ...(checkpoint ? { checkpoint } : {}),
     updatedAt
   }
+}
+
+function normalizeCheckpoint(raw: unknown): RoomBoardCheckpoint | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const rec = raw as Record<string, unknown>
+  const kind = rec.kind === 'needs_user' ? 'needs_user' : rec.kind === 'checkpoint' ? 'checkpoint' : undefined
+  if (!kind) return undefined
+  const at = typeof rec.at === 'number' && Number.isFinite(rec.at) ? rec.at : Date.now()
+  const reasons = Array.isArray(rec.reasons)
+    ? rec.reasons.filter((r): r is string => typeof r === 'string' && Boolean(r.trim())).map((r) => cleanEntry(r, MAX_BOARD_ENTRY_CHARS)).slice(0, 8)
+    : []
+  return { kind, at, reasons }
+}
+
+const CHECKPOINT_MARKER_RE = /^\s*\[(CHECKPOINT|STATUS|NEEDS[ _-]?YOU|WAITING(?:[ _-]ON[ _-]YOU)?)\](?:\s|$)/i
+
+/** `[CHECKPOINT]`/`[STATUS]` → round ends, goal open; `[NEEDS YOU]`/`[WAITING]` → waiting on the user. */
+export function checkpointMarker(text: string): RoomBoardCheckpoint['kind'] | undefined {
+  const m = CHECKPOINT_MARKER_RE.exec(text)
+  if (!m) return undefined
+  return /^(?:STATUS|CHECKPOINT)$/i.test(m[1]!) ? 'checkpoint' : 'needs_user'
+}
+
+const DONE_CLAIM_RE = /\b(?:verified|deployed|merged|swapped|shipped|tests? (?:pass|passed|passing)|all (?:\d[\d,]*\s+)?tests pass)\b/i
+const EVIDENCE_RE = /(?:https?:\/\/\S+|\b[0-9a-f]{7,40}\b|\b\d[\d,]*\s+(?:tests?|passed)\b|\bPID\s*\d+)/i
+
+export interface FinalGate {
+  ok: boolean
+  kind: RoomBoardCheckpoint['kind']
+  reasons: string[]
+}
+
+/**
+ * A team [FINAL] closes the goal only when no required work is open: nothing running (besides the
+ * lead's own turn), in the background, pending, or failed; no open questions for the user; and any
+ * done/verified/merged claim in the final text carries evidence (link, commit, test count, PID).
+ */
+export function evaluateFinalGate(board: RoomBoard, leadBotId: string, finalText: string): FinalGate {
+  const reasons: string[] = []
+  for (const item of board.items) {
+    if (item.status === 'skipped' || item.status === 'done') continue
+    if (item.status === 'running' && item.ownerBotId === leadBotId) continue
+    const what =
+      item.status === 'background'
+        ? 'working in background'
+        : item.status === 'failed'
+          ? 'failed a required step'
+          : item.status === 'pending'
+            ? 'has pending work'
+            : 'still working'
+    reasons.push(`${item.ownerName} ${what}`)
+  }
+  const waitingOnUser = board.openQuestions.length > 0
+  if (waitingOnUser) reasons.push(`${board.openQuestions.length} open question(s) for you`)
+  if (DONE_CLAIM_RE.test(finalText) && !EVIDENCE_RE.test(finalText)) reasons.push('done claim without proof')
+  return { ok: reasons.length === 0, kind: waitingOnUser && reasons.length === 1 ? 'needs_user' : 'checkpoint', reasons }
 }
 
 export function normalizeLeadHistory(raw: unknown): string[] | undefined {

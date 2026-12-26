@@ -340,7 +340,14 @@ function TeamBoardStrip({ room }: { room: CollabRoom }) {
             </span>
             {board && (
               <span className="inline-flex shrink-0 items-center rounded-full bg-hover px-2 py-0.5 text-[11px] font-medium text-ink-secondary tabular-nums">
-                {desktopCopy('第 {0} 波 · {1}', 'Wave {0} · {1}', [board.wave, teamPhaseLabel(board.phase)])}
+                {desktopCopy('第 {0} 波 · {1}', 'Wave {0} · {1}', [
+                  board.wave,
+                  board.checkpoint
+                    ? board.checkpoint.kind === 'needs_user'
+                      ? desktopCopy('等你决定', 'Waiting for you')
+                      : desktopCopy('本轮结束 · 任务继续', 'Round ended · work continues')
+                    : teamPhaseLabel(board.phase)
+                ])}
               </span>
             )}
             {activeSpeakers && activeSpeakers.length >= 2 && (

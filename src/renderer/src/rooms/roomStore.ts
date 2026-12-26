@@ -63,6 +63,7 @@ import { createShardedRoomStorage } from './roomStorage'
 import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
 import { requestedTool } from './toolRequests'
 import { capabilityEvidence, carryOverClaims, classifyTeamBrief, pickRoutedResponder } from './teamCoordination'
+import { checkpointMarker, evaluateFinalGate } from './teamBoard'
 import { recordReplyArtifacts, roomArtifactStore } from './roomArtifactRuntime'
 
 
@@ -2118,18 +2119,28 @@ async function executeTeamMemberTurn(
     latest,
     reply.media.length > 0
   )
-  const done = opts.isLeadTurn && classified.kind === 'final'
+  // A team lead's [FINAL] closes the goal only when the board shows nothing left open; otherwise it
+  // is recorded as a checkpoint: the round stops, the goal stays open.
+  const isTeamRoom = !latest.coordinatorId && latest.mode === 'team'
+  const finalGate =
+    opts.isLeadTurn && classified.kind === 'final' && isTeamRoom && latest.board
+      ? evaluateFinalGate(latest.board, member.botId, stripFinalPrefix(classified.text))
+      : undefined
+  const downgradedFinal = Boolean(finalGate && !finalGate.ok)
+  const explicitCheckpoint = opts.isLeadTurn && isTeamRoom ? checkpointMarker(finalBubble ?? reply.text) : undefined
+  const done = opts.isLeadTurn && classified.kind === 'final' && !downgradedFinal
   const toolRequest = classified.kind === 'tool'
   const targets = classified.kind === 'post' ? classified.botIds : []
-  const postText = finalBubble
+  const rawPostText = finalBubble
     ? [
         done ? '[FINAL]' : '',
         reply.text.slice(0, -finalBubble.length).trimEnd(),
-        done ? stripFinalPrefix(classified.text) : classified.text
+        done || downgradedFinal ? stripFinalPrefix(classified.text) : classified.text
       ]
         .filter(Boolean)
         .join('\n\n')
     : classified.text
+  const postText = downgradedFinal ? `[CHECKPOINT]\n${stripFinalPrefix(rawPostText)}` : rawPostText
 
   const post: RoomMessage = {
     id: postId,
@@ -2172,7 +2183,17 @@ async function executeTeamMemberTurn(
       let board = r.board
       if (board) {
         board = applyReplyUpdatesToBoard(board, member.botId, member.name, post.text, 'done')
-        if (done) board = { ...board, phase: 'done', updatedAt: Date.now() }
+        if (done) {
+          const { checkpoint: _closed, ...rest } = board
+          board = { ...rest, phase: 'done', updatedAt: Date.now() }
+        } else if (finalGate && !finalGate.ok) {
+          board = { ...board, checkpoint: { kind: finalGate.kind, at: Date.now(), reasons: finalGate.reasons }, updatedAt: Date.now() }
+        } else if (explicitCheckpoint) {
+          const open = board.items
+            .filter((i) => i.ownerBotId !== member.botId && (i.status === 'running' || i.status === 'background' || i.status === 'pending' || i.status === 'failed'))
+            .map((i) => `${i.ownerName}: ${i.status}`)
+          board = { ...board, checkpoint: { kind: explicitCheckpoint, at: Date.now(), reasons: open }, updatedAt: Date.now() }
+        }
         recordReplyArtifacts({ roomId: r.id, taskId: board.taskId, botId: member.botId, botName: member.name, text: post.text })
       }
       return withRoomUnread(

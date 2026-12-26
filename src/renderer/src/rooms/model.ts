@@ -150,7 +150,16 @@ export interface RoomBoard {
   openQuestions: string[]
   /** Optional, additive: live action claims carried across briefs. */
   claims?: RoomBoardClaim[]
+  /** Optional, additive: the round stopped but the goal is open (work continues, or waiting on the user). */
+  checkpoint?: RoomBoardCheckpoint
   updatedAt: number
+}
+
+export interface RoomBoardCheckpoint {
+  kind: 'checkpoint' | 'needs_user'
+  at: number
+  /** Why the goal is still open, e.g. "Grok Bot working in background". */
+  reasons: string[]
 }
 
 export interface CollabRoom {
@@ -599,7 +608,8 @@ export function turnPrompt(
                   'You are the Elected Lead for this task. Coordinate parallel waves by addressing multiple peers at once (@A @B or [HANDOFF] ["<idA>", "<idB>"] on line 1) so they run concurrently; their outputs return to you together after the wave settles.',
                   'Run a parallel peer-critique wave on actual artifacts when warranted. Record key takeaways with optional [DECISION] / [QUESTION] / [ARTIFACT] lines.',
                   `Bot IDs: ${botIds}.`,
-                  'Emit [FINAL] on its own first line ONLY when synthesizing the final output (Consensus · Disagreements · Artifacts · Next Action).'
+                  'Emit [FINAL] on its own first line ONLY when the user\'s goal is done and verified (Consensus · Disagreements · Artifacts with proof). ' +
+                    'If anything is still running, in the background, pending, failed, or awaiting the user\'s approval, start with [CHECKPOINT] instead (Progress · Remaining · Owner) or [NEEDS YOU] when only the user can unblock it. BotArk downgrades an unsupported [FINAL] to a checkpoint.'
                 ].join('\n\n')
               : `Focus directly on executing or critiquing your assigned piece (no filler pleasantries). Your output returns automatically to the Elected Lead${teamLeadMember ? ` (@${teamLeadMember.name})` : ''} once this parallel wave settles. Optional board lines: [DECISION] ..., [QUESTION] ..., [ARTIFACT] <url>.`,
           TEAM_WORKING_RULES_PROTOCOL
@@ -623,8 +633,10 @@ export function turnPrompt(
             `Bot IDs: ${botIds}.`),
         (!room.coordinatorId || isCoordinator) &&
           (compactFrame
-            ? 'Use [FINAL] on its own first line only when no teammate needs to speak and you are giving the final answer.'
-            : 'Use [FINAL] on its own first line only when no teammate needs to speak anymore and you are giving the final answer to the user.')
+            ? 'Use [FINAL] on its own first line only when no teammate needs to speak and you are giving the final answer.' +
+              (isTeam ? ' In a team, [FINAL] means the goal is done and verified with proof; if work is still running, pending, failed or awaiting approval, start with [CHECKPOINT] (progress, what is left, who owns it) or [NEEDS YOU] (a decision only the user can make).' : '')
+            : 'Use [FINAL] on its own first line only when no teammate needs to speak anymore and you are giving the final answer to the user.' +
+              (isTeam ? ' In a team, [FINAL] means the user\'s goal is done and verified with proof. If work is still running, in the background, pending, failed, or awaiting approval, start with [CHECKPOINT] instead (progress, what is left, who owns it), or [NEEDS YOU] when only the user can unblock it.' : ''))
       ].filter(Boolean).join('\n\n'))
 
   const teamBoardSection = isTeam && room.board

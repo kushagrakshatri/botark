@@ -1,3 +1,4 @@
+import { normalizeRoomBoard } from './teamBoard'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -226,7 +227,11 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
 
     const finalRoom = useRooms.getState().rooms[0]!
     expect(finalRoom.board?.leadBotId).toBe('bot_muse')
-    expect(finalRoom.board?.phase).toBe('done')
+    // Dot's open question for the user keeps the goal open: the [FINAL] becomes a "waiting for you" checkpoint.
+    expect(finalRoom.board?.phase).not.toBe('done')
+    expect(finalRoom.board?.checkpoint).toMatchObject({ kind: 'needs_user', reasons: ['1 open question(s) for you'] })
+    expect(finalRoom.messages.at(-1)?.text.startsWith('[CHECKPOINT]')).toBe(true)
+    expect(finalRoom.messages.at(-1)?.final).toBeFalsy()
     expect(finalRoom.leadHistory).toEqual(['bot_muse'])
     expect(finalRoom.board?.decisions).toContain('Keep manual/auto modes backward compatible.')
     expect(finalRoom.board?.decisions).toContain('Adopt parallel waves.')
@@ -451,6 +456,13 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(parkedHark?.taskId).toBe(afterWave.board?.taskId)
     expect(parkedHark?.attemptId).toBeTruthy()
     expect(afterWave.board?.items.find((i) => i.ownerBotId === 'bot_muse')?.status).toBe('done')
+    // The lead's [FINAL] while Hark still works in background is downgraded to a checkpoint.
+    expect(afterWave.board?.phase).not.toBe('done')
+    expect(afterWave.board?.checkpoint?.kind).toBe('checkpoint')
+    expect(afterWave.board?.checkpoint?.reasons).toContain('Hark working in background')
+    expect(afterWave.messages.find((m) => m.authorBotId === 'bot_dot' && m.text.includes('interim synthesis'))?.text.startsWith('[CHECKPOINT]')).toBe(true)
+    // It survives a reload.
+    expect(normalizeRoomBoard(JSON.parse(JSON.stringify(afterWave.board)))?.checkpoint?.reasons).toContain('Hark working in background')
     // No failure notice should be posted for a background continuation
     expect(afterWave.messages.some((m) => m.notice && m.text.includes('Hark'))).toBe(false)
 
