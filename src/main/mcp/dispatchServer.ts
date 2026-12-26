@@ -43,7 +43,7 @@ import {
   toPublicRoomView
 } from './dispatchRooms'
 import { sharedMcpJsonSchemaValidator } from './mcpValidator'
-import { canonicalLeaseKey, isLeaseKind, ResourceLeaseRegistry, toPublicLease } from './resourceLeases'
+import { canonicalLeaseKey, isLeaseKind, normalizeAction, ResourceLeaseRegistry, toPublicLease } from './resourceLeases'
 
 const LOOPBACK_HOST = '127.0.0.1'
 const MAX_REQUEST_BODY_BYTES = 256 * 1024
@@ -220,6 +220,40 @@ const DISPATCH_TOOLS: Tool[] = [
         fencing_token: { type: 'number' }
       },
       required: ['kind', 'target', 'fencing_token'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'request_action_approval',
+    description:
+      'Ask the user to approve ONE exact action on a resource you hold a lease on (claim_resource first). Shows an approval card in BotArk and waits. ' +
+      'Returns { approved: true, approval_id, expires_at } or { approved: false, reason }. The approval is bound to this lease grant and this exact action text.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['git_branch', 'pull_request', 'app_bundle', 'deploy', 'file', 'other'] },
+        target: { type: 'string' },
+        fencing_token: { type: 'number' },
+        action: { type: 'string', description: 'Exactly what you will do, e.g. "swap /Applications/BotArk.app with build 9841bd0, keep backup".' }
+      },
+      required: ['kind', 'target', 'fencing_token', 'action'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'use_action_approval',
+    description:
+      'Call immediately before performing an approved action. Single use: returns { authorized: true } once; a replay, expired approval, changed action, or lost lease returns { authorized: false, reason } and you must not act.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        approval_id: { type: 'string' },
+        kind: { type: 'string', enum: ['git_branch', 'pull_request', 'app_bundle', 'deploy', 'file', 'other'] },
+        target: { type: 'string' },
+        fencing_token: { type: 'number' },
+        action: { type: 'string' }
+      },
+      required: ['approval_id', 'kind', 'target', 'fencing_token', 'action'],
       additionalProperties: false
     }
   },
@@ -1440,7 +1474,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       return jsonResult({ ok: true, run_id: runId, stopped: true, message: 'Run stopped.' })
     }
 
-    if (name === 'claim_resource' || name === 'release_resource' || name === 'list_claims') {
+    if (name === 'claim_resource' || name === 'release_resource' || name === 'list_claims' || name === 'request_action_approval' || name === 'use_action_approval') {
       if (closed) return jsonResult({ error: 'server_closed', message: 'The BotArk connector is stopped.' }, true)
       if (isCallerRevoked(caller)) {
         onRevokedMidFlight()
@@ -1460,8 +1494,48 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         emitAudit({ ...auditBase, decision: 'allow', outcome: 'error', errorCategory: 'invalid_request' })
         return jsonResult({ error: 'invalid_resource', message: 'kind must be one of the listed kinds and target a non-empty string (max 200 chars).' }, true)
       }
+      const fencingToken = typeof args['fencing_token'] === 'number' ? args['fencing_token'] : NaN
+      const action = typeof args['action'] === 'string' ? args['action'] : ''
+      if (name === 'request_action_approval') {
+        const key = canonicalLeaseKey(kind, target)!
+        if (!normalizeAction(action)) {
+          return jsonResult({ error: 'invalid_action', message: 'action must describe exactly what you will do.' }, true)
+        }
+        if (!leases.isCurrent(kind, target, holder.id, fencingToken)) {
+          emitAudit({ ...auditBase, target: key, decision: 'denied', outcome: 'error', errorCategory: 'invalid_request' })
+          return jsonResult({ approved: false, reason: 'no_current_lease' })
+        }
+        const resolution: DispatchApprovalResolution = deps.requestApproval
+          ? await deps.requestApproval({
+              tokenId: caller.tokenId,
+              tokenLabel: caller.tokenLabel,
+              clientAddress,
+              tool: name,
+              category: 'manage',
+              target: key,
+              summary: `${caller.tokenLabel} wants to: ${normalizeAction(action)} (holds lock ${key})`,
+              timeoutMs: confirmTimeoutMs
+            }).catch(() => 'denied' as const)
+          : 'denied'
+        if (resolution !== 'approved') {
+          emitAudit({ ...auditBase, target: key, decision: resolution === 'timeout' ? 'timeout' : 'denied', outcome: 'error', errorCategory: resolution === 'timeout' ? 'timeout' : 'declined' })
+          return jsonResult({ approved: false, reason: resolution })
+        }
+        const approval = leases.grantApproval({ kind, target, holderId: holder.id, fencingToken, action, id: `appr_${randomUUID()}` })
+        if (!approval) {
+          emitAudit({ ...auditBase, target: key, decision: 'approved', outcome: 'error', errorCategory: 'invalid_request' })
+          return jsonResult({ approved: false, reason: 'lease_lost_while_waiting' })
+        }
+        emitAudit({ ...auditBase, target: key, summary: 'Action approved', decision: 'approved', outcome: 'ok' })
+        return jsonResult({ approved: true, approval_id: approval.id, expires_at: new Date(approval.expiresAt).toISOString() })
+      }
+      if (name === 'use_action_approval') {
+        const approvalId = typeof args['approval_id'] === 'string' ? args['approval_id'] : ''
+        const result = leases.consumeApproval({ id: approvalId, kind, target, holderId: holder.id, fencingToken, action })
+        emitAudit({ ...auditBase, target: canonicalLeaseKey(kind, target)!, summary: result.authorized ? 'Approval used' : `Approval refused: ${result.reason}`, decision: result.authorized ? 'allow' : 'denied', outcome: result.authorized ? 'ok' : 'error' })
+        return jsonResult(result.authorized ? { authorized: true } : { authorized: false, reason: result.reason })
+      }
       if (name === 'release_resource') {
-        const fencingToken = typeof args['fencing_token'] === 'number' ? args['fencing_token'] : NaN
         const released = leases.release({ kind, target, holder, fencingToken })
         emitAudit({ ...auditBase, target: canonicalLeaseKey(kind, target)!, decision: 'allow', outcome: released ? 'ok' : 'error', ...(released ? {} : { errorCategory: 'not_found' }) })
         return jsonResult({ released })

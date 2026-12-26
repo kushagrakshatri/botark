@@ -133,8 +133,10 @@ describe('dispatch MCP HTTP server', () => {
       'list_mini_apps',
       'list_rooms',
       'release_resource',
+      'request_action_approval',
       'stop_run',
-      'submit_mini_app'
+      'submit_mini_app',
+      'use_action_approval'
     ])
   })
 
@@ -491,6 +493,8 @@ describe('dispatch MCP HTTP server', () => {
           'stop_run',
           'claim_resource',
           'release_resource',
+          'request_action_approval',
+          'use_action_approval',
           'list_claims'
         ])
       } else if (i % 3 === 1) {
@@ -1001,6 +1005,58 @@ describe('dispatch MCP HTTP server', () => {
     expect(((await call(loserToken, 'list_claims', {}))['leases'] as unknown[])).toHaveLength(1)
     expect(await call(winnerToken, 'release_resource', { kind: 'app_bundle', target: swap.target, fencing_token: fence })).toEqual({ released: true })
     expect((await call(loserToken, 'claim_resource', swap))['granted']).toBe(true)
+  })
+
+
+  it('authorizes an approved action exactly once, only for the lease holder and the exact action', async () => {
+    const tokens = { dot: generateDispatchToken(), hark: generateDispatchToken() }
+    const labels: Record<string, string> = { [hashDispatchToken(tokens.dot)]: 'Dot', [hashDispatchToken(tokens.hark)]: 'Hark' }
+    const cards: Array<Record<string, unknown>> = []
+    server = await startDispatchMcpServer({
+      authenticate: (header) => {
+        const raw = typeof header === 'string' ? header.replace(/^Bearer\s+/i, '') : ''
+        const hash = hashDispatchToken(raw)
+        const label = labels[hash]
+        if (!label) return { status: 'invalid' } as never
+        return { status: 'ok', caller: { tokenId: label.toLowerCase(), credentialId: hash, tokenLabel: label, kind: 'scoped', allowedTargets: [] } } as never
+      },
+      getPolicy: () => 'allow',
+      requestApproval: async (req) => {
+        cards.push(req as never)
+        return 'approved'
+      },
+      listAgents: async () => [],
+      runTask: async () => 'ok'
+    })
+    const call = async (token: string, name: string, args: Record<string, unknown>) => {
+      const res = await fetch(server!.mcpUrl, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+      })
+      const json = await res.json() as { result: { content: Array<{ text: string }> } }
+      return JSON.parse(json.result.content[0]!.text) as Record<string, unknown>
+    }
+    const res = { kind: 'app_bundle', target: '/Applications/BotArk.app' }
+    const action = 'swap in build 9841bd0, keep backup'
+    // No lease, no approval card.
+    expect(await call(tokens.hark, 'request_action_approval', { ...res, fencing_token: 1, action })).toEqual({ approved: false, reason: 'no_current_lease' })
+    expect(cards).toHaveLength(0)
+
+    const lease = await call(tokens.hark, 'claim_resource', res)
+    const fence = lease['fencing_token'] as number
+    const approval = await call(tokens.hark, 'request_action_approval', { ...res, fencing_token: fence, action })
+    expect(approval['approved']).toBe(true)
+    expect(cards).toHaveLength(1)
+    expect(String(cards[0]!['summary'])).toContain(action)
+    const id = approval['approval_id'] as string
+
+    // Another caller, a changed action, or a stale token cannot use it.
+    expect(await call(tokens.dot, 'use_action_approval', { ...res, approval_id: id, fencing_token: fence, action })).toEqual({ authorized: false, reason: 'wrong_holder' })
+    expect(await call(tokens.hark, 'use_action_approval', { ...res, approval_id: id, fencing_token: fence, action: 'delete the app' })).toEqual({ authorized: false, reason: 'scope_mismatch' })
+    // The holder uses it once; a replay is refused.
+    expect(await call(tokens.hark, 'use_action_approval', { ...res, approval_id: id, fencing_token: fence, action })).toEqual({ authorized: true })
+    expect(await call(tokens.hark, 'use_action_approval', { ...res, approval_id: id, fencing_token: fence, action })).toEqual({ authorized: false, reason: 'already_used' })
   })
 
 })

@@ -65,6 +65,8 @@ export function classifyDispatchToolCategory(toolName: string): DispatchOperatio
   }
   // Leases only coordinate callers inside BotArk; they touch nothing outside it, so they never need approval.
   if (name === 'claim_resource' || name === 'release_resource' || name === 'list_claims') return 'read'
+  // These open their own approval card for one exact action, so the category gate must not ask twice.
+  if (name === 'request_action_approval' || name === 'use_action_approval') return 'read'
   if (name === 'stop_run') return 'manage'
   if (name === 'submit_mini_app' || name === 'call_mini_app') return 'tools'
   if (name === 'delegate_task' || /^(?:send|dispatch|message|post)_/.test(name)) return 'send'

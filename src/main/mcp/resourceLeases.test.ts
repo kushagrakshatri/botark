@@ -99,3 +99,45 @@ describe('lease persistence', () => {
     expect(reg.list()).toEqual([])
   })
 })
+
+describe('action approvals', () => {
+  it('binds an approval to the lease grant: expiry, stale lease, replay and restart', () => {
+    let saved: unknown
+    const store = { load: () => saved as never, save: (s: unknown) => { saved = JSON.parse(JSON.stringify(s)) } }
+    let t = 1_000
+    const reg = new ResourceLeaseRegistry({ now: () => t, store })
+    const lease = reg.acquire({ kind: 'deploy', target: 'mac-mini', holder: hark })
+    if (!lease?.granted) throw new Error('grant')
+    const fence = lease.lease.fencingToken
+    const base = { kind: 'deploy' as const, target: 'mac-mini', holderId: hark.id, fencingToken: fence, action: 'swap app' }
+
+    // Cannot grant for a fence the caller doesn't hold.
+    expect(reg.grantApproval({ ...base, fencingToken: fence + 1, id: 'x' })).toBeUndefined()
+
+    const a = reg.grantApproval({ ...base, id: 'a1' })
+    expect(a).toBeDefined()
+    // Survives a restart, and a spent id stays spent after another restart.
+    const reloaded = new ResourceLeaseRegistry({ now: () => t, store })
+    expect(reloaded.consumeApproval({ ...base, id: 'a1' })).toMatchObject({ authorized: true })
+    const reloadedAgain = new ResourceLeaseRegistry({ now: () => t, store })
+    expect(reloadedAgain.consumeApproval({ ...base, id: 'a1' })).toEqual({ authorized: false, reason: 'already_used' })
+
+    // Expiry.
+    reloadedAgain.grantApproval({ ...base, id: 'a2', ttlMs: 1_000 })
+    t += 2_000
+    expect(reloadedAgain.consumeApproval({ ...base, id: 'a2' })).toEqual({ authorized: false, reason: 'expired' })
+  })
+
+  it('refuses an approval once the lease expired and moved to someone else', () => {
+    let t = 0
+    const reg = new ResourceLeaseRegistry(() => t)
+    const lease = reg.acquire({ kind: 'deploy', target: 'x', holder: hark, ttlMs: LEASE_MIN_TTL_MS })
+    if (!lease?.granted) throw new Error('grant')
+    const base = { kind: 'deploy' as const, target: 'x', holderId: hark.id, fencingToken: lease.lease.fencingToken, action: 'go' }
+    reg.grantApproval({ ...base, id: 'a', ttlMs: LEASE_MAX_TTL_MS })
+    t += LEASE_MIN_TTL_MS
+    reg.acquire({ kind: 'deploy', target: 'x', holder: dot })
+    // Approval TTL is capped at the lease's remaining time, so it is already gone.
+    expect(reg.consumeApproval({ ...base, id: 'a' }).authorized).toBe(false)
+  })
+})

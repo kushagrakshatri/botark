@@ -66,9 +66,35 @@ export function clampLeaseTtl(raw: unknown): number {
   return Math.min(LEASE_MAX_TTL_MS, Math.max(LEASE_MIN_TTL_MS, Math.floor(raw)))
 }
 
+/** A one-time approval Kush gave for one exact action under one lease grant. */
+export interface ActionApproval {
+  id: string
+  key: string
+  holderId: string
+  fencingToken: number
+  action: string
+  approvedAt: number
+  expiresAt: number
+}
+
 export interface LeaseSnapshot {
   nextFence: number
   leases: ResourceLease[]
+  approvals?: ActionApproval[]
+  consumedApprovalIds?: string[]
+}
+
+export const APPROVAL_DEFAULT_TTL_MS = 10 * 60_000
+const MAX_APPROVALS = 128
+const MAX_CONSUMED_IDS = 512
+const MAX_ACTION_CHARS = 300
+
+export type ConsumeResult =
+  | { authorized: true; approval: ActionApproval }
+  | { authorized: false; reason: 'unknown' | 'already_used' | 'expired' | 'wrong_holder' | 'stale_lease' | 'scope_mismatch' }
+
+export function normalizeAction(raw: string): string {
+  return raw.normalize('NFKC').replace(/\s+/g, ' ').trim().slice(0, MAX_ACTION_CHARS)
 }
 
 /** Optional persistence so live leases and fencing order survive an app or connector restart. */
@@ -96,6 +122,8 @@ function isPersistedLease(raw: unknown): raw is ResourceLease {
 
 export class ResourceLeaseRegistry {
   private readonly leases = new Map<string, ResourceLease>()
+  private readonly approvals = new Map<string, ActionApproval>()
+  private readonly consumed: string[] = []
   private nextFence: number
   private readonly now: () => number
   private readonly store?: LeaseStore
@@ -117,6 +145,15 @@ export class ResourceLeaseRegistry {
       this.leases.set(lease.key, lease)
       maxFence = Math.max(maxFence, lease.fencingToken)
     }
+    for (const a of Array.isArray(snapshot?.approvals) ? snapshot!.approvals : []) {
+      if (a && typeof a.id === 'string' && typeof a.key === 'string' && typeof a.holderId === 'string' &&
+        typeof a.fencingToken === 'number' && typeof a.action === 'string' && typeof a.expiresAt === 'number' && a.expiresAt > t) {
+        this.approvals.set(a.id, a)
+      }
+    }
+    for (const id of Array.isArray(snapshot?.consumedApprovalIds) ? snapshot!.consumedApprovalIds : []) {
+      if (typeof id === 'string') this.consumed.push(id)
+    }
     // Fencing tokens never go backwards: seeded past the persisted counter and past wall-clock ms,
     // so even a lost or corrupt lease file can't hand out a token an old holder still has.
     const persistedNext = typeof snapshot?.nextFence === 'number' && Number.isFinite(snapshot.nextFence) ? snapshot.nextFence : 0
@@ -126,7 +163,12 @@ export class ResourceLeaseRegistry {
   private persist(): void {
     if (!this.store) return
     try {
-      this.store.save({ nextFence: this.nextFence, leases: [...this.leases.values()] })
+      this.store.save({
+        nextFence: this.nextFence,
+        leases: [...this.leases.values()],
+        approvals: [...this.approvals.values()],
+        consumedApprovalIds: this.consumed.slice(-MAX_CONSUMED_IDS)
+      })
     } catch {
       /* a failed write never blocks coordination; the next mutation retries */
     }
@@ -138,6 +180,12 @@ export class ResourceLeaseRegistry {
     for (const [key, lease] of this.leases) {
       if (lease.expiresAt <= t) {
         this.leases.delete(key)
+        changed = true
+      }
+    }
+    for (const [id, a] of this.approvals) {
+      if (a.expiresAt <= t) {
+        this.approvals.delete(id)
         changed = true
       }
     }
@@ -213,6 +261,63 @@ export class ResourceLeaseRegistry {
     }
     if (n) this.persist()
     return n
+  }
+
+  /** Live lease for a key, if any. */
+  current(kind: LeaseKind, target: string): ResourceLease | undefined {
+    const key = canonicalLeaseKey(kind, target)
+    if (!key) return undefined
+    this.sweep()
+    return this.leases.get(key)
+  }
+
+  /**
+   * Records Kush's approval for one exact action under the holder's current lease grant.
+   * Returns undefined when the caller no longer holds that grant.
+   */
+  grantApproval(input: { kind: LeaseKind; target: string; holderId: string; fencingToken: number; action: string; id: string; ttlMs?: number }): ActionApproval | undefined {
+    if (!this.isCurrent(input.kind, input.target, input.holderId, input.fencingToken)) return undefined
+    const action = normalizeAction(input.action)
+    if (!action) return undefined
+    const t = this.now()
+    const lease = this.current(input.kind, input.target)!
+    const ttl = Math.min(input.ttlMs ?? APPROVAL_DEFAULT_TTL_MS, Math.max(0, lease.expiresAt - t))
+    const approval: ActionApproval = {
+      id: input.id,
+      key: lease.key,
+      holderId: input.holderId,
+      fencingToken: input.fencingToken,
+      action,
+      approvedAt: t,
+      expiresAt: t + ttl
+    }
+    this.approvals.set(approval.id, approval)
+    while (this.approvals.size > MAX_APPROVALS) this.approvals.delete(this.approvals.keys().next().value!)
+    this.persist()
+    return approval
+  }
+
+  /** Single use: authorizes once, then the id is spent, even across restarts. */
+  consumeApproval(input: { id: string; kind: LeaseKind; target: string; holderId: string; fencingToken: number; action: string }): ConsumeResult {
+    if (this.consumed.includes(input.id)) return { authorized: false, reason: 'already_used' }
+    const raw = this.approvals.get(input.id)
+    if (!raw) return { authorized: false, reason: 'unknown' }
+    this.sweep()
+    const approval = this.approvals.get(input.id)
+    if (!approval) return { authorized: false, reason: 'expired' }
+    if (approval.holderId !== input.holderId) return { authorized: false, reason: 'wrong_holder' }
+    const key = canonicalLeaseKey(input.kind, input.target)
+    if (key !== approval.key || normalizeAction(input.action) !== approval.action || input.fencingToken !== approval.fencingToken) {
+      return { authorized: false, reason: 'scope_mismatch' }
+    }
+    if (!this.isCurrent(input.kind, input.target, input.holderId, input.fencingToken)) {
+      return { authorized: false, reason: 'stale_lease' }
+    }
+    this.approvals.delete(approval.id)
+    this.consumed.push(approval.id)
+    if (this.consumed.length > MAX_CONSUMED_IDS) this.consumed.splice(0, this.consumed.length - MAX_CONSUMED_IDS)
+    this.persist()
+    return { authorized: true, approval }
   }
 
   list(): ResourceLease[] {
