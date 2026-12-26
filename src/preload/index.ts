@@ -717,6 +717,23 @@ const bridge: BotHubBridge = {
       }
       ipcRenderer.on(MOBILE_SYNC_CHANNELS.harkCardActionCommand, handler)
       return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.harkCardActionCommand, handler)
+    },
+    onManageCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileManageCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileManageResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not complete the management action'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.manageCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.manageCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.manageCommand, handler)
     }
   },
   vault: {

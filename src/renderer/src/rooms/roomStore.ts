@@ -60,7 +60,12 @@ import {
   setRoomMemoryNotes
 } from './roomMemory'
 import { createShardedRoomStorage } from './roomStorage'
-import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
+import {
+  COORDINATOR_ROOM_SUFFIX,
+  DEFAULT_THREAD_TITLE,
+  deriveRoomTitleFromPrompt,
+  isGenericRoomTitle
+} from './roomTitle'
 import { requestedTool } from './toolRequests'
 import { capabilityEvidence, carryOverClaims, classifyTeamBrief, pickRoutedResponder } from './teamCoordination'
 import { checkpointMarker, evaluateFinalGate } from './teamBoard'
@@ -829,6 +834,10 @@ export function togglePinRoom(id: string) {
   update(id, (room) => ({ ...room, pinned: !room.pinned }))
 }
 
+export function setPinRoom(id: string, pinned: boolean) {
+  update(id, (room) => ({ ...room, pinned: Boolean(pinned) }))
+}
+
 export function updateRoomConfig(
   id: string,
   patch: Partial<Pick<CollabRoom, 'mode' | 'limit' | 'promptBudget'>>
@@ -904,7 +913,13 @@ export function deleteRoom(id: string) {
   }
 }
 
-export function addRoom(title: string, ids: string[], mode: CollabRoom['mode'], limit: number) {
+export function addRoom(
+  title: string,
+  ids: string[],
+  mode: CollabRoom['mode'],
+  limit: number,
+  options?: { pinned?: boolean }
+) {
   const { bots, accounts } = useBotStore.getState()
   const usedNames = new Set<string>()
   const members: RoomMember[] = [...new Set(ids)].map((id) => {
@@ -945,12 +960,60 @@ export function addRoom(title: string, ids: string[], mode: CollabRoom['mode'], 
   if (!Number.isInteger(limit) || limit < 1 || limit > 24) throw new Error('轮数应为 1–24')
   const room: CollabRoom = {
     id: createId('room'),
-    title: title.trim() || members.map((m) => m.name).join(' · '),
+    title: title.trim() || DEFAULT_THREAD_TITLE,
+    ...(options?.pinned !== undefined ? { pinned: Boolean(options.pinned) } : {}),
     members,
     messages: [],
     mode,
     limit,
     brief: '',
+    createdAt: Date.now()
+  }
+  useRooms.setState((s) => ({ rooms: [...s.rooms, room] }))
+  return room
+}
+
+/**
+ * Starts a fresh thread using either an existing room's squad (members, mode,
+ * coordinatorId, limit) or an explicit list of bot IDs. Defaults to unpinned
+ * with `'Team Thread'` so the first human prompt auto-titles it cleanly.
+ */
+export function createRoomFromSquad(
+  sourceRoomIdOrBotIds: string | readonly string[],
+  options?: {
+    title?: string
+    mode?: CollabRoom['mode']
+    limit?: number
+    pinned?: boolean
+  }
+): CollabRoom {
+  if (Array.isArray(sourceRoomIdOrBotIds)) {
+    return addRoom(
+      options?.title ?? '',
+      [...sourceRoomIdOrBotIds],
+      options?.mode ?? 'auto',
+      options?.limit ?? 8,
+      options?.pinned !== undefined ? { pinned: options.pinned } : undefined
+    )
+  }
+  const source = roomById(sourceRoomIdOrBotIds as string)
+  if (!source) throw new Error('未找到该群聊')
+  const mode = options?.mode ?? source.mode
+  const limit = options?.limit ?? source.limit
+  if (!Number.isInteger(limit) || limit < 1 || limit > 24) throw new Error('轮数应为 1–24')
+  const room: CollabRoom = {
+    id: createId('room'),
+    title: options?.title?.trim() || DEFAULT_THREAD_TITLE,
+    ...(options?.pinned !== undefined ? { pinned: Boolean(options.pinned) } : {}),
+    members: source.members.map((m) => ({
+      ...m,
+      ...freshRoomSession(m.platform)
+    })),
+    messages: [],
+    mode,
+    limit,
+    brief: '',
+    ...(source.coordinatorId ? { coordinatorId: source.coordinatorId } : {}),
     createdAt: Date.now()
   }
   useRooms.setState((s) => ({ rooms: [...s.rooms, room] }))
@@ -2926,7 +2989,22 @@ export async function submitBrief(
     ...(scheduleId ? { scheduleId } : {})
   }
   try {
-    update(id, (r) => advanceRoomMemory({ ...r, brief: text, finalId: undefined, messages: [...r.messages, message] }))
+    update(id, (r) => {
+      const isFirstHuman =
+        isHumanRoomMessage(message) &&
+        !r.messages.some((m) => !m.notice && isHumanRoomMessage(m))
+      const derivedTitle =
+        isFirstHuman && isGenericRoomTitle(r.title, r.members)
+          ? deriveRoomTitleFromPrompt(input, 48, r.members)
+          : ''
+      return advanceRoomMemory({
+        ...r,
+        ...(derivedTitle ? { title: derivedTitle } : {}),
+        brief: text,
+        finalId: undefined,
+        messages: [...r.messages, message]
+      })
+    })
     if (room.members.length === 0) {
       setError(id, '群聊没有可对话的成员')
       return

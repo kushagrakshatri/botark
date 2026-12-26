@@ -112,6 +112,8 @@ import type {
   MobileExecuteIdeaCardResult,
   MobileHarkCardActionCommand,
   MobileHarkCardActionResult,
+  MobileManageCommand,
+  MobileManageResult,
   MobileRelayCommand,
   MobileRoomCreateCommand,
   MobileRoomCreateResult,
@@ -408,6 +410,11 @@ export interface MobileSyncBridge {
     listener: (
       command: MobileHarkCardActionCommand
     ) => Promise<MobileHarkCardActionResult> | MobileHarkCardActionResult
+  ): () => void
+  onManageCommand?(
+    listener: (
+      command: MobileManageCommand
+    ) => Promise<MobileManageResult> | MobileManageResult
   ): () => void
 }
 

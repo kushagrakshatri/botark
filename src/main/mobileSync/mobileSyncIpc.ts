@@ -17,6 +17,8 @@ import {
   type MobileExecuteIdeaCardResult,
   type MobileHarkCardActionCommand,
   type MobileHarkCardActionResult,
+  type MobileManageCommand,
+  type MobileManageResult,
   type MobileRelayCommand,
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
@@ -51,6 +53,7 @@ import {
   MOBILE_DECISION_DECIDE_UNCONFIRMED,
   MOBILE_EXECUTE_IDEA_CARD_UNCONFIRMED,
   MOBILE_HARK_CARD_ACTION_UNCONFIRMED,
+  MOBILE_MANAGE_UNCONFIRMED,
   MOBILE_ROOM_CREATE_UNCONFIRMED,
   MOBILE_SEND_UNCONFIRMED,
   MOBILE_SURFACE_FILE_PREVIEW_UNCONFIRMED,
@@ -89,6 +92,10 @@ const pendingSurfaceFilePreviews = new Map<
 const pendingHarkCardActions = new Map<
   string,
   { contents: WebContents; finish: (result: MobileHarkCardActionResult) => void }
+>()
+const pendingManages = new Map<
+  string,
+  { contents: WebContents; command: MobileManageCommand; finish: (result: MobileManageResult) => void }
 >()
 
 const ALLOWED_DECISION_ERROR_STATUSES = new Set([400, 401, 404, 409, 410, 503])
@@ -523,6 +530,56 @@ export function validateHarkCardActionCommandResult(
     message
   }
 }
+const ALLOWED_MANAGE_ERROR_STATUSES = new Set([400, 404, 500, 503])
+const ALLOWED_MANAGE_ERROR_CODES = new Set(['invalid_request', 'not_found', 'unavailable', 'failed'])
+
+/** Strict validator for untrusted renderer replies to room/bot management commands. */
+export function validateManageCommandResult(
+  raw: unknown,
+  expected: MobileManageCommand
+): MobileManageResult | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  if (typeof rec['ok'] !== 'boolean') return null
+  if (rec['ok'] === true) {
+    if (rec['kind'] !== expected.kind) return null
+    switch (expected.kind) {
+      case 'pinRoom':
+        if (rec['roomId'] !== expected.roomId || typeof rec['pinned'] !== 'boolean') return null
+        return { ok: true, kind: 'pinRoom', roomId: expected.roomId, pinned: rec['pinned'] }
+      case 'renameRoom':
+        if (rec['roomId'] !== expected.roomId || typeof rec['title'] !== 'string' || !rec['title'].trim()) {
+          return null
+        }
+        return { ok: true, kind: 'renameRoom', roomId: expected.roomId, title: rec['title'].trim() }
+      case 'deleteRoom':
+        if (rec['roomId'] !== expected.roomId) return null
+        return { ok: true, kind: 'deleteRoom', roomId: expected.roomId }
+      case 'deleteBot':
+        if (rec['botId'] !== expected.botId) return null
+        return { ok: true, kind: 'deleteBot', botId: expected.botId }
+    }
+  }
+  const status = rec['status']
+  const code = rec['code']
+  const message = rec['message']
+  if (
+    typeof status !== 'number' ||
+    !ALLOWED_MANAGE_ERROR_STATUSES.has(status) ||
+    typeof code !== 'string' ||
+    !ALLOWED_MANAGE_ERROR_CODES.has(code) ||
+    typeof message !== 'string'
+  ) {
+    return null
+  }
+  return {
+    ok: false,
+    status: status as 400 | 404 | 500 | 503,
+    code: code as Extract<MobileManageResult, { ok: false }>['code'],
+    message
+  }
+}
+
 const pendingSnapshots = new Map<WebContents, { id: string; promise: Promise<void>; finish: () => void }>()
 
 function isLocalRendererUrl(url: string | undefined): boolean {
@@ -877,6 +934,36 @@ function dispatchHarkCardActionToRenderer(
   })
 }
 
+function dispatchManageToRenderer(command: MobileManageCommand): Promise<MobileManageResult> {
+  const win = getPrimaryRendererWindow()
+  const unavailable: MobileManageResult = {
+    ok: false,
+    status: 503,
+    code: 'unavailable',
+    message: 'Desktop renderer is unavailable'
+  }
+  if (!win) return Promise.resolve(unavailable)
+  const contents = win.webContents
+  const id = randomUUID()
+  return new Promise((resolve) => {
+    const onDestroyed = () => finish(MOBILE_MANAGE_UNCONFIRMED)
+    const timer = setTimeout(onDestroyed, SEND_RETRY_TTL_MS).unref()
+    const finish = (result: MobileManageResult) => {
+      clearTimeout(timer)
+      pendingManages.delete(id)
+      contents.removeListener('destroyed', onDestroyed)
+      resolve(result)
+    }
+    pendingManages.set(id, { contents, command, finish })
+    contents.once('destroyed', onDestroyed)
+    try {
+      contents.send(MOBILE_SYNC_CHANNELS.manageCommand, id, command)
+    } catch {
+      finish(unavailable)
+    }
+  })
+}
+
 function listPromptTemplatesForMobile() {
   const store = getPromptTemplateStoreForMobile()
   return store ? toMobilePromptTemplates(store.templates) : []
@@ -952,6 +1039,7 @@ function ensureServer(): MobileSyncServer {
       onExecuteIdeaCard: dispatchExecuteIdeaCardToRenderer,
       onSurfaceFilePreview: dispatchSurfaceFilePreviewToRenderer,
       onHarkCardAction: dispatchHarkCardActionToRenderer,
+      onManage: dispatchManageToRenderer,
       refreshSnapshot: requestRendererSnapshot,
       onStateChange: broadcastState
     })
@@ -1066,6 +1154,14 @@ export function registerMobileSyncIpc(): void {
     if (pending?.contents !== event.sender) return
     const validated = validateHarkCardActionCommandResult(result)
     pending.finish(validated ?? MOBILE_HARK_CARD_ACTION_UNCONFIRMED)
+  })
+
+  ipcMain.on(MOBILE_SYNC_CHANNELS.manageCommandResult, (event, requestId: string, result: unknown) => {
+    if (typeof requestId !== 'string') return
+    const pending = pendingManages.get(requestId)
+    if (pending?.contents !== event.sender) return
+    const validated = validateManageCommandResult(result, pending.command)
+    pending.finish(validated ?? MOBILE_MANAGE_UNCONFIRMED)
   })
 
   ipcMain.handle(MOBILE_SYNC_CHANNELS.getState, (event) => {

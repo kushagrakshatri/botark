@@ -9,6 +9,8 @@ import {
   applyMobileSnapshotPatch,
   type MobileDecisionDecideCommand,
   type MobileDecisionDecideResult,
+  type MobileManageCommand,
+  type MobileManageResult,
   type MobileRelayCommand,
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
@@ -34,6 +36,7 @@ let onSendRoomCommand: (command: MobileRoomSendCommand) => MobileSendResult
 let onSendConclusionCommand: (command: MobileRoomSendConclusionCommand) => MobileRoomSendConclusionResult
 let onCreateRoomCommand: (command: MobileRoomCreateCommand) => MobileRoomCreateResult
 let onDecideDecisionCommand: (command: MobileDecisionDecideCommand) => Promise<MobileDecisionDecideResult> | MobileDecisionDecideResult
+let onManageCommand: (command: MobileManageCommand) => Promise<MobileManageResult> | MobileManageResult
 const accountId = 'snapshot-account'
 const approval = { id: 'approval', status: 'pending', title: 'Fixture approval' }
 const otherApproval = { id: 'other', status: 'pending', title: 'Other approval' }
@@ -70,6 +73,7 @@ beforeEach(() => {
     onSendConclusionCommand: (listener: typeof onSendConclusionCommand) => { onSendConclusionCommand = listener; return unsubscribe },
     onCreateRoomCommand: (listener: typeof onCreateRoomCommand) => { onCreateRoomCommand = listener; return unsubscribe },
     onDecideDecisionCommand: (listener: typeof onDecideDecisionCommand) => { onDecideDecisionCommand = listener; return unsubscribe },
+    onManageCommand: (listener: typeof onManageCommand) => { onManageCommand = listener; return unsubscribe },
     onCommand: (listener: typeof onCommand) => { onCommand = listener; return unsubscribe }
   } } })
   adapter = new HermesAdapter()
@@ -717,8 +721,97 @@ describe('mobile collaboration rooms sync', () => {
     })).toMatchObject({ ok: false, status: 409, code: 'duplicate_request' })
 
     const unnamed = onCreateRoomCommand({ title: '   ', memberIds: ['bot_grok', 'bot_muse'] })
-    expect(unnamed).toMatchObject({ ok: true, room: { title: 'Grok 研究 · Muse 审阅', mode: 'auto', turnLimit: 8 } })
+    expect(unnamed).toMatchObject({ ok: true, room: { title: 'Team Thread', mode: 'auto', turnLimit: 8 } })
     expect(useRooms.getState().rooms).toHaveLength(2)
+
+    const pinnedProject = onCreateRoomCommand({
+      title: 'Hearsay',
+      memberIds: ['bot_grok', 'bot_muse'],
+      mode: 'team',
+      pinned: true
+    })
+    expect(pinnedProject).toMatchObject({
+      ok: true,
+      room: { title: 'Hearsay', mode: 'team', pinned: true }
+    })
+    expect(useRooms.getState().rooms).toHaveLength(3)
+  })
+
+  it('handles pinRoom, renameRoom, deleteRoom, and deleteBot management commands and pushes updated snapshots', async () => {
+    useBotStore.setState({
+      accounts: {
+        acc_grok: { id: 'acc_grok', platformId: 'grok', status: 'online', handle: '@grok', displayName: 'Grok' },
+        acc_muse: { id: 'acc_muse', platformId: 'meta-muse', status: 'online', handle: '@muse', displayName: 'Muse' }
+      },
+      bots: [
+        { id: 'bot_grok', name: 'Grok', emoji: '', description: '', platformId: 'grok', groupId: 'group', accountIds: ['acc_grok'], activeAccountId: 'acc_grok', memory: [], notes: '', createdAt: 1, unread: 0 },
+        { id: 'bot_muse', name: 'Muse', emoji: '', description: '', platformId: 'meta-muse', groupId: 'group', accountIds: ['acc_muse'], activeAccountId: 'acc_muse', memory: [], notes: '', createdAt: 1, unread: 0 }
+      ]
+    })
+    const created = onCreateRoomCommand({ memberIds: ['bot_grok', 'bot_muse'], mode: 'team' })
+    expect(created.ok).toBe(true)
+    if (!created.ok) return
+    const roomId = created.roomId
+    snapshots.mockClear()
+
+    // Pin toggle & explicit unpin
+    expect(await onManageCommand({ kind: 'pinRoom', roomId })).toEqual({
+      ok: true,
+      kind: 'pinRoom',
+      roomId,
+      pinned: true
+    })
+    expect(useRooms.getState().rooms.find((r) => r.id === roomId)?.pinned).toBe(true)
+    expect(snapshots).toHaveBeenCalledTimes(1)
+    expect(snapshots.mock.lastCall?.[0].rooms?.find((r) => r.id === roomId)?.pinned).toBe(true)
+
+    expect(await onManageCommand({ kind: 'pinRoom', roomId, pinned: false })).toEqual({
+      ok: true,
+      kind: 'pinRoom',
+      roomId,
+      pinned: false
+    })
+    expect(useRooms.getState().rooms.find((r) => r.id === roomId)?.pinned).toBe(false)
+
+    // Rename room
+    expect(await onManageCommand({ kind: 'renameRoom', roomId, title: '  Pilot  ' })).toEqual({
+      ok: true,
+      kind: 'renameRoom',
+      roomId,
+      title: 'Pilot'
+    })
+    expect(useRooms.getState().rooms.find((r) => r.id === roomId)?.title).toBe('Pilot')
+
+    // Missing targets return 404
+    expect(await onManageCommand({ kind: 'deleteRoom', roomId: 'missing' })).toMatchObject({
+      ok: false,
+      status: 404,
+      code: 'not_found'
+    })
+    expect(await onManageCommand({ kind: 'deleteBot', botId: 'missing' })).toMatchObject({
+      ok: false,
+      status: 404,
+      code: 'not_found'
+    })
+
+    // Delete room
+    expect(await onManageCommand({ kind: 'deleteRoom', roomId })).toEqual({
+      ok: true,
+      kind: 'deleteRoom',
+      roomId
+    })
+    expect(useRooms.getState().rooms.some((r) => r.id === roomId)).toBe(false)
+
+    // Delete bot uses desktop removeBot cleanup path and pushes updated snapshot
+    const removeSpy = vi.spyOn(useBotStore.getState(), 'removeBot')
+    expect(await onManageCommand({ kind: 'deleteBot', botId: 'bot_muse' })).toEqual({
+      ok: true,
+      kind: 'deleteBot',
+      botId: 'bot_muse'
+    })
+    expect(removeSpy).toHaveBeenCalledWith('bot_muse')
+    expect(useBotStore.getState().bots.some((b) => b.id === 'bot_muse')).toBe(false)
+    expect(snapshots.mock.lastCall?.[0].bots.some((b) => b.id === 'bot_muse')).toBe(false)
   })
 
   it('scopes room-create idempotency by device ID so two paired devices can reuse a clientRequestId', () => {

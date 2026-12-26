@@ -21,10 +21,13 @@ import {
   MOBILE_LIVE_RUN_SUMMARY_MAX_CHARS,
   MOBILE_LIVE_RUNS_MAX_ENTRIES,
   MOBILE_ROOM_DEFAULT_TURN_LIMIT,
+  MOBILE_ROOM_TITLE_MAX_CHARS,
   MOBILE_TRANSCRIPT_EXPORT_MAX_BYTES,
   validateMobileRoomCreateInput,
   type MobileDecisionDecideCommand,
   type MobileDecisionDecideResult,
+  type MobileManageCommand,
+  type MobileManageResult,
   type MobilePlatformId,
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
@@ -62,8 +65,11 @@ import { isHumanRoomMessage, supportsCollabRooms, type CollabRoom } from '@/room
 import {
   addRoom,
   continueRoomGoal,
+  deleteRoom,
   markRoomGoalDone,
+  renameRoom,
   sendBranchConclusionToParent,
+  setPinRoom,
   stopRoom,
   submitBrief,
   useRooms
@@ -269,9 +275,10 @@ function createCompanionRoom(
     memberIds,
     mode = 'auto',
     turnLimit = MOBILE_ROOM_DEFAULT_TURN_LIMIT,
+    pinned,
     clientRequestId
   } = validated.command
-  const fingerprint = JSON.stringify([title, goal, memberIds, mode, turnLimit])
+  const fingerprint = JSON.stringify([title, goal, memberIds, mode, turnLimit, pinned ?? false])
   const requestKey = clientRequestId
     ? JSON.stringify([command.deviceId ?? '', clientRequestId])
     : undefined
@@ -314,7 +321,13 @@ function createCompanionRoom(
     }
   }
   try {
-    const room = addRoom(title, memberIds, mode, turnLimit)
+    const room = addRoom(
+      title,
+      memberIds,
+      mode,
+      turnLimit,
+      pinned !== undefined ? { pinned } : undefined
+    )
     if (requestKey) {
       if (recentRoomCreates.size >= MAX_RECENT_ROOM_CREATES) {
         const oldest = recentRoomCreates.keys().next().value
@@ -335,6 +348,61 @@ function createCompanionRoom(
       status: 400,
       code: 'invalid_request',
       message: error instanceof Error ? error.message : String(error)
+    }
+  }
+}
+
+async function handleCompanionManageCommand(
+  command: MobileManageCommand,
+  publishNow: () => MobileWorkspaceSnapshot
+): Promise<MobileManageResult> {
+  switch (command.kind) {
+    case 'pinRoom': {
+      const room = useRooms.getState().rooms.find((r) => r.id === command.roomId)
+      if (!room) {
+        return { ok: false, status: 404, code: 'not_found', message: 'Room not found on the desktop' }
+      }
+      const nextPinned = command.pinned !== undefined ? command.pinned : !room.pinned
+      setPinRoom(room.id, nextPinned)
+      publishNow()
+      return { ok: true, kind: 'pinRoom', roomId: room.id, pinned: nextPinned }
+    }
+    case 'renameRoom': {
+      const title = command.title.trim()
+      if (!title || [...title].length > MOBILE_ROOM_TITLE_MAX_CHARS) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'invalid_request',
+          message: `Title must be 1–${MOBILE_ROOM_TITLE_MAX_CHARS} characters`
+        }
+      }
+      const room = useRooms.getState().rooms.find((r) => r.id === command.roomId)
+      if (!room) {
+        return { ok: false, status: 404, code: 'not_found', message: 'Room not found on the desktop' }
+      }
+      renameRoom(room.id, title)
+      publishNow()
+      return { ok: true, kind: 'renameRoom', roomId: room.id, title }
+    }
+    case 'deleteRoom': {
+      const room = useRooms.getState().rooms.find((r) => r.id === command.roomId)
+      if (!room) {
+        return { ok: false, status: 404, code: 'not_found', message: 'Room not found on the desktop' }
+      }
+      deleteRoom(room.id)
+      publishNow()
+      return { ok: true, kind: 'deleteRoom', roomId: room.id }
+    }
+    case 'deleteBot': {
+      const store = useBotStore.getState()
+      const bot = store.bots.find((b) => b.id === command.botId)
+      if (!bot) {
+        return { ok: false, status: 404, code: 'not_found', message: 'Bot not found on the desktop' }
+      }
+      await store.removeBot(bot.id)
+      publishNow()
+      return { ok: true, kind: 'deleteBot', botId: bot.id }
     }
   }
 }
@@ -778,6 +846,12 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
   const unsubscribeHarkCardAction = mobileSync.onHarkCardActionCommand?.((command) =>
     runMobileHarkCardAction(command)
   )
+  const unsubscribeManage = mobileSync.onManageCommand?.((command) =>
+    handleCompanionManageCommand(command, () => {
+      cancelSnapshotPush()
+      return pushWorkspaceSnapshot()
+    })
+  )
 
   // Execute the remaining commands sent from paired devices.
   const unsubCommands = mobileSync.onCommand((cmd) => {
@@ -912,6 +986,7 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     unsubscribeExecuteIdeaCard?.()
     unsubscribeSurfaceFilePreview?.()
     unsubscribeHarkCardAction?.()
+    unsubscribeManage?.()
     unsubCommands()
     unsubState()
     unsubDispatchDecisions?.()

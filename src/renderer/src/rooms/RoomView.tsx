@@ -89,6 +89,7 @@ import {
   addRoom,
   branchRoom,
   continueRoom,
+  createRoomFromSquad,
   markRoomReadIfViewing,
   retryRoomBrief,
   roomSlackDestination,
@@ -193,7 +194,7 @@ function CreateRoom() {
 
   const placeholderTitle =
     selectedBots.length >= 2
-      ? desktopCopy("群聊名称（默认：{0}）", "Group chat name (default: {0})", [(selectedBots.map((b) => b.name).join(' · '))])
+      ? desktopCopy("群聊名称（留空将按首条消息自动命名）", "Thread name (optional — auto-titled from first message)")
       : desktopCopy("群聊名称（选填）", "Group chat name (optional)")
 
   return (
@@ -1189,8 +1190,22 @@ export function RoomView({ id }: { id: string }) {
           />
         </button>
 
-        {/* Quiet Icon-Only Right Actions */}
+        {/* Quiet Right Actions */}
         <div className="no-drag flex min-w-0 flex-1 items-center justify-end gap-1">
+          <button
+            type="button"
+            data-testid="room-new-thread"
+            title={desktopCopy("用当前团队开启新话题", "Start a fresh thread with this team")}
+            aria-label={desktopCopy("新话题", "New thread")}
+            onClick={() => {
+              const created = createRoomFromSquad(room.id)
+              selectBot(created.id)
+            }}
+            className="press inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-line bg-surface px-2.5 text-[12px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+          >
+            <Plus className="size-3.5 shrink-0" aria-hidden />
+            <span className="hidden sm:inline">{desktopCopy("新话题", "New thread")}</span>
+          </button>
           <IconButton
             label={roomWatched ? t('Watching this turn') : t('Notify when finished')}
             active={roomWatched}

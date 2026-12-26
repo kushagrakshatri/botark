@@ -48,7 +48,10 @@ import {
   validateMobileDecisionDecideInput,
   validateMobileExecuteIdeaCardInput,
   validateMobileHarkCardActionInput,
+  validateMobileManageId,
   validateMobileRoomCreateInput,
+  validateMobileRoomPinInput,
+  validateMobileRoomRenameInput,
   validateMobileSurfaceFilePreviewInput,
   type DirectHermesCredential,
   type MobileBridgeLiveEvent,
@@ -59,6 +62,8 @@ import {
   type MobileHarkCardActionCommand,
   type MobileHarkCardActionResult,
   type MobileLiveRunStopResult,
+  type MobileManageCommand,
+  type MobileManageResult,
   type MobilePlatformId,
   type MobilePromptTemplate,
   type MobileRelayCommand,
@@ -261,6 +266,8 @@ export interface MobileSyncServerOptions {
   onSurfaceFilePreview?: (command: MobileSurfaceFilePreviewCommand) => Promise<MobileSurfaceFilePreviewResult>
   /** Perform a Hark home card action (`POST /api/mobile/v1/surfaces/hark-card-action`). */
   onHarkCardAction?: (command: MobileHarkCardActionCommand) => Promise<MobileHarkCardActionResult>
+  /** Manage room/bot lifecycle (pin/rename/delete room, delete bot). */
+  onManage?: (command: MobileManageCommand) => Promise<MobileManageResult>
   sendAckTimeoutMs?: number
   surfacesTimeoutMs?: number
   heartbeatIntervalMs?: number
@@ -328,6 +335,13 @@ export const MOBILE_HARK_CARD_ACTION_UNCONFIRMED = {
   status: 503,
   code: 'unavailable',
   message: 'Desktop did not confirm the Hark card action'
+} as const
+
+export const MOBILE_MANAGE_UNCONFIRMED = {
+  ok: false,
+  status: 503,
+  code: 'unavailable',
+  message: 'Desktop did not confirm the management action'
 } as const
 
 /**
@@ -2111,6 +2125,130 @@ export class MobileSyncServer {
         return
       }
 
+      const roomPinMatch = /^\/api\/mobile\/v1\/rooms\/([^/]+)\/pin$/.exec(pathname)
+      if (method === 'POST' && roomPinMatch) {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        const roomId = validateMobileManageId(safeDecodePathSegment(roomPinMatch[1]!))
+        if (!roomId) {
+          sendJson(res, 400, { ok: false, code: 'invalid_request', message: 'Invalid room ID' })
+          return
+        }
+        let body: Record<string, unknown>
+        try {
+          body = await readJsonBody(req)
+        } catch (error) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'invalid_request',
+            message: error instanceof Error ? error.message : 'Invalid JSON body'
+          })
+          return
+        }
+        const parsed = validateMobileRoomPinInput(body)
+        if (!parsed.ok) {
+          sendJson(res, 400, { ok: false, code: parsed.code, message: parsed.message })
+          return
+        }
+        const result = await this.manageEntity({
+          kind: 'pinRoom',
+          roomId,
+          ...(parsed.pinned !== undefined ? { pinned: parsed.pinned } : {})
+        })
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else if (result.kind === 'pinRoom') {
+          sendJson(res, 200, { ok: true, roomId: result.roomId, pinned: result.pinned })
+        } else {
+          sendJson(res, 503, { ok: false, code: 'unavailable', message: MOBILE_MANAGE_UNCONFIRMED.message })
+        }
+        return
+      }
+
+      const roomRenameMatch = /^\/api\/mobile\/v1\/rooms\/([^/]+)\/rename$/.exec(pathname)
+      if (method === 'POST' && roomRenameMatch) {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        const roomId = validateMobileManageId(safeDecodePathSegment(roomRenameMatch[1]!))
+        if (!roomId) {
+          sendJson(res, 400, { ok: false, code: 'invalid_request', message: 'Invalid room ID' })
+          return
+        }
+        let body: Record<string, unknown>
+        try {
+          body = await readJsonBody(req)
+        } catch (error) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'invalid_request',
+            message: error instanceof Error ? error.message : 'Invalid JSON body'
+          })
+          return
+        }
+        const parsed = validateMobileRoomRenameInput(body)
+        if (!parsed.ok) {
+          sendJson(res, 400, { ok: false, code: parsed.code, message: parsed.message })
+          return
+        }
+        const result = await this.manageEntity({ kind: 'renameRoom', roomId, title: parsed.title })
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else if (result.kind === 'renameRoom') {
+          sendJson(res, 200, { ok: true, roomId: result.roomId, title: result.title })
+        } else {
+          sendJson(res, 503, { ok: false, code: 'unavailable', message: MOBILE_MANAGE_UNCONFIRMED.message })
+        }
+        return
+      }
+
+      const roomDeleteMatch = /^\/api\/mobile\/v1\/rooms\/([^/]+)$/.exec(pathname)
+      if (method === 'DELETE' && roomDeleteMatch) {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        const roomId = validateMobileManageId(safeDecodePathSegment(roomDeleteMatch[1]!))
+        if (!roomId) {
+          sendJson(res, 400, { ok: false, code: 'invalid_request', message: 'Invalid room ID' })
+          return
+        }
+        const result = await this.manageEntity({ kind: 'deleteRoom', roomId })
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else if (result.kind === 'deleteRoom') {
+          sendJson(res, 200, { ok: true, roomId: result.roomId })
+        } else {
+          sendJson(res, 503, { ok: false, code: 'unavailable', message: MOBILE_MANAGE_UNCONFIRMED.message })
+        }
+        return
+      }
+
+      const botDeleteMatch = /^\/api\/mobile\/v1\/bots\/([^/]+)$/.exec(pathname)
+      if (method === 'DELETE' && botDeleteMatch) {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        const botId = validateMobileManageId(safeDecodePathSegment(botDeleteMatch[1]!))
+        if (!botId) {
+          sendJson(res, 400, { ok: false, code: 'invalid_request', message: 'Invalid bot ID' })
+          return
+        }
+        const result = await this.manageEntity({ kind: 'deleteBot', botId })
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else if (result.kind === 'deleteBot') {
+          sendJson(res, 200, { ok: true, botId: result.botId })
+        } else {
+          sendJson(res, 503, { ok: false, code: 'unavailable', message: MOBILE_MANAGE_UNCONFIRMED.message })
+        }
+        return
+      }
+
       const roomSendMatch = /^\/api\/mobile\/v1\/rooms\/([^/]+)\/send$/.exec(pathname)
       if (method === 'POST' && roomSendMatch) {
         const roomId = decodeURIComponent(roomSendMatch[1]!)
@@ -2635,6 +2773,49 @@ export class MobileSyncServer {
     }
   }
 
+  private async manageEntity(command: MobileManageCommand): Promise<MobileManageResult> {
+    const dispatch = this.options.onManage
+    if (!dispatch) return { ok: false, status: 503, code: 'unavailable', message: 'Desktop is unavailable' }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<MobileManageResult>((resolve) => {
+      timer = setTimeout(
+        () => resolve(MOBILE_MANAGE_UNCONFIRMED),
+        this.options.sendAckTimeoutMs ?? SEND_ACK_TIMEOUT_MS
+      )
+      timer.unref?.()
+    })
+    let raw: MobileManageResult
+    try {
+      raw = await Promise.race([
+        Promise.resolve()
+          .then(() => dispatch(command))
+          .catch((): MobileManageResult => MOBILE_MANAGE_UNCONFIRMED),
+        timeout
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    if (!raw || typeof raw !== 'object') return MOBILE_MANAGE_UNCONFIRMED
+    if (!raw.ok) {
+      const status = raw.status === 400 || raw.status === 404 || raw.status === 500 ? raw.status : 503
+      const code =
+        status === 400
+          ? 'invalid_request'
+          : status === 404
+            ? 'not_found'
+            : status === 500
+              ? 'failed'
+              : 'unavailable'
+      return {
+        ok: false,
+        status,
+        code,
+        message: typeof raw.message === 'string' ? raw.message : 'Management action failed'
+      }
+    }
+    return raw
+  }
+
   /** Shapes a single room echoed by `POST /rooms` to what this client can decode/render. */
   private filterRoomForClient(room: MobileSyncedRoom, caps: ReadonlySet<string>): MobileSyncedRoom {
     const allowedPlatforms = mobilePlatformsForCapabilities({
@@ -2757,7 +2938,8 @@ export class MobileSyncServer {
       command.goal ?? '',
       command.memberIds,
       command.mode ?? 'auto',
-      command.turnLimit ?? 8
+      command.turnLimit ?? 8,
+      command.pinned ?? false
     ]))
     const previous = this.roomCreates.get(key)
     if (previous) {

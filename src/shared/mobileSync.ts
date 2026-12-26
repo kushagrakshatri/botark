@@ -111,7 +111,9 @@ export const MOBILE_SYNC_CHANNELS = {
   surfaceFilePreviewCommand: 'bothub:mobile-sync:surface-file-preview-command',
   surfaceFilePreviewCommandResult: 'bothub:mobile-sync:surface-file-preview-command-result',
   harkCardActionCommand: 'bothub:mobile-sync:hark-card-action-command',
-  harkCardActionCommandResult: 'bothub:mobile-sync:hark-card-action-command-result'
+  harkCardActionCommandResult: 'bothub:mobile-sync:hark-card-action-command-result',
+  manageCommand: 'bothub:mobile-sync:manage-command',
+  manageCommandResult: 'bothub:mobile-sync:manage-command-result'
 } as const
 
 export interface MobileSyncedAccount {
@@ -1237,6 +1239,7 @@ export interface MobileRoomCreateCommand {
   memberIds: string[]
   mode?: MobileRoomMode
   turnLimit?: number
+  pinned?: boolean
   clientRequestId?: string
 }
 
@@ -1347,6 +1350,14 @@ export function validateMobileRoomCreateInput(
     turnLimit = value
   }
 
+  let pinned: boolean | undefined
+  if (body['pinned'] !== undefined) {
+    if (typeof body['pinned'] !== 'boolean') {
+      return { ok: false, code: 'invalid_request', message: 'pinned must be a boolean' }
+    }
+    pinned = body['pinned']
+  }
+
   let clientRequestId: string | undefined
   if (body['clientRequestId'] !== undefined) {
     if (typeof body['clientRequestId'] !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(body['clientRequestId'])) {
@@ -1363,9 +1374,83 @@ export function validateMobileRoomCreateInput(
       memberIds,
       ...(mode !== undefined ? { mode } : {}),
       ...(turnLimit !== undefined ? { turnLimit } : {}),
+      ...(pinned !== undefined ? { pinned } : {}),
       ...(clientRequestId !== undefined ? { clientRequestId } : {})
     }
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Mobile Room & Bot Lifecycle Management                                     */
+/* -------------------------------------------------------------------------- */
+
+export type MobileManageCommand =
+  | { kind: 'pinRoom'; roomId: string; pinned?: boolean }
+  | { kind: 'renameRoom'; roomId: string; title: string }
+  | { kind: 'deleteRoom'; roomId: string }
+  | { kind: 'deleteBot'; botId: string }
+
+export type MobileManageErrorCode = 'invalid_request' | 'not_found' | 'unavailable' | 'failed'
+
+export type MobileManageResult =
+  | { ok: true; kind: 'pinRoom'; roomId: string; pinned: boolean }
+  | { ok: true; kind: 'renameRoom'; roomId: string; title: string }
+  | { ok: true; kind: 'deleteRoom'; roomId: string }
+  | { ok: true; kind: 'deleteBot'; botId: string }
+  | { ok: false; status: 400 | 404 | 500 | 503; code: MobileManageErrorCode; message: string }
+
+const MANAGE_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/
+
+export function validateMobileManageId(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed !== raw || trimmed.length > 128 || MANAGE_CONTROL_CHARS_RE.test(trimmed)) {
+    return null
+  }
+  return trimmed
+}
+
+export function validateMobileRoomPinInput(
+  raw: unknown
+):
+  | { ok: true; pinned?: boolean }
+  | { ok: false; code: 'invalid_request'; message: string } {
+  if (raw === undefined || raw === null) return { ok: true }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'invalid_request', message: 'JSON object expected' }
+  }
+  const body = raw as Record<string, unknown>
+  if (body['pinned'] === undefined) return { ok: true }
+  if (typeof body['pinned'] !== 'boolean') {
+    return { ok: false, code: 'invalid_request', message: 'pinned must be a boolean' }
+  }
+  return { ok: true, pinned: body['pinned'] }
+}
+
+export function validateMobileRoomRenameInput(
+  raw: unknown
+):
+  | { ok: true; title: string }
+  | { ok: false; code: 'invalid_request'; message: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'invalid_request', message: 'JSON object expected' }
+  }
+  const body = raw as Record<string, unknown>
+  if (typeof body['title'] !== 'string') {
+    return { ok: false, code: 'invalid_request', message: 'Title must be a string' }
+  }
+  const title = body['title'].trim()
+  if (!title) {
+    return { ok: false, code: 'invalid_request', message: 'Title must be a non-empty string' }
+  }
+  if ([...title].length > MOBILE_ROOM_TITLE_MAX_CHARS) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      message: `Title must be at most ${MOBILE_ROOM_TITLE_MAX_CHARS} characters`
+    }
+  }
+  return { ok: true, title }
 }
 
 export type MobileSendResult =
