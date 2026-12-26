@@ -63,6 +63,8 @@ export function classifyDispatchToolCategory(toolName: string): DispatchOperatio
   ) {
     return 'read'
   }
+  // Leases only coordinate callers inside BotArk; they touch nothing outside it, so they never need approval.
+  if (name === 'claim_resource' || name === 'release_resource' || name === 'list_claims') return 'read'
   if (name === 'stop_run') return 'manage'
   if (name === 'submit_mini_app' || name === 'call_mini_app') return 'tools'
   if (name === 'delegate_task' || /^(?:send|dispatch|message|post)_/.test(name)) return 'send'

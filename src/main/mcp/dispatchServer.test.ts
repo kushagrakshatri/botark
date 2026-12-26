@@ -122,14 +122,17 @@ describe('dispatch MCP HTTP server', () => {
     const tools = await client.listTools()
     expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
       'call_mini_app',
+      'claim_resource',
       'delegate_task',
       'get_room_messages',
       'get_status',
       'get_task_result',
       'list_active_runs',
       'list_agents',
+      'list_claims',
       'list_mini_apps',
       'list_rooms',
+      'release_resource',
       'stop_run',
       'submit_mini_app'
     ])
@@ -485,7 +488,10 @@ describe('dispatch MCP HTTP server', () => {
           'list_rooms',
           'get_room_messages',
           'list_active_runs',
-          'stop_run'
+          'stop_run',
+          'claim_resource',
+          'release_resource',
+          'list_claims'
         ])
       } else if (i % 3 === 1) {
         const content = res.json.result['content'] as Array<{ text: string }>
@@ -955,4 +961,46 @@ describe('dispatch MCP HTTP server', () => {
       expect(parseToolJson(newTaskJson.result as never)['result']).toBe('ok:new')
     })
   })
+
+  it('grants a resource lease to exactly one of two concurrent callers and lets only the holder release it', async () => {
+    const tokens = { dot: generateDispatchToken(), hark: generateDispatchToken() }
+    const labels: Record<string, string> = { [hashDispatchToken(tokens.dot)]: 'Dot', [hashDispatchToken(tokens.hark)]: 'Hark' }
+    server = await startDispatchMcpServer({
+      authenticate: (header) => {
+        const raw = typeof header === 'string' ? header.replace(/^Bearer\s+/i, '') : ''
+        const hash = hashDispatchToken(raw)
+        const label = labels[hash]
+        if (!label) return { status: 'invalid' } as never
+        return { status: 'ok', caller: { tokenId: label.toLowerCase(), credentialId: hash, tokenLabel: label, kind: 'scoped', allowedTargets: [] } } as never
+      },
+      getPolicy: () => 'ask',
+      listAgents: async () => [],
+      runTask: async () => 'ok'
+    })
+    const call = async (token: string, name: string, args: Record<string, unknown>) => {
+      const res = await fetch(server!.mcpUrl, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+      })
+      const json = await res.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }
+      return JSON.parse(json.result.content[0]!.text) as Record<string, unknown>
+    }
+    const swap = { kind: 'app_bundle', target: '/Applications/BotArk.app', reason: 'swap in new build' }
+    const [a, b] = await Promise.all([call(tokens.dot, 'claim_resource', swap), call(tokens.hark, 'claim_resource', { ...swap, target: ' /applications/botark.app/ ' })])
+    const winners = [a, b].filter((r) => r['granted'] === true)
+    const losers = [a, b].filter((r) => r['granted'] === false)
+    expect(winners).toHaveLength(1)
+    expect(losers).toHaveLength(1)
+    const winnerToken = a['granted'] ? tokens.dot : tokens.hark
+    const loserToken = a['granted'] ? tokens.hark : tokens.dot
+    expect((losers[0]!['held_by'] as Record<string, unknown>)['holder']).toBe(a['granted'] ? 'Dot' : 'Hark')
+    // Claims never require an approval card, even when other categories ask.
+    const fence = winners[0]!['fencing_token'] as number
+    expect(await call(loserToken, 'release_resource', { kind: 'app_bundle', target: swap.target, fencing_token: fence })).toEqual({ released: false })
+    expect(((await call(loserToken, 'list_claims', {}))['leases'] as unknown[])).toHaveLength(1)
+    expect(await call(winnerToken, 'release_resource', { kind: 'app_bundle', target: swap.target, fencing_token: fence })).toEqual({ released: true })
+    expect((await call(loserToken, 'claim_resource', swap))['granted']).toBe(true)
+  })
+
 })

@@ -43,6 +43,7 @@ import {
   toPublicRoomView
 } from './dispatchRooms'
 import { sharedMcpJsonSchemaValidator } from './mcpValidator'
+import { canonicalLeaseKey, isLeaseKind, ResourceLeaseRegistry, toPublicLease } from './resourceLeases'
 
 const LOOPBACK_HOST = '127.0.0.1'
 const MAX_REQUEST_BODY_BYTES = 256 * 1024
@@ -189,6 +190,43 @@ const DISPATCH_TOOLS: Tool[] = [
       required: ['run_id'],
       additionalProperties: false
     }
+  },
+  {
+    name: 'claim_resource',
+    description:
+      'Take an exclusive lease on a shared resource BEFORE acting on it (pushing a branch, merging a PR, rebuilding or swapping an app, deploying, editing a file). ' +
+      'Atomic: only one caller can hold a key. Returns { granted: true, key, fencing_token, expires_at } or { granted: false, held_by }. ' +
+      'If not granted, do not perform the action; review the holder\'s work instead. Calling again while you hold it renews the lease.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['git_branch', 'pull_request', 'app_bundle', 'deploy', 'file', 'other'] },
+        target: { type: 'string', description: 'What you will act on, e.g. "kushagrakshatri/botark@feat/x", "botark#4", "/Applications/BotArk.app".' },
+        reason: { type: 'string', description: 'One line: what you are about to do.' },
+        ttl_ms: { type: 'number', description: 'Lease length in ms (30s to 2h, default 15 min).' }
+      },
+      required: ['kind', 'target'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'release_resource',
+    description: 'Release a lease you hold, using the fencing_token claim_resource returned. Returns { released }.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['git_branch', 'pull_request', 'app_bundle', 'deploy', 'file', 'other'] },
+        target: { type: 'string' },
+        fencing_token: { type: 'number' }
+      },
+      required: ['kind', 'target', 'fencing_token'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'list_claims',
+    description: 'List live resource leases: { leases: [{ key, holder, reason?, expires_at }] }. Check before acting on shared resources.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
   }
 ]
 
@@ -272,6 +310,8 @@ export interface DispatchServerDeps {
   getMiniAppName?: (appId: string) => string | undefined
   /** Live runs registry (#219 Phase 3). Defaults to a fresh in-memory registry. */
   activeRuns?: ActiveRunsRegistry
+  /** Enforced resource leases shared by every dispatch caller. */
+  leases?: ResourceLeaseRegistry
   /** Snapshot of local collaboration rooms (excluding PeerSync multi-owner rooms). */
   listRooms?: () => Promise<DispatchRoomSnapshot[]>
   /**
@@ -393,6 +433,7 @@ function writeJson(res: import('node:http').ServerResponse, status: number, body
 export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<RunningDispatchServer> {
   const registry = deps.registry ?? new DispatchTaskRegistry()
   const activeRuns = deps.activeRuns ?? new ActiveRunsRegistry()
+  const leases = deps.leases ?? new ResourceLeaseRegistry()
   /** Main-process-owned delegated runs that `stop_run` can abort directly without a renderer round-trip. */
   const localRunAborts = new Map<string, { controller: AbortController; stoppedByUser: boolean }>()
   const stopLocalRun = (runId: string): boolean => {
@@ -1397,6 +1438,52 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       })
       if (!result.stopped) return runNotFound()
       return jsonResult({ ok: true, run_id: runId, stopped: true, message: 'Run stopped.' })
+    }
+
+    if (name === 'claim_resource' || name === 'release_resource' || name === 'list_claims') {
+      if (closed) return jsonResult({ error: 'server_closed', message: 'The BotArk connector is stopped.' }, true)
+      if (isCallerRevoked(caller)) {
+        onRevokedMidFlight()
+        leases.releaseAllFor(credentialKey(caller))
+        emitAudit({ ...auditBase, decision: 'revoked', outcome: 'error', errorCategory: 'revoked' })
+        return jsonResult({ error: 'token_revoked', message: 'This access token was revoked.' }, true)
+      }
+      const holder = { id: credentialKey(caller), label: caller.tokenLabel }
+      if (name === 'list_claims') {
+        const live = leases.list().map((l) => toPublicLease({ key: l.key, holder: l.holder, ...(l.reason ? { reason: l.reason } : {}), expiresAt: l.expiresAt }))
+        emitAudit({ ...auditBase, summary: `Listed ${live.length} lease(s)`, decision: 'allow', outcome: 'ok' })
+        return jsonResult({ leases: live })
+      }
+      const kind = args['kind']
+      const target = typeof args['target'] === 'string' ? args['target'] : ''
+      if (!isLeaseKind(kind) || !canonicalLeaseKey(kind, target)) {
+        emitAudit({ ...auditBase, decision: 'allow', outcome: 'error', errorCategory: 'invalid_request' })
+        return jsonResult({ error: 'invalid_resource', message: 'kind must be one of the listed kinds and target a non-empty string (max 200 chars).' }, true)
+      }
+      if (name === 'release_resource') {
+        const fencingToken = typeof args['fencing_token'] === 'number' ? args['fencing_token'] : NaN
+        const released = leases.release({ kind, target, holder, fencingToken })
+        emitAudit({ ...auditBase, target: canonicalLeaseKey(kind, target)!, decision: 'allow', outcome: released ? 'ok' : 'error', ...(released ? {} : { errorCategory: 'not_found' }) })
+        return jsonResult({ released })
+      }
+      const result = leases.acquire({
+        kind,
+        target,
+        holder,
+        ...(typeof args['ttl_ms'] === 'number' ? { ttlMs: args['ttl_ms'] } : {}),
+        ...(typeof args['reason'] === 'string' ? { reason: args['reason'] } : {})
+      })
+      if (!result) {
+        emitAudit({ ...auditBase, decision: 'allow', outcome: 'error', errorCategory: 'invalid_request' })
+        return jsonResult({ error: 'lease_unavailable', message: 'Could not create a lease for that resource.' }, true)
+      }
+      deps.onActivity?.()
+      if (!result.granted) {
+        emitAudit({ ...auditBase, target: result.heldBy.key, summary: `Lease held by ${result.heldBy.holder.label}`, decision: 'allow', outcome: 'ok' })
+        return jsonResult({ granted: false, held_by: toPublicLease(result.heldBy) })
+      }
+      emitAudit({ ...auditBase, target: result.lease.key, summary: result.renewed ? 'Lease renewed' : 'Lease granted', decision: 'allow', outcome: 'ok' })
+      return jsonResult({ granted: true, renewed: result.renewed, ...toPublicLease(result.lease) })
     }
 
     emitAudit({ ...auditBase, decision: 'denied', outcome: 'error', errorCategory: 'unknown_tool' })
