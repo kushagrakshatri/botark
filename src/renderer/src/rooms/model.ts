@@ -127,6 +127,8 @@ export interface RoomBoardItem {
   attemptId?: string
   /** Optional member session the parked turn was sent on; late replies from another session never complete it. */
   sessionId?: string
+  /** Optional: the lead assigned this work, so skipping it (member offline) leaves the goal open. */
+  required?: boolean
 }
 
 /** A member's claim on an action (push, build, swap...), so no one else performs it too. */

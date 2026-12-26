@@ -338,6 +338,12 @@ export class ResourceLeaseRegistry {
     return { authorized: true, approval }
   }
 
+  /** Approved actions that have not been used yet. */
+  listApprovals(): ActionApproval[] {
+    this.sweep()
+    return [...this.approvals.values()]
+  }
+
   list(): ResourceLease[] {
     this.sweep()
     return [...this.leases.values()].sort((a, b) => a.acquiredAt - b.acquiredAt)

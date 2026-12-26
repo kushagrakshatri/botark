@@ -64,6 +64,7 @@ import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
 import { requestedTool } from './toolRequests'
 import { capabilityEvidence, carryOverClaims, classifyTeamBrief, pickRoutedResponder } from './teamCoordination'
 import { checkpointMarker, evaluateFinalGate } from './teamBoard'
+import { fetchOpenDispatchWork, hasRecordedTaskEvidence } from './roomOpenWork'
 import { recordReplyArtifacts, roomArtifactStore } from './roomArtifactRuntime'
 
 
@@ -2124,8 +2125,12 @@ async function executeTeamMemberTurn(
   const isTeamRoom = !latest.coordinatorId && latest.mode === 'team'
   const finalGate =
     opts.isLeadTurn && classified.kind === 'final' && isTeamRoom && latest.board
-      ? evaluateFinalGate(latest.board, member.botId, stripFinalPrefix(classified.text))
+      ? evaluateFinalGate(latest.board, member.botId, stripFinalPrefix(classified.text), {
+          ...(await fetchOpenDispatchWork()),
+          hasRecordedEvidence: hasRecordedTaskEvidence(latest.id, latest.board)
+        })
       : undefined
+  signal.throwIfAborted()
   const downgradedFinal = Boolean(finalGate && !finalGate.ok)
   const explicitCheckpoint = opts.isLeadTurn && isTeamRoom ? checkpointMarker(finalBubble ?? reply.text) : undefined
   const done = opts.isLeadTurn && classified.kind === 'final' && !downgradedFinal
@@ -2370,8 +2375,9 @@ async function runTeamLeadLoop(
         board = upsertBoardItem(board, {
           ownerBotId: skipped.botId,
           ownerName: skipped.name,
-          summary: 'Offline or unavailable — skipped',
-          status: 'skipped'
+          summary: 'Assigned, but offline — not done',
+          status: 'skipped',
+          required: true
         })
       }
       for (const target of healthyTargets) {

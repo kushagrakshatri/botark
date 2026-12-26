@@ -1014,6 +1014,17 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         return { ...stateView(), auditLog: [] }
       case 'listPendingDecisions':
         return { ...stateView(), decisions: getApprovals().list() }
+      case 'listOpenWork': {
+        const reg = getLeaseRegistry()
+        return {
+          ...stateView(),
+          decisions: getApprovals().list(),
+          openWork: {
+            leases: reg.list().map((l) => ({ key: l.key, holder: l.holder.label, ...(l.reason ? { reason: l.reason } : {}), expiresAtMs: l.expiresAt })),
+            approvedActions: reg.listApprovals().map((a) => ({ key: a.key, action: a.action, expiresAtMs: a.expiresAt }))
+          }
+        }
+      }
       case 'decideApproval': {
         const decisionId = typeof request.decisionId === 'string' ? request.decisionId : ''
         const optionId = typeof request.optionId === 'string' ? request.optionId : ''

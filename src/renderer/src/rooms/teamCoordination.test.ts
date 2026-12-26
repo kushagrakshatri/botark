@@ -226,23 +226,45 @@ describe('same-agent background and foreground', () => {
 })
 
 describe('final gate', () => {
-  const item = (ownerBotId: string, ownerName: string, status: RoomBoard['items'][number]['status']) =>
-    ({ id: `${ownerBotId}-${status}`, ownerBotId, ownerName, summary: 's', status, updatedAt: 1 })
+  const item = (ownerBotId: string, ownerName: string, status: RoomBoard['items'][number]['status'], extra: Record<string, unknown> = {}) =>
+    ({ id: `${ownerBotId}-${status}`, ownerBotId, ownerName, summary: 's', status, updatedAt: 1, ...extra })
 
-  it('accepts a final when everything is done or skipped and claims carry proof', () => {
+  it('accepts a final when everything is done or optionally skipped and claims have recorded evidence', () => {
     const b = board({ items: [item('bot_dot', 'Dot', 'running'), item('bot_hark', 'Hark', 'done'), item('bot_ag', 'Antigravity', 'skipped')] })
-    expect(evaluateFinalGate(b, 'bot_dot', 'Merged in 4ec7d51; 3301 tests passed.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
+    expect(evaluateFinalGate(b, 'bot_dot', 'Merged in 4ec7d51; 3301 tests passed.', { hasRecordedEvidence: true })).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
     expect(evaluateFinalGate(b, 'bot_dot', 'Here is the answer to your question.').ok).toBe(true)
   })
 
-  it('refuses a final with background, pending or failed work, or an unproven done claim', () => {
-    const b = board({ items: [item('bot_grok', 'Grok Bot', 'background'), item('bot_muse', 'Muse', 'failed'), item('bot_hark', 'Hark', 'pending')] })
-    expect(evaluateFinalGate(b, 'bot_dot', 'x').reasons).toEqual(['Grok Bot working in background', 'Muse failed a required step', 'Hark has pending work'])
-    expect(evaluateFinalGate(board(), 'bot_dot', 'All verified and deployed.').reasons).toEqual(['done claim without proof'])
+  it('does not accept links or counts written only in the final as evidence', () => {
+    expect(evaluateFinalGate(board(), 'bot_dot', 'Merged https://github.com/a/b/pull/4, 3301 tests passed.').reasons).toEqual(['done claim without recorded evidence'])
   })
 
-  it('marks waiting-on-user when the only blocker is an open question', () => {
+  it('refuses a final with background, pending, failed, or required-but-skipped work', () => {
+    const b = board({
+      items: [
+        item('bot_grok', 'Grok Bot', 'background'),
+        item('bot_muse', 'Muse', 'failed'),
+        item('bot_hark', 'Hark', 'pending'),
+        item('bot_ag', 'Antigravity', 'skipped', { required: true })
+      ]
+    })
+    expect(evaluateFinalGate(b, 'bot_dot', 'x').reasons).toEqual([
+      'Grok Bot working in background',
+      'Muse failed a required step',
+      'Hark has pending work',
+      'Antigravity was assigned work but was offline'
+    ])
+  })
+
+  it('treats approvals waiting in BotArk as waiting on the user, and held locks or unused approvals as work in flight', () => {
+    expect(evaluateFinalGate(board(), 'bot_dot', 'x', { waitingOnUser: ['Hark wants to: swap app'] })).toEqual({
+      ok: false,
+      kind: 'needs_user',
+      reasons: ['Waiting for your approval: Hark wants to: swap app']
+    })
     expect(evaluateFinalGate(board({ openQuestions: ['Merge PR #4?'] }), 'bot_dot', 'x').kind).toBe('needs_user')
+    const inFlight = evaluateFinalGate(board(), 'bot_dot', 'x', { inFlight: ['Approved, not yet done: swap app'] })
+    expect(inFlight).toMatchObject({ ok: false, kind: 'checkpoint' })
   })
 
   it('reads checkpoint markers', () => {

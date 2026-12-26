@@ -380,6 +380,7 @@ export function upsertBoardItem(
     taskId?: string
     attemptId?: string
     itemId?: string
+    required?: boolean
   }
 ): RoomBoard {
   const now = patch.updatedAt ?? Date.now()
@@ -413,6 +414,7 @@ export function upsertBoardItem(
               : {}),
           ...(ids.taskId ? { taskId: ids.taskId } : {}),
           ...(ids.attemptId ? { attemptId: ids.attemptId } : { attemptId: undefined }),
+          ...(patch.required || existing.required ? { required: true } : {}),
           updatedAt: now
         }
       : {
@@ -423,6 +425,7 @@ export function upsertBoardItem(
           status: patch.status,
           ...(patch.artifactUrl ? { artifactUrl: patch.artifactUrl } : {}),
           ...ids,
+          ...(patch.required ? { required: true } : {}),
           updatedAt: now
         }
   const items =
@@ -642,6 +645,7 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
             ...(itemTaskId ? { taskId: itemTaskId } : {}),
             ...(attemptId ? { attemptId } : {}),
             ...(itemSessionId ? { sessionId: itemSessionId } : {}),
+            ...(item.required === true ? { required: true } : {}),
             updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : updatedAt
           }
         })
@@ -701,7 +705,6 @@ export function checkpointMarker(text: string): RoomBoardCheckpoint['kind'] | un
 }
 
 const DONE_CLAIM_RE = /\b(?:verified|deployed|merged|swapped|shipped|tests? (?:pass|passed|passing)|all (?:\d[\d,]*\s+)?tests pass)\b/i
-const EVIDENCE_RE = /(?:https?:\/\/\S+|\b[0-9a-f]{7,40}\b|\b\d[\d,]*\s+(?:tests?|passed)\b|\bPID\s*\d+)/i
 
 export interface FinalGate {
   ok: boolean
@@ -709,15 +712,33 @@ export interface FinalGate {
   reasons: string[]
 }
 
+export interface FinalGateContext {
+  /** Things only the user can clear: approval cards waiting in BotArk. */
+  waitingOnUser?: readonly string[]
+  /** Work in flight outside the board: held locks, approved actions not yet carried out. */
+  inFlight?: readonly string[]
+  /**
+   * Evidence recorded before this final, for this task (a teammate's PR/commit artifact or a board
+   * item link). Links or counts written only in the final text don't count.
+   */
+  hasRecordedEvidence?: boolean
+}
+
 /**
  * A team [FINAL] closes the goal only when no required work is open: nothing running (besides the
- * lead's own turn), in the background, pending, or failed; no open questions for the user; and any
- * done/verified/merged claim in the final text carries evidence (link, commit, test count, PID).
+ * lead's own turn), in the background, pending, failed, or assigned to a member who was offline; no
+ * open questions or approvals waiting on the user; no held locks or unused approvals; and any
+ * done/verified/merged claim is backed by evidence recorded earlier in the task.
  */
-export function evaluateFinalGate(board: RoomBoard, leadBotId: string, finalText: string): FinalGate {
+export function evaluateFinalGate(board: RoomBoard, leadBotId: string, finalText: string, ctx: FinalGateContext = {}): FinalGate {
   const reasons: string[] = []
+  let userReasons = 0
   for (const item of board.items) {
-    if (item.status === 'skipped' || item.status === 'done') continue
+    if (item.status === 'done') continue
+    if (item.status === 'skipped') {
+      if (item.required) reasons.push(`${item.ownerName} was assigned work but was offline`)
+      continue
+    }
     if (item.status === 'running' && item.ownerBotId === leadBotId) continue
     const what =
       item.status === 'background'
@@ -729,10 +750,17 @@ export function evaluateFinalGate(board: RoomBoard, leadBotId: string, finalText
             : 'still working'
     reasons.push(`${item.ownerName} ${what}`)
   }
-  const waitingOnUser = board.openQuestions.length > 0
-  if (waitingOnUser) reasons.push(`${board.openQuestions.length} open question(s) for you`)
-  if (DONE_CLAIM_RE.test(finalText) && !EVIDENCE_RE.test(finalText)) reasons.push('done claim without proof')
-  return { ok: reasons.length === 0, kind: waitingOnUser && reasons.length === 1 ? 'needs_user' : 'checkpoint', reasons }
+  if (board.openQuestions.length > 0) {
+    reasons.push(`${board.openQuestions.length} open question(s) for you`)
+    userReasons++
+  }
+  for (const w of ctx.waitingOnUser ?? []) {
+    reasons.push(`Waiting for your approval: ${cleanEntry(w, 160)}`)
+    userReasons++
+  }
+  for (const f of ctx.inFlight ?? []) reasons.push(cleanEntry(f, 160))
+  if (DONE_CLAIM_RE.test(finalText) && !ctx.hasRecordedEvidence) reasons.push('done claim without recorded evidence')
+  return { ok: reasons.length === 0, kind: userReasons > 0 && userReasons === reasons.length ? 'needs_user' : 'checkpoint', reasons }
 }
 
 export function normalizeLeadHistory(raw: unknown): string[] | undefined {
