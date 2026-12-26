@@ -2125,10 +2125,17 @@ async function executeTeamMemberTurn(
   const isTeamRoom = !latest.coordinatorId && latest.mode === 'team'
   const finalGate =
     opts.isLeadTurn && classified.kind === 'final' && isTeamRoom && latest.board
-      ? evaluateFinalGate(latest.board, member.botId, stripFinalPrefix(classified.text), {
-          ...(await fetchOpenDispatchWork()),
-          hasRecordedEvidence: hasRecordedTaskEvidence(latest.id, latest.board)
-        })
+      ? await (async () => {
+          const board = latest.board!
+          const finalText = stripFinalPrefix(classified.text)
+          const open = await fetchOpenDispatchWork({ roomId: latest.id, taskId: board.taskId, memberNames: latest.members.map((m) => m.name) })
+          return evaluateFinalGate(board, member.botId, finalText, {
+            waitingOnUser: open.waitingOnUser,
+            inFlight: open.inFlight,
+            connectorUnavailable: !open.available,
+            hasRecordedEvidence: hasRecordedTaskEvidence(latest.id, board, finalText)
+          })
+        })()
       : undefined
   signal.throwIfAborted()
   const downgradedFinal = Boolean(finalGate && !finalGate.ok)

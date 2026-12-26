@@ -32,6 +32,8 @@ export interface ResourceLease {
   target: string
   holder: LeaseHolder
   reason?: string
+  /** Optional work scope the holder named, e.g. "room:<id>/task:<id>", so open work can be matched to a goal. */
+  scope?: string
   fencingToken: number
   acquiredAt: number
   expiresAt: number
@@ -200,13 +202,14 @@ export class ResourceLeaseRegistry {
   }
 
   /** Atomic check-and-set. The same holder re-acquiring renews its lease and keeps its fencing token. */
-  acquire(input: { kind: LeaseKind; target: string; holder: LeaseHolder; ttlMs?: number; reason?: string }): AcquireResult | undefined {
+  acquire(input: { kind: LeaseKind; target: string; holder: LeaseHolder; ttlMs?: number; reason?: string; scope?: string }): AcquireResult | undefined {
     const key = canonicalLeaseKey(input.kind, input.target)
     if (!key) return undefined
     this.sweep()
     const t = this.now()
     const ttl = clampLeaseTtl(input.ttlMs)
     const reason = input.reason?.trim().slice(0, MAX_REASON_CHARS) || undefined
+    const scope = normalizeLeaseScope(input.scope)
     const held = this.leases.get(key)
     if (held && held.holder.id !== input.holder.id) {
       return {
@@ -215,7 +218,7 @@ export class ResourceLeaseRegistry {
       }
     }
     if (held) {
-      const renewed: ResourceLease = { ...held, expiresAt: t + ttl, ...(reason ? { reason } : {}) }
+      const renewed: ResourceLease = { ...held, expiresAt: t + ttl, ...(reason ? { reason } : {}), ...(scope ? { scope } : {}) }
       this.leases.set(key, renewed)
       this.persist()
       return { granted: true, lease: renewed, renewed: true }
@@ -227,6 +230,7 @@ export class ResourceLeaseRegistry {
       target: input.target.trim().slice(0, MAX_TARGET_CHARS),
       holder: input.holder,
       ...(reason ? { reason } : {}),
+      ...(scope ? { scope } : {}),
       fencingToken: this.nextFence++,
       acquiredAt: t,
       expiresAt: t + ttl
@@ -351,6 +355,13 @@ export class ResourceLeaseRegistry {
 }
 
 /** Public view: never exposes the holder's credential id. */
+/** Scopes are short, case-folded identifiers like "room:abc/task:xyz". */
+export function normalizeLeaseScope(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const s = raw.trim().toLowerCase()
+  return s && s.length <= 160 && /^[a-z0-9:/_.-]+$/.test(s) ? s : undefined
+}
+
 export function toPublicLease(lease: Pick<ResourceLease, 'key' | 'holder' | 'reason' | 'expiresAt'> & Partial<ResourceLease>) {
   return {
     key: lease.key,

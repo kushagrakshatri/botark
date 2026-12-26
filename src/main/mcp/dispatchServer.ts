@@ -203,6 +203,7 @@ const DISPATCH_TOOLS: Tool[] = [
         kind: { type: 'string', enum: ['git_branch', 'pull_request', 'app_bundle', 'deploy', 'file', 'other'] },
         target: { type: 'string', description: 'What you will act on, e.g. "kushagrakshatri/botark@feat/x", "botark#4", "/Applications/BotArk.app".' },
         reason: { type: 'string', description: 'One line: what you are about to do.' },
+        scope: { type: 'string', description: 'The work scope from your room prompt ("room:<id>/task:<id>"), so BotArk ties this lock to that goal.' },
         ttl_ms: { type: 'number', description: 'Lease length in ms (30s to 2h, default 15 min).' }
       },
       required: ['kind', 'target'],
@@ -1546,7 +1547,8 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         target,
         holder,
         ...(typeof args['ttl_ms'] === 'number' ? { ttlMs: args['ttl_ms'] } : {}),
-        ...(typeof args['reason'] === 'string' ? { reason: args['reason'] } : {})
+        ...(typeof args['reason'] === 'string' ? { reason: args['reason'] } : {}),
+        ...(typeof args['scope'] === 'string' ? { scope: args['scope'] } : {})
       })
       if (!result) {
         emitAudit({ ...auditBase, decision: 'allow', outcome: 'error', errorCategory: 'invalid_request' })

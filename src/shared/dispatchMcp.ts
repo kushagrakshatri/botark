@@ -411,7 +411,9 @@ export interface DispatchRunsBridge {
 
 export interface DispatchOpenWorkView {
   /** Live resource locks: someone may be acting on these right now. */
-  leases: Array<{ key: string; holder: string; reason?: string; expiresAtMs: number }>
+  leases: Array<{ key: string; holder: string; reason?: string; scope?: string; expiresAtMs: number }>
   /** Actions the user approved that have not been used (carried out) yet. */
-  approvedActions: Array<{ key: string; action: string; expiresAtMs: number }>
+  approvedActions: Array<{ key: string; action: string; holder?: string; scope?: string; expiresAtMs: number }>
+  /** Approval cards waiting on the user, with the scope of the lock they are for when known. */
+  pendingApprovals: Array<{ summary: string; holder: string; scope?: string; expiresAtMs: number }>
 }

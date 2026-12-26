@@ -13,6 +13,7 @@ import {
 } from './model'
 import { sanitizeArtifactPath, sanitizeArtifactUrl, sliceSafe } from './roomMemory'
 import { applyClaims, normalizeClaims } from './teamCoordination'
+import { roomWorkScope } from './roomWorkScope'
 
 export const MAX_LEAD_HISTORY = 32
 const MAX_BOARD_ITEMS = 32
@@ -545,6 +546,7 @@ export function formatTeamBoardBlock(
     lines.push(`Team status (Round ${board.wave} · ${board.checkpoint ? (board.checkpoint.kind === 'needs_user' ? 'Waiting for the user' : 'Round ended, work continues') : PLAIN_PHASE_LABELS[board.phase]}):`)
     if (board.checkpoint?.reasons.length) lines.push(`Still open: ${board.checkpoint.reasons.join('; ')}`)
     lines.push(`Goal: ${cleanEntry(board.brief || room.brief || room.title, 220)}`)
+    if (room.id) lines.push(`BotArk work scope (pass as scope to claim_resource): ${roomWorkScope(room.id, board.taskId)}`)
     lines.push(
       lead
         ? `Task lead: ${lead.name}`
@@ -573,6 +575,7 @@ export function formatTeamBoardBlock(
     lines.push(`Team Board (Wave ${board.wave} · Phase: ${board.checkpoint ? `${board.phase}, ${board.checkpoint.kind}` : board.phase}):`)
     if (board.checkpoint?.reasons.length) lines.push(`Still open: ${board.checkpoint.reasons.join('; ')}`)
     lines.push(`Goal: ${cleanEntry(board.brief || room.brief || room.title, 220)}`)
+    if (room.id) lines.push(`Work scope: ${roomWorkScope(room.id, board.taskId)}`)
     lines.push(lead ? `Elected Lead: @${lead.name}` : 'Elected Lead: Pending kickoff election')
     if (board.items.length > 0) {
       lines.push('Active Tasks & Statuses:')
@@ -722,6 +725,8 @@ export interface FinalGateContext {
    * item link). Links or counts written only in the final text don't count.
    */
   hasRecordedEvidence?: boolean
+  /** BotArk's connector could not be read, so open approvals and locks are unknown. */
+  connectorUnavailable?: boolean
 }
 
 /**
@@ -759,6 +764,7 @@ export function evaluateFinalGate(board: RoomBoard, leadBotId: string, finalText
     userReasons++
   }
   for (const f of ctx.inFlight ?? []) reasons.push(cleanEntry(f, 160))
+  if (ctx.connectorUnavailable) reasons.push("Couldn't check BotArk approvals and locks")
   if (DONE_CLAIM_RE.test(finalText) && !ctx.hasRecordedEvidence) reasons.push('done claim without recorded evidence')
   return { ok: reasons.length === 0, kind: userReasons > 0 && userReasons === reasons.length ? 'needs_user' : 'checkpoint', reasons }
 }

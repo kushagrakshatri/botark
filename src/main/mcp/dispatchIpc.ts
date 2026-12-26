@@ -1016,12 +1016,21 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         return { ...stateView(), decisions: getApprovals().list() }
       case 'listOpenWork': {
         const reg = getLeaseRegistry()
+        const leases = reg.list()
+        const scopeByKey = new Map(leases.filter((l) => l.scope).map((l) => [l.key, l.scope!]))
+        const decisions = getApprovals().list()
         return {
           ...stateView(),
-          decisions: getApprovals().list(),
+          decisions,
           openWork: {
-            leases: reg.list().map((l) => ({ key: l.key, holder: l.holder.label, ...(l.reason ? { reason: l.reason } : {}), expiresAtMs: l.expiresAt })),
-            approvedActions: reg.listApprovals().map((a) => ({ key: a.key, action: a.action, expiresAtMs: a.expiresAt }))
+            leases: leases.map((l) => ({ key: l.key, holder: l.holder.label, ...(l.reason ? { reason: l.reason } : {}), ...(l.scope ? { scope: l.scope } : {}), expiresAtMs: l.expiresAt })),
+            approvedActions: reg.listApprovals().map((a) => {
+              const lease = leases.find((l) => l.key === a.key && l.holder.id === a.holderId)
+              return { key: a.key, action: a.action, ...(lease ? { holder: lease.holder.label } : {}), ...(scopeByKey.get(a.key) ? { scope: scopeByKey.get(a.key)! } : {}), expiresAtMs: a.expiresAt }
+            }),
+            pendingApprovals: decisions
+              .filter((d) => d.status === 'pending')
+              .map((d) => ({ summary: d.summary, holder: d.tokenLabel, ...(d.target && scopeByKey.get(d.target) ? { scope: scopeByKey.get(d.target)! } : {}), expiresAtMs: d.expiresAtMs }))
           }
         }
       }
