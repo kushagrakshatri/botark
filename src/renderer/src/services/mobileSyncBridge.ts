@@ -2,7 +2,9 @@ import { belongsToSelectedSession } from './sessionEvents'
 import {
   clearFailedMediaForAccount,
   createMobileSnapshotBuilder,
-  resolveMediaForMobile
+  resolveMediaForMobile,
+  sanitizeMobileOptionWidgets,
+  sanitizeMobileRichWidgets
 } from './mobileSnapshotBuilder'
 import {
   acquireDesktopLiveRunsSync,
@@ -679,7 +681,9 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     }
     if (!hasClients() && event.type !== 'approvals') return
     switch (event.type) {
-      case 'message_delta':
+      case 'message_delta': {
+        const richWidgets = sanitizeMobileRichWidgets(event.richWidgets)
+        const widgets = sanitizeMobileOptionWidgets(event.widgets)
         mobileSync.pushEvent({
           type: 'message_delta',
           botId: botIdForEvent(event.conversationId),
@@ -687,10 +691,15 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
           messageId: event.messageId,
           text: event.text,
           tools: event.tools,
-          media: resolveMediaForMobile(event.accountId, event.media, undefined, scheduleSnapshotPush)
+          media: resolveMediaForMobile(event.accountId, event.media, undefined, scheduleSnapshotPush),
+          ...(richWidgets ? { richWidgets } : {}),
+          ...(widgets ? { widgets } : {})
         })
         break
-      case 'message':
+      }
+      case 'message': {
+        const richWidgets = sanitizeMobileRichWidgets(event.message.richWidgets)
+        const widgets = sanitizeMobileOptionWidgets(event.message.widgets)
         mobileSync.pushEvent({
           type: 'message',
           botId: botIdForEvent(event.message.conversationId),
@@ -707,10 +716,13 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
               event.message.media,
               undefined,
               scheduleSnapshotPush
-            )
+            ),
+            ...(richWidgets ? { richWidgets } : {}),
+            ...(widgets ? { widgets } : {})
           }
         })
         break
+      }
       case 'typing':
         mobileSync.pushEvent({
           type: 'typing',

@@ -55,15 +55,16 @@ export function rebaseRoomAfterFrontTrim(room: CollabRoom, trimmedCount: number,
 
 const QUOTA_FALLBACK_BYTES = 4 * 1024 * 1024
 const OMITTED_BODY = '[Message body omitted from local history]'
+const MAX_PERSISTED_HTML_WIDGET_CHARS = 64 * 1024
 
 const ROOM_COMPACTION_LIMITS = [
-  { count: Infinity, text: 64 * 1024, bytes: QUOTA_FALLBACK_BYTES, memory: MAX_MEMORY_MAX_CHARS },
-  { count: 200, text: 16 * 1024, bytes: QUOTA_FALLBACK_BYTES, memory: 12_000 },
-  { count: 60, text: 4 * 1024, bytes: QUOTA_FALLBACK_BYTES / 2, memory: 6_000 },
-  { count: 20, text: 1024, bytes: QUOTA_FALLBACK_BYTES / 4, memory: 3_000 },
-  { count: 5, text: 256, bytes: 256 * 1024, memory: 1_500 },
-  { count: 0, text: 0, bytes: 64 * 1024, memory: 512 },
-  { count: 0, text: 0, bytes: 64 * 1024, memory: 0 }
+  { count: Infinity, text: 64 * 1024, html: MAX_PERSISTED_HTML_WIDGET_CHARS, bytes: QUOTA_FALLBACK_BYTES, memory: MAX_MEMORY_MAX_CHARS },
+  { count: 200, text: 16 * 1024, html: 16 * 1024, bytes: QUOTA_FALLBACK_BYTES, memory: 12_000 },
+  { count: 60, text: 4 * 1024, html: 8 * 1024, bytes: QUOTA_FALLBACK_BYTES / 2, memory: 6_000 },
+  { count: 20, text: 1024, html: 0, bytes: QUOTA_FALLBACK_BYTES / 4, memory: 3_000 },
+  { count: 5, text: 256, html: 0, bytes: 256 * 1024, memory: 1_500 },
+  { count: 0, text: 0, html: 0, bytes: 64 * 1024, memory: 512 },
+  { count: 0, text: 0, html: 0, bytes: 64 * 1024, memory: 0 }
 ]
 
 type CompactionLimit = (typeof ROOM_COMPACTION_LIMITS)[number]
@@ -85,8 +86,44 @@ function isShardedRoom(room: CollabRoom): boolean {
   )
 }
 
+function filterPersistedRichWidgets(
+  richWidgets: RoomMessage['richWidgets'],
+  maxHtmlChars: number
+): RoomMessage['richWidgets'] {
+  if (!richWidgets?.length) return richWidgets
+  let changed = false
+  const out: NonNullable<RoomMessage['richWidgets']> = []
+  for (const w of richWidgets) {
+    if (w.kind === 'html' || w.kind === 'google_search') {
+      if (w.html.length > maxHtmlChars) {
+        changed = true
+        continue
+      }
+      out.push(w)
+    } else if (w.kind === 'local_map' && w.html && w.html.length > maxHtmlChars) {
+      changed = true
+      const { html: _omitted, ...rest } = w
+      out.push(rest)
+    } else {
+      out.push(w)
+    }
+  }
+  if (!changed) return richWidgets
+  return out.length > 0 ? out : undefined
+}
+
+function sanitizeRoomMessageForPersist(message: RoomMessage): RoomMessage {
+  if (!message || typeof message !== 'object' || !message.richWidgets?.length) return message
+  const filtered = filterPersistedRichWidgets(message.richWidgets, MAX_PERSISTED_HTML_WIDGET_CHARS)
+  if (filtered === message.richWidgets) return message
+  if (filtered) return { ...message, richWidgets: filtered }
+  const { richWidgets: _omitted, ...rest } = message
+  return rest
+}
+
 function compactRoomMessage(message: RoomMessage, limit: CompactionLimit): RoomMessage {
   const rawText = typeof message.text === 'string' ? message.text : ''
+  const richWidgets = filterPersistedRichWidgets(message.richWidgets, limit.html)
   return {
     ...message,
     text: rawText.length > limit.text ? `${OMITTED_BODY}\n${rawText.slice(0, limit.text)}` : rawText,
@@ -97,7 +134,8 @@ function compactRoomMessage(message: RoomMessage, limit: CompactionLimit): RoomM
       ...ref,
       text: ref.text.length > limit.text ? `${OMITTED_BODY}\n${ref.text.slice(0, limit.text)}` : ref.text
     })),
-    media: message.media?.filter((part) => !/^data:/i.test(part.path))
+    media: message.media?.filter((part) => !/^data:/i.test(part.path)),
+    ...(richWidgets !== message.richWidgets ? { richWidgets } : {})
   }
 }
 
@@ -113,7 +151,7 @@ function createRoomSerializer() {
       const cached = messageJson.get(message)
       if (cached !== undefined) return cached
     }
-    const json = JSON.stringify(message)
+    const json = JSON.stringify(sanitizeRoomMessageForPersist(message))
     if (message !== null && typeof message === 'object' && json !== undefined) messageJson.set(message, json)
     return json
   }

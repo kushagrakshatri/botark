@@ -1,5 +1,15 @@
-import type { HermesApprovalView, MuseMediaPartView, MuseToolCallView } from './ipc'
+import type { GeminiSearchWidget } from './gemini'
+import type {
+  HermesApprovalView,
+  MuseMediaPartView,
+  MuseOptionWidgetView,
+  MuseRichWidgetView,
+  MuseToolCallView
+} from './ipc'
 import type { TranscriptExportFormat } from './transcriptExport'
+
+export type MobileRichWidgetView = MuseRichWidgetView | GeminiSearchWidget
+export type MobileOptionWidgetView = MuseOptionWidgetView
 
 export type MobilePlatformId =
   | 'meta-muse'
@@ -141,6 +151,8 @@ export interface MobileSyncedMessage {
   error?: string
   tools?: MuseToolCallView[]
   media?: MuseMediaPartView[]
+  richWidgets?: MobileRichWidgetView[]
+  widgets?: MobileOptionWidgetView[]
 }
 
 export interface MobileSyncedRoomMember {
@@ -177,6 +189,9 @@ export interface MobileSyncedRoomMessage {
   final?: boolean
   handoffBotIds?: string[]
   media?: MuseMediaPartView[]
+  richWidgets?: MobileRichWidgetView[]
+  widgets?: MobileOptionWidgetView[]
+  tools?: MuseToolCallView[]
   /** Bounded text attachments (at most 12 items, 2,000 chars each). Legacy clients ignore this key. */
   references?: MobileSyncedRoomReference[]
 }
@@ -1162,6 +1177,8 @@ export type MobileBridgeLiveEvent =
       text: string
       tools?: MuseToolCallView[]
       media?: MuseMediaPartView[]
+      richWidgets?: MobileRichWidgetView[]
+      widgets?: MobileOptionWidgetView[]
     }
   | {
       type: 'message'

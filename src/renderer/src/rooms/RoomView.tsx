@@ -34,6 +34,7 @@ import { resizeComposerTextarea } from '@/lib/composerAutosize'
 import { focusRoomMessage, ROOM_FOCUS_EVENT, takeRoomMessageFocus } from './roomFocus'
 import { MarkdownText } from '@/components/chat/MarkdownText'
 import { MediaPreview } from '@/components/chat/MediaPreview'
+import { OptionChips, RichWidgets, ToolChips } from '@/components/chat/MessageBubble'
 import { NativeDocumentDialog, type NativeDocumentTarget } from '@/components/chat/NativeDocumentDialog'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import {
@@ -514,6 +515,7 @@ export const RoomMessageRow = memo(function RoomMessageRow({
   finalDeliverable,
   isLive = false,
   onMentionReply,
+  onWidgetReply,
   onExport,
   onBranch,
   onSendToParent
@@ -523,6 +525,7 @@ export const RoomMessageRow = memo(function RoomMessageRow({
   finalDeliverable: boolean
   isLive?: boolean
   onMentionReply: (memberName: string) => void
+  onWidgetReply?: (memberName: string, replyText: string) => void
   onExport: (messageId: string) => void
   onBranch?: (messageId: string) => void
   onSendToParent?: (messageId: string) => void
@@ -584,6 +587,9 @@ export const RoomMessageRow = memo(function RoomMessageRow({
 
   const cleanText = finalDeliverable ? stripFinalPrefix(message.text) : message.text
   const source = message.mediaSource
+  const widgetAccountId = source?.accountId ?? member?.accountId ?? bot?.activeAccountId ?? ''
+  const widgetPlatformId = source?.platform ?? member?.platform ?? bot?.platformId
+  const widgetAgentId = source?.agentId ?? member?.agentId ?? bot?.selectedAgentId
   const onFileLinkClick = source ? (path: string, title: string) => setDocument({
     accountId: source.accountId,
     platformId: source.platform,
@@ -602,6 +608,42 @@ export const RoomMessageRow = memo(function RoomMessageRow({
         onOpenDoc={(target) => setDocument({ ...target, platformId: source.platform })}
       />
     </div>
+  ) : null
+  const replyAuthorName = member?.name ?? message.author
+  const toolsBlock = message.tools?.length ? <ToolChips tools={message.tools} /> : null
+  const richWidgetsBlock = message.richWidgets?.length ? (
+    <div className={cn('w-full', (cleanText || message.media?.length) && 'mt-2')}>
+      <RichWidgets
+        widgets={message.richWidgets}
+        botId={authorBotId ?? ''}
+        accountId={widgetAccountId}
+        messageId={message.id}
+        onOpenDoc={(target) =>
+          setDocument({
+            ...target,
+            platformId: target.platformId ?? widgetPlatformId,
+            agentId: target.agentId ?? widgetAgentId
+          })
+        }
+        onSendText={(replyText) => {
+          if (!isLive) onWidgetReply?.(replyAuthorName, replyText)
+        }}
+      />
+    </div>
+  ) : null
+  const optionWidgets = message.widgets?.filter((w) => w.kind === 'option') ?? []
+  const optionWidgetsBlock = optionWidgets.length > 0 ? (
+    <>
+      {optionWidgets.map((w) => (
+        <OptionChips
+          key={w.widgetId || w.options.join('|')}
+          widget={w}
+          onSelectOption={(replyText) => {
+            if (!isLive) onWidgetReply?.(replyAuthorName, replyText)
+          }}
+        />
+      ))}
+    </>
   ) : null
   const handoffs = message.handoffBotIds?.flatMap((id) => {
     const target = members.find((m) => m.botId === id)
@@ -672,8 +714,11 @@ export const RoomMessageRow = memo(function RoomMessageRow({
             </div>
           </div>
           <div className="px-5 py-4 text-[14px] leading-[23px] text-ink">
+            {toolsBlock}
             {cleanText && <MarkdownText text={cleanText} onFileLinkClick={onFileLinkClick} />}
             {media}
+            {richWidgetsBlock}
+            {optionWidgetsBlock}
             {preview}
           </div>
         </div>
@@ -705,12 +750,15 @@ export const RoomMessageRow = memo(function RoomMessageRow({
           )}
         </div>
 
+        {toolsBlock}
         {cleanText && (
           <div className="rounded-2xl bg-bubble px-4 py-3 text-[14px] leading-[22px] text-ink">
             <MarkdownText text={cleanText} onFileLinkClick={onFileLinkClick} />
           </div>
         )}
         {media}
+        {richWidgetsBlock}
+        {optionWidgetsBlock}
         {preview}
 
         <div className="mt-1 flex items-center gap-2 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
@@ -759,13 +807,14 @@ export const RoomMessageRow = memo(function RoomMessageRow({
 })
 
 const RoomTranscript = memo(function RoomTranscript({
-  members, messages, finalId, liveMessageId, onMentionReply, onExport, onBranch, onSendToParent
+  members, messages, finalId, liveMessageId, onMentionReply, onWidgetReply, onExport, onBranch, onSendToParent
 }: {
   members: RoomMember[]
   messages: RoomMessage[]
   finalId?: string
   liveMessageId?: string
   onMentionReply: (name: string) => void
+  onWidgetReply?: (memberName: string, replyText: string) => void
   onExport: (messageId: string) => void
   onBranch?: (messageId: string) => void
   onSendToParent?: (messageId: string) => void
@@ -779,6 +828,7 @@ const RoomTranscript = memo(function RoomTranscript({
         finalDeliverable={message.final === true || message.id === finalId}
         isLive={message.id === liveMessageId}
         onMentionReply={onMentionReply}
+        onWidgetReply={onWidgetReply}
         onExport={onExport}
         onBranch={onBranch}
         onSendToParent={onSendToParent}
@@ -955,6 +1005,17 @@ export function RoomView({ id }: { id: string }) {
   const exportMessage = useCallback((messageId: string) => {
     const current = useRooms.getState().rooms.find((r) => r.id === id)
     if (current) void exportRoomMarkdownFile(current, messageId)
+  }, [id])
+
+  const handleWidgetReply = useCallback((memberName: string, replyText: string) => {
+    const current = useRooms.getState().rooms.find((r) => r.id === id)
+    const trimmed = replyText.trim()
+    if (!current || !trimmed) return
+    const payload =
+      !current.coordinatorId && current.mode === 'manual' && memberName && !trimmed.startsWith('@')
+        ? `@${memberName} ${trimmed}`
+        : trimmed
+    void submitBrief(id, payload)
   }, [id])
 
   const branchable = Boolean(
@@ -1261,6 +1322,7 @@ export function RoomView({ id }: { id: string }) {
               finalId={room.finalId}
               liveMessageId={liveReply?.id}
               onMentionReply={insertMention}
+              onWidgetReply={handleWidgetReply}
               onExport={exportMessage}
               onBranch={branchable ? handleBranch : undefined}
               onSendToParent={room.branchOrigin && branchParentExists ? handleOpenConclusion : undefined}

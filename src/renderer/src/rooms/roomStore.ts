@@ -1256,7 +1256,11 @@ function isAccountBusyInStore(accountId: string): boolean {
   return state.bots.some((b) => b.activeAccountId === accountId && state.typing[b.id])
 }
 
-type RoomIncomingReply = Pick<IncomingMessage, 'text' | 'media' | 'agentId' | 'sessionId'>
+type RoomIncomingReply = Pick<IncomingMessage, 'text' | 'media' | 'richWidgets' | 'widgets' | 'tools' | 'agentId' | 'sessionId'>
+
+function hasIncomingReplyContent(m: Pick<RoomIncomingReply, 'text' | 'media' | 'richWidgets' | 'widgets'>): boolean {
+  return Boolean(m.text.trim() || m.media?.length || m.richWidgets?.length || m.widgets?.length)
+}
 
 function collectRoomReply(incoming: Iterable<RoomIncomingReply>, member: RoomMember, sessionId?: string) {
   const messages = [...incoming]
@@ -1265,15 +1269,42 @@ function collectRoomReply(incoming: Iterable<RoomIncomingReply>, member: RoomMem
   const bubbles = messages.filter((m) => m.text.trim()).map((m) => cleanRoomReplyText(m.text))
   const text = bubbles.filter((b) => b !== '').join('\n\n')
   const media = [...new Map(messages.flatMap((m) => (m.media ?? []).map((part) => [part.path, part] as const))).values()]
-  const sourceMessage = messages.find((m) => m.media?.length ||
-    (member.platform === 'grok' && /grok(?:att|store|doc):\/\//i.test(m.text)))
+  const richWidgetsByKey = new Map<string, NonNullable<RoomIncomingReply['richWidgets']>[number]>()
+  const widgetsByKey = new Map<string, NonNullable<RoomIncomingReply['widgets']>[number]>()
+  const toolsByKey = new Map<string, NonNullable<RoomIncomingReply['tools']>[number]>()
+  let richIdx = 0
+  let optIdx = 0
+  let toolIdx = 0
+  for (const m of messages) {
+    for (const w of m.richWidgets ?? []) {
+      const key = w.widgetId ? `${w.kind}:${w.widgetId}` : `idx:${richIdx++}`
+      richWidgetsByKey.set(key, w)
+    }
+    for (const w of m.widgets ?? []) {
+      const key = w.widgetId ? `opt:${w.widgetId}` : `idx:${optIdx++}`
+      widgetsByKey.set(key, w)
+    }
+    for (const tool of m.tools ?? []) {
+      const key = tool.id ? `tool:${tool.id}` : `idx:${toolIdx++}`
+      toolsByKey.set(key, tool)
+    }
+  }
+  const richWidgets = [...richWidgetsByKey.values()]
+  const widgets = [...widgetsByKey.values()]
+  const tools = [...toolsByKey.values()]
+  const sourceMessage = messages.find((m) =>
+    m.media?.length ||
+    m.richWidgets?.length ||
+    m.widgets?.length ||
+    (member.platform === 'grok' && /grok(?:att|store|doc):\/\//i.test(m.text))
+  )
   const mediaSource = sourceMessage ? {
     accountId: member.accountId,
     platform: member.platform,
     agentId: sourceMessage?.agentId ?? member.agentId,
     sessionId: sourceMessage?.sessionId ?? sessionId
   } : undefined
-  return { text, media, mediaSource }
+  return { text, media, richWidgets, widgets, tools, mediaSource }
 }
 
 async function memberReply(
@@ -1328,7 +1359,7 @@ async function memberReply(
   let sessionId = member.sessionId
   const replies = new Map<string, RoomIncomingReply>()
   const unsubscribe = adapter.onMessage((m) => {
-    if (m.conversationId === conversationId && m.accountId === member.accountId && (m.text.trim() || m.media?.length)) {
+    if (m.conversationId === conversationId && m.accountId === member.accountId && hasIncomingReplyContent(m)) {
       replies.set(m.id, m)
       if (m.sessionId && !sessionId) sessionId = m.sessionId
     }
@@ -1337,16 +1368,39 @@ async function memberReply(
   const publishLiveReply = () => {
     const draft = collectRoomReply(live.values(), member, sessionId)
     emitRoomRun({ type: 'activity', roomId: room.id, botId: member.botId })
-    useRooms.setState((s) => ({ liveReplies: { ...s.liveReplies, [room.id]: live.size
-      ? { id: postId, author: member.name, authorBotId: member.botId, ...draft }
-      : undefined } }))
+    useRooms.setState((s) => ({
+      liveReplies: {
+        ...s.liveReplies,
+        [room.id]: live.size
+          ? {
+              id: postId,
+              author: member.name,
+              authorBotId: member.botId,
+              text: draft.text,
+              media: draft.media,
+              mediaSource: draft.mediaSource,
+              ...(draft.richWidgets.length ? { richWidgets: draft.richWidgets } : {}),
+              ...(draft.widgets.length ? { widgets: draft.widgets } : {}),
+              ...(draft.tools.length ? { tools: draft.tools } : {})
+            }
+          : undefined
+      }
+    }))
   }
   const unsubscribeLive = member.platform === 'grok' ? getBridge()?.grok?.onEvent?.((event) => {
     if (signal.aborted || event.type !== 'stream' || event.conversationId !== conversationId ||
         event.accountId !== member.accountId || (member.agentId && event.agentId !== member.agentId)) return
     const text = stripFinalPrefix(event.text)
-    if (text.trim() || event.media?.length) {
-      live.set(event.messageId, { text, media: event.media, agentId: event.agentId, sessionId: event.sessionId })
+    if (text.trim() || event.media?.length || event.richWidgets?.length || event.widgets?.length) {
+      live.set(event.messageId, {
+        text,
+        media: event.media,
+        richWidgets: event.richWidgets,
+        widgets: event.widgets,
+        tools: event.tools,
+        agentId: event.agentId,
+        sessionId: event.sessionId
+      })
     } else if (!live.delete(event.messageId)) {
       return
     }
@@ -1357,8 +1411,15 @@ async function memberReply(
     const eventSessionId = (event as { sessionId?: string }).sessionId
     if (eventSessionId && !sessionId) sessionId = eventSessionId
     const text = stripFinalPrefix(event.text)
-    if (text.trim() || event.media?.length) {
-      live.set(event.messageId, { text, media: event.media, sessionId: eventSessionId })
+    if (text.trim() || event.media?.length || event.richWidgets?.length || event.widgets?.length) {
+      live.set(event.messageId, {
+        text,
+        media: event.media,
+        richWidgets: event.richWidgets,
+        widgets: event.widgets,
+        tools: event.tools,
+        sessionId: eventSessionId
+      })
     } else if (!live.delete(event.messageId)) {
       return
     }
@@ -1372,7 +1433,7 @@ async function memberReply(
       : undefined
     const finalSessionId = rotatedIncoming || resolvedSessionId || sessionId
     const reply = collectRoomReply(incoming, member, finalSessionId)
-    if (!reply.text && !reply.media.length) return undefined
+    if (!reply.text && !reply.media.length && !reply.richWidgets.length && !reply.widgets.length) return undefined
     // Interpret a final marker from its own bubble while retaining earlier replies.
     // finalBubble is the *cleaned* tail bubble: collectRoomReply cleans each
     // bubble with the same function, so its length always matches the tail of
@@ -1877,7 +1938,8 @@ async function runRoomLoop(
       // Only slice by finalBubble when it is verifiably the tail of reply.text.
       const finalBubble = reply.finalBubble && reply.text.endsWith(reply.finalBubble)
         ? reply.finalBubble : undefined
-      const classified = classifyRoomReply(finalBubble ?? reply.text, member.botId, current.members, latest, reply.media.length > 0)
+      const hasRichPayload = reply.media.length > 0 || reply.richWidgets.length > 0 || reply.widgets.length > 0
+      const classified = classifyRoomReply(finalBubble ?? reply.text, member.botId, current.members, latest, hasRichPayload)
       const currentMembers = new Map(latest.members.map((m) => [m.botId, m]))
       const targets = classified.kind === 'post' ? classified.botIds : []
       const done = classified.kind === 'final'
@@ -1891,13 +1953,16 @@ async function runRoomLoop(
         author: member.name,
         authorBotId: member.botId,
         ...(done ? { final: true } : {}),
-        ...(toolRequest || (reply.media.length && !stripFinalPrefix(postText).trim()) ? { localOnly: true } : {}),
+        ...(toolRequest || (hasRichPayload && !stripFinalPrefix(postText).trim()) ? { localOnly: true } : {}),
         ...(reply.media.length ? { media: reply.media } : {}),
         ...(reply.mediaSource ? { mediaSource: reply.mediaSource } : {}),
+        ...(reply.richWidgets.length ? { richWidgets: reply.richWidgets } : {}),
+        ...(reply.widgets.length ? { widgets: reply.widgets } : {}),
+        ...(reply.tools.length ? { tools: reply.tools } : {}),
         text: postText,
         createdAt: Date.now()
       }
-      const appendPost = Boolean(post.text || post.media?.length || targets.length)
+      const appendPost = Boolean(post.text || post.media?.length || post.richWidgets?.length || post.widgets?.length || targets.length)
       const hasSession = Boolean(reply.sessionId || reply.hermesSessionKey)
       // A rotated/recreated upstream session starts empty: reset cursor so the next turn
       // re-seeds full framing, brief, and room memory instead of delta-only context.
@@ -2151,12 +2216,13 @@ async function executeTeamMemberTurn(
 
   const finalBubble =
     reply.finalBubble && reply.text.endsWith(reply.finalBubble) ? reply.finalBubble : undefined
+  const hasRichPayload = reply.media.length > 0 || reply.richWidgets.length > 0 || reply.widgets.length > 0
   const classified = classifyRoomReply(
     finalBubble ?? reply.text,
     member.botId,
     latest.members,
     latest,
-    reply.media.length > 0
+    hasRichPayload
   )
   // A team lead's [FINAL] always closes the goal; evaluateFinalGate records non-blocking
   // verification warnings on the board instead of downgrading [FINAL] to a stuck [CHECKPOINT].
@@ -2196,15 +2262,18 @@ async function executeTeamMemberTurn(
     author: member.name,
     authorBotId: member.botId,
     ...(done ? { final: true } : {}),
-    ...(toolRequest || (reply.media.length && !stripFinalPrefix(postText).trim())
+    ...(toolRequest || (hasRichPayload && !stripFinalPrefix(postText).trim())
       ? { localOnly: true }
       : {}),
     ...(reply.media.length ? { media: reply.media } : {}),
     ...(reply.mediaSource ? { mediaSource: reply.mediaSource } : {}),
+    ...(reply.richWidgets.length ? { richWidgets: reply.richWidgets } : {}),
+    ...(reply.widgets.length ? { widgets: reply.widgets } : {}),
+    ...(reply.tools.length ? { tools: reply.tools } : {}),
     text: postText,
     createdAt: Date.now()
   }
-  const appendPost = Boolean(post.text || post.media?.length || targets.length)
+  const appendPost = Boolean(post.text || post.media?.length || post.richWidgets?.length || post.widgets?.length || targets.length)
   const hasSession = Boolean(reply.sessionId || reply.hermesSessionKey)
 
   // Atomic merge via setState updater so concurrent wave replies never clobber sibling updates.

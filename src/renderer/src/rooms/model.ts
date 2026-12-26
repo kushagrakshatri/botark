@@ -16,7 +16,7 @@ import {
   type RoomPromptBudget,
   type TurnPromptOptions
 } from './roomMemory'
-import type { ChatMediaPart } from '@/types'
+import type { ChatMediaPart, ChatOptionWidget, ChatRichWidget, ChatToolCall } from '@/types'
 import { t, translate } from '@/lib/i18n'
 import type { Locale } from '@/store/prefsStore'
 import { formatTeamBoardBlock } from './teamBoard'
@@ -96,6 +96,9 @@ export interface RoomMessage {
   text: string
   media?: ChatMediaPart[]
   mediaSource?: Pick<RoomMember, 'accountId' | 'platform' | 'agentId' | 'sessionId'>
+  richWidgets?: ChatRichWidget[]
+  widgets?: ChatOptionWidget[]
+  tools?: ChatToolCall[]
   references?: RoomReference[]
   authorBotId?: string
   notice?: boolean

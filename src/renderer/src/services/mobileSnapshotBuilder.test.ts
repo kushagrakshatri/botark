@@ -20,14 +20,17 @@ import type { CollabRoom } from '@/rooms/model'
 import { advanceRoomMemory } from '@/rooms/roomMemory'
 import { clearRoomTranscript, updateRoomMemoryNotes, useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
-import type { Bot, BotAccount, ChatMessage } from '@/types'
+import type { Bot, BotAccount, ChatMessage, ChatOptionWidget, ChatRichWidget } from '@/types'
 import { deriveRoomTasks } from '@/workspace/roomTasks'
 import {
   createMobileSnapshotBuilder,
   mapActiveSpeakersForMobile,
   mapRoomBoardForMobile,
   mapRoomReferencesForMobile,
-  resolveMediaForMobile
+  MAX_MOBILE_WIDGET_HTML_CHARS,
+  resolveMediaForMobile,
+  sanitizeMobileOptionWidgets,
+  sanitizeMobileRichWidgets
 } from './mobileSnapshotBuilder'
 
 const MOBILE_PLATFORMS = new Set<string>(MOBILE_ALL_PLATFORM_IDS)
@@ -822,5 +825,320 @@ describe('createMobileSnapshotBuilder', () => {
     expect(snapDone.rooms?.[0]?.board?.verificationNotes).toBeUndefined()
     const patch = diffMobileSnapshots(snapWithCp, snapDone, 'epoch', 1, 2)
     expect(applyMobileSnapshotPatch(snapWithCp, patch!)).toEqual(snapDone)
+  })
+
+  it('sanitizes all rich widget kinds and option widgets, capping HTML and stripping unsafe URLs and credentials', () => {
+    const oversizedHtml = `<div>${'A'.repeat(MAX_MOBILE_WIDGET_HTML_CHARS + 10_000)}</div>`
+    const allKinds: ChatRichWidget[] = [
+      {
+        kind: 'shopping_results',
+        widgetId: 'shop_1',
+        products: [
+          {
+            name: 'Mechanical Keyboard',
+            url: 'https://shop.example.com/item?id=42&access_token=secret123&X-Amz-Signature=deadbeef',
+            imageUrl: 'javascript:alert(1)',
+            price: '$149',
+            retailer: 'KeyShop'
+          },
+          {
+            name: 'Unsafe Link Item',
+            url: 'data:text/html,<script>alert(1)</script>',
+            imageUrl: 'https://user:pass@cdn.example.com/kb.png?api_key=leak&size=sm'
+          }
+        ]
+      },
+      {
+        kind: 'shopping_results_v2',
+        widgetId: 'shop_2',
+        products: [{ name: 'Desk Mat', url: 'https://shop.example.com/mat?q=felt' }]
+      },
+      {
+        kind: 'shopping_cart',
+        widgetId: 'cart_1',
+        retailerName: 'KeyShop',
+        subtotal: '$149',
+        items: [{ id: 'i1', name: 'Mechanical Keyboard', quantity: 1, linePrice: '$149' }]
+      },
+      {
+        kind: 'local_map',
+        widgetId: 'map_1',
+        html: oversizedHtml,
+        places: [{ id: 'p1', name: 'Blue Bottle', latitude: 37.776, longitude: -122.423, category: 'Coffee' }]
+      },
+      {
+        kind: 'marketplace_map',
+        widgetId: 'mkt_1',
+        listings: [{ id: 'l1', name: 'Bike', price: '$300', url: 'https://mkt.example.com/l1?sig=abc&ref=nav', latitude: 37.77, longitude: -122.42 }]
+      },
+      { kind: 'html', widgetId: 'html_1', html: oversizedHtml, downloadable: true },
+      { kind: 'slides', widgetId: 'slides_1', label: 'Q4 Deck', path: 'workspace/deck.pptx', slug: 'q4-deck' },
+      {
+        kind: 'image_options',
+        widgetId: 'imgopt_1',
+        images: [
+          { path: 'workspace/img1.png', imageId: 'im1' },
+          { path: 'javascript:alert(1)' }
+        ],
+        multiSelect: true,
+        selectedIndices: [0],
+        baseVersion: 1
+      },
+      {
+        kind: 'text_with_button',
+        widgetId: 'twb_1',
+        text: 'Connect your calendar to sync meetings.',
+        buttons: [
+          { label: 'Open Docs', url: 'https://docs.example.com/cal?token=secret&hl=en' },
+          { label: 'Bad JS Link', url: 'javascript:void(0)', actionText: 'Continue' }
+        ]
+      },
+      {
+        kind: 'generic_list',
+        widgetId: 'list_1',
+        title: 'Next Steps',
+        items: [{ id: 'g1', title: 'Review PR', subtitle: '#42', sendText: 'Review PR #42' }]
+      },
+      {
+        kind: 'voice_options',
+        widgetId: 'voice_1',
+        voices: [{ id: 'v1', name: 'Nova', description: 'Warm', selected: true }]
+      },
+      { kind: 'markdown', widgetId: 'md_1', title: 'Architecture', markdown: '# System Design\nDetails here.', path: 'workspace/arch.md' },
+      {
+        kind: 'hotel_results',
+        widgetId: 'hotel_1',
+        hotels: [
+          {
+            name: 'Hotel Nikko',
+            price: '$280',
+            rating: '4.7',
+            url: 'https://hotels.example.com/nikko?checkin=2026-05-01&auth_token=xyz',
+            location: 'Union Square'
+          }
+        ]
+      },
+      {
+        kind: 'idea_cards',
+        widgetId: 'idea_1',
+        cards: [{ id: 'ic1', title: 'Audit logs', subtitle: 'Check errors', prompt: 'Audit the latest logs' }]
+      },
+      {
+        kind: 'grok_form',
+        widgetId: 'form_1',
+        formKind: 'user-form',
+        entryId: 'entry_1',
+        title: 'Deploy Config',
+        fields: [{ id: 'env', label: 'Environment', required: true, options: [{ id: 'prod', label: 'Production' }] }]
+      },
+      {
+        kind: 'session_card',
+        widgetId: 'sess_1',
+        cardType: 'browser',
+        title: 'Cloud Browser',
+        status: 'running',
+        url: 'https://browser.example.com/view?session_id=secret99&tab=1'
+      },
+      { kind: 'google_search', widgetId: 'gsearch_1', html: oversizedHtml }
+    ]
+
+    // Sanitizer handles all 17 kinds (check in two batches so MAX_MOBILE_RICH_WIDGETS_PER_MESSAGE=16 doesn't drop #17)
+    const firstBatch = sanitizeMobileRichWidgets(allKinds.slice(0, 10))!
+    const secondBatch = sanitizeMobileRichWidgets(allKinds.slice(10))!
+    const combined = [...firstBatch, ...secondBatch]
+    expect(combined.map((w) => w.kind)).toEqual(allKinds.map((w) => w.kind))
+
+    const shop1 = combined[0]!
+    expect(shop1.kind).toBe('shopping_results')
+    if (shop1.kind === 'shopping_results') {
+      expect(shop1.products[0]?.url).toBe('https://shop.example.com/item?id=42')
+      expect(shop1.products[0]?.imageUrl).toBeUndefined()
+      expect(shop1.products[1]?.url).toBeUndefined()
+      expect(shop1.products[1]?.imageUrl).toBe('https://cdn.example.com/kb.png?size=sm')
+    }
+
+    const htmlWidget = combined.find((w) => w.kind === 'html')
+    expect(htmlWidget && htmlWidget.kind === 'html' && htmlWidget.html.length).toBe(MAX_MOBILE_WIDGET_HTML_CHARS)
+
+    const gSearch = combined.find((w) => w.kind === 'google_search')
+    expect(gSearch && gSearch.kind === 'google_search' && gSearch.html.length).toBe(MAX_MOBILE_WIDGET_HTML_CHARS)
+
+    const imgOpt = combined.find((w) => w.kind === 'image_options')
+    expect(imgOpt && imgOpt.kind === 'image_options' && imgOpt.images).toEqual([{ path: 'workspace/img1.png', imageId: 'im1' }])
+
+    const twb = combined.find((w) => w.kind === 'text_with_button')
+    expect(twb && twb.kind === 'text_with_button' && twb.buttons).toEqual([
+      { label: 'Open Docs', url: 'https://docs.example.com/cal?hl=en' },
+      { label: 'Bad JS Link', actionText: 'Continue' }
+    ])
+
+    const hotel = combined.find((w) => w.kind === 'hotel_results')
+    expect(hotel && hotel.kind === 'hotel_results' && hotel.hotels[0]?.url).toBe(
+      'https://hotels.example.com/nikko?checkin=2026-05-01'
+    )
+
+    const sessionCard = combined.find((w) => w.kind === 'session_card')
+    expect(sessionCard && sessionCard.kind === 'session_card' && sessionCard.url).toBe(
+      'https://browser.example.com/view?tab=1'
+    )
+
+    const optionWidgets: ChatOptionWidget[] = [
+      {
+        kind: 'option',
+        widgetId: 'opt_1',
+        options: ['Ship it', 'Hold'],
+        optionValues: ['ship', 'hold'],
+        buttonStyle: 'center_aligned_filled',
+        baseVersion: 3
+      }
+    ]
+    expect(sanitizeMobileOptionWidgets(optionWidgets)).toEqual(optionWidgets)
+  })
+
+  it('includes sanitized richWidgets and widgets on both DM and Room messages and propagates patches', () => {
+    const dmRichWidgets: ChatRichWidget[] = [
+      {
+        kind: 'text_with_button',
+        widgetId: 'dm_twb',
+        text: 'Approve deployment?',
+        buttons: [{ label: 'Docs', url: 'https://example.com/deploy?token=leak' }]
+      },
+      { kind: 'markdown', widgetId: 'dm_md', title: 'Release Notes', markdown: '# v2.0' }
+    ]
+    const dmOptionWidgets: ChatOptionWidget[] = [
+      { kind: 'option', widgetId: 'dm_opt', options: ['Approve', 'Cancel'], buttonStyle: 'dotted_lines', baseVersion: 1 }
+    ]
+    const roomRichWidgets: ChatRichWidget[] = [
+      {
+        kind: 'idea_cards',
+        widgetId: 'rm_idea',
+        cards: [{ id: 'c1', title: 'Benchmark sync', prompt: 'Run sync benchmark' }]
+      },
+      {
+        kind: 'hotel_results',
+        widgetId: 'rm_hotel',
+        hotels: [{ name: 'Grand Hotel', price: '$199', url: 'javascript:alert(1)' }]
+      }
+    ]
+    const roomOptionWidgets: ChatOptionWidget[] = [
+      { kind: 'option', widgetId: 'rm_opt', options: ['Go', 'Wait'], buttonStyle: 'center_aligned_filled', baseVersion: 2 }
+    ]
+
+    useBotStore.setState((s) => ({
+      messages: {
+        ...s.messages,
+        bot_0: [
+          {
+            id: 'dm_rich_1',
+            botId: 'bot_0',
+            accountId: 'acc_0',
+            role: 'bot',
+            text: 'Check this card',
+            createdAt: 1000,
+            richWidgets: dmRichWidgets,
+            widgets: dmOptionWidgets
+          }
+        ]
+      }
+    }))
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.id === 'room_0'
+          ? {
+              ...r,
+              messages: [
+                ...r.messages,
+                {
+                  id: 'rm_rich_1',
+                  author: 'Bot 0',
+                  authorBotId: 'bot_0',
+                  text: '',
+                  richWidgets: roomRichWidgets,
+                  widgets: roomOptionWidgets,
+                  createdAt: 1001
+                }
+              ]
+            }
+          : r
+      ),
+      liveReplies: {
+        room_0: {
+          id: 'rm_live_rich',
+          author: 'Bot 0',
+          authorBotId: 'bot_0',
+          text: 'Streaming cards…',
+          richWidgets: [{ kind: 'html', widgetId: 'live_h', html: '<b>' + 'z'.repeat(40_000) + '</b>' }]
+        }
+      }
+    }))
+
+    const build = createMobileSnapshotBuilder()
+    const snap1 = build(undefined, {})
+
+    const dmMsg = snap1.messages.bot_0?.[0]
+    expect(dmMsg?.richWidgets).toEqual([
+      {
+        kind: 'text_with_button',
+        widgetId: 'dm_twb',
+        text: 'Approve deployment?',
+        buttons: [{ label: 'Docs', url: 'https://example.com/deploy' }]
+      },
+      { kind: 'markdown', widgetId: 'dm_md', title: 'Release Notes', markdown: '# v2.0' }
+    ])
+    expect(dmMsg?.widgets).toEqual(dmOptionWidgets)
+
+    const roomMsg = snap1.rooms?.[0]?.messages.at(-1)
+    expect(roomMsg?.richWidgets).toEqual([
+      {
+        kind: 'idea_cards',
+        widgetId: 'rm_idea',
+        cards: [{ id: 'c1', title: 'Benchmark sync', prompt: 'Run sync benchmark' }]
+      },
+      {
+        kind: 'hotel_results',
+        widgetId: 'rm_hotel',
+        hotels: [{ name: 'Grand Hotel', price: '$199' }]
+      }
+    ])
+    expect(roomMsg?.widgets).toEqual(roomOptionWidgets)
+
+    const liveHtml = snap1.rooms?.[0]?.liveReply?.richWidgets?.[0]
+    expect(liveHtml?.kind).toBe('html')
+    if (liveHtml?.kind === 'html') {
+      expect(liveHtml.html.length).toBe(MAX_MOBILE_WIDGET_HTML_CHARS)
+    }
+
+    // Mutate richWidgets on DM message and room liveReply and verify diffMobileSnapshots propagates both.
+    useBotStore.setState((s) => ({
+      messages: {
+        ...s.messages,
+        bot_0: [
+          {
+            ...s.messages.bot_0![0]!,
+            widgets: [{ kind: 'option', widgetId: 'dm_opt', options: ['Approve', 'Cancel'], selectedText: 'Approve', buttonStyle: 'dotted_lines', baseVersion: 2 }]
+          }
+        ]
+      }
+    }))
+    useRooms.setState(() => ({
+      liveReplies: {
+        room_0: {
+          id: 'rm_live_rich',
+          author: 'Bot 0',
+          authorBotId: 'bot_0',
+          text: 'Streaming cards…',
+          richWidgets: [{ kind: 'markdown', widgetId: 'live_md', title: 'Draft', markdown: 'Updated' }]
+        }
+      }
+    }))
+
+    const snap2 = build(undefined, {})
+    const patch = diffMobileSnapshots(snap1, snap2, 'epoch', 1, 2)
+    expect(patch).not.toBeNull()
+    expect(patch?.messages?.upsert.bot_0?.[0]?.widgets?.[0]?.selectedText).toBe('Approve')
+    expect(patch?.rooms?.upsert[0]?.liveReply?.richWidgets).toEqual([
+      { kind: 'markdown', widgetId: 'live_md', title: 'Draft', markdown: 'Updated' }
+    ])
+    expect(applyMobileSnapshotPatch(snap1, JSON.parse(JSON.stringify(patch)))).toEqual(snap2)
   })
 })
