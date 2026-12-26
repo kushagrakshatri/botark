@@ -33,6 +33,7 @@ import com.qybaihe.botark.model.SyncedMediaPart
 import com.qybaihe.botark.model.SyncedMessage
 import com.qybaihe.botark.model.SyncedPromptTemplate
 import com.qybaihe.botark.model.SyncedRoomMessage
+import com.qybaihe.botark.model.SyncedSurfacesResponse
 import com.qybaihe.botark.model.TranscriptExportApiResponse
 import com.qybaihe.botark.model.WorkspaceSnapshot
 import com.qybaihe.botark.model.sortLiveRuns
@@ -76,6 +77,10 @@ data class BotArkUiState(
     val promptTemplates: List<SyncedPromptTemplate> = emptyList(),
     val stoppingLiveRunIds: Set<String> = emptySet(),
     val exportingTranscript: Boolean = false,
+    val surfaces: SyncedSurfacesResponse? = null,
+    val surfacesLoading: Boolean = false,
+    val surfacesError: String? = null,
+    val executingIdeaCardId: String? = null,
     val lastError: String? = null,
     val lastDisconnectDiagnostic: String? = null
 ) {
@@ -270,6 +275,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     private val pendingConclusionKeys = mutableSetOf<String>()
     private val pendingLiveRunStops = mutableSetOf<String>()
     private var promptTemplatesJob: Job? = null
+    private var surfacesJob: Job? = null
     @Volatile private var transcriptExportInFlight: Boolean = false
     /** Monotonic counter bumped on every applied snapshot/patch so a slow HTTP resync never clobbers newer WS state. */
     private var snapshotSeq: Long = 0L
@@ -502,6 +508,8 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         bridge.disconnectWebSocket()
         promptTemplatesJob?.cancel()
         promptTemplatesJob = null
+        surfacesJob?.cancel()
+        surfacesJob = null
         vault.clearPairedDesktop()
         pendingDecisionIds.clear()
         pendingConclusionKeys.clear()
@@ -518,6 +526,10 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 decisionFeedback = emptyMap(),
                 promptTemplates = emptyList(),
                 stoppingLiveRunIds = emptySet(),
+                surfaces = null,
+                surfacesLoading = false,
+                surfacesError = null,
+                executingIdeaCardId = null,
                 lastDisconnectDiagnostic = null
             )
         }
@@ -851,6 +863,139 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         val desktop = _uiState.value.pairedDesktop
         if (desktop != null && _uiState.value.connectionState.isDesktopReachable) {
             launchDesktopCommand(tr("停止协作失败")) { bridge.stopRoom(desktop, roomId) }
+        }
+    }
+
+    /** Marks a team room's goal as done and immediately refreshes the snapshot. */
+    fun markRoomGoalDone(roomId: String) {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("标记完成失败")) {
+            bridge.markRoomGoalDone(desktop, roomId)
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
+    /** Resumes a paused or stalled team room goal and immediately refreshes the snapshot. */
+    fun continueRoomGoal(roomId: String) {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("继续协作失败")) {
+            bridge.continueRoomGoal(desktop, roomId)
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
+    private suspend fun refreshSnapshotAfterCommand(desktop: PairedDesktopInfo) {
+        runCatching {
+            val fetched = bridge.fetchSnapshotState(desktop)
+            if (_uiState.value.pairedDesktop?.deviceId != desktop.deviceId) return
+            val previous = _uiState.value.snapshot
+            val fresh = mergeWithLocalStandalone(previous, fetched.snapshot)
+            snapshotSeq += 1
+            persistSnapshotCache(fresh)
+            if (fetched.snapshotRevision != null) {
+                patchTracker.onFullSnapshot(fetched.snapshotRevision, fetched.snapshotEpoch)
+            }
+            _uiState.update {
+                it.copy(
+                    snapshot = fresh,
+                    desktopCapabilities = fetched.capabilities.toSet().ifEmpty { it.desktopCapabilities }
+                )
+            }
+        }
+    }
+
+    /** Fetches unified Hark / Muse / BotArk surfaces without blocking snapshot sync. */
+    fun refreshSurfaces(section: String = "all") {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null) {
+            _uiState.update { it.copy(surfacesLoading = false, surfacesError = null) }
+            return
+        }
+        if (!state.connectionState.isDesktopReachable) {
+            _uiState.update { it.copy(surfacesLoading = false, surfacesError = tr("电脑端未连接")) }
+            return
+        }
+        surfacesJob?.cancel()
+        _uiState.update { it.copy(surfacesLoading = true, surfacesError = null) }
+        surfacesJob = viewModelScope.launch {
+            try {
+                val fetched = bridge.fetchSurfaces(desktop, section)
+                if (_uiState.value.pairedDesktop?.deviceId != desktop.deviceId) return@launch
+                _uiState.update { current ->
+                    val merged = when {
+                        section == "all" || current.surfaces == null -> fetched
+                        section == "home" -> current.surfaces.copy(ok = true, fetchedAtMs = fetched.fetchedAtMs, home = fetched.home)
+                        section == "schedules" -> current.surfaces.copy(ok = true, fetchedAtMs = fetched.fetchedAtMs, schedules = fetched.schedules)
+                        section == "files" -> current.surfaces.copy(ok = true, fetchedAtMs = fetched.fetchedAtMs, files = fetched.files)
+                        section == "memory" -> current.surfaces.copy(ok = true, fetchedAtMs = fetched.fetchedAtMs, memory = fetched.memory)
+                        else -> fetched
+                    }
+                    current.copy(
+                        surfaces = merged,
+                        surfacesLoading = false,
+                        surfacesError = null
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DesktopBridgeException) {
+                _uiState.update {
+                    it.copy(
+                        surfacesLoading = false,
+                        surfacesError = e.message ?: tr("加载首页内容失败")
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        surfacesLoading = false,
+                        surfacesError = e.message ?: tr("加载首页内容失败")
+                    )
+                }
+            }
+        }
+    }
+
+    /** Executes a Muse Idea Card from the unified Home tab and refreshes surfaces on success. */
+    fun executeIdeaCard(accountId: String, ideaCardId: String) {
+        if (accountId.isBlank() || ideaCardId.isBlank()) return
+        val state = _uiState.value
+        if (state.executingIdeaCardId != null) return
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        _uiState.update { it.copy(executingIdeaCardId = ideaCardId) }
+        viewModelScope.launch {
+            try {
+                val response = bridge.executeIdeaCard(desktop, accountId, ideaCardId)
+                val notice = response.message?.trim()?.takeIf { it.isNotEmpty() }?.let { tr(it) }
+                    ?: tr("已开始执行")
+                commandErrorChannel.send(notice)
+                _uiState.update { it.copy(executingIdeaCardId = null) }
+                refreshSurfaces()
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(executingIdeaCardId = null) }
+                throw e
+            } catch (e: DesktopBridgeException) {
+                _uiState.update { it.copy(executingIdeaCardId = null) }
+                commandErrorChannel.send(e.message ?: tr("执行任务卡片失败"))
+            } catch (e: Exception) {
+                _uiState.update { it.copy(executingIdeaCardId = null) }
+                commandErrorChannel.send(e.message ?: tr("执行任务卡片失败"))
+            }
         }
     }
 

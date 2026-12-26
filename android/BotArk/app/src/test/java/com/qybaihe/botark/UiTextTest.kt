@@ -303,4 +303,39 @@ class UiTextTest {
         assertEquals("ウェーブ 2 · 並列実行", ja("第 2 波 · ${ja("并行执行")}"))
         assertEquals("웨이브 2 · 병렬 실행", ko("第 2 波 · ${ko("并行执行")}"))
     }
+
+    @Test
+    fun unifiedHomeAndTeamBoardControlStringsTranslateAcrossLocales() {
+        val plainSamples = listOf(
+            "首页", "定时", "文件", "记忆", "重试", "正在同步首页内容…",
+            "配对电脑端以查看统一首页", "同步设置", "暂无内容", "加载失败",
+            "未连接此平台账号", "执行", "打开对话", "已开始执行",
+            "加载首页内容失败", "执行任务卡片失败",
+            "标记完成", "标记完成失败", "继续", "继续协作失败",
+            "待核验", "待核验项", "等待你确认", "已暂停", "暂停原因"
+        )
+        for (zh in plainSamples) {
+            val e = en(zh)
+            val j = ja(zh)
+            val k = ko(zh)
+            assertTrue("EN should translate $zh", e != zh)
+            assertTrue("JA should translate $zh", j != zh)
+            assertTrue("KO should translate $zh", k != zh)
+            assertTrue("KO should not equal JA for $zh", k != j)
+        }
+        assertEquals("Home", en("首页"))
+        assertEquals("Schedules", en("定时"))
+        assertEquals("Files", en("文件"))
+        assertEquals("Memory", en("记忆"))
+        assertEquals("Run", en("执行"))
+        assertEquals("Continue", en("继续"))
+        assertEquals("Mark done", en("标记完成"))
+        assertEquals("Unverified", en("待核验"))
+        assertEquals("Waiting for you", en("等待你确认"))
+        assertEquals("Paused", en("已暂停"))
+        assertEquals("Couldn't mark goal done (HTTP 500)", en("标记完成失败（HTTP 500）"))
+        assertEquals("Couldn't continue goal (HTTP 503)", en("继续协作失败（HTTP 503）"))
+        assertEquals("Couldn't load home surfaces (HTTP 502)", en("加载首页内容失败（HTTP 502）"))
+        assertEquals("Couldn't run idea card (HTTP 400)", en("执行任务卡片失败（HTTP 400）"))
+    }
 }

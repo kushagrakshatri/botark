@@ -8,6 +8,7 @@ import com.qybaihe.botark.model.DecideDecisionApiResponse
 import com.qybaihe.botark.model.DecisionIconKind
 import com.qybaihe.botark.model.DecisionRequestTracker
 import com.qybaihe.botark.model.DirectHermesCredential
+import com.qybaihe.botark.model.ExecuteIdeaCardResponse
 import com.qybaihe.botark.model.iconKind
 import com.qybaihe.botark.model.MOBILE_CAP_DECISIONS
 import com.qybaihe.botark.model.MOBILE_CAP_LIVE_RUNS
@@ -32,8 +33,10 @@ import com.qybaihe.botark.model.SyncedLiveRun
 import com.qybaihe.botark.model.SyncedMessage
 import com.qybaihe.botark.model.SyncedMiniAppDecision
 import com.qybaihe.botark.model.SyncedRoom
+import com.qybaihe.botark.model.SyncedRoomBoard
 import com.qybaihe.botark.model.SyncedRoomMember
 import com.qybaihe.botark.model.SyncedRoomMessage
+import com.qybaihe.botark.model.SyncedSurfacesResponse
 import com.qybaihe.botark.model.TranscriptExportApiResponse
 import com.qybaihe.botark.model.WorkspaceSnapshot
 import com.qybaihe.botark.model.WorkspaceSnapshotPatch
@@ -1397,6 +1400,179 @@ class SyncProtocolTest {
         assertNull(BotArkUiState.validateRoomCreation("Auto", "Goal", listOf("b1", "b2"), 8, CreateRoomRequest.MODE_AUTO))
         assertNull(BotArkUiState.validateRoomCreation("Manual", "Goal", listOf("b1", "b2"), 8, CreateRoomRequest.MODE_MANUAL))
         assertNotNull(BotArkUiState.validateRoomCreation("Bad", "Goal", listOf("b1", "b2"), 8, "coordinator"))
+    }
+
+    @Test
+    fun decodesRoomBoardCheckpointAndVerificationNotesWithBackwardCompat() {
+        val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+        val paused = json.decodeFromString<SyncedRoomBoard>(
+            """
+            {
+              "taskId": "task_cp",
+              "brief": "Ship release",
+              "leadBotId": "bot_dot",
+              "phase": "executing",
+              "wave": 2,
+              "items": [],
+              "decisions": ["Use mobile v1 endpoints"],
+              "openQuestions": ["Deploy tonight?"],
+              "checkpoint": {
+                "kind": "needs_user",
+                "at": 1700000000000,
+                "reasons": ["Waiting for prod credentials", "Confirm rollout scope"]
+              },
+              "verificationNotes": ["Smoke test pending on Android"],
+              "updatedAt": 1700000001000
+            }
+            """.trimIndent()
+        )
+        assertNotNull(paused.checkpoint)
+        assertEquals("needs_user", paused.checkpoint!!.kind)
+        assertEquals(1700000000000L, paused.checkpoint!!.at)
+        assertEquals(listOf("Waiting for prod credentials", "Confirm rollout scope"), paused.checkpoint!!.reasons)
+        assertEquals(listOf("Smoke test pending on Android"), paused.verificationNotes)
+
+        // Backwards-compatible decoding when checkpoint and verificationNotes are absent.
+        val legacy = json.decodeFromString<SyncedRoomBoard>(
+            """
+            {
+              "taskId": "task_legacy",
+              "brief": "Legacy board",
+              "phase": "done",
+              "wave": 1,
+              "updatedAt": 1700000000000
+            }
+            """.trimIndent()
+        )
+        assertNull(legacy.checkpoint)
+        assertEquals(emptyList<String>(), legacy.verificationNotes)
+    }
+
+    @Test
+    fun decodesUnifiedSurfacesResponseAndExecuteIdeaCardResponse() {
+        val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+        val decoded = json.decodeFromString<SyncedSurfacesResponse>(
+            """
+            {
+              "ok": true,
+              "fetchedAtMs": 1700000000000,
+              "home": [
+                {
+                  "key": "hark_home",
+                  "title": "Hark Home",
+                  "provider": "hark",
+                  "accountId": "acc_hark",
+                  "botId": "bot_hark",
+                  "botName": "Hark",
+                  "status": "ok",
+                  "items": [
+                    {
+                      "id": "h1",
+                      "title": "Daily briefing",
+                      "subtitle": "3 updates",
+                      "body": "Summary ready",
+                      "status": "active",
+                      "badge": "Today",
+                      "provider": "hark",
+                      "botId": "bot_hark",
+                      "updatedAt": 1700000000123,
+                      "actionKind": "open_bot",
+                      "unknownFutureField": 42
+                    }
+                  ]
+                },
+                {
+                  "key": "muse_ideas",
+                  "title": "Muse Idea Cards",
+                  "provider": "muse",
+                  "accountId": "acc_muse",
+                  "status": "ok",
+                  "items": [
+                    {
+                      "id": "idea_1",
+                      "title": "Draft launch memo",
+                      "provider": "muse",
+                      "accountId": "acc_muse",
+                      "actionKind": "execute_idea_card"
+                    }
+                  ]
+                }
+              ],
+              "schedules": [
+                {
+                  "key": "botark_schedules",
+                  "title": "BotArk Schedules",
+                  "provider": "botark",
+                  "status": "ok",
+                  "items": [
+                    {
+                      "id": "sched_1",
+                      "title": "Morning digest",
+                      "subtitle": "Every day at 09:00",
+                      "provider": "botark",
+                      "status": "enabled"
+                    }
+                  ]
+                }
+              ],
+              "files": [
+                {
+                  "key": "hark_files",
+                  "title": "Hark Library",
+                  "provider": "hark",
+                  "status": "ok",
+                  "items": [
+                    {
+                      "id": "file_1",
+                      "title": "Q4 Plan.pdf",
+                      "provider": "hark",
+                      "url": "https://app.hark.com/files/file_1",
+                      "actionKind": "open_url"
+                    }
+                  ]
+                }
+              ],
+              "memory": [
+                {
+                  "key": "muse_memory",
+                  "title": "Muse Memory",
+                  "provider": "muse",
+                  "status": "not_connected",
+                  "error": "Connect Muse on desktop",
+                  "items": []
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        assertTrue(decoded.ok)
+        assertEquals(1700000000000L, decoded.fetchedAtMs)
+        assertEquals(2, decoded.home.size)
+        assertEquals("hark_home", decoded.home[0].key)
+        assertEquals("open_bot", decoded.home[0].items[0].actionKind)
+        assertEquals(1700000000123L, decoded.home[0].items[0].updatedAt)
+        assertEquals("execute_idea_card", decoded.home[1].items[0].actionKind)
+        assertEquals(1, decoded.schedules.size)
+        assertEquals("sched_1", decoded.schedules[0].items[0].id)
+        assertEquals(1, decoded.files.size)
+        assertEquals("https://app.hark.com/files/file_1", decoded.files[0].items[0].url)
+        assertEquals("open_url", decoded.files[0].items[0].actionKind)
+        assertEquals(1, decoded.memory.size)
+        assertEquals("not_connected", decoded.memory[0].status)
+        assertEquals("Connect Muse on desktop", decoded.memory[0].error)
+
+        // Tolerates minimal payloads with missing optional arrays/fields.
+        val minimal = json.decodeFromString<SyncedSurfacesResponse>("""{"ok":true}""")
+        assertTrue(minimal.ok)
+        assertEquals(0L, minimal.fetchedAtMs)
+        assertTrue(minimal.home.isEmpty())
+        assertTrue(minimal.schedules.isEmpty())
+        assertTrue(minimal.files.isEmpty())
+        assertTrue(minimal.memory.isEmpty())
+
+        val execOk = json.decodeFromString<ExecuteIdeaCardResponse>("""{"ok":true,"message":"Started"}""")
+        assertTrue(execOk.ok)
+        assertEquals("Started", execOk.message)
     }
 
     private fun jsonError(code: String): DecideDecisionApiResponse =

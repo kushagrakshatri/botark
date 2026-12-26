@@ -468,6 +468,103 @@ class DesktopBridgeClientTest {
         assertTrue(unauthorized.unauthorized)
     }
 
+    @Test
+    fun buildsAndInvokesSurfacesIdeaCardAndRoomGoalControlRoutes() {
+        val urlBridge = bridgeResponding { 200 }
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces?section=all",
+            urlBridge.surfacesUrl(desktop)
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces?section=memory",
+            urlBridge.surfacesUrl(desktop, "memory")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room%2Falpha%201/goal-done",
+            urlBridge.goalDoneUrl(desktop, "room/alpha 1")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room%2Falpha%201/goal-continue",
+            urlBridge.goalContinueUrl(desktop, "room/alpha 1")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/idea-cards/execute",
+            urlBridge.executeIdeaCardUrl(desktop)
+        )
+
+        val surfacesBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces") 200 else 404 },
+            responseBody = {
+                """
+                {
+                  "ok": true,
+                  "fetchedAtMs": 1700000000000,
+                  "home": [{"key": "hark_home", "title": "Hark Home", "provider": "hark", "status": "ok", "items": []}],
+                  "schedules": [],
+                  "files": [],
+                  "memory": []
+                }
+                """.trimIndent()
+            }
+        )
+        val surfaces = runBlocking { surfacesBridge.fetchSurfaces(desktop, "home") }
+        assertTrue(surfaces.ok)
+        assertEquals(1, surfaces.home.size)
+        val surfacesReq = commands.last()
+        assertEquals("GET", surfacesReq.method)
+        assertEquals("home", surfacesReq.url.queryParameter("section"))
+        assertEquals("Bearer test-token", surfacesReq.header("Authorization"))
+
+        val goalBridge = bridgeResponding(
+            status = { 200 },
+            responseBody = { """{"ok":true}""" }
+        )
+        runBlocking {
+            goalBridge.markRoomGoalDone(desktop, "room/1")
+            goalBridge.continueRoomGoal(desktop, "room/1")
+        }
+        val continueReq = commands.last()
+        val doneReq = commands[commands.size - 2]
+        assertEquals("POST", doneReq.method)
+        assertEquals("/api/mobile/v1/rooms/room%2F1/goal-done", doneReq.url.encodedPath)
+        assertEquals("Bearer test-token", doneReq.header("Authorization"))
+        assertEquals("{}", bodyOf(doneReq))
+        assertEquals("POST", continueReq.method)
+        assertEquals("/api/mobile/v1/rooms/room%2F1/goal-continue", continueReq.url.encodedPath)
+        assertEquals("Bearer test-token", continueReq.header("Authorization"))
+        assertEquals("{}", bodyOf(continueReq))
+
+        val ideaBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/idea-cards/execute") 200 else 404 },
+            responseBody = { """{"ok":true,"message":"Queued"}""" }
+        )
+        val exec = runBlocking { ideaBridge.executeIdeaCard(desktop, "acc_muse", "idea_42") }
+        assertTrue(exec.ok)
+        assertEquals("Queued", exec.message)
+        val ideaReq = commands.last()
+        assertEquals("POST", ideaReq.method)
+        assertEquals("Bearer test-token", ideaReq.header("Authorization"))
+        assertEquals(
+            JsonObject(
+                mapOf(
+                    "accountId" to JsonPrimitive("acc_muse"),
+                    "ideaCardId" to JsonPrimitive("idea_42")
+                )
+            ),
+            Json.parseToJsonElement(bodyOf(ideaReq))
+        )
+
+        val unauthSurfaces = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).fetchSurfaces(desktop) }
+        }
+        assertTrue(unauthSurfaces.unauthorized)
+
+        val unauthDone = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).markRoomGoalDone(desktop, "room_1") }
+        }
+        assertTrue(unauthDone.unauthorized)
+    }
+
     private fun bridgeResponding(
         responseBody: (Request) -> String = { "" },
         status: (Request) -> Int

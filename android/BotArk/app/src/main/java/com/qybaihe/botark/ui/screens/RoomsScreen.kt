@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.People
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Schedule
@@ -500,6 +501,8 @@ fun RoomChatScreen(
     onStop: (String) -> Unit,
     onOpenRoom: (String) -> Unit = {},
     onSendConclusion: (roomId: String, messageId: String, onSent: () -> Unit) -> Unit = { _, _, _ -> },
+    onContinueGoal: (String) -> Unit = {},
+    onMarkGoalDone: (String) -> Unit = {},
     onExportTranscript: (String, String, (Result<TranscriptExportApiResponse>) -> Unit) -> Unit = { _, _, _ -> }
 ) {
     val palette = ArkColors.current
@@ -790,8 +793,11 @@ fun RoomChatScreen(
                 board = board,
                 leadName = room.electedLeadName,
                 parallelSpeakers = room.parallelSpeakers,
+                running = room.running,
                 expanded = showTeamBoard,
-                onToggle = { showTeamBoard = !showTeamBoard }
+                onToggle = { showTeamBoard = !showTeamBoard },
+                onContinueGoal = { onContinueGoal(room.id) },
+                onMarkGoalDone = { onMarkGoalDone(room.id) }
             )
         } ?: run {
             if (room.parallelSpeakers.size >= 2) {
@@ -1296,13 +1302,24 @@ private fun RoomTeamBoardCard(
     board: SyncedRoomBoard,
     leadName: String?,
     parallelSpeakers: List<String>,
+    running: Boolean,
     expanded: Boolean,
-    onToggle: () -> Unit
+    onToggle: () -> Unit,
+    onContinueGoal: () -> Unit,
+    onMarkGoalDone: () -> Unit
 ) {
     val palette = ArkColors.current
     val uriHandler = LocalUriHandler.current
     val leadChip = if (!leadName.isNullOrBlank()) tr("主控：$leadName") else "${tr("主控")}: ${tr("待选举")}"
-    val wavePhaseLabel = tr("第 ${board.wave} 波 · ${teamBoardPhaseLabel(board.phase)}")
+    val checkpoint = board.checkpoint
+    val isUnverified = board.phase == "done" && checkpoint == null && board.verificationNotes.isNotEmpty()
+    val phaseText = when {
+        checkpoint != null && checkpoint.kind == "needs_user" -> tr("等待你确认")
+        checkpoint != null -> tr("已暂停")
+        else -> teamBoardPhaseLabel(board.phase)
+    }
+    val wavePhaseLabel = tr("第 ${board.wave} 波 · $phaseText")
+    val showGoalControls = checkpoint != null || (!running && board.phase != "done")
 
     Column(
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1312,7 +1329,11 @@ private fun RoomTeamBoardCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(palette.surface)
-            .border(0.8.dp, palette.hairline, RoundedCornerShape(14.dp))
+            .border(
+                0.8.dp,
+                if (checkpoint != null) palette.amber.copy(alpha = 0.45f) else palette.hairline,
+                RoundedCornerShape(14.dp)
+            )
             .clickable { onToggle() }
             .padding(11.dp)
     ) {
@@ -1324,7 +1345,7 @@ private fun RoomTeamBoardCard(
             Icon(
                 imageVector = Icons.Rounded.EmojiEvents,
                 contentDescription = null,
-                tint = palette.accent,
+                tint = if (checkpoint != null) palette.amber else palette.accent,
                 modifier = Modifier.size(14.dp)
             )
             Text(
@@ -1355,12 +1376,26 @@ private fun RoomTeamBoardCard(
                     text = wavePhaseLabel,
                     fontSize = 10.sp,
                     fontFamily = ArkMonoFamily,
-                    color = palette.textSecondary,
+                    color = if (checkpoint != null) palette.amber else palette.textSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(palette.subtleFill)
+                        .background(if (checkpoint != null) palette.amber.copy(alpha = 0.12f) else palette.subtleFill)
+                        .padding(horizontal = 6.5.dp, vertical = 2.dp)
+                )
+            }
+            if (isUnverified) {
+                Text(
+                    text = tr("待核验"),
+                    fontSize = 9.5.sp,
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.amber,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(palette.amber.copy(alpha = 0.14f))
                         .padding(horizontal = 6.5.dp, vertical = 2.dp)
                 )
             }
@@ -1395,9 +1430,76 @@ private fun RoomTeamBoardCard(
             }
         }
 
+        if (showGoalControls) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(palette.ink)
+                        .clickable { onContinueGoal() }
+                        .padding(horizontal = 11.dp, vertical = 5.5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        tint = palette.onInk,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = tr("继续"),
+                        fontSize = 11.sp,
+                        fontFamily = ArkSansFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.onInk
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(palette.emerald.copy(alpha = 0.12f))
+                        .border(0.7.dp, palette.emerald.copy(alpha = 0.35f), CircleShape)
+                        .clickable { onMarkGoalDone() }
+                        .padding(horizontal = 11.dp, vertical = 5.5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = null,
+                        tint = palette.emerald,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = tr("标记完成"),
+                        fontSize = 11.sp,
+                        fontFamily = ArkSansFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.emerald
+                    )
+                }
+            }
+        }
+
         if (expanded) {
-            if (board.items.isNotEmpty() || board.decisions.isNotEmpty() || board.openQuestions.isNotEmpty()) {
+            val hasBody = board.items.isNotEmpty() ||
+                board.decisions.isNotEmpty() ||
+                board.openQuestions.isNotEmpty() ||
+                (checkpoint != null && checkpoint.reasons.isNotEmpty()) ||
+                board.verificationNotes.isNotEmpty()
+            if (hasBody) {
                 HorizontalDivider(color = palette.hairline)
+            }
+            if (checkpoint != null && checkpoint.reasons.isNotEmpty()) {
+                RoomMemoryList(tr("暂停原因"), checkpoint.reasons)
+            }
+            if (board.verificationNotes.isNotEmpty()) {
+                RoomMemoryList(tr("待核验项"), board.verificationNotes)
             }
             if (board.items.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {

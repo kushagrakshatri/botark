@@ -536,6 +536,14 @@ data class SyncedRoomBoardItem(
     val updatedAt: Double = 0.0
 )
 
+/** Mirrors `MobileSyncedRoomBoardCheckpoint` in src/shared/mobileSync.ts. */
+@Serializable
+data class SyncedRoomBoardCheckpoint(
+    val kind: String = "checkpoint",
+    val at: Long = 0L,
+    val reasons: List<String> = emptyList()
+)
+
 /** Mirrors `MobileSyncedRoomBoard` in src/shared/mobileSync.ts. */
 @Serializable
 data class SyncedRoomBoard(
@@ -547,6 +555,8 @@ data class SyncedRoomBoard(
     val items: List<SyncedRoomBoardItem> = emptyList(),
     val decisions: List<String> = emptyList(),
     val openQuestions: List<String> = emptyList(),
+    val checkpoint: SyncedRoomBoardCheckpoint? = null,
+    val verificationNotes: List<String> = emptyList(),
     val updatedAt: Double = 0.0
 )
 
@@ -648,6 +658,58 @@ data class TranscriptExportApiResponse(
     val mimeType: String = "",
     val content: String = "",
     val truncated: Boolean = false,
+    val code: String? = null,
+    val message: String? = null
+)
+
+/** Unified Agent Surface item (`GET /api/mobile/v1/surfaces`). */
+@Serializable
+data class SyncedSurfaceItem(
+    val id: String = "",
+    val title: String = "",
+    val subtitle: String? = null,
+    val body: String? = null,
+    val status: String? = null,
+    val badge: String? = null,
+    val provider: String = "botark",
+    val accountId: String? = null,
+    val botId: String? = null,
+    val url: String? = null,
+    val updatedAt: Long? = null,
+    val actionKind: String? = null
+)
+
+/** Unified Agent Surface group (`GET /api/mobile/v1/surfaces`). */
+@Serializable
+data class SyncedSurfaceGroup(
+    val key: String = "",
+    val title: String = "",
+    val provider: String = "botark",
+    val accountId: String? = null,
+    val botId: String? = null,
+    val botName: String? = null,
+    val status: String = "ok",
+    val error: String? = null,
+    val items: List<SyncedSurfaceItem> = emptyList()
+)
+
+/** Unified Agent Surfaces payload (`GET /api/mobile/v1/surfaces`). */
+@Serializable
+data class SyncedSurfacesResponse(
+    val ok: Boolean = false,
+    val fetchedAtMs: Long = 0L,
+    val home: List<SyncedSurfaceGroup> = emptyList(),
+    val schedules: List<SyncedSurfaceGroup> = emptyList(),
+    val files: List<SyncedSurfaceGroup> = emptyList(),
+    val memory: List<SyncedSurfaceGroup> = emptyList(),
+    val code: String? = null,
+    val message: String? = null
+)
+
+/** Result of executing a Muse Idea Card (`POST /api/mobile/v1/surfaces/idea-cards/execute`). */
+@Serializable
+data class ExecuteIdeaCardResponse(
+    val ok: Boolean = false,
     val code: String? = null,
     val message: String? = null
 )

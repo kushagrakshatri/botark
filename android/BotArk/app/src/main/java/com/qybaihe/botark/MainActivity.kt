@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Icon
@@ -70,6 +71,7 @@ import com.qybaihe.botark.ui.screens.ApprovalsScreen
 import com.qybaihe.botark.ui.screens.BotListScreen
 import com.qybaihe.botark.ui.screens.ChatScreen
 import com.qybaihe.botark.ui.screens.CreateRoomSheet
+import com.qybaihe.botark.ui.screens.HomeScreen
 import com.qybaihe.botark.ui.screens.QRScannerSheet
 import com.qybaihe.botark.ui.screens.RoomChatScreen
 import com.qybaihe.botark.ui.screens.RoomsScreen
@@ -82,6 +84,7 @@ import com.qybaihe.botark.ui.theme.BotArkTheme
 import com.qybaihe.botark.viewmodel.BotArkViewModel
 
 enum class MainTab(val label: String, val icon: ImageVector) {
+    HOME(tr("首页"), Icons.Rounded.Home),
     CHATS(tr("对话"), Icons.Rounded.ChatBubble),
     ROOMS(tr("协作群"), Icons.Rounded.Groups),
     APPROVALS(tr("审批"), Icons.Rounded.VerifiedUser),
@@ -183,6 +186,7 @@ class MainActivity : ComponentActivity() {
 }
 
 private fun NavTab.toMainTab(): MainTab = when (this) {
+    NavTab.HOME -> MainTab.HOME
     NavTab.CHATS -> MainTab.CHATS
     NavTab.ROOMS -> MainTab.ROOMS
     NavTab.APPROVALS -> MainTab.APPROVALS
@@ -239,7 +243,7 @@ private fun BotArkRoot(
         onResult = onNotificationPermissionResult
     )
 
-    var currentTab by remember { mutableStateOf(MainTab.CHATS) }
+    var currentTab by remember { mutableStateOf(MainTab.HOME) }
     var activeBotId by remember { mutableStateOf<String?>(null) }
     var activeRoomId by remember { mutableStateOf<String?>(null) }
     var showScanner by remember { mutableStateOf(false) }
@@ -322,12 +326,29 @@ private fun BotArkRoot(
                 onSendConclusion = { roomId, messageId, onSent ->
                     viewModel.sendConclusionToParent(roomId, messageId, onSent)
                 },
+                onContinueGoal = { viewModel.continueRoomGoal(it) },
+                onMarkGoalDone = { viewModel.markRoomGoalDone(it) },
                 onExportTranscript = { id, format, onResult ->
                     viewModel.exportRoomTranscript(id, format, onResult)
                 }
             )
         } else {
             when (currentTab) {
+                MainTab.HOME -> HomeScreen(
+                    state = state,
+                    onOpenBot = { botId ->
+                        activeRoomId = null
+                        currentTab = MainTab.CHATS
+                        activeBotId = botId
+                    },
+                    onOpenScanner = { showScanner = true },
+                    onOpenSync = { currentTab = MainTab.SYNC },
+                    onReconnect = { viewModel.reconnectDesktop() },
+                    onRefreshSurfaces = { section -> viewModel.refreshSurfaces(section) },
+                    onExecuteIdeaCard = { accountId, ideaCardId ->
+                        viewModel.executeIdeaCard(accountId, ideaCardId)
+                    }
+                )
                 MainTab.CHATS -> BotListScreen(
                     state = state,
                     onOpenBot = { activeBotId = it },
@@ -472,7 +493,7 @@ private fun FloatingObsidianDock(
     val palette = ArkColors.current
 
     Row(
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .shadow(18.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.28f))
@@ -487,13 +508,13 @@ private fun FloatingObsidianDock(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier
                     .height(40.dp)
                     .clip(CircleShape)
                     .background(if (active) palette.porcelain else Color.Transparent)
                     .clickable { onSelect(tab) }
-                    .padding(horizontal = if (active) 16.dp else 14.dp)
+                    .padding(horizontal = if (active) 13.dp else 11.dp)
             ) {
                 Box(contentAlignment = Alignment.TopEnd) {
                     Icon(
