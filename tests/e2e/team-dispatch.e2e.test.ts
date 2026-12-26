@@ -108,7 +108,7 @@ describe('E2E: Team mode handoff, artifact evidence, and dispatch lease final ga
     electronHarness.cleanup()
   })
 
-  it('holds matching final while same-goal lease is active, blocks mismatched PR claim, and closes after release ignoring unrelated scope', async () => {
+  it('attaches verificationNotes when same-goal lease is active or PR claim mismatches, and clears them once released with matching evidence', async () => {
     // 1. Start real local ephemeral loopback Dispatch MCP server with isolated temp store.
     const allowTarget = { accountId: 'acc_lead', agentId: makeBotArkDispatchAgentId('bot_lead') }
     await ipc({ op: 'setAllowlist', targets: [allowTarget] })
@@ -286,16 +286,16 @@ describe('E2E: Team mode handoff, artifact evidence, and dispatch lease final ga
       ])
     )
 
-    // Same-goal active lease holds Lead's matching [FINAL] as a checkpoint (not done).
-    expect(afterBrief1.board?.phase).not.toBe('done')
-    expect(afterBrief1.finalId).toBeUndefined()
-    expect(afterBrief1.board?.checkpoint).toMatchObject({
-      kind: 'checkpoint',
-      reasons: ['Peer holds the lock on pull_request:org/repo#42 (merging PR #42)']
-    })
+    // Same-goal active lease closes Lead's [FINAL] cleanly as done while attaching non-blocking verificationNotes.
+    expect(afterBrief1.board?.phase).toBe('done')
+    expect(afterBrief1.board?.checkpoint).toBeUndefined()
+    expect(afterBrief1.board?.verificationNotes).toEqual([
+      'Peer holds the lock on pull_request:org/repo#42 (merging PR #42)'
+    ])
     const brief1Last = afterBrief1.messages.at(-1)!
-    expect(brief1Last.text.startsWith('[CHECKPOINT]')).toBe(true)
-    expect(brief1Last.final).toBeFalsy()
+    expect(afterBrief1.finalId).toBe(brief1Last.id)
+    expect(brief1Last.text.startsWith('[CHECKPOINT]')).toBe(false)
+    expect(brief1Last.final).toBe(true)
 
     // 4. Release the same-goal lease via real MCP release_resource; unrelated lease stays active.
     const released = parseToolResult(
@@ -315,7 +315,7 @@ describe('E2E: Team mode handoff, artifact evidence, and dispatch lease final ga
       { key: 'pull_request:org/repo#999', scope: unrelatedScope }
     ])
 
-    // 5. Same-task routed follow-up with a mismatched PR claim (#99 instead of recorded #42) cannot close.
+    // 5. Same-task routed follow-up with a mismatched PR claim (#99 instead of recorded #42) closes as done with verificationNotes.
     calledBy.length = 0
     await submitBrief(room.id, 'go ahead')
 
@@ -323,17 +323,15 @@ describe('E2E: Team mode handoff, artifact evidence, and dispatch lease final ga
     expect(calledBy).toEqual(['bot_lead'])
     expect(afterMismatch.board?.taskId).toBe(taskId)
     expect(afterMismatch.board?.brief).toBe('@Lead coordinate PR #42')
-    expect(afterMismatch.board?.phase).not.toBe('done')
-    expect(afterMismatch.finalId).toBeUndefined()
-    expect(afterMismatch.board?.checkpoint).toMatchObject({
-      kind: 'checkpoint',
-      reasons: ['done claim without recorded evidence']
-    })
+    expect(afterMismatch.board?.phase).toBe('done')
+    expect(afterMismatch.board?.checkpoint).toBeUndefined()
+    expect(afterMismatch.board?.verificationNotes).toEqual(['done claim without recorded evidence'])
     const mismatchLast = afterMismatch.messages.at(-1)!
-    expect(mismatchLast.text.startsWith('[CHECKPOINT]')).toBe(true)
-    expect(mismatchLast.final).toBeFalsy()
+    expect(afterMismatch.finalId).toBe(mismatchLast.id)
+    expect(mismatchLast.text.startsWith('[CHECKPOINT]')).toBe(false)
+    expect(mismatchLast.final).toBe(true)
 
-    // 6. Same-task routed follow-up with matching PR #42 evidence closes cleanly, ignoring the unrelated-scope lease.
+    // 6. Same-task routed follow-up with matching PR #42 evidence closes cleanly with verificationNotes cleared, ignoring the unrelated-scope lease.
     calledBy.length = 0
     await submitBrief(room.id, 'proceed')
 
@@ -342,6 +340,7 @@ describe('E2E: Team mode handoff, artifact evidence, and dispatch lease final ga
     expect(afterClose.board?.taskId).toBe(taskId)
     expect(afterClose.board?.phase).toBe('done')
     expect(afterClose.board?.checkpoint).toBeUndefined()
+    expect(afterClose.board?.verificationNotes).toBeUndefined()
     const finalMsg = afterClose.messages.at(-1)!
     expect(afterClose.finalId).toBe(finalMsg.id)
     expect(finalMsg.final).toBe(true)

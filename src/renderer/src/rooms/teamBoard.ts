@@ -670,6 +670,12 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
 
   const claims = normalizeClaims(rec.claims)
   const checkpoint = normalizeCheckpoint(rec.checkpoint)
+  const verificationNotes = Array.isArray(rec.verificationNotes)
+    ? rec.verificationNotes
+        .filter((n): n is string => typeof n === 'string' && Boolean(n.trim()))
+        .map((n) => cleanEntry(n, MAX_BOARD_ENTRY_CHARS))
+        .slice(0, 8)
+    : undefined
 
   return {
     taskId,
@@ -682,6 +688,7 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
     openQuestions,
     ...(claims ? { claims } : {}),
     ...(checkpoint ? { checkpoint } : {}),
+    ...(verificationNotes && verificationNotes.length > 0 ? { verificationNotes } : {}),
     updatedAt
   }
 }

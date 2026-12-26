@@ -1,12 +1,12 @@
 import { isToolRequest } from './toolRequests'
 import type { CollabRoom, RoomMember, RoomMessage } from './model'
 
-export const DEFAULT_PROMPT_MAX_CHARS = 12_000
+export const DEFAULT_PROMPT_MAX_CHARS = 32_000
 export const MIN_PROMPT_MAX_CHARS = 1_200
 /** Hard ceiling for a single assembled turn prompt (~16k tokens; Large preset uses 48,000). */
 export const MAX_PROMPT_MAX_CHARS = 64_000
-export const DEFAULT_MESSAGE_MAX_CHARS = 1_200
-export const MAX_MESSAGE_MAX_CHARS = 4_000
+export const DEFAULT_MESSAGE_MAX_CHARS = 12_000
+export const MAX_MESSAGE_MAX_CHARS = 32_000
 export const DEFAULT_RECENT_WINDOW = 8
 export const MAX_RECENT_WINDOW = 32
 /** Local stored working memory is decoupled from per-turn prompt injection. */
@@ -77,7 +77,7 @@ export interface RoomPromptBudget {
   memoryMaxChars?: number
   /** Raw recent message window size [1 .. 32]. */
   recentWindow?: number
-  /** Per-message truncation cap inside the recent window [160 .. 4,000]. */
+  /** Per-message truncation cap inside the recent window [160 .. 32,000]. */
   maxMessageChars?: number
 }
 
@@ -112,6 +112,12 @@ const INLINE_FENCE_RE = /(`{3,}|~{3,})[^\r\n]*\1/g
 const LEADING_HANDOFF_RE = /^\s*\[HANDOFF\][\p{Zs}\t]*(\[[^\r\n]*\])[\p{Zs}\t]*(?:\r?\n|$)/iu
 const TRAILING_HANDOFF_RE = /(?:^|\r?\n)[\p{Zs}\t]*\[HANDOFF\][\p{Zs}\t]*(\[[^\r\n]*\])[\p{Zs}\t]*$/iu
 const LEADING_FINAL_RE = /^\s*\[FINAL\](?:[\p{Zs}\t]*\r?\n|[\p{Zs}\t]+|$)/iu
+const STANDALONE_FINAL_LINE_RE = /^[\p{Zs}\t]*\[FINAL\][\p{Zs}\t]*$/iu
+const FENCE_OPEN_RE = /^[\p{Zs}\t]*(?:`{3,}|~{3,})/u
+const BLOCKED_FINAL_INTRO_RE = /^[\p{Zs}\t]*(?:>|\[(?:HANDOFF|TOOL|CHECKPOINT|STATUS|NEEDS[ _-]?YOU|WAITING(?:[ _-]ON[ _-]YOU)?)\])/iu
+const MAX_FINAL_INTRO_LINES = 2
+const MAX_FINAL_INTRO_LINE_CHARS = 240
+const MAX_FINAL_INTRO_TOTAL_CHARS = 360
 const DECISION_PREFIX_RE = /^(?:\[(?:DECISION|DECIDED|AGREED|决定|决策)\][\p{Zs}\t]*[:：-]?[\p{Zs}\t]*|(?:Decision|Decided|Agreed|Conclusion|决定|决策|结论)[\p{Zs}\t]*[:：][\p{Zs}\t]*)/iu
 const CONSTRAINT_PREFIX_RE = /^(?:\[(?:CONSTRAINT|REQUIREMENT|RULE|INVARIANT|约束|限制|要求)\][\p{Zs}\t]*[:：-]?[\p{Zs}\t]*|(?:Constraint|Requirement|Rule|Invariant|约束|限制|要求)[\p{Zs}\t]*[:：][\p{Zs}\t]*)/iu
 const HUMAN_CONSTRAINT_RE = /^(?:Must\b|Do not\b|Don't\b|Never\b|Always\b|Keep\b|Preserve\b|Required\b|必须|不要|禁止|务必|保持)/iu
@@ -158,7 +164,7 @@ export const ROOM_PROMPT_BUDGET_PRESETS: Record<
     maxChars: 48_000,
     memoryMaxChars: 8_000,
     recentWindow: 16,
-    maxMessageChars: 2_000
+    maxMessageChars: 16_000
   }
 }
 
@@ -257,12 +263,84 @@ function clipMultiline(raw: string, maxChars: number): string {
   return sliceSafe(text, 0, maxChars - 1).trimEnd() + '…'
 }
 
+interface FinalMarkerMatch {
+  start: number
+  end: number
+  afterIntro: boolean
+}
+
+function findFinalMarker(text: string): FinalMarkerMatch | undefined {
+  if (!text) return undefined
+  const trimmed = text.trimStart()
+  if (/^\[FINAL\](?:\s|$)/i.test(trimmed)) {
+    const leadingLen = text.length - trimmed.length
+    const line1 = LEADING_FINAL_RE.exec(trimmed)
+    return {
+      start: 0,
+      end: leadingLen + (line1 ? line1[0].length : 7),
+      afterIntro: false
+    }
+  }
+
+  let offset = 0
+  let introLines = 0
+  let introChars = 0
+  while (offset < text.length) {
+    const nl = text.indexOf('\n', offset)
+    const lineEnd = nl === -1 ? text.length : nl
+    const rawLine = text.slice(offset, lineEnd).replace(/\r$/, '')
+    const nextOffset = nl === -1 ? text.length : nl + 1
+    const lineTrimmed = rawLine.trim()
+
+    if (!lineTrimmed) {
+      offset = nextOffset
+      continue
+    }
+
+    if (introLines > 0 && STANDALONE_FINAL_LINE_RE.test(rawLine)) {
+      return { start: offset, end: nextOffset, afterIntro: true }
+    }
+
+    if (FENCE_OPEN_RE.test(rawLine) || BLOCKED_FINAL_INTRO_RE.test(rawLine)) {
+      return undefined
+    }
+
+    introLines++
+    introChars += lineTrimmed.length
+    if (
+      introLines > MAX_FINAL_INTRO_LINES ||
+      lineTrimmed.length > MAX_FINAL_INTRO_LINE_CHARS ||
+      introChars > MAX_FINAL_INTRO_TOTAL_CHARS
+    ) {
+      return undefined
+    }
+
+    offset = nextOffset
+  }
+  return undefined
+}
+
+export function isFinalReplyText(text: string): boolean {
+  return Boolean(findFinalMarker(text))
+}
+
+export function stripFinalMarker(text: string): string {
+  const match = findFinalMarker(text)
+  if (!match) return text
+  if (!match.afterIntro) return text.replace(/^\s*\[FINAL\]\s*/i, '')
+  const before = text.slice(0, match.start).trimEnd()
+  const after = text.slice(match.end).replace(/^(?:[\p{Zs}\t]*\r?\n)+/u, '')
+  if (before && after) return `${before}\n\n${after}`
+  return before || after
+}
+
 /** Strips room coordination control lines for plain-assistant (Hark) frames and summaries. */
 export function stripRoomProtocolLines(text: string): string {
-  return text
-    .replace(LEADING_HANDOFF_RE, '')
-    .replace(TRAILING_HANDOFF_RE, '')
-    .replace(LEADING_FINAL_RE, '')
+  return stripFinalMarker(
+    text
+      .replace(LEADING_HANDOFF_RE, '')
+      .replace(TRAILING_HANDOFF_RE, '')
+  )
     .replace(TEAM_CONTROL_LINE_RE, '')
     .trimStart()
 }

@@ -718,6 +718,44 @@ export function setRoomTaskLead(roomId: string, botId: string): void {
   })
 }
 
+export function markRoomGoalDone(roomId: string): void {
+  update(roomId, (r) => {
+    if (!r.board) return r
+    const { checkpoint: _cleared, ...rest } = r.board
+    return {
+      ...r,
+      board: {
+        ...rest,
+        phase: 'done',
+        updatedAt: Date.now()
+      }
+    }
+  })
+}
+
+export async function continueRoomGoal(roomId: string): Promise<void> {
+  if (runs.has(roomId)) return
+  const room = roomById(roomId)
+  if (!room || room.mode !== 'team' || room.coordinatorId || !room.board) return
+  const lead = room.board.leadBotId
+    ? room.members.find((m) => m.botId === room.board!.leadBotId)
+    : undefined
+  if (!lead) return
+  update(roomId, (r) => {
+    if (!r.board) return r
+    const { checkpoint: _cleared, ...rest } = r.board
+    return {
+      ...r,
+      board: {
+        ...rest,
+        phase: r.board.phase === 'done' ? 'executing' : r.board.phase,
+        updatedAt: Date.now()
+      }
+    }
+  })
+  await submitBrief(roomId, 'Continue from checkpoint and finish with [FINAL].')
+}
+
 function setError(id: string, error?: string) {
   useRooms.setState((s) => ({ errors: { ...s.errors, [id]: error } }))
 }
@@ -1350,7 +1388,7 @@ async function memberReply(
       if (cleaned) { cleanedTail = cleaned; break }
     }
     const finalBubble = (member.platform === 'grok' || member.platform === 'meta-muse') &&
-      cleanedTail && isFinal(cleanedTail) && !isFinal(reply.text) ? cleanedTail : undefined
+      cleanedTail && cleanedTail !== reply.text && isFinal(cleanedTail) && !/^\[FINAL\](?:\s|$)/i.test(reply.text.trimStart()) ? cleanedTail : undefined
     const sessionRotated = Boolean(requestedSessionId && finalSessionId && finalSessionId !== requestedSessionId)
     return { ...reply, finalBubble, sessionId: finalSessionId, hermesSessionKey, sessionRotated }
   }
@@ -2120,11 +2158,12 @@ async function executeTeamMemberTurn(
     latest,
     reply.media.length > 0
   )
-  // A team lead's [FINAL] closes the goal only when the board shows nothing left open; otherwise it
-  // is recorded as a checkpoint: the round stops, the goal stays open.
+  // A team lead's [FINAL] always closes the goal; evaluateFinalGate records non-blocking
+  // verification warnings on the board instead of downgrading [FINAL] to a stuck [CHECKPOINT].
   const isTeamRoom = !latest.coordinatorId && latest.mode === 'team'
+  const done = opts.isLeadTurn && classified.kind === 'final'
   const finalGate =
-    opts.isLeadTurn && classified.kind === 'final' && isTeamRoom && latest.board
+    done && isTeamRoom && latest.board
       ? await (async () => {
           const board = latest.board!
           const finalText = stripFinalPrefix(classified.text)
@@ -2138,21 +2177,19 @@ async function executeTeamMemberTurn(
         })()
       : undefined
   signal.throwIfAborted()
-  const downgradedFinal = Boolean(finalGate && !finalGate.ok)
-  const explicitCheckpoint = opts.isLeadTurn && isTeamRoom ? checkpointMarker(finalBubble ?? reply.text) : undefined
-  const done = opts.isLeadTurn && classified.kind === 'final' && !downgradedFinal
+  const explicitCheckpoint = !done && opts.isLeadTurn && isTeamRoom ? checkpointMarker(finalBubble ?? reply.text) : undefined
   const toolRequest = classified.kind === 'tool'
   const targets = classified.kind === 'post' ? classified.botIds : []
-  const rawPostText = finalBubble
+  const hasHandoffTargets = targets.some((bid) => bid !== member.botId && latest.members.some((m) => m.botId === bid))
+  const postText = finalBubble
     ? [
         done ? '[FINAL]' : '',
         reply.text.slice(0, -finalBubble.length).trimEnd(),
-        done || downgradedFinal ? stripFinalPrefix(classified.text) : classified.text
+        done ? stripFinalPrefix(classified.text) : classified.text
       ]
         .filter(Boolean)
         .join('\n\n')
     : classified.text
-  const postText = downgradedFinal ? `[CHECKPOINT]\n${stripFinalPrefix(rawPostText)}` : rawPostText
 
   const post: RoomMessage = {
     id: postId,
@@ -2196,15 +2233,28 @@ async function executeTeamMemberTurn(
       if (board) {
         board = applyReplyUpdatesToBoard(board, member.botId, member.name, post.text, 'done')
         if (done) {
-          const { checkpoint: _closed, ...rest } = board
-          board = { ...rest, phase: 'done', updatedAt: Date.now() }
-        } else if (finalGate && !finalGate.ok) {
-          board = { ...board, checkpoint: { kind: finalGate.kind, at: Date.now(), reasons: finalGate.reasons }, updatedAt: Date.now() }
-        } else if (explicitCheckpoint) {
+          const { checkpoint: _closed, verificationNotes: _prevNotes, ...rest } = board
+          const verificationNotes = finalGate && !finalGate.ok && finalGate.reasons.length > 0
+            ? finalGate.reasons
+            : undefined
+          board = {
+            ...rest,
+            phase: 'done',
+            ...(verificationNotes ? { verificationNotes } : {}),
+            updatedAt: Date.now()
+          }
+        } else if (explicitCheckpoint === 'needs_user' || (explicitCheckpoint === 'checkpoint' && !hasHandoffTargets)) {
+          const { verificationNotes: _prevNotes, ...rest } = board
           const open = board.items
             .filter((i) => i.ownerBotId !== member.botId && (i.status === 'running' || i.status === 'background' || i.status === 'pending' || i.status === 'failed'))
             .map((i) => `${i.ownerName}: ${i.status}`)
-          board = { ...board, checkpoint: { kind: explicitCheckpoint, at: Date.now(), reasons: open }, updatedAt: Date.now() }
+          const reasons = explicitCheckpoint === 'needs_user' && board.openQuestions.length > 0
+            ? [...open, ...board.openQuestions]
+            : open
+          board = { ...rest, checkpoint: { kind: explicitCheckpoint, at: Date.now(), reasons }, updatedAt: Date.now() }
+        } else if (opts.isLeadTurn && board.checkpoint) {
+          const { checkpoint: _cleared, ...rest } = board
+          board = { ...rest, updatedAt: Date.now() }
         }
         recordReplyArtifacts({ roomId: r.id, taskId: board.taskId, botId: member.botId, botName: member.name, text: post.text })
       }
@@ -2342,6 +2392,7 @@ async function runTeamLeadLoop(
     // Lead dispatched one or more peers for the next parallel wave.
     const latest = roomById(id)
     if (!latest) break
+    if (latest.board?.checkpoint?.kind === 'needs_user') break
     const targetIds = [...new Set(classified.botIds)].filter((bid) => bid !== lead.botId)
     const targetMembers = targetIds
       .map((bid) => latest.members.find((m) => m.botId === bid))

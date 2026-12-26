@@ -15,7 +15,7 @@ import {
 } from '@/workspace/roomTasks'
 import type { CollabRoom, RoomBoardItemStatus, RoomBoardPhase, RoomMember } from './model'
 import { focusRoomMessage } from './roomFocus'
-import { setRoomTaskLead, useRooms } from './roomStore'
+import { continueRoomGoal, markRoomGoalDone, setRoomTaskLead, useRooms } from './roomStore'
 
 export const MAX_VISIBLE_ROOM_TASKS = 8
 
@@ -350,6 +350,15 @@ function TeamBoardStrip({ room }: { room: CollabRoom }) {
                 ])}
               </span>
             )}
+            {board && board.phase === 'done' && !board.checkpoint && board.verificationNotes && board.verificationNotes.length > 0 && (
+              <span
+                data-testid="team-board-unverified-chip"
+                title={board.verificationNotes.join('; ')}
+                className="inline-flex shrink-0 items-center rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+              >
+                {desktopCopy('待核验', 'Unverified')}
+              </span>
+            )}
             {activeSpeakers && activeSpeakers.length >= 2 && (
               <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-accent-50 px-2 py-0.5 text-[11px] font-medium text-accent-600">
                 <span aria-hidden className="size-1.5 animate-pulse rounded-full bg-accent-600" />
@@ -367,6 +376,34 @@ function TeamBoardStrip({ room }: { room: CollabRoom }) {
               <ChevronUp aria-hidden className="size-3.5 shrink-0 text-ink-muted" />
             )}
           </button>
+
+          {board?.checkpoint && (
+            <div
+              className="inline-flex shrink-0 items-center gap-1"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  void continueRoomGoal(room.id)
+                }}
+                className="inline-flex items-center rounded-full bg-accent-50 px-2 py-0.5 text-[11px] font-medium text-accent-600 transition-colors hover:bg-accent-100"
+              >
+                {desktopCopy('继续', 'Continue')}
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  markRoomGoalDone(room.id)
+                }}
+                className="inline-flex items-center rounded-full border border-line bg-main px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+              >
+                {desktopCopy('标记完成', 'Mark done')}
+              </button>
+            </div>
+          )}
 
           <label
             className="inline-flex shrink-0 items-center gap-1 rounded-full border border-line bg-main px-2 py-0.5 text-[11px] text-ink-secondary"
@@ -416,6 +453,38 @@ function TeamBoardStrip({ room }: { room: CollabRoom }) {
                     </span>
                   )
                 })}
+              </div>
+            )}
+
+            {board.checkpoint && board.checkpoint.reasons.length > 0 && (
+              <div className="text-[11.5px]" data-testid="team-board-checkpoint-reasons">
+                <p className="font-medium text-amber-700 dark:text-amber-300">
+                  {board.checkpoint.kind === 'needs_user'
+                    ? desktopCopy('需要你确认', 'Needs your input')
+                    : desktopCopy('检查点说明', 'Checkpoint notes')}
+                </p>
+                <ul className="mt-0.5 space-y-0.5 pl-3 text-ink-secondary">
+                  {board.checkpoint.reasons.map((reason, i) => (
+                    <li key={i} className="list-disc break-words">
+                      {reason}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {board.phase === 'done' && !board.checkpoint && board.verificationNotes && board.verificationNotes.length > 0 && (
+              <div className="text-[11.5px]" data-testid="team-board-verification-notes">
+                <p className="font-medium text-amber-700 dark:text-amber-300">
+                  {desktopCopy('待核验说明', 'Verification notes')}
+                </p>
+                <ul className="mt-0.5 space-y-0.5 pl-3 text-ink-secondary">
+                  {board.verificationNotes.map((note, i) => (
+                    <li key={i} className="list-disc break-words">
+                      {note}
+                    </li>
+                  ))}
+                </ul>
               </div>
             )}
 

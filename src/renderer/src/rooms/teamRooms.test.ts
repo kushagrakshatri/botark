@@ -1,4 +1,4 @@
-import { normalizeRoomBoard } from './teamBoard'
+import { evaluateFinalGate, normalizeRoomBoard } from './teamBoard'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -18,9 +18,12 @@ import type { Bot, BotAccount } from '@/types'
 import { createMobileSnapshotBuilder } from '@/services/mobileSnapshotBuilder'
 import {
   advanceRoomMemory,
+  classifyRoomReply,
   electTaskLead,
+  isFinal,
   parseLeadNomination,
   roomFailureNotice,
+  stripFinalPrefix,
   turnPrompt,
   type CollabRoom,
   type RoomBoard,
@@ -29,6 +32,8 @@ import {
 import { RoomGoalStrip } from './RoomGoalStrip'
 import {
   appendSpontaneousBotMessage,
+  continueRoomGoal,
+  markRoomGoalDone,
   setRoomTaskLead,
   stopRoom,
   submitBrief,
@@ -228,11 +233,12 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
 
     const finalRoom = useRooms.getState().rooms[0]!
     expect(finalRoom.board?.leadBotId).toBe('bot_muse')
-    // Dot's open question for the user keeps the goal open: the [FINAL] becomes a "waiting for you" checkpoint.
-    expect(finalRoom.board?.phase).not.toBe('done')
-    expect(finalRoom.board?.checkpoint).toMatchObject({ kind: 'needs_user', reasons: ['1 open question(s) for you'] })
-    expect(finalRoom.messages.at(-1)?.text.startsWith('[CHECKPOINT]')).toBe(true)
-    expect(finalRoom.messages.at(-1)?.final).toBeFalsy()
+    // Lead's [FINAL] closes cleanly as done and records Dot's open question as non-blocking verificationNotes.
+    expect(finalRoom.board?.phase).toBe('done')
+    expect(finalRoom.board?.checkpoint).toBeUndefined()
+    expect(finalRoom.board?.verificationNotes).toEqual(['1 open question(s) for you'])
+    expect(finalRoom.messages.at(-1)?.text.startsWith('[CHECKPOINT]')).toBe(false)
+    expect(finalRoom.messages.at(-1)?.final).toBe(true)
     expect(finalRoom.leadHistory).toEqual(['bot_muse'])
     expect(finalRoom.board?.decisions).toContain('Keep manual/auto modes backward compatible.')
     expect(finalRoom.board?.decisions).toContain('Adopt parallel waves.')
@@ -457,13 +463,15 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(parkedHark?.taskId).toBe(afterWave.board?.taskId)
     expect(parkedHark?.attemptId).toBeTruthy()
     expect(afterWave.board?.items.find((i) => i.ownerBotId === 'bot_muse')?.status).toBe('done')
-    // The lead's [FINAL] while Hark still works in background is downgraded to a checkpoint.
-    expect(afterWave.board?.phase).not.toBe('done')
-    expect(afterWave.board?.checkpoint?.kind).toBe('checkpoint')
-    expect(afterWave.board?.checkpoint?.reasons).toContain('Hark working in background')
-    expect(afterWave.messages.find((m) => m.authorBotId === 'bot_dot' && m.text.includes('interim synthesis'))?.text.startsWith('[CHECKPOINT]')).toBe(true)
-    // It survives a reload.
-    expect(normalizeRoomBoard(JSON.parse(JSON.stringify(afterWave.board)))?.checkpoint?.reasons).toContain('Hark working in background')
+    // The lead's [FINAL] closes as done with non-blocking verificationNotes while Hark continues in background.
+    expect(afterWave.board?.phase).toBe('done')
+    expect(afterWave.board?.checkpoint).toBeUndefined()
+    expect(afterWave.board?.verificationNotes).toContain('Hark working in background')
+    const leadFinalMsg = afterWave.messages.find((m) => m.authorBotId === 'bot_dot' && m.text.includes('interim synthesis'))
+    expect(leadFinalMsg?.final).toBe(true)
+    expect(leadFinalMsg?.text.startsWith('[CHECKPOINT]')).toBe(false)
+    // verificationNotes survive a reload.
+    expect(normalizeRoomBoard(JSON.parse(JSON.stringify(afterWave.board)))?.verificationNotes).toContain('Hark working in background')
     // No failure notice should be posted for a background continuation
     expect(afterWave.messages.some((m) => m.notice && m.text.includes('Hark'))).toBe(false)
 
@@ -828,5 +836,203 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     } finally {
       usePrefsStore.setState({ locale: prevLocale })
     }
+  })
+
+  it('closes [FINAL] with unverified claims as done with verificationNotes and renders the Unverified chip', async () => {
+    const roster = makeRoster().slice(0, 2)
+    setupTeamRoom({
+      roster,
+      handler: async () => '[FINAL]\nAll 3,310 tests passed and PR #77 is merged.'
+    })
+
+    await submitBrief('room_team', '@Dot ship PR #77')
+
+    const room = useRooms.getState().rooms[0]!
+    const finalMsg = room.messages.at(-1)!
+    expect(finalMsg.final).toBe(true)
+    expect(finalMsg.text.startsWith('[CHECKPOINT]')).toBe(false)
+    expect(room.finalId).toBe(finalMsg.id)
+    expect(room.board?.phase).toBe('done')
+    expect(room.board?.checkpoint).toBeUndefined()
+    expect(room.board?.verificationNotes).toEqual(['done claim without recorded evidence'])
+
+    // evaluateFinalGate itself still reports ok: false with the exact reason.
+    expect(evaluateFinalGate(room.board!, 'bot_dot', stripFinalPrefix(finalMsg.text))).toMatchObject({
+      ok: false,
+      reasons: ['done claim without recorded evidence']
+    })
+
+    const prevLocale = usePrefsStore.getState().locale
+    usePrefsStore.setState({ locale: 'en' })
+    try {
+      const html = renderToStaticMarkup(createElement(RoomGoalStrip, { room }))
+      expect(html).toContain('Unverified')
+      expect(html).toContain('done claim without recorded evidence')
+    } finally {
+      usePrefsStore.setState({ locale: prevLocale })
+    }
+  })
+
+  it('pauses on explicit [NEEDS YOU] with Continue / Mark done actions and supports markRoomGoalDone and continueRoomGoal', async () => {
+    const roster = makeRoster().slice(0, 2)
+    let calls = 0
+    setupTeamRoom({
+      roster,
+      handler: async () => {
+        calls++
+        if (calls === 1) {
+          return '[NEEDS YOU]\n[QUESTION] Approve production deploy?\nWaiting on your sign-off.'
+        }
+        return '[FINAL]\nDeployment plan confirmed.'
+      }
+    })
+
+    await submitBrief('room_team', '@Dot prepare deploy')
+
+    const paused = useRooms.getState().rooms[0]!
+    expect(paused.board?.phase).not.toBe('done')
+    expect(paused.board?.checkpoint?.kind).toBe('needs_user')
+    expect(paused.board?.checkpoint?.reasons).toContain('Approve production deploy?')
+    expect(paused.finalId).toBeUndefined()
+
+    const prevLocale = usePrefsStore.getState().locale
+    usePrefsStore.setState({ locale: 'en' })
+    try {
+      const html = renderToStaticMarkup(createElement(RoomGoalStrip, { room: paused }))
+      expect(html).toContain('Continue')
+      expect(html).toContain('Mark done')
+      expect(html).toContain('Approve production deploy?')
+    } finally {
+      usePrefsStore.setState({ locale: prevLocale })
+    }
+
+    // markRoomGoalDone clears checkpoint and sets phase to done.
+    markRoomGoalDone('room_team')
+    const markedDone = useRooms.getState().rooms[0]!
+    expect(markedDone.board?.checkpoint).toBeUndefined()
+    expect(markedDone.board?.phase).toBe('done')
+
+    // Re-attach a needs_user checkpoint and verify continueRoomGoal clears it and dispatches to the Lead.
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.id === 'room_team' && r.board
+          ? {
+              ...r,
+              board: {
+                ...r.board,
+                phase: 'executing',
+                openQuestions: [],
+                checkpoint: { kind: 'needs_user', at: Date.now(), reasons: ['Need approval'] }
+              }
+            }
+          : r
+      )
+    }))
+    await continueRoomGoal('room_team')
+    const resumed = useRooms.getState().rooms[0]!
+    expect(calls).toBe(2)
+    expect(resumed.board?.checkpoint).toBeUndefined()
+    expect(resumed.board?.phase).toBe('done')
+    expect(resumed.messages.at(-1)?.final).toBe(true)
+  })
+
+  it('recognizes [FINAL] on its own line after a short intro sentence while ignoring fenced code blocks and quoted examples', async () => {
+    const roster = makeRoster().slice(0, 2)
+    const introFinal = "I'll audit both files alone.\n\n[FINAL]\nBoth modules are clean and consistent."
+    expect(isFinal(introFinal)).toBe(true)
+    expect(stripFinalPrefix(introFinal)).toBe("I'll audit both files alone.\n\nBoth modules are clean and consistent.")
+
+    const fencedFinal = 'Here is the protocol format:\n```\n[FINAL]\nDone.\n```'
+    expect(isFinal(fencedFinal)).toBe(false)
+    expect(stripFinalPrefix(fencedFinal)).toBe(fencedFinal)
+
+    const quotedFinal = '> [FINAL]\n> Quoted example only.'
+    expect(isFinal(quotedFinal)).toBe(false)
+
+    const handoffThenFinal = '[HANDOFF] ["bot_muse"]\n[FINAL]\n@Muse please review.'
+    expect(isFinal(handoffThenFinal)).toBe(false)
+
+    const sampleRoom: CollabRoom = {
+      id: 'room_intro_final',
+      title: 'Audit',
+      brief: 'Audit both files',
+      members: roster,
+      mode: 'team',
+      limit: 8,
+      board: {
+        taskId: 't1',
+        brief: 'Audit both files',
+        leadBotId: 'bot_dot',
+        phase: 'executing',
+        wave: 1,
+        items: [],
+        decisions: [],
+        openQuestions: [],
+        updatedAt: 1
+      },
+      messages: []
+    }
+    expect(classifyRoomReply(introFinal, 'bot_dot', roster, sampleRoom)).toEqual({
+      kind: 'final',
+      text: introFinal
+    })
+    expect(classifyRoomReply(fencedFinal, 'bot_dot', roster, sampleRoom)).toMatchObject({
+      kind: 'post'
+    })
+    expect(classifyRoomReply(handoffThenFinal, 'bot_dot', roster, sampleRoom)).toEqual({
+      kind: 'post',
+      text: '[FINAL]\n@Muse please review.',
+      botIds: ['bot_muse']
+    })
+
+    // End-to-end team turn: intro line before [FINAL] closes the board as done.
+    setupTeamRoom({
+      roster,
+      handler: async () => introFinal
+    })
+    await submitBrief('room_team', '@Dot audit both files')
+    const room = useRooms.getState().rooms[0]!
+    expect(room.board?.phase).toBe('done')
+    expect(room.messages.at(-1)?.final).toBe(true)
+    expect(room.finalId).toBe(room.messages.at(-1)?.id)
+    expect(stripFinalPrefix(room.messages.at(-1)!.text)).toBe(
+      "I'll audit both files alone.\n\nBoth modules are clean and consistent."
+    )
+  })
+
+  it('preserves a 10,000-char human brief without truncation in a Wave 2 peer handoff prompt under default budget', async () => {
+    const roster = makeRoster().slice(0, 2) // Dot, Muse
+    const sentinelStart = 'START_SENTINEL_FILE_A'
+    const sentinelMid = 'MIDDLE_SENTINEL_FUNCTION_B'
+    const sentinelEnd = 'END_SENTINEL_ASSERTION_C'
+    const fillerChunk = 'const checkInvariant = (value: number) => value > 0;\n'
+    const body = fillerChunk.repeat(Math.ceil(10_200 / fillerChunk.length)).slice(0, 10_000)
+    const longBrief = `@Dot ${sentinelStart}\n${body.slice(0, 5_000)}\n${sentinelMid}\n${body.slice(5_000)}\n${sentinelEnd}`
+    expect(longBrief.length).toBeGreaterThanOrEqual(10_000)
+
+    let leadCalls = 0
+    let peerPrompt = ''
+    setupTeamRoom({
+      roster,
+      handler: async (member, message) => {
+        if (member.botId === 'bot_dot') {
+          leadCalls++
+          if (leadCalls === 1) {
+            return '[HANDOFF] ["bot_muse"]\n@Muse please audit the full code brief above.'
+          }
+          return '[FINAL]\nSynthesized audit complete.'
+        }
+        peerPrompt = message.text
+        return 'Muse audited every section of the 10k brief.'
+      }
+    })
+
+    await submitBrief('room_team', longBrief)
+
+    expect(peerPrompt).toContain(sentinelStart)
+    expect(peerPrompt).toContain(sentinelMid)
+    expect(peerPrompt).toContain(sentinelEnd)
+    expect(peerPrompt).toContain(longBrief)
+    expect(peerPrompt).not.toContain('[truncated')
   })
 })

@@ -4,10 +4,12 @@ import { isToolRequest } from './toolRequests'
 import {
   DEFAULT_MEMORY_MAX_CHARS,
   effectiveMemoryPromptChars,
+  isFinalReplyText,
   normalizeTurnPromptOptions,
   resolveTurnMemory,
   roomMemoryBlock,
   sliceSafe,
+  stripFinalMarker,
   stripRoomProtocolLines,
   truncateRoomMessage,
   type RoomMemory,
@@ -154,6 +156,8 @@ export interface RoomBoard {
   claims?: RoomBoardClaim[]
   /** Optional, additive: the round stopped but the goal is open (work continues, or waiting on the user). */
   checkpoint?: RoomBoardCheckpoint
+  /** Optional, additive: non-blocking verification warnings attached when [FINAL] closed with unverified claims or open items. */
+  verificationNotes?: string[]
   updatedAt: number
 }
 
@@ -408,7 +412,7 @@ export function classifyRoomReply(reply: string, speakerId: string, roster: Room
   const handoff = explicitHandoff(reply)
   let text = handoff?.text ?? reply
 
-  if (canFinalize && isFinal(reply)) {
+  if (canFinalize && !handoff && isFinal(reply)) {
     const body = stripFinalPrefix(reply)
     if (!body.trim() && !hasMedia) return { kind: 'post', text: body, botIds: [] }
     const target = canDelegate ? directHandoff(body, roster) : undefined
@@ -598,7 +602,7 @@ export function turnPrompt(
       ? teamPhase === 'kickoff'
         ? `Please help with the user’s request below. Share your sharpest angle, risks, or evidence concisely, and state the concrete part you propose to own. Skip filler pleasantries.\n\n${TEAM_WORKING_RULES_PLAIN}`
         : isTeamLead
-          ? `You are leading this task for the team. Coordinate teammates by @Name when parallel input or review is needed, or provide a clear final synthesis covering consensus, disagreements, artifacts, and next action.\n\n${TEAM_WORKING_RULES_PLAIN}`
+          ? `You are leading this task for the team. Coordinate teammates by @Name when parallel input or review is needed, or provide a clear final synthesis covering consensus, disagreements, artifacts, and next action. When synthesizing peer replies, preserve every verified peer finding — never silently drop a peer finding (if you reject one, name it briefly under Excluded:).\n\n${TEAM_WORKING_RULES_PLAIN}`
           : `Please focus directly on executing or critiquing your assigned part of the user’s request using the team status and discussion below. Skip filler pleasantries; your output will be folded into the lead’s next review.\n\n${TEAM_WORKING_RULES_PLAIN}`
       : [
           `Collaboration room: ${room.title}. You are @${member.name}.`,
@@ -609,9 +613,10 @@ export function turnPrompt(
               ? [
                   'You are the Elected Lead for this task. Coordinate parallel waves by addressing multiple peers at once (@A @B or [HANDOFF] ["<idA>", "<idB>"] on line 1) so they run concurrently; their outputs return to you together after the wave settles.',
                   'Run a parallel peer-critique wave on actual artifacts when warranted. Record key takeaways with optional [DECISION] / [QUESTION] / [ARTIFACT] lines.',
+                  'When synthesizing peer replies, preserve every verified peer finding — never silently drop a peer finding (if you reject one, name it briefly under Excluded:).',
                   `Bot IDs: ${botIds}.`,
-                  'Emit [FINAL] on its own first line ONLY when the user\'s goal is done and verified (Consensus · Disagreements · Artifacts with proof). ' +
-                    'If anything is still running, in the background, pending, failed, or awaiting the user\'s approval, start with [CHECKPOINT] instead (Progress · Remaining · Owner) or [NEEDS YOU] when only the user can unblock it. BotArk downgrades an unsupported [FINAL] to a checkpoint.'
+                  'Emit [FINAL] on its own line when you are ready to deliver the final answer (Consensus · Disagreements · Artifacts with proof). ' +
+                    'Emit [NEEDS YOU] on line 1 only when the team must pause for a human decision, approval, or input that only the user can provide.'
                 ].join('\n\n')
               : `Focus directly on executing or critiquing your assigned piece (no filler pleasantries). Your output returns automatically to the Elected Lead${teamLeadMember ? ` (@${teamLeadMember.name})` : ''} once this parallel wave settles. Optional board lines: [DECISION] ..., [QUESTION] ..., [ARTIFACT] <url>.`,
           TEAM_WORKING_RULES_PROTOCOL
@@ -636,9 +641,9 @@ export function turnPrompt(
         (!room.coordinatorId || isCoordinator) &&
           (compactFrame
             ? 'Use [FINAL] on its own first line only when no teammate needs to speak and you are giving the final answer.' +
-              (isTeam ? ' In a team, [FINAL] means the goal is done and verified with proof; if work is still running, pending, failed or awaiting approval, start with [CHECKPOINT] (progress, what is left, who owns it) or [NEEDS YOU] (a decision only the user can make).' : '')
+              (isTeam ? ' In a team, emit [FINAL] when ready to deliver the final answer, or [NEEDS YOU] when only the user can decide or unblock the next step.' : '')
             : 'Use [FINAL] on its own first line only when no teammate needs to speak anymore and you are giving the final answer to the user.' +
-              (isTeam ? ' In a team, [FINAL] means the user\'s goal is done and verified with proof. If work is still running, in the background, pending, failed, or awaiting approval, start with [CHECKPOINT] instead (progress, what is left, who owns it), or [NEEDS YOU] when only the user can unblock it.' : ''))
+              (isTeam ? ' In a team, emit [FINAL] when ready to deliver the final answer, or [NEEDS YOU] when only the user can decide or unblock the next step.' : ''))
       ].filter(Boolean).join('\n\n'))
 
   const teamBoardSection = isTeam && room.board
@@ -650,7 +655,7 @@ export function turnPrompt(
 
   const briefIndex = room.messages.findLastIndex(isHumanRoomMessage)
   const currentBriefKey = roomBriefKey(room)
-  const briefCap = Math.min(3_600, Math.max(480, Math.floor(opts.maxChars * 0.35)))
+  const briefCap = Math.min(16_000, Math.max(480, Math.floor(opts.maxChars * 0.5)))
   const briefLabel = plainAssistant ? 'User request:\n' : 'Human brief: '
   const buildBriefSection = (missedBrief: RoomMessage | undefined): string => {
     if (missedBrief) {
@@ -792,11 +797,11 @@ export function turnPrompt(
 }
 
 export function isFinal(text: string): boolean {
-  return /^\[FINAL\](?:\s|$)/i.test(text.trimStart())
+  return isFinalReplyText(text)
 }
 
 export function stripFinalPrefix(text: string): string {
-  return text.replace(/^\s*\[FINAL\]\s*/i, '')
+  return stripFinalMarker(text)
 }
 
 const PROTOCOL_TAG_NAMES = new Set(['event-ref', 'elicitation', 'elicitationsgroup'])

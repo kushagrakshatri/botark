@@ -79,7 +79,7 @@ describe('Issue #249: decoupled room memory storage vs prompt injection budgets'
     expect(DEFAULT_MEMORY_MAX_CHARS).toBeGreaterThanOrEqual(32_000)
     expect(MAX_MEMORY_MAX_CHARS).toBe(64_000)
     expect(DEFAULT_MEMORY_PROMPT_CHARS).toBe(2_200)
-    expect(DEFAULT_PROMPT_MAX_CHARS).toBe(12_000)
+    expect(DEFAULT_PROMPT_MAX_CHARS).toBe(32_000)
 
     const messages = denseDiscussion(90)
     const room = advanceRoomMemory(makeRoom(messages), { now: 100 })
@@ -117,16 +117,16 @@ describe('Issue #249: decoupled room memory storage vs prompt injection budgets'
   it('resolves preset defaults and clamps custom numeric overrides within safe bounds', () => {
     expect(MAX_PROMPT_MAX_CHARS).toBe(64_000)
     expect(resolveRoomPromptBudget(undefined)).toMatchObject({
-      maxChars: 12_000,
+      maxChars: 32_000,
       memoryMaxChars: 2_200,
       recentWindow: 8,
-      maxMessageChars: 1_200
+      maxMessageChars: 12_000
     })
     expect(resolveRoomPromptBudget({ preset: 'default' })).toMatchObject({
-      maxChars: 12_000,
+      maxChars: 32_000,
       memoryMaxChars: 2_200,
       recentWindow: 8,
-      maxMessageChars: 1_200
+      maxMessageChars: 12_000
     })
     expect(resolveRoomPromptBudget({ preset: 'compact' })).toMatchObject({
       maxChars: 6_000,
@@ -136,7 +136,8 @@ describe('Issue #249: decoupled room memory storage vs prompt injection budgets'
     expect(resolveRoomPromptBudget({ preset: 'large' })).toMatchObject({
       maxChars: 48_000,
       memoryMaxChars: 8_000,
-      recentWindow: 16
+      recentWindow: 16,
+      maxMessageChars: 16_000
     })
     expect(resolveRoomPromptBudget({
       preset: 'custom',
@@ -160,7 +161,7 @@ describe('Issue #249: decoupled room memory storage vs prompt injection budgets'
       maxChars: 1_200,
       memoryMaxChars: 24_000,
       recentWindow: 1,
-      maxMessageChars: 4_000
+      maxMessageChars: 32_000
     })
 
     expect(normalizeRoomPromptBudget(undefined)).toBeUndefined()
