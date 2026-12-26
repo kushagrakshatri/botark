@@ -178,15 +178,22 @@ describe('capability-aware routing', () => {
     expect([...ev.keys()].sort()).toEqual(['bot_grok', 'bot_hark'])
   })
 
-  it('sends a repo go-ahead to a member with GitHub evidence, and falls back to recency without any', () => {
+  it('never moves a go-ahead to another member, whatever the evidence', () => {
     const prior = board({ leadBotId: 'bot_dot' })
     const messages = [msg('bot_dot', 'Ready. Want me to merge PR #4?')]
     const evidence = new Map([['bot_hark', new Set(['github' as const])]])
-    expect(pickRoutedResponder('continue', [hark, dot, grok], prior, messages, evidence)?.botId).toBe('bot_hark')
-    expect(pickRoutedResponder('continue', [hark, dot, grok], prior, messages, new Map())?.botId).toBe('bot_dot')
-    // Lead with evidence keeps it; non-repo go-aheads ignore evidence.
-    expect(pickRoutedResponder('continue', [hark, dot, grok], prior, messages, new Map([['bot_dot', new Set(['github' as const])]]))?.botId).toBe('bot_dot')
-    expect(pickRoutedResponder('continue', [hark, dot, grok], prior, [msg('bot_dot', 'Want me to book it?')], evidence)?.botId).toBe('bot_dot')
+    expect(pickRoutedResponder('continue', [hark, dot, grok], prior, messages, evidence, 'yup go ahead')?.botId).toBe('bot_dot')
+  })
+
+  it('uses evidence only to steer a status question, falling back to recency', () => {
+    const prior = board({
+      leadBotId: 'bot_dot',
+      items: [{ id: 'i', ownerBotId: 'bot_dot', ownerName: 'Dot', summary: 'x', status: 'done', updatedAt: 5 }]
+    })
+    const evidence = new Map([['bot_hark', new Set(['github' as const])]])
+    expect(pickRoutedResponder('quick', [hark, dot, grok], prior, [], evidence, 'is the PR merged?')?.botId).toBe('bot_hark')
+    expect(pickRoutedResponder('quick', [hark, dot, grok], prior, [], new Map(), 'is the PR merged?')?.botId).toBe('bot_dot')
+    expect(pickRoutedResponder('quick', [hark, dot, grok], prior, [], evidence, 'app swap done?')?.botId).toBe('bot_dot')
   })
 })
 
@@ -201,5 +208,19 @@ describe('upsertBoardItem with background work', () => {
     const next = upsertBoardItem(b, { ownerBotId: 'bot_hark', ownerName: 'Hark', summary: 'done', status: 'done', updatedAt: 3 })
     expect(next.items.find((i) => i.id === 'bg')?.status).toBe('background')
     expect(next.items.find((i) => i.id === 'fg')?.status).toBe('done')
+  })
+})
+
+describe('same-agent background and foreground', () => {
+  it('gives an owner whose only item is background a distinct foreground item', () => {
+    const b = board({
+      items: [{ id: 'bg', ownerBotId: 'bot_hark', ownerName: 'Hark', summary: 'long build', status: 'background', updatedAt: 1, sessionId: 's1' } as never]
+    })
+    const running = upsertBoardItem(b, { ownerBotId: 'bot_hark', ownerName: 'Hark', summary: 'go-ahead', status: 'running', updatedAt: 2 })
+    expect(running.items).toHaveLength(2)
+    expect(running.items.find((i) => i.id === 'bg')).toMatchObject({ status: 'background', sessionId: 's1' })
+    const done = applyReplyUpdatesToBoard(running, 'bot_hark', 'Hark', 'Merged.', 'done', 3)
+    expect(done.items.find((i) => i.id === 'bg')?.status).toBe('background')
+    expect(done.items.filter((i) => i.ownerBotId === 'bot_hark' && i.status === 'done')).toHaveLength(1)
   })
 })

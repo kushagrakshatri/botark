@@ -387,11 +387,15 @@ export function upsertBoardItem(
   const ownerForegroundIdx = patch.itemId
     ? -1
     : board.items.findLastIndex((item) => item.ownerBotId === patch.ownerBotId && item.status !== 'background')
+  // An owner whose only items are background gets a distinct foreground item; only a `background`
+  // patch may update an existing background item by owner.
   const existingIdx = patch.itemId
     ? board.items.findIndex((item) => item.id === patch.itemId)
     : ownerForegroundIdx >= 0
       ? ownerForegroundIdx
-      : board.items.findIndex((item) => item.ownerBotId === patch.ownerBotId)
+      : patch.status === 'background'
+        ? board.items.findLastIndex((item) => item.ownerBotId === patch.ownerBotId)
+        : -1
   const existing = existingIdx >= 0 ? board.items[existingIdx] : undefined
   const ids = correlationFields(board, existing, patch)
   const nextItem: RoomBoardItem =

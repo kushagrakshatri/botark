@@ -50,7 +50,7 @@ export type TeamCapability = 'github'
 
 /** The capability a follow-up needs, read from the proposal it answers. Only kinds BotArk can verify. */
 export function requiredCapability(proposal: string): TeamCapability | undefined {
-  return /\b(?:merge|push|pull request|PR\s*#?\d+|branch|commit|github)\b/i.test(proposal) ? 'github' : undefined
+  return /\b(?:merg(?:e|ed|ing)|push(?:ed|ing)?|pull requests?|PRs?|branch(?:es)?|commit(?:s|ted)?|github)\b/i.test(proposal) ? 'github' : undefined
 }
 
 /**
@@ -78,14 +78,14 @@ export function pickRoutedResponder(
   healthy: ReadonlyArray<RoomMember>,
   priorBoard: RoomBoard | undefined,
   messages: ReadonlyArray<RoomMessage>,
-  evidence?: ReadonlyMap<string, ReadonlySet<TeamCapability>>
+  evidence?: ReadonlyMap<string, ReadonlySet<TeamCapability>>,
+  briefText = ''
 ): RoomMember | undefined {
   const picked = pickByRecency(kind, healthy, priorBoard, messages)
-  if (kind !== 'continue' || !evidence || !picked) return picked
-  // A go-ahead that needs a verifiable reach goes to someone with evidence of it; with no evidence
-  // anywhere, keep the recency pick.
-  const lastProposal = [...messages].reverse().find((m) => m.authorBotId)?.text ?? ''
-  const need = requiredCapability(`${lastProposal}\n${priorBoard?.brief ?? ''}`)
+  // A go-ahead authorizes whoever proposed the action; it never moves to someone else. Capability
+  // evidence (past GitHub work = familiarity, not proof of write access) only steers status questions.
+  if (kind !== 'quick' || !evidence || !picked) return picked
+  const need = requiredCapability(briefText)
   if (!need || evidence.get(picked.botId)?.has(need)) return picked
   const capable = healthy.find((m) => evidence.get(m.botId)?.has(need))
   return capable ?? picked

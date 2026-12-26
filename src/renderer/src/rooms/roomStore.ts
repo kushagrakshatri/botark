@@ -2456,7 +2456,8 @@ async function runTeamModeBrief(
         healthyMembers,
         priorBoard,
         room.messages.filter((m) => m.id !== message.id),
-        capabilityEvidence(priorBoard, safeListRoomArtifacts(room.id))
+        capabilityEvidence(priorBoard, safeListRoomArtifacts(room.id)),
+        text
       )
 
   // Case A: User explicitly @mentions exactly one healthy member, or a routed follow-up -> one Lead.
