@@ -180,6 +180,8 @@ export interface DispatchMcpStateView {
   issuedToken?: { id: string; label: string; token: string }
   auditLog?: DispatchAuditEntry[]
   decisions?: DispatchApprovalDecisionView[]
+  /** Populated on `listOpenWork`: resource locks held and approved actions not yet carried out. */
+  openWork?: DispatchOpenWorkView
   decisionResult?: DispatchDecideResult
   miniApps?: MiniAppView[]
   miniAppDecisions?: MiniAppApprovalDecisionView[]
@@ -200,6 +202,7 @@ export type DispatchMcpRequest =
   | { op: 'listAuditLog' }
   | { op: 'clearAuditLog' }
   | { op: 'listPendingDecisions' }
+  | { op: 'listOpenWork' }
   | { op: 'decideApproval'; decisionId: string; optionId: string }
   | { op: 'listMiniApps' }
   | { op: 'approveMiniApp'; appId: string; digest?: string }
@@ -404,4 +407,13 @@ export interface DispatchRunsBridge {
   list(): Promise<DesktopLiveRunsSnapshot>
   stop(runId: string): Promise<DesktopLiveRunStopResult>
   onChanged(listener: (snapshot: DesktopLiveRunsSnapshot) => void): () => void
+}
+
+export interface DispatchOpenWorkView {
+  /** Live resource locks: someone may be acting on these right now. */
+  leases: Array<{ key: string; holder: string; reason?: string; scope?: string; expiresAtMs: number }>
+  /** Actions the user approved that have not been used (carried out) yet. */
+  approvedActions: Array<{ key: string; action: string; holder?: string; scope?: string; expiresAtMs: number }>
+  /** Approval cards waiting on the user, with the scope of the lock they are for when known. */
+  pendingApprovals: Array<{ summary: string; holder: string; scope?: string; expiresAtMs: number }>
 }

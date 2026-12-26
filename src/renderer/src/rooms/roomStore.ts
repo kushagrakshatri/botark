@@ -62,6 +62,19 @@ import {
 import { createShardedRoomStorage } from './roomStorage'
 import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
 import { requestedTool } from './toolRequests'
+import { capabilityEvidence, carryOverClaims, classifyTeamBrief, pickRoutedResponder } from './teamCoordination'
+import { checkpointMarker, evaluateFinalGate } from './teamBoard'
+import { fetchOpenDispatchWork, hasRecordedTaskEvidence } from './roomOpenWork'
+import { recordReplyArtifacts, roomArtifactStore } from './roomArtifactRuntime'
+
+
+function safeListRoomArtifacts(roomId: string): ReturnType<ReturnType<typeof roomArtifactStore>['listByRoom']> {
+  try {
+    return roomArtifactStore().listByRoom(roomId)
+  } catch {
+    return []
+  }
+}
 
 export interface RoomTurnProgress {
   turn: number
@@ -513,17 +526,27 @@ export function appendSpontaneousBotMessage(
     update(room.id, (r) => {
       const next = advanceRoomMemory({ ...r, messages: [...r.messages, post] })
       if (!next.board || !completionTarget || completionTarget.roomId !== r.id) return next
-      return {
-        ...next,
-        board: completeBackgroundBoardItem(next.board, botId, member.name, body, {
+      const completed = completeBackgroundBoardItem(next.board, botId, member.name, body, {
+        itemId: completionTarget.item.id,
+        ...(completionTarget.item.taskId ? { taskId: completionTarget.item.taskId } : {}),
+        ...(completionTarget.item.attemptId ? { attemptId: completionTarget.item.attemptId } : {}),
+        ...(correlation?.taskId ? { taskId: correlation.taskId } : {}),
+        ...(correlation?.itemId ? { itemId: correlation.itemId } : {}),
+        ...(correlation?.attemptId ? { attemptId: correlation.attemptId } : {}),
+        ...(completionTarget.item.sessionId ? { sessionId: completionTarget.item.sessionId } : {})
+      })
+      if (completed !== next.board) {
+        recordReplyArtifacts({
+          roomId: r.id,
+          taskId: completionTarget.item.taskId ?? next.board.taskId,
           itemId: completionTarget.item.id,
-          ...(completionTarget.item.taskId ? { taskId: completionTarget.item.taskId } : {}),
           ...(completionTarget.item.attemptId ? { attemptId: completionTarget.item.attemptId } : {}),
-          ...(correlation?.taskId ? { taskId: correlation.taskId } : {}),
-          ...(correlation?.itemId ? { itemId: correlation.itemId } : {}),
-          ...(correlation?.attemptId ? { attemptId: correlation.attemptId } : {})
+          botId,
+          botName: member.name,
+          text: body
         })
       }
+      return { ...next, board: completed }
     })
   }
 }
@@ -2020,15 +2043,24 @@ async function executeTeamMemberTurn(
       useRooms.setState((s) => ({
         rooms: s.rooms.map((r) => {
           if (r.id !== id || !r.board) return r
+          const parked = upsertBoardItem(r.board, {
+            ownerBotId: member.botId,
+            ownerName: member.name,
+            summary: 'Working in background (delivered, awaiting reply)',
+            status: 'background',
+            taskId: r.board.taskId
+          })
+          const sessionId = r.members.find((m) => m.botId === member.botId)?.sessionId
           return {
             ...r,
-            board: upsertBoardItem(r.board, {
-              ownerBotId: member.botId,
-              ownerName: member.name,
-              summary: 'Working in background (delivered, awaiting reply)',
-              status: 'background',
-              taskId: r.board.taskId
-            })
+            board: sessionId
+              ? {
+                  ...parked,
+                  items: parked.items.map((item) =>
+                    item.ownerBotId === member.botId && item.status === 'background' ? { ...item, sessionId } : item
+                  )
+                }
+              : parked
           }
         }),
         ...removeRoomActiveSpeakerPatch(s, id, member.name),
@@ -2088,18 +2120,39 @@ async function executeTeamMemberTurn(
     latest,
     reply.media.length > 0
   )
-  const done = opts.isLeadTurn && classified.kind === 'final'
+  // A team lead's [FINAL] closes the goal only when the board shows nothing left open; otherwise it
+  // is recorded as a checkpoint: the round stops, the goal stays open.
+  const isTeamRoom = !latest.coordinatorId && latest.mode === 'team'
+  const finalGate =
+    opts.isLeadTurn && classified.kind === 'final' && isTeamRoom && latest.board
+      ? await (async () => {
+          const board = latest.board!
+          const finalText = stripFinalPrefix(classified.text)
+          const open = await fetchOpenDispatchWork({ roomId: latest.id, taskId: board.taskId, memberNames: latest.members.map((m) => m.name) })
+          return evaluateFinalGate(board, member.botId, finalText, {
+            waitingOnUser: open.waitingOnUser,
+            inFlight: open.inFlight,
+            connectorUnavailable: !open.available,
+            hasRecordedEvidence: hasRecordedTaskEvidence(latest.id, board, finalText)
+          })
+        })()
+      : undefined
+  signal.throwIfAborted()
+  const downgradedFinal = Boolean(finalGate && !finalGate.ok)
+  const explicitCheckpoint = opts.isLeadTurn && isTeamRoom ? checkpointMarker(finalBubble ?? reply.text) : undefined
+  const done = opts.isLeadTurn && classified.kind === 'final' && !downgradedFinal
   const toolRequest = classified.kind === 'tool'
   const targets = classified.kind === 'post' ? classified.botIds : []
-  const postText = finalBubble
+  const rawPostText = finalBubble
     ? [
         done ? '[FINAL]' : '',
         reply.text.slice(0, -finalBubble.length).trimEnd(),
-        done ? stripFinalPrefix(classified.text) : classified.text
+        done || downgradedFinal ? stripFinalPrefix(classified.text) : classified.text
       ]
         .filter(Boolean)
         .join('\n\n')
     : classified.text
+  const postText = downgradedFinal ? `[CHECKPOINT]\n${stripFinalPrefix(rawPostText)}` : rawPostText
 
   const post: RoomMessage = {
     id: postId,
@@ -2142,7 +2195,18 @@ async function executeTeamMemberTurn(
       let board = r.board
       if (board) {
         board = applyReplyUpdatesToBoard(board, member.botId, member.name, post.text, 'done')
-        if (done) board = { ...board, phase: 'done', updatedAt: Date.now() }
+        if (done) {
+          const { checkpoint: _closed, ...rest } = board
+          board = { ...rest, phase: 'done', updatedAt: Date.now() }
+        } else if (finalGate && !finalGate.ok) {
+          board = { ...board, checkpoint: { kind: finalGate.kind, at: Date.now(), reasons: finalGate.reasons }, updatedAt: Date.now() }
+        } else if (explicitCheckpoint) {
+          const open = board.items
+            .filter((i) => i.ownerBotId !== member.botId && (i.status === 'running' || i.status === 'background' || i.status === 'pending' || i.status === 'failed'))
+            .map((i) => `${i.ownerName}: ${i.status}`)
+          board = { ...board, checkpoint: { kind: explicitCheckpoint, at: Date.now(), reasons: open }, updatedAt: Date.now() }
+        }
+        recordReplyArtifacts({ roomId: r.id, taskId: board.taskId, botId: member.botId, botName: member.name, text: post.text })
       }
       return withRoomUnread(
         r,
@@ -2318,8 +2382,9 @@ async function runTeamLeadLoop(
         board = upsertBoardItem(board, {
           ownerBotId: skipped.botId,
           ownerName: skipped.name,
-          summary: 'Offline or unavailable — skipped',
-          status: 'skipped'
+          summary: 'Assigned, but offline — not done',
+          status: 'skipped',
+          required: true
         })
       }
       for (const target of healthyTargets) {
@@ -2409,19 +2474,56 @@ async function runTeamModeBrief(
     openQuestions: [],
     updatedAt: now
   }
+  const priorBoard = room.board
+  const liveClaims = carryOverClaims(priorBoard?.claims, now)
+  if (liveClaims.length) initialBoard = { ...initialBoard, claims: liveClaims }
 
   const mentioned = mentions(text, room.members)
   const mentionedHealthy = mentioned.filter((m) => healthyIds.has(m.botId))
 
-  // Case A: User explicitly @mentions exactly one healthy member -> elect immediately as Lead.
-  if (mentioned.length === 1 && mentionedHealthy.length === 1) {
-    const lead = mentionedHealthy[0]!
+  // Short go-aheads and status questions on an ongoing task go to one member, not a full kickoff.
+  const briefKind = mentioned.length === 0 ? classifyTeamBrief(text, Boolean(priorBoard)) : 'full'
+  const routed = briefKind === 'full'
+    ? undefined
+    : pickRoutedResponder(
+        briefKind,
+        healthyMembers,
+        priorBoard,
+        room.messages.filter((m) => m.id !== message.id),
+        capabilityEvidence(priorBoard, safeListRoomArtifacts(room.id)),
+        text
+      )
+
+  // Case A: User explicitly @mentions exactly one healthy member, or a routed follow-up -> one Lead.
+  const directLead = mentioned.length === 1 && mentionedHealthy.length === 1 ? mentionedHealthy[0] : routed
+  if (directLead) {
+    const lead = directLead
+    // A routed follow-up continues the same goal: keep its task id (so its artifacts stay in scope),
+    // its brief, decisions and open questions, instead of turning "yup go ahead" into the new goal.
+    if (routed && priorBoard) {
+      // Keep the task's items, including background work still waiting for its correlated reply;
+      // refresh only the offline/skipped markers.
+      const keptItems = priorBoard.items.filter((item) => item.status !== 'skipped')
+      initialBoard = {
+        ...initialBoard,
+        items: [...keptItems, ...initialBoard.items.filter((item) => !keptItems.some((k) => k.ownerBotId === item.ownerBotId && k.status === 'background'))],
+        taskId: priorBoard.taskId,
+        brief: priorBoard.brief,
+        decisions: priorBoard.decisions,
+        openQuestions: priorBoard.openQuestions,
+        wave: priorBoard.wave + 1
+      }
+    }
     initialBoard = upsertBoardItem(
-      { ...initialBoard, leadBotId: lead.botId, phase: 'executing', wave: 1 },
+      { ...initialBoard, leadBotId: lead.botId, phase: 'executing', wave: initialBoard.wave },
       {
         ownerBotId: lead.botId,
         ownerName: lead.name,
-        summary: 'Elected Lead (direct @mention)',
+        summary: routed
+          ? briefKind === 'continue'
+            ? 'Continuing the task (routed go-ahead)'
+            : 'Answering status question (routed)'
+          : 'Elected Lead (direct @mention)',
         status: 'running',
         updatedAt: now
       }

@@ -1,7 +1,9 @@
 import type { ChildProcessByStdio } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import type { Readable } from 'node:stream'
-import { BrowserWindow, dialog, ipcMain } from 'electron'
+import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { app, BrowserWindow, dialog, ipcMain } from 'electron'
 import {
   DISPATCH_MCP_CHANNEL,
   DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL,
@@ -52,6 +54,7 @@ import {
   type RunningDispatchServer
 } from './dispatchServer'
 import { registerLiveRunsIpc, resetLiveRunsIpcForTests } from './liveRunsIpc'
+import { createFileLeaseStore, ResourceLeaseRegistry } from './resourceLeases'
 import {
   loadDispatchMcpConfig,
   sanitizeDispatchMiniAppIds,
@@ -66,6 +69,18 @@ const LOOPBACK_HOST = '127.0.0.1'
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
 const MIN_ENV_TOKEN_LEN = 16
 const LAST_USED_PERSIST_INTERVAL_MS = 30_000
+
+let leaseRegistry: ResourceLeaseRegistry | undefined
+/** One lease registry per app run, persisted in userData so leases survive connector and app restarts. */
+function getLeaseRegistry(): ResourceLeaseRegistry {
+  if (!leaseRegistry) {
+    leaseRegistry = new ResourceLeaseRegistry({
+      store: createFileLeaseStore(join(app.getPath('userData'), 'dispatch-leases.json'), { readFileSync, writeFileSync, renameSync })
+    })
+  }
+  return leaseRegistry
+}
+
 export const DISPATCH_CLOUDFLARED_TOKEN_VAULT_KEY = 'internal.dispatch.cloudflare-tunnel-token'
 
 /**
@@ -681,6 +696,7 @@ async function startConnectorInternal(
       checkMiniAppCallable: (appId, caller) => getMiniAppService().checkCallable(appId, caller),
       getMiniAppName: (appId) => getMiniAppService().store.get(appId)?.name,
       activeRuns: getActiveRunsRegistry(),
+      leases: getLeaseRegistry(),
       listRooms: listRendererRooms,
       getRoomMessages: getRendererRoomMessages,
       stopRun: stopRendererRun,
@@ -998,6 +1014,26 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         return { ...stateView(), auditLog: [] }
       case 'listPendingDecisions':
         return { ...stateView(), decisions: getApprovals().list() }
+      case 'listOpenWork': {
+        const reg = getLeaseRegistry()
+        const leases = reg.list()
+        const scopeByKey = new Map(leases.filter((l) => l.scope).map((l) => [l.key, l.scope!]))
+        const decisions = getApprovals().list()
+        return {
+          ...stateView(),
+          decisions,
+          openWork: {
+            leases: leases.map((l) => ({ key: l.key, holder: l.holder.label, ...(l.reason ? { reason: l.reason } : {}), ...(l.scope ? { scope: l.scope } : {}), expiresAtMs: l.expiresAt })),
+            approvedActions: reg.listApprovals().map((a) => {
+              const lease = leases.find((l) => l.key === a.key && l.holder.id === a.holderId)
+              return { key: a.key, action: a.action, ...(lease ? { holder: lease.holder.label } : {}), ...(scopeByKey.get(a.key) ? { scope: scopeByKey.get(a.key)! } : {}), expiresAtMs: a.expiresAt }
+            }),
+            pendingApprovals: decisions
+              .filter((d) => d.status === 'pending')
+              .map((d) => ({ summary: d.summary, holder: d.tokenLabel, ...(d.target && scopeByKey.get(d.target) ? { scope: scopeByKey.get(d.target)! } : {}), expiresAtMs: d.expiresAtMs }))
+          }
+        }
+      }
       case 'decideApproval': {
         const decisionId = typeof request.decisionId === 'string' ? request.decisionId : ''
         const optionId = typeof request.optionId === 'string' ? request.optionId : ''

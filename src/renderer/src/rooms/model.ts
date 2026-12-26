@@ -18,6 +18,8 @@ import type { ChatMediaPart } from '@/types'
 import { t, translate } from '@/lib/i18n'
 import type { Locale } from '@/store/prefsStore'
 import { formatTeamBoardBlock } from './teamBoard'
+import { TEAM_WORKING_RULES_PLAIN, TEAM_WORKING_RULES_PROTOCOL } from './teamCoordination'
+import { formatTaskArtifactsForPrompt } from './roomArtifactRuntime'
 
 export { advanceRoomMemory } from './roomMemory'
 export type { RoomMemory, RoomPromptBudget, RoomPromptBudgetPreset, TurnPromptOptions } from './roomMemory'
@@ -123,6 +125,20 @@ export interface RoomBoardItem {
   taskId?: string
   /** Optional in-flight attempt id stamped when a turn is parked as background. */
   attemptId?: string
+  /** Optional member session the parked turn was sent on; late replies from another session never complete it. */
+  sessionId?: string
+  /** Optional: the lead assigned this work, so skipping it (member offline) leaves the goal open. */
+  required?: boolean
+}
+
+/** A member's claim on an action (push, build, swap...), so no one else performs it too. */
+export interface RoomBoardClaim {
+  /** Normalized label used for matching. */
+  key: string
+  label: string
+  ownerBotId: string
+  ownerName: string
+  claimedAt: number
 }
 
 export interface RoomBoard {
@@ -134,7 +150,18 @@ export interface RoomBoard {
   items: RoomBoardItem[]
   decisions: string[]
   openQuestions: string[]
+  /** Optional, additive: live action claims carried across briefs. */
+  claims?: RoomBoardClaim[]
+  /** Optional, additive: the round stopped but the goal is open (work continues, or waiting on the user). */
+  checkpoint?: RoomBoardCheckpoint
   updatedAt: number
+}
+
+export interface RoomBoardCheckpoint {
+  kind: 'checkpoint' | 'needs_user'
+  at: number
+  /** Why the goal is still open, e.g. "Grok Bot working in background". */
+  reasons: string[]
 }
 
 export interface CollabRoom {
@@ -569,10 +596,10 @@ export function turnPrompt(
   const teamFrame = isTeam
     ? plainAssistant
       ? teamPhase === 'kickoff'
-        ? 'Please help with the user’s request below. Share your sharpest angle, risks, or evidence concisely, and state the concrete part you propose to own. Skip filler pleasantries.'
+        ? `Please help with the user’s request below. Share your sharpest angle, risks, or evidence concisely, and state the concrete part you propose to own. Skip filler pleasantries.\n\n${TEAM_WORKING_RULES_PLAIN}`
         : isTeamLead
-          ? 'You are leading this task for the team. Coordinate teammates by @Name when parallel input or review is needed, or provide a clear final synthesis covering consensus, disagreements, artifacts, and next action.'
-          : 'Please focus directly on executing or critiquing your assigned part of the user’s request using the team status and discussion below. Skip filler pleasantries; your output will be folded into the lead’s next review.'
+          ? `You are leading this task for the team. Coordinate teammates by @Name when parallel input or review is needed, or provide a clear final synthesis covering consensus, disagreements, artifacts, and next action.\n\n${TEAM_WORKING_RULES_PLAIN}`
+          : `Please focus directly on executing or critiquing your assigned part of the user’s request using the team status and discussion below. Skip filler pleasantries; your output will be folded into the lead’s next review.\n\n${TEAM_WORKING_RULES_PLAIN}`
       : [
           `Collaboration room: ${room.title}. You are @${member.name}.`,
           `Members: ${room.members.map((m) => '@' + m.name).join(', ')}.`,
@@ -583,9 +610,11 @@ export function turnPrompt(
                   'You are the Elected Lead for this task. Coordinate parallel waves by addressing multiple peers at once (@A @B or [HANDOFF] ["<idA>", "<idB>"] on line 1) so they run concurrently; their outputs return to you together after the wave settles.',
                   'Run a parallel peer-critique wave on actual artifacts when warranted. Record key takeaways with optional [DECISION] / [QUESTION] / [ARTIFACT] lines.',
                   `Bot IDs: ${botIds}.`,
-                  'Emit [FINAL] on its own first line ONLY when synthesizing the final output (Consensus · Disagreements · Artifacts · Next Action).'
+                  'Emit [FINAL] on its own first line ONLY when the user\'s goal is done and verified (Consensus · Disagreements · Artifacts with proof). ' +
+                    'If anything is still running, in the background, pending, failed, or awaiting the user\'s approval, start with [CHECKPOINT] instead (Progress · Remaining · Owner) or [NEEDS YOU] when only the user can unblock it. BotArk downgrades an unsupported [FINAL] to a checkpoint.'
                 ].join('\n\n')
-              : `Focus directly on executing or critiquing your assigned piece (no filler pleasantries). Your output returns automatically to the Elected Lead${teamLeadMember ? ` (@${teamLeadMember.name})` : ''} once this parallel wave settles. Optional board lines: [DECISION] ..., [QUESTION] ..., [ARTIFACT] <url>.`
+              : `Focus directly on executing or critiquing your assigned piece (no filler pleasantries). Your output returns automatically to the Elected Lead${teamLeadMember ? ` (@${teamLeadMember.name})` : ''} once this parallel wave settles. Optional board lines: [DECISION] ..., [QUESTION] ..., [ARTIFACT] <url>.`,
+          TEAM_WORKING_RULES_PROTOCOL
         ].filter(Boolean).join('\n\n')
     : undefined
 
@@ -606,12 +635,17 @@ export function turnPrompt(
             `Bot IDs: ${botIds}.`),
         (!room.coordinatorId || isCoordinator) &&
           (compactFrame
-            ? 'Use [FINAL] on its own first line only when no teammate needs to speak and you are giving the final answer.'
-            : 'Use [FINAL] on its own first line only when no teammate needs to speak anymore and you are giving the final answer to the user.')
+            ? 'Use [FINAL] on its own first line only when no teammate needs to speak and you are giving the final answer.' +
+              (isTeam ? ' In a team, [FINAL] means the goal is done and verified with proof; if work is still running, pending, failed or awaiting approval, start with [CHECKPOINT] (progress, what is left, who owns it) or [NEEDS YOU] (a decision only the user can make).' : '')
+            : 'Use [FINAL] on its own first line only when no teammate needs to speak anymore and you are giving the final answer to the user.' +
+              (isTeam ? ' In a team, [FINAL] means the user\'s goal is done and verified with proof. If work is still running, in the background, pending, failed, or awaiting approval, start with [CHECKPOINT] instead (progress, what is left, who owns it), or [NEEDS YOU] when only the user can unblock it.' : ''))
       ].filter(Boolean).join('\n\n'))
 
   const teamBoardSection = isTeam && room.board
     ? formatTeamBoardBlock(room, plainAssistant, Math.min(1_800, Math.max(320, Math.floor(opts.maxChars * 0.25))))
+    : ''
+  const artifactsSection = isTeam && room.board
+    ? formatTaskArtifactsForPrompt(room.id, room.board.taskId, plainAssistant, Math.min(900, Math.max(200, Math.floor(opts.maxChars * 0.1))))
     : ''
 
   const briefIndex = room.messages.findLastIndex(isHumanRoomMessage)
@@ -656,7 +690,7 @@ export function turnPrompt(
   let briefSection = buildBriefSection(provisionalBrief)
   let triggerSection = buildTriggerSection(provisionalTrigger)
   const reservedMemory = wantsMemory(windowStart) ? memoryCap + 2 : 0
-  const reservedFixed = frame.length + teamBoardSection.length + briefSection.length + triggerSection.length + reservedMemory + 20
+  const reservedFixed = frame.length + teamBoardSection.length + artifactsSection.length + briefSection.length + triggerSection.length + reservedMemory + 20
 
   let chosen: Array<{ index: number; message: RoomMessage; formatted: string }> = []
   const selectRecent = (budget: number, startIndex = windowStart) => {
@@ -714,7 +748,7 @@ export function turnPrompt(
   const assemble = (): string => {
     const joined = chosen.map((c) => c.formatted).join('\n')
     const context = joined ? (plainAssistant ? `Recent discussion:\n${joined}` : joined) : ''
-    return [frame, teamBoardSection, briefSection, triggerSection, memorySection, context].filter(Boolean).join('\n\n')
+    return [frame, teamBoardSection, artifactsSection, briefSection, triggerSection, memorySection, context].filter(Boolean).join('\n\n')
   }
 
   selectRecent(Math.max(120, opts.maxChars - reservedFixed))

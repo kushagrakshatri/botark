@@ -5,12 +5,15 @@ import {
   refusesRoomFrame,
   type CollabRoom,
   type RoomBoard,
+  type RoomBoardCheckpoint,
   type RoomBoardItem,
   type RoomBoardItemStatus,
   type RoomBoardPhase,
   type RoomMember
 } from './model'
 import { sanitizeArtifactPath, sanitizeArtifactUrl, sliceSafe } from './roomMemory'
+import { applyClaims, normalizeClaims } from './teamCoordination'
+import { roomWorkScope } from './roomWorkScope'
 
 export const MAX_LEAD_HISTORY = 32
 const MAX_BOARD_ITEMS = 32
@@ -301,6 +304,8 @@ export interface BoardItemCorrelation {
   taskId?: string
   itemId?: string
   attemptId?: string
+  /** Session the late reply arrived on, when the platform reports one. */
+  sessionId?: string
 }
 
 const TERMINAL_BOARD_STATUSES = new Set<RoomBoardItemStatus>(['done', 'failed', 'skipped'])
@@ -338,6 +343,9 @@ export function boardItemMatchesCorrelation(
   board: RoomBoard,
   correlation?: BoardItemCorrelation
 ): boolean {
+  // A reply from a different session than the parked turn is unrelated, even with no other correlation.
+  // When the parked turn recorded its session, only a reply on that same session may complete it.
+  if (item.sessionId && correlation?.sessionId !== item.sessionId) return false
   if (!correlation) return true
   if (correlation.itemId && item.id !== correlation.itemId) return false
   if (correlation.attemptId && item.attemptId !== correlation.attemptId) return false
@@ -373,12 +381,24 @@ export function upsertBoardItem(
     taskId?: string
     attemptId?: string
     itemId?: string
+    required?: boolean
   }
 ): RoomBoard {
   const now = patch.updatedAt ?? Date.now()
+  // Without an item id, prefer the owner's latest foreground item so a reply never overwrites a
+  // background item that is still waiting for its own correlated completion.
+  const ownerForegroundIdx = patch.itemId
+    ? -1
+    : board.items.findLastIndex((item) => item.ownerBotId === patch.ownerBotId && item.status !== 'background')
+  // An owner whose only items are background gets a distinct foreground item; only a `background`
+  // patch may update an existing background item by owner.
   const existingIdx = patch.itemId
     ? board.items.findIndex((item) => item.id === patch.itemId)
-    : board.items.findIndex((item) => item.ownerBotId === patch.ownerBotId)
+    : ownerForegroundIdx >= 0
+      ? ownerForegroundIdx
+      : patch.status === 'background'
+        ? board.items.findLastIndex((item) => item.ownerBotId === patch.ownerBotId)
+        : -1
   const existing = existingIdx >= 0 ? board.items[existingIdx] : undefined
   const ids = correlationFields(board, existing, patch)
   const nextItem: RoomBoardItem =
@@ -395,6 +415,7 @@ export function upsertBoardItem(
               : {}),
           ...(ids.taskId ? { taskId: ids.taskId } : {}),
           ...(ids.attemptId ? { attemptId: ids.attemptId } : { attemptId: undefined }),
+          ...(patch.required || existing.required ? { required: true } : {}),
           updatedAt: now
         }
       : {
@@ -405,6 +426,7 @@ export function upsertBoardItem(
           status: patch.status,
           ...(patch.artifactUrl ? { artifactUrl: patch.artifactUrl } : {}),
           ...ids,
+          ...(patch.required ? { required: true } : {}),
           updatedAt: now
         }
   const items =
@@ -443,10 +465,16 @@ export function completeBackgroundBoardItem(
     ...(artifactUrl ? { artifactUrl } : {}),
     updatedAt: now
   })
+  const claimed = applyClaims(withItem.claims, ownerBotId, ownerName, replyText, now)
   return {
     ...withItem,
     decisions: mergeUniqueStrings(withItem.decisions, extracted.decisions, MAX_BOARD_DECISIONS),
-    openQuestions: mergeUniqueStrings(withItem.openQuestions, extracted.openQuestions, MAX_BOARD_QUESTIONS),
+    openQuestions: mergeUniqueStrings(
+      withItem.openQuestions,
+      [...extracted.openQuestions, ...claimed.conflicts.map((c) => cleanEntry(c, MAX_BOARD_ENTRY_CHARS))],
+      MAX_BOARD_QUESTIONS
+    ),
+    ...(claimed.claims.length ? { claims: claimed.claims } : withItem.claims ? { claims: [] } : {}),
     updatedAt: now
   }
 }
@@ -470,10 +498,16 @@ export function applyReplyUpdatesToBoard(
     ...(artifactUrl ? { artifactUrl } : {}),
     updatedAt: now
   })
+  const claimed = applyClaims(withItem.claims, ownerBotId, ownerName, replyText, now)
   return {
     ...withItem,
     decisions: mergeUniqueStrings(withItem.decisions, extracted.decisions, MAX_BOARD_DECISIONS),
-    openQuestions: mergeUniqueStrings(withItem.openQuestions, extracted.openQuestions, MAX_BOARD_QUESTIONS),
+    openQuestions: mergeUniqueStrings(
+      withItem.openQuestions,
+      [...extracted.openQuestions, ...claimed.conflicts.map((c) => cleanEntry(c, MAX_BOARD_ENTRY_CHARS))],
+      MAX_BOARD_QUESTIONS
+    ),
+    ...(claimed.claims.length ? { claims: claimed.claims } : withItem.claims ? { claims: [] } : {}),
     updatedAt: now
   }
 }
@@ -509,8 +543,10 @@ export function formatTeamBoardBlock(
   const lines: string[] = []
 
   if (plainAssistant) {
-    lines.push(`Team status (Round ${board.wave} · ${PLAIN_PHASE_LABELS[board.phase]}):`)
+    lines.push(`Team status (Round ${board.wave} · ${board.checkpoint ? (board.checkpoint.kind === 'needs_user' ? 'Waiting for the user' : 'Round ended, work continues') : PLAIN_PHASE_LABELS[board.phase]}):`)
+    if (board.checkpoint?.reasons.length) lines.push(`Still open: ${board.checkpoint.reasons.join('; ')}`)
     lines.push(`Goal: ${cleanEntry(board.brief || room.brief || room.title, 220)}`)
+    if (room.id) lines.push(`BotArk work scope (pass as scope to claim_resource): ${roomWorkScope(room.id, board.taskId)}`)
     lines.push(
       lead
         ? `Task lead: ${lead.name}`
@@ -523,6 +559,10 @@ export function formatTeamBoardBlock(
         lines.push(`- ${item.ownerName} (${PLAIN_STATUS_LABELS[item.status]}): ${item.summary}${artifact}`)
       }
     }
+    if (board.claims?.length) {
+      lines.push('Claimed actions (advisory; only the claimer does these, others review):')
+      for (const c of board.claims.slice(-8)) lines.push(`- ${c.label} — ${c.ownerName}`)
+    }
     if (board.decisions.length > 0) {
       lines.push('Decisions so far:')
       for (const d of board.decisions.slice(-8)) lines.push(`- ${d}`)
@@ -532,8 +572,10 @@ export function formatTeamBoardBlock(
       for (const q of board.openQuestions.slice(-6)) lines.push(`- ${q}`)
     }
   } else {
-    lines.push(`Team Board (Wave ${board.wave} · Phase: ${board.phase}):`)
+    lines.push(`Team Board (Wave ${board.wave} · Phase: ${board.checkpoint ? `${board.phase}, ${board.checkpoint.kind}` : board.phase}):`)
+    if (board.checkpoint?.reasons.length) lines.push(`Still open: ${board.checkpoint.reasons.join('; ')}`)
     lines.push(`Goal: ${cleanEntry(board.brief || room.brief || room.title, 220)}`)
+    if (room.id) lines.push(`Work scope: ${roomWorkScope(room.id, board.taskId)}`)
     lines.push(lead ? `Elected Lead: @${lead.name}` : 'Elected Lead: Pending kickoff election')
     if (board.items.length > 0) {
       lines.push('Active Tasks & Statuses:')
@@ -541,6 +583,10 @@ export function formatTeamBoardBlock(
         const artifact = item.artifactUrl ? ` · Artifact: ${item.artifactUrl}` : ''
         lines.push(`- @${item.ownerName} [${item.status}]: ${item.summary}${artifact}`)
       }
+    }
+    if (board.claims?.length) {
+      lines.push('Claims (advisory, not a lock; do not duplicate, review instead):')
+      for (const c of board.claims.slice(-8)) lines.push(`- ${c.label} — @${c.ownerName}`)
     }
     if (board.decisions.length > 0) {
       lines.push('Decisions:')
@@ -591,6 +637,7 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
               : undefined
           const itemTaskId = optionalId(item.taskId)
           const attemptId = optionalId(item.attemptId)
+          const itemSessionId = optionalId(item.sessionId)
           return {
             id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : createId('item'),
             ownerBotId,
@@ -600,6 +647,8 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
             ...(artifactUrl ? { artifactUrl } : {}),
             ...(itemTaskId ? { taskId: itemTaskId } : {}),
             ...(attemptId ? { attemptId } : {}),
+            ...(itemSessionId ? { sessionId: itemSessionId } : {}),
+            ...(item.required === true ? { required: true } : {}),
             updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : updatedAt
           }
         })
@@ -619,6 +668,9 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
         .slice(-MAX_BOARD_QUESTIONS)
     : []
 
+  const claims = normalizeClaims(rec.claims)
+  const checkpoint = normalizeCheckpoint(rec.checkpoint)
+
   return {
     taskId,
     brief,
@@ -628,8 +680,93 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
     items,
     decisions,
     openQuestions,
+    ...(claims ? { claims } : {}),
+    ...(checkpoint ? { checkpoint } : {}),
     updatedAt
   }
+}
+
+function normalizeCheckpoint(raw: unknown): RoomBoardCheckpoint | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const rec = raw as Record<string, unknown>
+  const kind = rec.kind === 'needs_user' ? 'needs_user' : rec.kind === 'checkpoint' ? 'checkpoint' : undefined
+  if (!kind) return undefined
+  const at = typeof rec.at === 'number' && Number.isFinite(rec.at) ? rec.at : Date.now()
+  const reasons = Array.isArray(rec.reasons)
+    ? rec.reasons.filter((r): r is string => typeof r === 'string' && Boolean(r.trim())).map((r) => cleanEntry(r, MAX_BOARD_ENTRY_CHARS)).slice(0, 8)
+    : []
+  return { kind, at, reasons }
+}
+
+const CHECKPOINT_MARKER_RE = /^\s*\[(CHECKPOINT|STATUS|NEEDS[ _-]?YOU|WAITING(?:[ _-]ON[ _-]YOU)?)\](?:\s|$)/i
+
+/** `[CHECKPOINT]`/`[STATUS]` → round ends, goal open; `[NEEDS YOU]`/`[WAITING]` → waiting on the user. */
+export function checkpointMarker(text: string): RoomBoardCheckpoint['kind'] | undefined {
+  const m = CHECKPOINT_MARKER_RE.exec(text)
+  if (!m) return undefined
+  return /^(?:STATUS|CHECKPOINT)$/i.test(m[1]!) ? 'checkpoint' : 'needs_user'
+}
+
+const DONE_CLAIM_RE = /\b(?:verified|deployed|merged|swapped|shipped|tests? (?:pass|passed|passing)|all (?:\d[\d,]*\s+)?tests pass)\b/i
+
+export interface FinalGate {
+  ok: boolean
+  kind: RoomBoardCheckpoint['kind']
+  reasons: string[]
+}
+
+export interface FinalGateContext {
+  /** Things only the user can clear: approval cards waiting in BotArk. */
+  waitingOnUser?: readonly string[]
+  /** Work in flight outside the board: held locks, approved actions not yet carried out. */
+  inFlight?: readonly string[]
+  /**
+   * Evidence recorded before this final, for this task (a teammate's PR/commit artifact or a board
+   * item link). Links or counts written only in the final text don't count.
+   */
+  hasRecordedEvidence?: boolean
+  /** BotArk's connector could not be read, so open approvals and locks are unknown. */
+  connectorUnavailable?: boolean
+}
+
+/**
+ * A team [FINAL] closes the goal only when no required work is open: nothing running (besides the
+ * lead's own turn), in the background, pending, failed, or assigned to a member who was offline; no
+ * open questions or approvals waiting on the user; no held locks or unused approvals; and any
+ * done/verified/merged claim is backed by evidence recorded earlier in the task.
+ */
+export function evaluateFinalGate(board: RoomBoard, leadBotId: string, finalText: string, ctx: FinalGateContext = {}): FinalGate {
+  const reasons: string[] = []
+  let userReasons = 0
+  for (const item of board.items) {
+    if (item.status === 'done') continue
+    if (item.status === 'skipped') {
+      if (item.required) reasons.push(`${item.ownerName} was assigned work but was offline`)
+      continue
+    }
+    if (item.status === 'running' && item.ownerBotId === leadBotId) continue
+    const what =
+      item.status === 'background'
+        ? 'working in background'
+        : item.status === 'failed'
+          ? 'failed a required step'
+          : item.status === 'pending'
+            ? 'has pending work'
+            : 'still working'
+    reasons.push(`${item.ownerName} ${what}`)
+  }
+  if (board.openQuestions.length > 0) {
+    reasons.push(`${board.openQuestions.length} open question(s) for you`)
+    userReasons++
+  }
+  for (const w of ctx.waitingOnUser ?? []) {
+    reasons.push(`Waiting for your approval: ${cleanEntry(w, 160)}`)
+    userReasons++
+  }
+  for (const f of ctx.inFlight ?? []) reasons.push(cleanEntry(f, 160))
+  if (ctx.connectorUnavailable) reasons.push("Couldn't check BotArk approvals and locks")
+  if (DONE_CLAIM_RE.test(finalText) && !ctx.hasRecordedEvidence) reasons.push('done claim without recorded evidence')
+  return { ok: reasons.length === 0, kind: userReasons > 0 && userReasons === reasons.length ? 'needs_user' : 'checkpoint', reasons }
 }
 
 export function normalizeLeadHistory(raw: unknown): string[] | undefined {

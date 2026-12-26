@@ -1,3 +1,4 @@
+import { normalizeRoomBoard } from './teamBoard'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -156,6 +157,7 @@ function setupTeamRoom(opts: TeamHarnessOptions) {
   // Stub window.electron so Hark createConversation and Muse startSession work cleanly without hanging.
   vi.stubGlobal('window', {
     electron: {
+      dispatchMcp: { request: async () => ({ openWork: { pendingApprovals: [], approvedActions: [], leases: [] } }) },
       hark: {
         rpc: async () => ({ ok: true, data: { conversationId: 'hark_conv_1' } })
       },
@@ -226,7 +228,11 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
 
     const finalRoom = useRooms.getState().rooms[0]!
     expect(finalRoom.board?.leadBotId).toBe('bot_muse')
-    expect(finalRoom.board?.phase).toBe('done')
+    // Dot's open question for the user keeps the goal open: the [FINAL] becomes a "waiting for you" checkpoint.
+    expect(finalRoom.board?.phase).not.toBe('done')
+    expect(finalRoom.board?.checkpoint).toMatchObject({ kind: 'needs_user', reasons: ['1 open question(s) for you'] })
+    expect(finalRoom.messages.at(-1)?.text.startsWith('[CHECKPOINT]')).toBe(true)
+    expect(finalRoom.messages.at(-1)?.final).toBeFalsy()
     expect(finalRoom.leadHistory).toEqual(['bot_muse'])
     expect(finalRoom.board?.decisions).toContain('Keep manual/auto modes backward compatible.')
     expect(finalRoom.board?.decisions).toContain('Adopt parallel waves.')
@@ -269,6 +275,47 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(room.board?.leadBotId).toBe('bot_hark')
     expect(room.board?.phase).toBe('done')
     expect(room.leadHistory).toEqual(['bot_hark'])
+  })
+
+  it('routes a short go-ahead to the previous lead and a status question to the last finisher, without a kickoff', async () => {
+    const roster = makeRoster().slice(0, 3)
+    const called: string[] = []
+    setupTeamRoom({
+      roster,
+      handler: async (member) => {
+        called.push(member.botId)
+        return member.botId === 'bot_dot'
+          ? '[FINAL]\nClaim: swap the BotArk app\nSwapped; PID 91523.'
+          : '[FINAL]\nDone.'
+      }
+    })
+
+    await submitBrief('room_team', '@Dot plan the release')
+    const planTask = useRooms.getState().rooms[0]!.board?.taskId
+    // Grok still owes a background reply on this task.
+    useRooms.setState((st) => ({
+      rooms: st.rooms.map((r) => r.board ? { ...r, board: { ...r.board, items: [...r.board.items, { id: 'bg_grok', ownerBotId: 'bot_grok', ownerName: 'Grok Bot', summary: 'Long run', status: 'background', updatedAt: 1, sessionId: 'sess-g' }] } } : r)
+    }))
+    called.length = 0
+    await submitBrief('room_team', 'yup go ahead')
+    // The pending background item survives the go-ahead with its correlation intact.
+    expect(useRooms.getState().rooms[0]!.board?.items.find((i) => i.id === 'bg_grok')).toMatchObject({ status: 'background', sessionId: 'sess-g' })
+    expect(called).toEqual(['bot_dot'])
+    // The go-ahead continues the same goal and task instead of becoming the goal.
+    expect(useRooms.getState().rooms[0]!.board?.brief).toBe('@Dot plan the release')
+    expect(useRooms.getState().rooms[0]!.board?.taskId).toBe(planTask)
+    expect(useRooms.getState().rooms[0]!.board?.claims?.[0]).toMatchObject({ ownerBotId: 'bot_dot' })
+
+    called.length = 0
+    await submitBrief('room_team', 'app swap done?')
+    expect(called).toEqual(['bot_dot'])
+    // The claim survives into the next brief so nobody else repeats the swap.
+    expect(useRooms.getState().rooms[0]!.board?.claims?.[0]?.label).toBe('swap the BotArk app')
+
+    called.length = 0
+    await submitBrief('room_team', 'what should we improve next for collaboration?')
+    // An open-ended brief still gets a full parallel kickoff.
+    expect(new Set(called)).toEqual(new Set(['bot_dot', 'bot_muse', 'bot_hark']))
   })
 
   it('dispatches 3 peers concurrently from Elected Lead and returns control to Lead ONLY ONCE after all 3 settle', async () => {
@@ -410,14 +457,29 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(parkedHark?.taskId).toBe(afterWave.board?.taskId)
     expect(parkedHark?.attemptId).toBeTruthy()
     expect(afterWave.board?.items.find((i) => i.ownerBotId === 'bot_muse')?.status).toBe('done')
+    // The lead's [FINAL] while Hark still works in background is downgraded to a checkpoint.
+    expect(afterWave.board?.phase).not.toBe('done')
+    expect(afterWave.board?.checkpoint?.kind).toBe('checkpoint')
+    expect(afterWave.board?.checkpoint?.reasons).toContain('Hark working in background')
+    expect(afterWave.messages.find((m) => m.authorBotId === 'bot_dot' && m.text.includes('interim synthesis'))?.text.startsWith('[CHECKPOINT]')).toBe(true)
+    // It survives a reload.
+    expect(normalizeRoomBoard(JSON.parse(JSON.stringify(afterWave.board)))?.checkpoint?.reasons).toContain('Hark working in background')
     // No failure notice should be posted for a background continuation
     expect(afterWave.messages.some((m) => m.notice && m.text.includes('Hark'))).toBe(false)
 
-    // Later, Hark's spontaneous late reply arrives!
+    // A late message from Hark on another session (or with no session) is unrelated and must not complete it.
+    appendSpontaneousBotMessage('bot_hark', 'Unrelated reply in another chat', 'hark_other_1', { sessionId: 'sess_elsewhere' })
+    appendSpontaneousBotMessage('bot_hark', 'Progress: still digging', 'hark_progress_1')
+    expect(useRooms.getState().rooms[0]!.board?.items.find((i) => i.ownerBotId === 'bot_hark')?.status).toBe('background')
+
+    // Later, Hark's late reply arrives on the session the turn was sent on.
+    const parkedSession = parkedHark?.sessionId
+    expect(parkedSession).toBeTruthy()
     appendSpontaneousBotMessage(
       'bot_hark',
       'Late deep-research report ready at https://github.com/org/repo/pull/202\n[DECISION] Cache cloud lookups.',
-      'hark_late_msg_1'
+      'hark_late_msg_1',
+      { sessionId: parkedSession }
     )
 
     const afterLateReply = useRooms.getState().rooms[0]!
