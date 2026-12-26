@@ -465,12 +465,30 @@ function compareArtifacts(a: RoomArtifact, b: RoomArtifact): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
 }
 
-function hashKey(roomId: string, contentHash: string): string {
-  return `${roomId}\0${contentHash}`
+function correlationPart(value: string | undefined): string {
+  return value ?? ''
 }
 
-function isProtectedArtifact(artifact: RoomArtifact): boolean {
-  return Boolean(artifact.pinned) || artifact.kind === 'decision' || Boolean(artifact.proof)
+/** Content-hash identity is scoped to room + task/item/attempt provenance. */
+export function artifactDedupeKey(artifact: {
+  roomId: string
+  taskId?: string
+  itemId?: string
+  attemptId?: string
+  contentHash: string
+}): string {
+  return [
+    artifact.roomId,
+    correlationPart(artifact.taskId),
+    correlationPart(artifact.itemId),
+    correlationPart(artifact.attemptId),
+    artifact.contentHash
+  ].join('\0')
+}
+
+/** Pinned records and verification-proof evidence are never auto-pruned. */
+function isPruneProtected(artifact: RoomArtifact): boolean {
+  return Boolean(artifact.pinned) || Boolean(artifact.proof)
 }
 
 /**
@@ -549,7 +567,7 @@ function materializeInput(input: RoomArtifactInput, now: number): RoomArtifact {
 export class RoomArtifactStore {
   private readonly artifacts = new Map<string, RoomArtifact>()
   private readonly byRoom = new Map<string, Set<string>>()
-  private readonly byHash = new Map<string, string>()
+  private readonly byHash = new Map<string, string[]>()
   private readonly maxArtifactsPerRoom: number
   private readonly maxBytesPerRoom: number
   private readonly now: () => number
@@ -561,9 +579,9 @@ export class RoomArtifactStore {
   }
 
   /**
-   * Insert an artifact. Idempotent on the same id (same hash) or the same
-   * room+content hash. A same-id write with different content is rejected so
-   * callers use `upsert` when they intend to replace.
+   * Insert an artifact. Idempotent on the same id, or on the same content hash
+   * within the same `{ taskId, itemId, attemptId }` correlation scope. Distinct
+   * provenance keeps separate records even when the bytes match.
    */
   put(input: RoomArtifactInput): RoomArtifact {
     const next = materializeInput(input, this.now())
@@ -574,15 +592,15 @@ export class RoomArtifactStore {
       }
       throw new Error(`RoomArtifact id ${next.id} already exists with different content; use upsert`)
     }
-    const existingByHash = this.lookupByHash(next.roomId, next.contentHash)
+    const existingByHash = this.lookupCurrentByScopedHash(next)
     if (existingByHash) return cloneArtifact(existingByHash)
     this.index(next)
     return cloneArtifact(next)
   }
 
   /**
-   * Insert or replace by id. A different id with the same room+content hash
-   * returns the existing artifact instead of duplicating it.
+   * Insert or replace by id. A different id with the same scoped content hash
+   * returns the existing current artifact instead of duplicating it.
    */
   upsert(input: RoomArtifactInput): RoomArtifact {
     const next = materializeInput(input, this.now())
@@ -600,7 +618,7 @@ export class RoomArtifactStore {
           ? { supersedesId: next.supersedesId ?? existingById.supersedesId }
           : {})
       }
-      const hashOwner = this.lookupByHash(replacement.roomId, replacement.contentHash)
+      const hashOwner = this.lookupCurrentByScopedHash(replacement)
       if (hashOwner && hashOwner.id !== replacement.id) {
         this.index(existingById)
         return cloneArtifact(hashOwner)
@@ -608,7 +626,7 @@ export class RoomArtifactStore {
       this.index(replacement)
       return cloneArtifact(replacement)
     }
-    const existingByHash = this.lookupByHash(next.roomId, next.contentHash)
+    const existingByHash = this.lookupCurrentByScopedHash(next)
     if (existingByHash) return cloneArtifact(existingByHash)
     this.index(next)
     return cloneArtifact(next)
@@ -681,7 +699,7 @@ export class RoomArtifactStore {
       this.now()
     )
     if (created.id === previous.id) throw new Error('supersede requires a new artifact id')
-    const hashOwner = this.lookupByHash(created.roomId, created.contentHash)
+    const hashOwner = this.lookupCurrentByScopedHash(created)
     if (hashOwner && hashOwner.id !== previous.id) {
       throw new Error('supersede content hash already belongs to another artifact')
     }
@@ -697,31 +715,30 @@ export class RoomArtifactStore {
     const existing = this.artifacts.get(id)
     if (!existing) return false
     this.unindex(existing)
-    if (existing.supersedesId) {
-      const prev = this.artifacts.get(existing.supersedesId)
-      if (prev && prev.supersededById === existing.id) {
-        this.unindex(prev)
-        const restored = { ...prev }
-        delete restored.supersededById
-        this.index(restored)
-      }
+    const predecessor = existing.supersedesId ? this.artifacts.get(existing.supersedesId) : undefined
+    const successor = existing.supersededById ? this.artifacts.get(existing.supersededById) : undefined
+    if (predecessor && predecessor.supersededById === existing.id) {
+      this.unindex(predecessor)
+      const relinkedPrev = { ...predecessor }
+      if (successor && successor.supersedesId === existing.id) relinkedPrev.supersededById = successor.id
+      else delete relinkedPrev.supersededById
+      this.index(relinkedPrev)
     }
-    if (existing.supersededById) {
-      const next = this.artifacts.get(existing.supersededById)
-      if (next && next.supersedesId === existing.id) {
-        this.unindex(next)
-        const relinked = { ...next }
-        if (existing.supersedesId) relinked.supersedesId = existing.supersedesId
-        else delete relinked.supersedesId
-        this.index(relinked)
-      }
+    if (successor && successor.supersedesId === existing.id) {
+      this.unindex(successor)
+      const relinkedNext = { ...successor }
+      if (predecessor && predecessor.supersededById === existing.id) relinkedNext.supersedesId = predecessor.id
+      else if (existing.supersedesId) relinkedNext.supersedesId = existing.supersedesId
+      else delete relinkedNext.supersedesId
+      this.index(relinkedNext)
     }
     return true
   }
 
   /**
-   * Bound a room to max artifact count / bytes. Evicts superseded and
-   * unprotected artifacts first; pinned, decision, and proof artifacts last.
+   * Bound a room to max artifact count / bytes. Evicts only unpinned artifacts
+   * that carry no verification proof. Pinned and proof records stay even when
+   * the retained set temporarily exceeds the soft cap.
    */
   prune(roomId: string, limits: RoomArtifactPruneLimits = {}): RoomArtifactPruneResult {
     const maxArtifacts = limits.maxArtifacts ?? this.maxArtifactsPerRoom
@@ -738,16 +755,14 @@ export class RoomArtifactStore {
     const evict = (candidates: RoomArtifact[]) => {
       for (const artifact of candidates) {
         if (!overBudget()) break
+        if (isPruneProtected(artifact)) continue
         if (this.remove(artifact.id)) removedIds.push(artifact.id)
       }
     }
 
     const ranked = [...roomArtifacts].sort(compareArtifacts)
-    evict(ranked.filter((artifact) => artifact.supersededById && !isProtectedArtifact(artifact)))
-    evict(ranked.filter((artifact) => !artifact.supersededById && !isProtectedArtifact(artifact)))
-    evict(ranked.filter((artifact) => artifact.supersededById && isProtectedArtifact(artifact)))
-    evict(ranked.filter((artifact) => isProtectedArtifact(artifact) && !artifact.pinned))
-    evict(ranked.filter((artifact) => artifact.pinned))
+    evict(ranked.filter((artifact) => artifact.supersededById && !isPruneProtected(artifact)))
+    evict(ranked.filter((artifact) => !artifact.supersededById && !isPruneProtected(artifact)))
 
     return { removedIds, kept: this.listByRoom(roomId, { includeSuperseded: true }).length }
   }
@@ -801,9 +816,22 @@ export class RoomArtifactStore {
     return out.sort(compareArtifacts)
   }
 
-  private lookupByHash(roomId: string, contentHash: string): RoomArtifact | undefined {
-    const id = this.byHash.get(hashKey(roomId, contentHash))
-    return id ? this.artifacts.get(id) : undefined
+  private lookupCurrentByScopedHash(artifact: {
+    roomId: string
+    taskId?: string
+    itemId?: string
+    attemptId?: string
+    contentHash: string
+  }): RoomArtifact | undefined {
+    const ids = this.byHash.get(artifactDedupeKey(artifact)) ?? []
+    let fallback: RoomArtifact | undefined
+    for (const id of ids) {
+      const match = this.artifacts.get(id)
+      if (!match) continue
+      if (!match.supersededById) return match
+      fallback ??= match
+    }
+    return fallback
   }
 
   private index(artifact: RoomArtifact): void {
@@ -814,7 +842,10 @@ export class RoomArtifactStore {
       this.byRoom.set(artifact.roomId, room)
     }
     room.add(artifact.id)
-    this.byHash.set(hashKey(artifact.roomId, artifact.contentHash), artifact.id)
+    const key = artifactDedupeKey(artifact)
+    const ids = this.byHash.get(key)
+    if (!ids) this.byHash.set(key, [artifact.id])
+    else if (!ids.includes(artifact.id)) ids.push(artifact.id)
   }
 
   private unindex(artifact: RoomArtifact): void {
@@ -824,8 +855,12 @@ export class RoomArtifactStore {
       room.delete(artifact.id)
       if (room.size === 0) this.byRoom.delete(artifact.roomId)
     }
-    const key = hashKey(artifact.roomId, artifact.contentHash)
-    if (this.byHash.get(key) === artifact.id) this.byHash.delete(key)
+    const key = artifactDedupeKey(artifact)
+    const ids = this.byHash.get(key)
+    if (!ids) return
+    const next = ids.filter((id) => id !== artifact.id)
+    if (next.length === 0) this.byHash.delete(key)
+    else this.byHash.set(key, next)
   }
 }
 
@@ -840,22 +875,24 @@ function parseSnapshot(raw: unknown): RoomArtifact[] {
   }
   const entries = extractSnapshotEntries(value)
   const seenIds = new Set<string>()
-  const seenHashes = new Set<string>()
+  const seenUnlinkedScopedHashes = new Set<string>()
   const out: RoomArtifact[] = []
   for (const entry of entries) {
     const artifact = normalizeRoomArtifact(entry)
     if (!artifact) continue
-    const recomputed = computeArtifactContentHash(artifact)
     const next: RoomArtifact = {
       ...artifact,
-      contentHash: recomputed,
+      contentHash: computeArtifactContentHash(artifact),
       byteLength: computeArtifactByteLength(artifact)
     }
     if (seenIds.has(next.id)) continue
-    const key = hashKey(next.roomId, next.contentHash)
-    if (seenHashes.has(key)) continue
+    const linked = Boolean(next.supersedesId) || Boolean(next.supersededById)
+    const key = artifactDedupeKey(next)
+    // Preserve supersede-chain versions even when bytes match. Collapse only
+    // unlinked duplicates that share room + task/item/attempt provenance.
+    if (!linked && seenUnlinkedScopedHashes.has(key)) continue
     seenIds.add(next.id)
-    seenHashes.add(key)
+    if (!linked) seenUnlinkedScopedHashes.add(key)
     out.push(next)
   }
   return out.sort(compareArtifacts)

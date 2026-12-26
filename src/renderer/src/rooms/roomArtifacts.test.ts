@@ -127,7 +127,7 @@ describe('RoomArtifactStore CRUD and correlation', () => {
 })
 
 describe('RoomArtifactStore idempotent writes', () => {
-  it('returns the existing artifact for the same id or the same content hash', () => {
+  it('returns the existing artifact for the same id or the same scoped content hash', () => {
     const store = new RoomArtifactStore({ now: () => 50 })
     const first = store.put(artifact({ id: 'same' }))
     const again = store.put(artifact({ id: 'same' }))
@@ -136,6 +136,24 @@ describe('RoomArtifactStore idempotent writes', () => {
     const hashed = store.upsert(artifact({ id: 'other-id', title: 'Different title, same bytes' }))
     expect(hashed.id).toBe('same')
     expect(store.listByRoom(ROOM)).toHaveLength(1)
+  })
+
+  it('keeps identical content as distinct records when task/item/attempt provenance differs', () => {
+    const store = new RoomArtifactStore({ now: () => 50 })
+    const shared = { content: 'same patch bytes', uri: undefined as string | undefined }
+    const first = store.put(artifact({ id: 'task-a', taskId: 'task_a', itemId: 'item_a', attemptId: 'att_1', ...shared }))
+    const otherTask = store.put(artifact({ id: 'task-b', taskId: 'task_b', itemId: 'item_a', attemptId: 'att_1', ...shared }))
+    const otherAttempt = store.upsert(
+      artifact({ id: 'att-2', taskId: 'task_a', itemId: 'item_a', attemptId: 'att_2', ...shared })
+    )
+
+    expect(first.contentHash).toBe(otherTask.contentHash)
+    expect(otherTask.id).toBe('task-b')
+    expect(otherAttempt.id).toBe('att-2')
+    expect(store.listByRoom(ROOM).map((item) => item.id).sort()).toEqual(['att-2', 'task-a', 'task-b'])
+    expect(store.listByTask(ROOM, 'task_a').map((item) => item.id).sort()).toEqual(['att-2', 'task-a'])
+    expect(store.get('task-b')?.taskId).toBe('task_b')
+    expect(store.get('att-2')?.attemptId).toBe('att_2')
   })
 
   it('rejects put() when the same id is reused with different content, and upsert replaces it', () => {
@@ -163,6 +181,28 @@ describe('RoomArtifactStore supersede chains', () => {
     expect(store.listByRoom(ROOM, { includeSuperseded: true }).map((item) => item.id)).toEqual(['v1', 'v2', 'v3'])
     expect(store.listSupersedeChain('v2').map((item) => item.id)).toEqual(['v1', 'v2', 'v3'])
     expect(() => store.supersede('v1', artifact({ id: 'v4', content: 'nope' }))).toThrow(/already superseded/)
+  })
+
+  it('relinks predecessor and successor when an intermediate version is removed', () => {
+    const store = new RoomArtifactStore({ now: () => 10 })
+    store.put(artifact({ id: 'v1', content: 'version 1', createdAt: 1 }))
+    store.supersede('v1', artifact({ id: 'v2', content: 'version 2', createdAt: 2, title: 'v2' }))
+    store.supersede('v2', artifact({ id: 'v3', content: 'version 3', createdAt: 3, title: 'v3' }))
+    expect(store.remove('v2')).toBe(true)
+    expect(store.get('v1')?.supersededById).toBe('v3')
+    expect(store.get('v3')?.supersedesId).toBe('v1')
+    expect(store.listByRoom(ROOM).map((item) => item.id)).toEqual(['v3'])
+    expect(store.listSupersedeChain('v3').map((item) => item.id)).toEqual(['v1', 'v3'])
+  })
+
+  it('round-trips a same-content supersede chain through snapshot hydration', () => {
+    const store = new RoomArtifactStore({ now: () => 10 })
+    store.put(artifact({ id: 'v1', content: 'same body', createdAt: 1, uri: undefined }))
+    store.supersede('v1', artifact({ id: 'v2', content: 'same body', createdAt: 2, title: 'v2', uri: undefined }))
+    const restored = RoomArtifactStore.fromSnapshot(store.serialize())
+    expect(restored.get('v1')?.supersededById).toBe('v2')
+    expect(restored.get('v2')?.supersedesId).toBe('v1')
+    expect(restored.listByRoom(ROOM).map((item) => item.id)).toEqual(['v2'])
   })
 })
 
@@ -201,6 +241,41 @@ describe('RoomArtifactStore pruning', () => {
     expect(store.get('old')).toBeUndefined()
     expect(store.get('new')?.id).toBe('new')
     expect(store.get('pin')?.pinned).toBe(true)
+  })
+
+  it('never auto-prunes pinned or verification-proof artifacts even when over the soft cap', () => {
+    const store = new RoomArtifactStore({ now: () => 1, maxArtifactsPerRoom: 1 })
+    store.put(artifact({ id: 'scratch', kind: 'summary', content: 'drop me', createdAt: 1, uri: undefined }))
+    store.put(artifact({ id: 'pin', kind: 'file', content: 'pinned evidence', createdAt: 2, pinned: true, uri: undefined }))
+    store.put(
+      artifact({
+        id: 'proof',
+        kind: 'receipt',
+        content: 'verified receipt',
+        createdAt: 3,
+        uri: undefined,
+        proof: proof()
+      })
+    )
+    store.put(
+      artifact({
+        id: 'pin-proof',
+        kind: 'test_result',
+        content: 'pinned proof',
+        createdAt: 4,
+        pinned: true,
+        uri: undefined,
+        proof: proof({ verifiedAt: 2 })
+      })
+    )
+
+    const result = store.prune(ROOM, { maxArtifacts: 1, maxBytes: 1 })
+    expect(store.get('scratch')).toBeUndefined()
+    expect(store.get('pin')?.pinned).toBe(true)
+    expect(store.get('proof')?.proof?.commitSha).toBe(proof().commitSha)
+    expect(store.get('pin-proof')?.pinned).toBe(true)
+    expect(result.kept).toBe(3)
+    expect(result.removedIds).toEqual(['scratch'])
   })
 })
 
@@ -308,8 +383,9 @@ describe('ContextPacket budget and priority', () => {
       })
     )
 
-    const packet = buildContextPacketFromRoom(roomWithBoard(), store, { maxChars: 900 })
+    const packet = buildContextPacketFromRoom(roomWithBoard(), store, { maxChars: 1_200 })
     const prompt = formatContextPacketForPrompt(packet)
+    expect(prompt.length).toBeLessThanOrEqual(1_200)
     expect(prompt).toContain('Implement shared artifacts and context packets')
     expect(prompt).toContain('Keep roomStore.ts untouched during Slice 2')
     expect(prompt).toContain('When should roomStore wire the snapshot?')
@@ -320,7 +396,7 @@ describe('ContextPacket budget and priority', () => {
     expect(packet.artifacts.every((entry) => Boolean(entry.contentHash))).toBe(true)
   })
 
-  it('never silently drops PR URLs, commit SHAs, test counts, or artifact URIs under a tight budget', () => {
+  it('never silently drops PR URLs, commit SHAs, test counts, or artifact URIs when they fit the budget', () => {
     const store = new RoomArtifactStore({ now: () => 1 })
     const uri = 'https://example.com/artifacts/full-patch.diff'
     store.put(
@@ -339,15 +415,50 @@ describe('ContextPacket budget and priority', () => {
       decisions: ['Preserve proof artifacts'],
       openQuestions: ['Is the snapshot wired?'],
       artifacts: store.listByRoom(ROOM),
-      maxChars: 280
+      maxChars: 900
     })
-    const prompt = formatContextPacketForPrompt(packet, { maxChars: 280 })
+    const prompt = formatContextPacketForPrompt(packet, { maxChars: 900 })
+    expect(prompt.length).toBeLessThanOrEqual(900)
     expect(prompt).toContain(uri)
     expect(prompt).toContain('https://github.com/kushagrakshatri/botark/pull/12')
     expect(prompt).toContain('f733e6b240ec3f234d06de088e44a0c36669615d')
     expect(prompt).toContain('379/379')
     expect(prompt).toContain('Ship the artifact store')
     expect(packet.excerpts.join('').length).toBeLessThan(80 * 'diff --git a/file b/file\n'.length)
+  })
+
+  it('never returns a formatted packet longer than a tight or exact character budget', () => {
+    const store = new RoomArtifactStore({ now: () => 1 })
+    store.put(
+      artifact({
+        id: 'patch',
+        kind: 'patch',
+        title: 'Full patch',
+        content: 'diff --git a/file b/file\n'.repeat(40),
+        uri: 'https://example.com/artifacts/full-patch.diff',
+        proof: proof()
+      })
+    )
+    const packet = buildContextPacket({
+      roomId: ROOM,
+      goal: 'Ship the artifact store with a very long human brief that cannot fit in a tiny prompt budget.',
+      decisions: ['Preserve proof artifacts', 'Keep identifiers when they fit'],
+      openQuestions: ['Is the snapshot wired?'],
+      artifacts: store.listByRoom(ROOM),
+      maxChars: 4_000
+    })
+
+    for (const budget of [0, 1, 8, 16, 32, 64, 120, 280]) {
+      const prompt = formatContextPacketForPrompt(packet, { maxChars: budget })
+      expect(prompt.length).toBeLessThanOrEqual(budget)
+    }
+
+    const exact = formatContextPacketForPrompt(packet, { maxChars: 280 })
+    expect(exact.length).toBeLessThanOrEqual(280)
+    expect(exact.startsWith('Context packet:') || exact.length < 'Context packet:'.length).toBe(true)
+    if (exact.length >= 'Context packet:\nHuman brief / goal: Ship'.length) {
+      expect(exact).toContain('Ship the artifact store')
+    }
   })
 
   it('formats a plain-assistant prompt without protocol jargon requirements', () => {
@@ -361,5 +472,64 @@ describe('ContextPacket budget and priority', () => {
     expect(plain.startsWith('Shared work context:')).toBe(true)
     expect(plain).toContain('Goal: Answer from evidence')
     expect(plain).toContain('Use stored artifacts')
+  })
+
+  it('selects artifacts for the requested task/item and ignores other tasks in the same room', () => {
+    const store = new RoomArtifactStore({ now: () => 1 })
+    store.put(artifact({ id: 'task1-patch', taskId: 'task_1', itemId: 'item_1', content: 'task one patch', uri: 'https://example.com/task-1.diff' }))
+    store.put(artifact({ id: 'task2-patch', taskId: 'task_2', itemId: 'item_9', content: 'task two patch', uri: 'https://example.com/task-2.diff' }))
+    store.put(
+      artifact({
+        id: 'room-decision',
+        kind: 'decision',
+        title: 'Room decision',
+        taskId: undefined,
+        itemId: undefined,
+        attemptId: undefined,
+        content: 'Keep slices isolated',
+        pinned: true,
+        uri: undefined
+      })
+    )
+    store.put(
+      artifact({
+        id: 'explicit',
+        taskId: 'task_2',
+        itemId: 'item_9',
+        content: 'explicitly referenced',
+        uri: 'https://example.com/explicit.diff'
+      })
+    )
+
+    const scoped = buildContextPacket({
+      roomId: ROOM,
+      taskId: 'task_1',
+      artifactIds: ['explicit'],
+      goal: 'Finish task one',
+      store
+    })
+    expect(scoped.artifacts.map((entry) => entry.id).sort()).toEqual(['explicit', 'room-decision', 'task1-patch'])
+    const prompt = formatContextPacketForPrompt(scoped)
+    expect(prompt).toContain('https://example.com/task-1.diff')
+    expect(prompt).toContain('https://example.com/explicit.diff')
+    expect(prompt).toContain('Keep slices isolated')
+    expect(prompt).not.toContain('https://example.com/task-2.diff')
+    expect(prompt).not.toContain('task two patch')
+
+    const itemScoped = buildContextPacket({
+      roomId: ROOM,
+      taskId: 'task_1',
+      itemId: 'item_1',
+      goal: 'Finish item one',
+      store
+    })
+    expect(itemScoped.artifacts.map((entry) => entry.id).sort()).toEqual(['room-decision', 'task1-patch'])
+
+    const unscoped = buildContextPacket({
+      roomId: ROOM,
+      goal: 'No task selected',
+      store
+    })
+    expect(unscoped.artifacts.map((entry) => entry.id)).toEqual(['room-decision'])
   })
 })

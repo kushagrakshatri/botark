@@ -72,6 +72,9 @@ export interface ContextPacket {
 export interface BuildContextPacketInput {
   roomId: string
   botId?: string
+  taskId?: string
+  itemId?: string
+  artifactIds?: readonly string[]
   goal?: string
   brief?: string
   decisions?: readonly string[]
@@ -87,9 +90,9 @@ export interface FormatContextPacketOptions {
   maxChars?: number
 }
 
-function clampBudget(maxChars: number | undefined, min = MIN_CONTEXT_PACKET_CHARS): number {
+function clampBudget(maxChars: number | undefined): number {
   if (typeof maxChars !== 'number' || !Number.isFinite(maxChars)) return DEFAULT_CONTEXT_PACKET_CHARS
-  return Math.max(min, Math.min(MAX_CONTEXT_PACKET_CHARS, Math.round(maxChars)))
+  return Math.max(0, Math.min(MAX_CONTEXT_PACKET_CHARS, Math.round(maxChars)))
 }
 
 function clip(text: string, maxChars: number): string {
@@ -212,6 +215,44 @@ function collectArtifacts(input: BuildContextPacketInput): RoomArtifact[] {
   return []
 }
 
+function isPinnedRoomDecision(artifact: RoomArtifact): boolean {
+  return artifact.kind === 'decision' && Boolean(artifact.pinned)
+}
+
+/**
+ * Keep artifacts for the requested task/item, plus explicit ids and pinned
+ * room-level decisions. An unscoped store read does not pull the whole room.
+ */
+export function artifactMatchesPacketScope(
+  artifact: RoomArtifact,
+  scope: { taskId?: string; itemId?: string; artifactIds?: readonly string[] }
+): boolean {
+  if (scope.artifactIds?.includes(artifact.id)) return true
+  if (isPinnedRoomDecision(artifact) && !artifact.taskId && !artifact.itemId) return true
+  const taskId = scope.taskId?.trim()
+  const itemId = scope.itemId?.trim()
+  if (!taskId && !itemId) return false
+  if (taskId && artifact.taskId !== taskId) return false
+  if (itemId && artifact.itemId !== itemId) return false
+  return true
+}
+
+function selectPacketArtifacts(input: BuildContextPacketInput): RoomArtifact[] {
+  const collected = collectArtifacts(input).filter(
+    (artifact) => artifact.roomId === input.roomId && !artifact.supersededById
+  )
+  // An explicit artifact list is already caller-scoped; still honor task/item
+  // filters when those keys are provided.
+  if (input.artifacts && !input.taskId && !input.itemId && !input.artifactIds) return collected
+  return collected.filter((artifact) =>
+    artifactMatchesPacketScope(artifact, {
+      taskId: input.taskId,
+      itemId: input.itemId,
+      artifactIds: input.artifactIds
+    })
+  )
+}
+
 function artifactPriority(artifact: RoomArtifact): number {
   if (artifact.pinned) return 0
   if (artifact.kind === 'decision') return 1
@@ -236,9 +277,7 @@ function compareForPacket(a: RoomArtifact, b: RoomArtifact): number {
 export function buildContextPacket(input: BuildContextPacketInput): ContextPacket {
   const charBudget = clampBudget(input.maxChars)
   const goal = (input.goal ?? input.brief ?? '').trim()
-  const artifacts = collectArtifacts(input)
-    .filter((artifact) => artifact.roomId === input.roomId && !artifact.supersededById)
-    .sort(compareForPacket)
+  const artifacts = selectPacketArtifacts(input).sort(compareForPacket)
 
   const proofs: ContextPacketProof[] = []
   const seenProofs = new Set<string>()
@@ -280,11 +319,14 @@ export function buildContextPacket(input: BuildContextPacketInput): ContextPacke
 export function buildContextPacketFromRoom(
   room: CollabRoom,
   store: RoomArtifactStore,
-  options: { botId?: string; maxChars?: number } = {}
+  options: { botId?: string; maxChars?: number; taskId?: string; itemId?: string; artifactIds?: readonly string[] } = {}
 ): ContextPacket {
   return buildContextPacket({
     roomId: room.id,
     botId: options.botId,
+    taskId: options.taskId ?? room.board?.taskId,
+    itemId: options.itemId,
+    artifactIds: options.artifactIds,
     goal: room.board?.brief || room.brief,
     brief: room.brief,
     decisions: room.board?.decisions,
@@ -371,12 +413,102 @@ function renderPacket(packet: ContextPacket, plainAssistant: boolean): string {
   return lines.join('\n')
 }
 
+function clipToBudget(text: string, budget: number): string {
+  if (budget <= 0) return ''
+  if (text.length <= budget) return text
+  if (budget === 1) return sliceSafe(text, 0, 1)
+  return `${sliceSafe(text, 0, budget - 1).trimEnd()}…`
+}
+
+function appendWithinBudget(lines: string[], next: string, budget: number): boolean {
+  const candidate = lines.length === 0 ? next : `${lines.join('\n')}\n${next}`
+  if (candidate.length <= budget) {
+    lines.push(next)
+    return true
+  }
+  const prefix = lines.length === 0 ? '' : `${lines.join('\n')}\n`
+  const remaining = budget - prefix.length
+  if (remaining <= 0) return false
+  const clipped = clipToBudget(next, remaining)
+  if (!clipped) return false
+  lines.push(clipped)
+  return false
+}
+
+/**
+ * Greedy priority render: goal, decisions/questions, proof + artifact
+ * identifiers, then excerpts. The returned string never exceeds `budget`.
+ */
+function renderPacketWithinBudget(packet: ContextPacket, plainAssistant: boolean, budget: number): string {
+  if (budget <= 0) return ''
+  const lines: string[] = []
+  const header = plainAssistant ? 'Shared work context:' : 'Context packet:'
+  if (!appendWithinBudget(lines, header, budget)) return clipToBudget(lines.join('\n'), budget)
+  const goalLine = `${plainAssistant ? 'Goal' : 'Human brief / goal'}: ${packet.goal || '(none)'}`
+  if (!appendWithinBudget(lines, goalLine, budget)) return clipToBudget(lines.join('\n'), budget)
+
+  if (packet.decisions.length > 0) {
+    if (!appendWithinBudget(lines, plainAssistant ? 'Decisions so far:' : 'Pinned decisions:', budget)) {
+      return clipToBudget(lines.join('\n'), budget)
+    }
+    for (const decision of packet.decisions) {
+      if (!appendWithinBudget(lines, `- ${decision}`, budget)) return clipToBudget(lines.join('\n'), budget)
+    }
+  }
+  if (packet.openQuestions.length > 0) {
+    if (!appendWithinBudget(lines, 'Open questions:', budget)) return clipToBudget(lines.join('\n'), budget)
+    for (const question of packet.openQuestions) {
+      if (!appendWithinBudget(lines, `- ${question}`, budget)) return clipToBudget(lines.join('\n'), budget)
+    }
+  }
+  if (packet.boardItems.length > 0) {
+    if (!appendWithinBudget(lines, plainAssistant ? 'Current tasks:' : 'Board items:', budget)) {
+      return clipToBudget(lines.join('\n'), budget)
+    }
+    for (const item of packet.boardItems) {
+      const artifact = item.artifactUrl ? ` · ${item.artifactUrl}` : ''
+      const owner = plainAssistant ? item.ownerName : `@${item.ownerName}`
+      if (!appendWithinBudget(lines, `- ${owner} [${item.status}]: ${item.summary}${artifact}`, budget)) {
+        return clipToBudget(lines.join('\n'), budget)
+      }
+    }
+  }
+  if (packet.proofs.length > 0) {
+    if (!appendWithinBudget(lines, 'Verification proof:', budget)) return clipToBudget(lines.join('\n'), budget)
+    for (const proof of packet.proofs) {
+      if (!appendWithinBudget(lines, formatProofLine(proof), budget)) return clipToBudget(lines.join('\n'), budget)
+    }
+  }
+  if (packet.artifacts.length > 0) {
+    if (!appendWithinBudget(lines, 'Artifact manifest:', budget)) return clipToBudget(lines.join('\n'), budget)
+    for (const entry of packet.artifacts) {
+      if (!appendWithinBudget(lines, formatManifestLine(entry), budget)) return clipToBudget(lines.join('\n'), budget)
+    }
+  }
+  if (packet.excerpts.length > 0) {
+    if (!appendWithinBudget(lines, 'Artifact excerpts:', budget)) return clipToBudget(lines.join('\n'), budget)
+    for (const excerpt of packet.excerpts) {
+      if (!appendWithinBudget(lines, `- ${excerpt.title} (${excerpt.artifactId}): ${excerpt.text}`, budget)) {
+        return clipToBudget(lines.join('\n'), budget)
+      }
+    }
+  }
+  if (packet.omittedExcerptCount > 0) {
+    appendWithinBudget(
+      lines,
+      `(${packet.omittedExcerptCount} excerpt${packet.omittedExcerptCount === 1 ? '' : 's'} omitted to stay within budget)`,
+      budget
+    )
+  }
+  return clipToBudget(lines.join('\n'), budget)
+}
+
 /**
  * Shrink excerpts first, then board summaries / decision wording. Goal,
- * manifest URIs, commit SHAs, PR URLs, and test counts stay present.
+ * manifest URIs, commit SHAs, PR URLs, and test counts are kept when they fit.
  */
 export function fitContextPacket(packet: ContextPacket, maxChars = packet.charBudget): ContextPacket {
-  const budget = clampBudget(maxChars, 64)
+  const budget = clampBudget(maxChars)
   let next: ContextPacket = {
     ...packet,
     decisions: [...packet.decisions],
@@ -420,27 +552,15 @@ export function fitContextPacket(packet: ContextPacket, maxChars = packet.charBu
     }
   }
 
-  if (lengthOf(next) > budget && next.goal.length > 80) {
-    const overflow = lengthOf(next) - budget
-    next = { ...next, goal: clip(next.goal, Math.max(80, next.goal.length - overflow)) }
-  }
-
   return next
 }
 
-/** Renders a concise prompt block for bot adapters. */
+/** Renders a concise prompt block for bot adapters. Never exceeds the declared budget. */
 export function formatContextPacketForPrompt(
   packet: ContextPacket,
   options: FormatContextPacketOptions = {}
 ): string {
-  const budget = clampBudget(options.maxChars ?? packet.charBudget, 64)
+  const budget = clampBudget(options.maxChars ?? packet.charBudget)
   const fitted = fitContextPacket(packet, budget)
-  const rendered = renderPacket(fitted, Boolean(options.plainAssistant))
-  if (rendered.length <= budget) return rendered
-
-  // Last-resort: keep the priority prefix (goal, decisions, proof, manifest)
-  // and drop any leftover excerpt section rather than slicing through a URI.
-  const withoutExcerpts = renderPacket({ ...fitted, excerpts: [], omittedExcerptCount: fitted.omittedExcerptCount + fitted.excerpts.length }, Boolean(options.plainAssistant))
-  if (withoutExcerpts.length <= budget) return withoutExcerpts
-  return withoutExcerpts
+  return renderPacketWithinBudget(fitted, Boolean(options.plainAssistant), budget)
 }
