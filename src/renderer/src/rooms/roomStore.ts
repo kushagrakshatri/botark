@@ -2448,8 +2448,20 @@ async function runTeamModeBrief(
   const directLead = mentioned.length === 1 && mentionedHealthy.length === 1 ? mentionedHealthy[0] : routed
   if (directLead) {
     const lead = directLead
+    // A routed follow-up continues the same goal: keep its task id (so its artifacts stay in scope),
+    // its brief, decisions and open questions, instead of turning "yup go ahead" into the new goal.
+    if (routed && priorBoard) {
+      initialBoard = {
+        ...initialBoard,
+        taskId: priorBoard.taskId,
+        brief: priorBoard.brief,
+        decisions: priorBoard.decisions,
+        openQuestions: priorBoard.openQuestions,
+        wave: priorBoard.wave + 1
+      }
+    }
     initialBoard = upsertBoardItem(
-      { ...initialBoard, leadBotId: lead.botId, phase: 'executing', wave: 1 },
+      { ...initialBoard, leadBotId: lead.botId, phase: 'executing', wave: initialBoard.wave },
       {
         ownerBotId: lead.botId,
         ownerName: lead.name,

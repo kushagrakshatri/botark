@@ -285,9 +285,13 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     })
 
     await submitBrief('room_team', '@Dot plan the release')
+    const planTask = useRooms.getState().rooms[0]!.board?.taskId
     called.length = 0
     await submitBrief('room_team', 'yup go ahead')
     expect(called).toEqual(['bot_dot'])
+    // The go-ahead continues the same goal and task instead of becoming the goal.
+    expect(useRooms.getState().rooms[0]!.board?.brief).toBe('@Dot plan the release')
+    expect(useRooms.getState().rooms[0]!.board?.taskId).toBe(planTask)
     expect(useRooms.getState().rooms[0]!.board?.claims?.[0]).toMatchObject({ ownerBotId: 'bot_dot' })
 
     called.length = 0

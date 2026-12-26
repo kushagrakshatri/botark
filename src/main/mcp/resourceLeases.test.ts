@@ -141,3 +141,51 @@ describe('action approvals', () => {
     expect(reg.consumeApproval({ ...base, id: 'a' }).authorized).toBe(false)
   })
 })
+
+describe('approval fail-closed and scope', () => {
+  const setup = (opts: { failSaves: () => boolean }) => {
+    let saved: unknown
+    const store = {
+      load: () => saved as never,
+      save: (s: unknown) => {
+        if (opts.failSaves()) throw new Error('disk full')
+        saved = JSON.parse(JSON.stringify(s))
+      }
+    }
+    const reg = new ResourceLeaseRegistry({ now: () => 0, store })
+    const lease = reg.acquire({ kind: 'deploy', target: 'x', holder: hark })
+    if (!lease?.granted) throw new Error('grant')
+    return { reg, store, base: { kind: 'deploy' as const, target: 'x', holderId: hark.id, fencingToken: lease.lease.fencingToken, action: 'swap app' } }
+  }
+
+  it('does not grant an approval it cannot store', () => {
+    let fail = false
+    const { reg, base } = setup({ failSaves: () => fail })
+    fail = true
+    expect(reg.grantApproval({ ...base, id: 'a' })).toBeUndefined()
+    fail = false
+    expect(reg.consumeApproval({ ...base, id: 'a' })).toEqual({ authorized: false, reason: 'unknown' })
+  })
+
+  it('refuses to authorize when spending the approval cannot be stored, so a restart cannot replay it', () => {
+    let fail = false
+    const { reg, store, base } = setup({ failSaves: () => fail })
+    reg.grantApproval({ ...base, id: 'a' })
+    fail = true
+    expect(reg.consumeApproval({ ...base, id: 'a' })).toEqual({ authorized: false, reason: 'persist_failed' })
+    fail = false
+    // Storage recovered: the approval is still spendable once, and a restart sees it spent.
+    expect(reg.consumeApproval({ ...base, id: 'a' }).authorized).toBe(true)
+    const restarted = new ResourceLeaseRegistry({ now: () => 0, store })
+    expect(restarted.consumeApproval({ ...base, id: 'a' })).toEqual({ authorized: false, reason: 'already_used' })
+  })
+
+  it('rejects overlength actions instead of truncating, so long actions cannot collide', () => {
+    const { reg, base } = setup({ failSaves: () => false })
+    const long = 'x'.repeat(300)
+    expect(reg.grantApproval({ ...base, action: `${long}a`, id: 'a' })).toBeUndefined()
+    reg.grantApproval({ ...base, action: long, id: 'b' })
+    expect(reg.consumeApproval({ ...base, action: `${long}b`, id: 'b' })).toEqual({ authorized: false, reason: 'invalid_action' })
+    expect(reg.consumeApproval({ ...base, action: long, id: 'b' }).authorized).toBe(true)
+  })
+})

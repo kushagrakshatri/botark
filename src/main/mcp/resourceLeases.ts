@@ -91,10 +91,14 @@ const MAX_ACTION_CHARS = 300
 
 export type ConsumeResult =
   | { authorized: true; approval: ActionApproval }
-  | { authorized: false; reason: 'unknown' | 'already_used' | 'expired' | 'wrong_holder' | 'stale_lease' | 'scope_mismatch' }
+  | { authorized: false; reason: 'unknown' | 'already_used' | 'expired' | 'wrong_holder' | 'stale_lease' | 'scope_mismatch' | 'invalid_action' | 'persist_failed' }
 
+export const MAX_APPROVAL_ACTION_CHARS = MAX_ACTION_CHARS
+
+/** Whitespace-normalized action text, or '' when empty or too long. Never truncates, so distinct long actions can't collide. */
 export function normalizeAction(raw: string): string {
-  return raw.normalize('NFKC').replace(/\s+/g, ' ').trim().slice(0, MAX_ACTION_CHARS)
+  const normalized = raw.normalize('NFKC').replace(/\s+/g, ' ').trim()
+  return normalized.length > MAX_ACTION_CHARS ? '' : normalized
 }
 
 /** Optional persistence so live leases and fencing order survive an app or connector restart. */
@@ -160,8 +164,9 @@ export class ResourceLeaseRegistry {
     this.nextFence = Math.max(persistedNext, maxFence + 1, Math.floor(t))
   }
 
-  private persist(): void {
-    if (!this.store) return
+  /** Returns false when a store is configured and the write failed. */
+  private persist(): boolean {
+    if (!this.store) return true
     try {
       this.store.save({
         nextFence: this.nextFence,
@@ -169,8 +174,10 @@ export class ResourceLeaseRegistry {
         approvals: [...this.approvals.values()],
         consumedApprovalIds: this.consumed.slice(-MAX_CONSUMED_IDS)
       })
+      return true
     } catch {
-      /* a failed write never blocks coordination; the next mutation retries */
+      // Leases tolerate a failed write (the next mutation retries); approvals fail closed (see below).
+      return false
     }
   }
 
@@ -291,9 +298,13 @@ export class ResourceLeaseRegistry {
       approvedAt: t,
       expiresAt: t + ttl
     }
+    if (this.approvals.size >= MAX_APPROVALS) return undefined
     this.approvals.set(approval.id, approval)
-    while (this.approvals.size > MAX_APPROVALS) this.approvals.delete(this.approvals.keys().next().value!)
-    this.persist()
+    // Fail closed: an approval that isn't durably recorded is not granted.
+    if (!this.persist()) {
+      this.approvals.delete(approval.id)
+      return undefined
+    }
     return approval
   }
 
@@ -306,6 +317,7 @@ export class ResourceLeaseRegistry {
     const approval = this.approvals.get(input.id)
     if (!approval) return { authorized: false, reason: 'expired' }
     if (approval.holderId !== input.holderId) return { authorized: false, reason: 'wrong_holder' }
+    if (!normalizeAction(input.action)) return { authorized: false, reason: 'invalid_action' }
     const key = canonicalLeaseKey(input.kind, input.target)
     if (key !== approval.key || normalizeAction(input.action) !== approval.action || input.fencingToken !== approval.fencingToken) {
       return { authorized: false, reason: 'scope_mismatch' }
@@ -316,7 +328,13 @@ export class ResourceLeaseRegistry {
     this.approvals.delete(approval.id)
     this.consumed.push(approval.id)
     if (this.consumed.length > MAX_CONSUMED_IDS) this.consumed.splice(0, this.consumed.length - MAX_CONSUMED_IDS)
-    this.persist()
+    // Fail closed: if spending the approval can't be recorded, a restart could replay it, so refuse
+    // this use and leave the approval spendable once storage works again.
+    if (!this.persist()) {
+      this.consumed.pop()
+      this.approvals.set(approval.id, approval)
+      return { authorized: false, reason: 'persist_failed' }
+    }
     return { authorized: true, approval }
   }
 

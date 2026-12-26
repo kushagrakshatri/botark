@@ -43,7 +43,7 @@ import {
   toPublicRoomView
 } from './dispatchRooms'
 import { sharedMcpJsonSchemaValidator } from './mcpValidator'
-import { canonicalLeaseKey, isLeaseKind, normalizeAction, ResourceLeaseRegistry, toPublicLease } from './resourceLeases'
+import { canonicalLeaseKey, isLeaseKind, MAX_APPROVAL_ACTION_CHARS, normalizeAction, ResourceLeaseRegistry, toPublicLease } from './resourceLeases'
 
 const LOOPBACK_HOST = '127.0.0.1'
 const MAX_REQUEST_BODY_BYTES = 256 * 1024
@@ -1499,7 +1499,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       if (name === 'request_action_approval') {
         const key = canonicalLeaseKey(kind, target)!
         if (!normalizeAction(action)) {
-          return jsonResult({ error: 'invalid_action', message: 'action must describe exactly what you will do.' }, true)
+          return jsonResult({ error: 'invalid_action', message: `action must be non-empty and at most ${MAX_APPROVAL_ACTION_CHARS} characters; describe exactly what you will do.` }, true)
         }
         if (!leases.isCurrent(kind, target, holder.id, fencingToken)) {
           emitAudit({ ...auditBase, target: key, decision: 'denied', outcome: 'error', errorCategory: 'invalid_request' })
@@ -1524,7 +1524,8 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         const approval = leases.grantApproval({ kind, target, holderId: holder.id, fencingToken, action, id: `appr_${randomUUID()}` })
         if (!approval) {
           emitAudit({ ...auditBase, target: key, decision: 'approved', outcome: 'error', errorCategory: 'invalid_request' })
-          return jsonResult({ approved: false, reason: 'lease_lost_while_waiting' })
+          // Either the lease changed while the card was open, or the approval could not be stored durably.
+          return jsonResult({ approved: false, reason: leases.isCurrent(kind, target, holder.id, fencingToken) ? 'not_recorded' : 'lease_lost_while_waiting' })
         }
         emitAudit({ ...auditBase, target: key, summary: 'Action approved', decision: 'approved', outcome: 'ok' })
         return jsonResult({ approved: true, approval_id: approval.id, expires_at: new Date(approval.expiresAt).toISOString() })
