@@ -297,6 +297,70 @@ function mergeUniqueStrings(
   return values.length > maxItems ? values.slice(-maxItems) : values
 }
 
+export interface BoardItemCorrelation {
+  taskId?: string
+  itemId?: string
+  attemptId?: string
+}
+
+const TERMINAL_BOARD_STATUSES = new Set<RoomBoardItemStatus>(['done', 'failed', 'skipped'])
+
+export function isTerminalBoardStatus(status: RoomBoardItemStatus): boolean {
+  return TERMINAL_BOARD_STATUSES.has(status)
+}
+
+function optionalId(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+
+function correlationFields(
+  board: RoomBoard,
+  existing: RoomBoardItem | undefined,
+  patch: { status: RoomBoardItemStatus; taskId?: string; attemptId?: string }
+): Pick<RoomBoardItem, 'taskId' | 'attemptId'> {
+  const taskId = optionalId(patch.taskId) ?? existing?.taskId ?? optionalId(board.taskId)
+  if (patch.status === 'background') {
+    const attemptId =
+      optionalId(patch.attemptId) ??
+      (existing?.status === 'background' ? existing.attemptId : undefined) ??
+      createId('attempt')
+    return { ...(taskId ? { taskId } : {}), attemptId }
+  }
+  const attemptId = optionalId(patch.attemptId)
+  return {
+    ...(taskId ? { taskId } : {}),
+    ...(attemptId ? { attemptId } : {})
+  }
+}
+
+export function boardItemMatchesCorrelation(
+  item: RoomBoardItem,
+  board: RoomBoard,
+  correlation?: BoardItemCorrelation
+): boolean {
+  if (!correlation) return true
+  if (correlation.itemId && item.id !== correlation.itemId) return false
+  if (correlation.attemptId && item.attemptId !== correlation.attemptId) return false
+  if (correlation.taskId) {
+    const taskId = item.taskId ?? board.taskId
+    if (taskId !== correlation.taskId) return false
+  }
+  return true
+}
+
+export function findBackgroundBoardItems(
+  board: RoomBoard,
+  ownerBotId: string,
+  correlation?: BoardItemCorrelation
+): RoomBoardItem[] {
+  return board.items.filter(
+    (item) =>
+      item.ownerBotId === ownerBotId &&
+      item.status === 'background' &&
+      boardItemMatchesCorrelation(item, board, correlation)
+  )
+}
+
 export function upsertBoardItem(
   board: RoomBoard,
   patch: {
@@ -306,31 +370,41 @@ export function upsertBoardItem(
     status: RoomBoardItemStatus
     artifactUrl?: string
     updatedAt?: number
+    taskId?: string
+    attemptId?: string
+    itemId?: string
   }
 ): RoomBoard {
   const now = patch.updatedAt ?? Date.now()
-  const existingIdx = board.items.findIndex((item) => item.ownerBotId === patch.ownerBotId)
+  const existingIdx = patch.itemId
+    ? board.items.findIndex((item) => item.id === patch.itemId)
+    : board.items.findIndex((item) => item.ownerBotId === patch.ownerBotId)
+  const existing = existingIdx >= 0 ? board.items[existingIdx] : undefined
+  const ids = correlationFields(board, existing, patch)
   const nextItem: RoomBoardItem =
-    existingIdx >= 0
+    existing
       ? {
-          ...board.items[existingIdx]!,
+          ...existing,
           ownerName: patch.ownerName,
           summary: cleanEntry(patch.summary, MAX_BOARD_SUMMARY_CHARS),
           status: patch.status,
           ...(patch.artifactUrl
             ? { artifactUrl: patch.artifactUrl }
-            : board.items[existingIdx]!.artifactUrl
-              ? { artifactUrl: board.items[existingIdx]!.artifactUrl }
+            : existing.artifactUrl
+              ? { artifactUrl: existing.artifactUrl }
               : {}),
+          ...(ids.taskId ? { taskId: ids.taskId } : {}),
+          ...(ids.attemptId ? { attemptId: ids.attemptId } : { attemptId: undefined }),
           updatedAt: now
         }
       : {
-          id: createId('item'),
+          id: optionalId(patch.itemId) ?? createId('item'),
           ownerBotId: patch.ownerBotId,
           ownerName: patch.ownerName,
           summary: cleanEntry(patch.summary, MAX_BOARD_SUMMARY_CHARS),
           status: patch.status,
           ...(patch.artifactUrl ? { artifactUrl: patch.artifactUrl } : {}),
+          ...ids,
           updatedAt: now
         }
   const items =
@@ -338,6 +412,43 @@ export function upsertBoardItem(
       ? board.items.map((item, idx) => (idx === existingIdx ? nextItem : item))
       : [...board.items, nextItem].slice(-MAX_BOARD_ITEMS)
   return { ...board, items, updatedAt: now }
+}
+
+/**
+ * Completes exactly one correlated background item. Duplicate or late callbacks
+ * that miss the in-flight attempt, or that arrive after a terminal status, are no-ops.
+ */
+export function completeBackgroundBoardItem(
+  board: RoomBoard,
+  ownerBotId: string,
+  ownerName: string,
+  replyText: string,
+  correlation?: BoardItemCorrelation,
+  now = Date.now()
+): RoomBoard {
+  const matches = findBackgroundBoardItems(board, ownerBotId, correlation)
+  if (matches.length !== 1) return board
+  const target = matches[0]!
+  if (isTerminalBoardStatus(target.status) || target.status !== 'background') return board
+  const extracted = extractBoardUpdates(replyText)
+  const summary = summarizeReplyForBoard(replyText, 'Completed')
+  const artifactUrl = extracted.artifactUrls[0]
+  const withItem = upsertBoardItem(board, {
+    ownerBotId,
+    ownerName,
+    summary,
+    status: 'done',
+    itemId: target.id,
+    ...(target.taskId ? { taskId: target.taskId } : {}),
+    ...(artifactUrl ? { artifactUrl } : {}),
+    updatedAt: now
+  })
+  return {
+    ...withItem,
+    decisions: mergeUniqueStrings(withItem.decisions, extracted.decisions, MAX_BOARD_DECISIONS),
+    openQuestions: mergeUniqueStrings(withItem.openQuestions, extracted.openQuestions, MAX_BOARD_QUESTIONS),
+    updatedAt: now
+  }
 }
 
 export function applyReplyUpdatesToBoard(
@@ -478,6 +589,8 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
             typeof item.artifactUrl === 'string' && item.artifactUrl.trim()
               ? item.artifactUrl.trim()
               : undefined
+          const itemTaskId = optionalId(item.taskId)
+          const attemptId = optionalId(item.attemptId)
           return {
             id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : createId('item'),
             ownerBotId,
@@ -485,6 +598,8 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
             summary: typeof item.summary === 'string' ? cleanEntry(item.summary, MAX_BOARD_SUMMARY_CHARS) : '',
             status,
             ...(artifactUrl ? { artifactUrl } : {}),
+            ...(itemTaskId ? { taskId: itemTaskId } : {}),
+            ...(attemptId ? { attemptId } : {}),
             updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : updatedAt
           }
         })

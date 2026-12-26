@@ -1570,4 +1570,6 @@ export const ZH: Record<string, string> = {
   "liveRunsOverview.jump": "跳转",
   "liveRunsOverview.targetMissing": "该对话或房间已不存在。",
   "liveRunsOverview.refresh": "刷新",
+  "{0} received the message but hasn’t replied yet.": "{0} 已收到消息，本轮还没有回复。",
+  "The message wasn’t delivered to {0}.": "{0} 本轮未送达。",
 }

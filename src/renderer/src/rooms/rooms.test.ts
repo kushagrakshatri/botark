@@ -1,10 +1,11 @@
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { adapterRegistry } from '@adapters/registry'
 import { AdapterError, type IncomingMessage, type OutgoingMessage, type PlatformAdapter, type SendReceipt } from '@adapters/types'
 import type { GrokMainEvent } from '@shared/ipc'
 import type { Bot } from '@/types'
 import { buildRoomJson } from '@/lib/conversationExport'
 import { useBotStore } from '@/store/botStore'
+import { usePrefsStore } from '@/store/prefsStore'
 import { collectLiveRuns } from '@/workspace/liveRunsModel'
 import { mentions, roomMarkdown, roomMediaPreview, splitMentionSegments, stripFinalPrefix, supportsCollabRooms, turnPrompt, type CollabRoom, type RoomMember } from './model'
 import {
@@ -50,8 +51,13 @@ function fixture(
     }
   } as unknown as PlatformAdapter)
 }
+const initialLocale = usePrefsStore.getState().locale
+beforeEach(() => {
+  usePrefsStore.setState({ locale: 'zh' })
+})
 afterEach(() => {
   for (const room of useRooms.getState().rooms) stopRoom(room.id)
+  usePrefsStore.setState({ locale: initialLocale })
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
