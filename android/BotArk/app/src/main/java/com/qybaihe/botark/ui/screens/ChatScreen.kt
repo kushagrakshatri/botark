@@ -75,6 +75,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
@@ -101,17 +102,19 @@ import com.qybaihe.botark.model.SyncedToolCall
 import com.qybaihe.botark.model.TranscriptExportApiResponse
 import com.qybaihe.botark.model.filterPromptTemplates
 import com.qybaihe.botark.model.imageAttachmentName
+import com.qybaihe.botark.model.isSafeExternalUrl
 import com.qybaihe.botark.model.normalizeAttachmentMime
 import com.qybaihe.botark.model.parseSlashQuery
 import com.qybaihe.botark.model.readBytesCapped
 import com.qybaihe.botark.model.sanitizeAttachmentName
 import com.qybaihe.botark.service.TranscriptShare
+import com.qybaihe.botark.ui.components.MarkdownMessageBody
 import com.qybaihe.botark.ui.components.PendingTemplateFill
 import com.qybaihe.botark.ui.components.PromptTemplateFillDialog
 import com.qybaihe.botark.ui.components.PromptTemplateSlashPopup
+import com.qybaihe.botark.ui.components.RichWidgetsSection
 import com.qybaihe.botark.ui.components.TranscriptExportMenu
 import com.qybaihe.botark.ui.components.buildTemplateInsertion
-import com.qybaihe.botark.ui.components.renderMarkdown
 import com.qybaihe.botark.ui.components.BotAvatar
 import com.qybaihe.botark.ui.components.PlatformBadgePill
 import com.qybaihe.botark.ui.components.PlatformIcon
@@ -151,6 +154,10 @@ fun ChatScreen(
 ) {
     val palette = ArkColors.current
     val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+    val openExternalUrl: (String) -> Unit = remember(uriHandler) {
+        { url -> if (isSafeExternalUrl(url)) runCatching { uriHandler.openUri(url) } }
+    }
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val bot = state.snapshot.bots.firstOrNull { it.id == botId }
@@ -416,7 +423,14 @@ fun ChatScreen(
                                     attachError = tr("视频正在同步，请稍候重试")
                                 }
                             }
-                        }
+                        },
+                        onSendOption = { optionText ->
+                            val clean = optionText.trim()
+                            if (canSend && clean.isNotEmpty()) {
+                                onSend(bot, clean, emptyList())
+                            }
+                        },
+                        onOpenUrl = openExternalUrl
                     )
                 }
             }
@@ -808,7 +822,9 @@ private fun PendingAttachmentChip(
 private fun MessageBubbleRow(
     message: SyncedMessage,
     onOpenImage: (ImageBitmap) -> Unit,
-    onOpenVideo: (SyncedMediaPart) -> Unit
+    onOpenVideo: (SyncedMediaPart) -> Unit,
+    onSendOption: (String) -> Unit = {},
+    onOpenUrl: (String) -> Unit = {}
 ) {
     val palette = ArkColors.current
     Row(
@@ -890,13 +906,7 @@ private fun MessageBubbleRow(
                     bottomStart = if (message.isUser) 18.dp else 6.dp,
                     bottomEnd = if (message.isUser) 6.dp else 18.dp
                 )
-                val formatted = remember(message.text) { renderMarkdown(message.text) }
-                Text(
-                    text = formatted,
-                    fontSize = 13.8.sp,
-                    fontFamily = ArkSansFamily,
-                    lineHeight = 20.5.sp,
-                    color = if (message.isUser) palette.onInk else palette.textPrimary,
+                Box(
                     modifier = Modifier
                         .shadow(4.dp, bubbleShape, ambientColor = Color.Black.copy(alpha = 0.06f))
                         .clip(bubbleShape)
@@ -905,6 +915,21 @@ private fun MessageBubbleRow(
                             if (message.isUser) Modifier else Modifier.border(0.8.dp, palette.hairline, bubbleShape)
                         )
                         .padding(horizontal = 13.dp, vertical = 10.dp)
+                ) {
+                    MarkdownMessageBody(
+                        raw = message.text,
+                        textColor = if (message.isUser) palette.onInk else palette.textPrimary,
+                        onOpenUrl = onOpenUrl
+                    )
+                }
+            }
+
+            if (!message.richWidgets.isNullOrEmpty() || !message.widgets.isNullOrEmpty()) {
+                RichWidgetsSection(
+                    richWidgets = message.richWidgets,
+                    optionWidgets = message.widgets,
+                    onSendOption = onSendOption,
+                    onOpenUrl = onOpenUrl
                 )
             }
 

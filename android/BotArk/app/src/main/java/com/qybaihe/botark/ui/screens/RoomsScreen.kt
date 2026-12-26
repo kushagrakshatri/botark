@@ -102,15 +102,17 @@ import com.qybaihe.botark.model.SyncedRoomTask
 import com.qybaihe.botark.model.SyncedRoomTaskCounts
 import com.qybaihe.botark.model.TranscriptExportApiResponse
 import com.qybaihe.botark.model.filterPromptTemplates
+import com.qybaihe.botark.model.isSafeExternalUrl
 import com.qybaihe.botark.model.parseSlashQuery
 import com.qybaihe.botark.service.TranscriptShare
 import com.qybaihe.botark.ui.components.LiveRunsSection
+import com.qybaihe.botark.ui.components.MarkdownMessageBody
 import com.qybaihe.botark.ui.components.PendingTemplateFill
 import com.qybaihe.botark.ui.components.PromptTemplateFillDialog
 import com.qybaihe.botark.ui.components.PromptTemplateSlashPopup
+import com.qybaihe.botark.ui.components.RichWidgetsSection
 import com.qybaihe.botark.ui.components.TranscriptExportMenu
 import com.qybaihe.botark.ui.components.buildTemplateInsertion
-import com.qybaihe.botark.ui.components.renderMarkdown
 import com.qybaihe.botark.ui.components.PlatformBadgePill
 import com.qybaihe.botark.ui.components.PlatformIcon
 import com.qybaihe.botark.ui.components.decodeBase64Image
@@ -507,6 +509,10 @@ fun RoomChatScreen(
 ) {
     val palette = ArkColors.current
     val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+    val openExternalUrl: (String) -> Unit = remember(uriHandler) {
+        { url -> if (isSafeExternalUrl(url)) runCatching { uriHandler.openUri(url) } }
+    }
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val room = state.snapshot.rooms.firstOrNull { it.id == roomId }
@@ -899,13 +905,26 @@ fun RoomChatScreen(
                     } else {
                         null
                     },
-                    conclusionSent = msg.id in sentConclusionIds
+                    conclusionSent = msg.id in sentConclusionIds,
+                    onSendOption = { optionText ->
+                        val clean = optionText.trim()
+                        if (canSend && clean.isNotEmpty()) onSend(room.id, clean)
+                    },
+                    onOpenUrl = openExternalUrl
                 )
             }
             val live = room.liveReply
-            if (live != null && live.text.isNotEmpty()) {
+            if (live != null && (live.text.isNotEmpty() || !live.richWidgets.isNullOrEmpty() || !live.widgets.isNullOrEmpty() || !live.media.isNullOrEmpty())) {
                 item(key = "live-reply") {
-                    RoomMessageRow(message = live, members = room.members)
+                    RoomMessageRow(
+                        message = live,
+                        members = room.members,
+                        onSendOption = { optionText ->
+                            val clean = optionText.trim()
+                            if (canSend && clean.isNotEmpty()) onSend(room.id, clean)
+                        },
+                        onOpenUrl = openExternalUrl
+                    )
                 }
             } else if (room.running) {
                 item(key = "room-typing") {
@@ -1773,7 +1792,9 @@ private fun RoomMessageRow(
     message: SyncedRoomMessage,
     members: List<SyncedRoomMember>,
     onSendConclusion: (() -> Unit)? = null,
-    conclusionSent: Boolean = false
+    conclusionSent: Boolean = false,
+    onSendOption: (String) -> Unit = {},
+    onOpenUrl: (String) -> Unit = {}
 ) {
     val palette = ArkColors.current
     if (message.notice == true) {
@@ -1875,12 +1896,7 @@ private fun RoomMessageRow(
                 }
             }
             if (cleanText.isNotEmpty()) {
-                Text(
-                    text = remember(cleanText) { renderMarkdown(cleanText) },
-                    fontSize = 13.5.sp,
-                    lineHeight = 19.sp,
-                    fontFamily = ArkSansFamily,
-                    color = if (message.isUser) palette.onInk else palette.textPrimary,
+                Box(
                     modifier = Modifier
                         .clip(shape)
                         .background(if (message.isUser) palette.ink else palette.surface)
@@ -1891,6 +1907,20 @@ private fun RoomMessageRow(
                             shape
                         )
                         .padding(horizontal = 12.dp, vertical = 9.dp)
+                ) {
+                    MarkdownMessageBody(
+                        raw = cleanText,
+                        textColor = if (message.isUser) palette.onInk else palette.textPrimary,
+                        onOpenUrl = onOpenUrl
+                    )
+                }
+            }
+            if (!message.richWidgets.isNullOrEmpty() || !message.widgets.isNullOrEmpty()) {
+                RichWidgetsSection(
+                    richWidgets = message.richWidgets,
+                    optionWidgets = message.widgets,
+                    onSendOption = onSendOption,
+                    onOpenUrl = onOpenUrl
                 )
             }
             if (!message.error.isNullOrEmpty()) {

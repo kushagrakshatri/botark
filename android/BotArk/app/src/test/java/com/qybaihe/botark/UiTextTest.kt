@@ -338,4 +338,32 @@ class UiTextTest {
         assertEquals("Couldn't load home surfaces (HTTP 502)", en("加载首页内容失败（HTTP 502）"))
         assertEquals("Couldn't run idea card (HTTP 400)", en("执行任务卡片失败（HTTP 400）"))
     }
+
+    @Test
+    fun richMessageAndMarkdownStringsTranslateAcrossLocales() {
+        val plainSamples = listOf(
+            "复制", "已复制", "打开", "打开链接", "在地图中查看",
+            "Markdown 文档", "商品推荐", "购物车", "小计", "酒店推荐",
+            "地点列表", "市集列表", "推荐任务", "幻灯片", "表单",
+            "已提交", "请在电脑端填写", "必填", "密钥字段",
+            "语音选项", "图片选项", "多选", "Google 搜索", "HTML 预览",
+            "展开更多", "收起", "浏览器会话", "电脑会话", "保险库", "无纯文本预览"
+        )
+        for (zh in plainSamples) {
+            val e = en(zh)
+            val j = ja(zh)
+            val k = ko(zh)
+            assertTrue("EN should translate $zh", e != zh)
+            assertTrue("JA should translate $zh", j != zh)
+            assertTrue("KO should translate $zh", k != zh)
+            assertTrue("KO should not equal JA for $zh", k != j)
+        }
+        assertEquals("Copy", en("复制"))
+        assertEquals("Copied", en("已复制"))
+        assertEquals("Submitted", en("已提交"))
+        assertEquals("Needs input on desktop", en("请在电脑端填写"))
+        assertEquals("Shopping results", en("商品推荐"))
+        assertEquals("Hotel results", en("酒店推荐"))
+        assertEquals("Google Search", en("Google 搜索"))
+    }
 }

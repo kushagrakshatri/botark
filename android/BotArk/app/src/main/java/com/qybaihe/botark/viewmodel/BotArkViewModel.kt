@@ -1469,7 +1469,9 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                         text = env.text.orEmpty(),
                         createdAt = System.currentTimeMillis().toDouble(),
                         tools = env.tools,
-                        media = env.media
+                        media = env.media,
+                        richWidgets = env.richWidgets,
+                        widgets = env.widgets
                     )
                 )
             }

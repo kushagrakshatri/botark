@@ -5,11 +5,15 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import java.net.URI
 import java.net.URLDecoder
 import java.util.UUID
@@ -211,6 +215,16 @@ data class MobileOutboundAttachment(
 )
 
 @Serializable
+data class SyncedOptionWidget(
+    val kind: String = "option",
+    val widgetId: String = "",
+    val options: List<String> = emptyList(),
+    val optionValues: List<String>? = null,
+    val selectedText: String? = null,
+    val customInputPlaceholder: String? = null
+)
+
+@Serializable
 data class SyncedMessage(
     val id: String,
     val botId: String,
@@ -222,6 +236,8 @@ data class SyncedMessage(
     val error: String? = null,
     val tools: List<SyncedToolCall>? = null,
     val media: List<SyncedMediaPart>? = null,
+    val richWidgets: List<JsonObject>? = null,
+    val widgets: List<SyncedOptionWidget>? = null,
     @Transient val isLocalRelayMessage: Boolean = false
 ) {
     val isUser: Boolean get() = role == "user"
@@ -449,6 +465,9 @@ data class SyncedRoomMessage(
     val final: Boolean? = null,
     val handoffBotIds: List<String>? = null,
     val media: List<SyncedMediaPart>? = null,
+    val tools: List<SyncedToolCall>? = null,
+    val richWidgets: List<JsonObject>? = null,
+    val widgets: List<SyncedOptionWidget>? = null,
     val references: List<SyncedRoomReference>? = null,
     val delivery: String? = null,
     val error: String? = null,
@@ -1200,6 +1219,8 @@ data class MobileWsEnvelope(
     val text: String? = null,
     val tools: List<SyncedToolCall>? = null,
     val media: List<SyncedMediaPart>? = null,
+    val richWidgets: List<JsonObject>? = null,
+    val widgets: List<SyncedOptionWidget>? = null,
     val message: SyncedMessage? = null,
     val isTyping: Boolean? = null,
     val status: ConnectionStatus? = null,
@@ -1231,4 +1252,580 @@ sealed interface BridgeConnectionState {
 
     val isDesktopReachable: Boolean
         get() = this is Connected || this is Syncing
+}
+
+// --- Rich Message Widgets (polymorphic lossless parsing for all 16+ widget kinds) ---
+
+data class RichShoppingProduct(
+    val name: String,
+    val url: String? = null,
+    val imageUrl: String? = null,
+    val price: String? = null,
+    val retailer: String? = null
+)
+
+data class RichShoppingCartItem(
+    val id: String,
+    val name: String,
+    val quantity: Int = 1,
+    val imageUrl: String? = null,
+    val linePrice: String? = null
+)
+
+data class RichLocalPlace(
+    val id: String,
+    val name: String,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val category: String? = null
+)
+
+data class RichMarketplaceListing(
+    val id: String,
+    val name: String,
+    val url: String? = null,
+    val price: String? = null,
+    val imageUrl: String? = null,
+    val latitude: Double? = null,
+    val longitude: Double? = null
+)
+
+data class RichImageOption(
+    val path: String,
+    val imageId: String? = null
+)
+
+data class RichTextButton(
+    val label: String,
+    val actionText: String? = null,
+    val url: String? = null,
+    val command: String? = null
+)
+
+data class RichGenericListItem(
+    val id: String,
+    val title: String,
+    val subtitle: String? = null,
+    val sendText: String? = null,
+    val url: String? = null
+)
+
+data class RichVoiceOption(
+    val id: String,
+    val name: String,
+    val description: String? = null,
+    val selected: Boolean = false
+)
+
+data class RichHotelResult(
+    val name: String,
+    val price: String? = null,
+    val rating: String? = null,
+    val url: String? = null,
+    val imageUrl: String? = null,
+    val location: String? = null
+)
+
+data class RichIdeaCard(
+    val id: String,
+    val title: String,
+    val subtitle: String? = null,
+    val prompt: String? = null
+)
+
+data class RichGrokFormField(
+    val id: String,
+    val label: String,
+    val type: String? = null,
+    val required: Boolean = false,
+    val placeholder: String? = null,
+    val secret: Boolean = false,
+    val options: List<String> = emptyList()
+)
+
+sealed interface ParsedRichWidget {
+    val widgetId: String
+    val kind: String
+
+    data class ShoppingResults(
+        override val widgetId: String,
+        val products: List<RichShoppingProduct>,
+        override val kind: String = "shopping_results"
+    ) : ParsedRichWidget
+
+    data class ShoppingCart(
+        override val widgetId: String,
+        val retailerName: String?,
+        val subtotal: String?,
+        val items: List<RichShoppingCartItem>
+    ) : ParsedRichWidget {
+        override val kind: String = "shopping_cart"
+    }
+
+    data class LocalMap(
+        override val widgetId: String,
+        val html: String?,
+        val places: List<RichLocalPlace>
+    ) : ParsedRichWidget {
+        override val kind: String = "local_map"
+    }
+
+    data class MarketplaceMap(
+        override val widgetId: String,
+        val listings: List<RichMarketplaceListing>
+    ) : ParsedRichWidget {
+        override val kind: String = "marketplace_map"
+    }
+
+    data class Html(
+        override val widgetId: String,
+        val html: String,
+        val downloadable: Boolean = false
+    ) : ParsedRichWidget {
+        override val kind: String = "html"
+    }
+
+    data class GoogleSearch(
+        override val widgetId: String,
+        val html: String
+    ) : ParsedRichWidget {
+        override val kind: String = "google_search"
+    }
+
+    data class Slides(
+        override val widgetId: String,
+        val label: String,
+        val path: String?,
+        val slug: String
+    ) : ParsedRichWidget {
+        override val kind: String = "slides"
+    }
+
+    data class ImageOptions(
+        override val widgetId: String,
+        val images: List<RichImageOption>,
+        val multiSelect: Boolean = false,
+        val selectedPath: String? = null,
+        val selectedIndices: List<Int> = emptyList()
+    ) : ParsedRichWidget {
+        override val kind: String = "image_options"
+    }
+
+    data class TextWithButton(
+        override val widgetId: String,
+        val text: String,
+        val buttons: List<RichTextButton>
+    ) : ParsedRichWidget {
+        override val kind: String = "text_with_button"
+    }
+
+    data class GenericList(
+        override val widgetId: String,
+        val title: String?,
+        val items: List<RichGenericListItem>
+    ) : ParsedRichWidget {
+        override val kind: String = "generic_list"
+    }
+
+    data class VoiceOptions(
+        override val widgetId: String,
+        val voices: List<RichVoiceOption>
+    ) : ParsedRichWidget {
+        override val kind: String = "voice_options"
+    }
+
+    data class Markdown(
+        override val widgetId: String,
+        val title: String?,
+        val markdown: String,
+        val path: String?
+    ) : ParsedRichWidget {
+        override val kind: String = "markdown"
+    }
+
+    data class HotelResults(
+        override val widgetId: String,
+        val hotels: List<RichHotelResult>
+    ) : ParsedRichWidget {
+        override val kind: String = "hotel_results"
+    }
+
+    data class IdeaCards(
+        override val widgetId: String,
+        val cards: List<RichIdeaCard>
+    ) : ParsedRichWidget {
+        override val kind: String = "idea_cards"
+    }
+
+    data class GrokForm(
+        override val widgetId: String,
+        val formKind: String,
+        val entryId: String,
+        val title: String?,
+        val subtitle: String?,
+        val fields: List<RichGrokFormField>,
+        val submitted: Boolean = false
+    ) : ParsedRichWidget {
+        override val kind: String = "grok_form"
+    }
+
+    data class SessionCard(
+        override val widgetId: String,
+        val cardType: String,
+        val title: String,
+        val subtitle: String?,
+        val status: String?,
+        val url: String?,
+        val taskId: String?,
+        val actionLabel: String?
+    ) : ParsedRichWidget {
+        override val kind: String = "session_card"
+    }
+
+    data class Unknown(
+        override val kind: String,
+        val summary: String,
+        override val widgetId: String = "",
+        val title: String? = null,
+        val url: String? = null
+    ) : ParsedRichWidget
+}
+
+private fun JsonObject.str(key: String): String? =
+    (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+
+private fun JsonObject.rawStr(key: String): String =
+    (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
+
+private fun JsonObject.bool(key: String): Boolean =
+    (this[key] as? JsonPrimitive)?.booleanOrNull ?: false
+
+private fun JsonObject.int(key: String): Int? =
+    (this[key] as? JsonPrimitive)?.let { it.intOrNull ?: it.doubleOrNull?.toInt() }
+
+private fun JsonObject.dbl(key: String): Double? =
+    (this[key] as? JsonPrimitive)?.doubleOrNull
+
+private fun JsonObject.objList(key: String): List<JsonObject> =
+    (this[key] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
+
+/**
+ * Pure lossless parser from wire [JsonObject] widgets into strongly-typed [ParsedRichWidget]s.
+ * Covers all 16+ kinds in `src/shared/ipc.ts` + `google_search` + graceful [ParsedRichWidget.Unknown] fallback.
+ */
+fun parseSyncedRichWidgets(raw: List<JsonObject>?): List<ParsedRichWidget> {
+    if (raw.isNullOrEmpty()) return emptyList()
+    return raw.mapIndexed { index, obj ->
+        val kind = obj.str("kind") ?: "unknown"
+        val widgetId = obj.str("widgetId") ?: "${kind}_$index"
+        when (kind) {
+            "shopping_results", "shopping_results_v2" -> ParsedRichWidget.ShoppingResults(
+                widgetId = widgetId,
+                kind = kind,
+                products = obj.objList("products").mapNotNull { p ->
+                    val name = p.str("name") ?: return@mapNotNull null
+                    RichShoppingProduct(
+                        name = name,
+                        url = p.str("url"),
+                        imageUrl = p.str("imageUrl"),
+                        price = p.str("price"),
+                        retailer = p.str("retailer")
+                    )
+                }
+            )
+            "shopping_cart" -> ParsedRichWidget.ShoppingCart(
+                widgetId = widgetId,
+                retailerName = obj.str("retailerName"),
+                subtotal = obj.str("subtotal"),
+                items = obj.objList("items").mapIndexedNotNull { i, item ->
+                    val name = item.str("name") ?: return@mapIndexedNotNull null
+                    RichShoppingCartItem(
+                        id = item.str("id") ?: "item_$i",
+                        name = name,
+                        quantity = (item.int("quantity") ?: 1).coerceAtLeast(1),
+                        imageUrl = item.str("imageUrl"),
+                        linePrice = item.str("linePrice")
+                    )
+                }
+            )
+            "local_map" -> ParsedRichWidget.LocalMap(
+                widgetId = widgetId,
+                html = obj.str("html"),
+                places = obj.objList("places").mapIndexedNotNull { i, p ->
+                    val name = p.str("name") ?: return@mapIndexedNotNull null
+                    RichLocalPlace(
+                        id = p.str("id") ?: "place_$i",
+                        name = name,
+                        latitude = p.dbl("latitude"),
+                        longitude = p.dbl("longitude"),
+                        category = p.str("category")
+                    )
+                }
+            )
+            "marketplace_map" -> ParsedRichWidget.MarketplaceMap(
+                widgetId = widgetId,
+                listings = obj.objList("listings").mapIndexedNotNull { i, l ->
+                    val name = l.str("name") ?: return@mapIndexedNotNull null
+                    RichMarketplaceListing(
+                        id = l.str("id") ?: "listing_$i",
+                        name = name,
+                        url = l.str("url"),
+                        price = l.str("price"),
+                        imageUrl = l.str("imageUrl"),
+                        latitude = l.dbl("latitude"),
+                        longitude = l.dbl("longitude")
+                    )
+                }
+            )
+            "html" -> ParsedRichWidget.Html(
+                widgetId = widgetId,
+                html = obj.rawStr("html"),
+                downloadable = obj.bool("downloadable")
+            )
+            "google_search" -> ParsedRichWidget.GoogleSearch(
+                widgetId = widgetId,
+                html = obj.rawStr("html")
+            )
+            "slides" -> ParsedRichWidget.Slides(
+                widgetId = widgetId,
+                label = obj.str("label") ?: obj.str("slug") ?: "Slides",
+                path = obj.str("path"),
+                slug = obj.str("slug").orEmpty()
+            )
+            "image_options" -> {
+                val indices = (obj["selectedIndices"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.intOrNull }
+                    .orEmpty()
+                ParsedRichWidget.ImageOptions(
+                    widgetId = widgetId,
+                    images = obj.objList("images").mapNotNull { img ->
+                        val path = img.str("path") ?: return@mapNotNull null
+                        RichImageOption(path = path, imageId = img.str("imageId"))
+                    },
+                    multiSelect = obj.bool("multiSelect"),
+                    selectedPath = obj.str("selectedPath"),
+                    selectedIndices = indices
+                )
+            }
+            "text_with_button" -> ParsedRichWidget.TextWithButton(
+                widgetId = widgetId,
+                text = obj.rawStr("text"),
+                buttons = obj.objList("buttons").mapNotNull { b ->
+                    val label = b.str("label") ?: return@mapNotNull null
+                    RichTextButton(
+                        label = label,
+                        actionText = b.str("actionText"),
+                        url = b.str("url"),
+                        command = b.str("command")
+                    )
+                }
+            )
+            "generic_list" -> ParsedRichWidget.GenericList(
+                widgetId = widgetId,
+                title = obj.str("title"),
+                items = obj.objList("items").mapIndexedNotNull { i, item ->
+                    val title = item.str("title") ?: return@mapIndexedNotNull null
+                    RichGenericListItem(
+                        id = item.str("id") ?: "list_$i",
+                        title = title,
+                        subtitle = item.str("subtitle"),
+                        sendText = item.str("sendText"),
+                        url = item.str("url")
+                    )
+                }
+            )
+            "voice_options" -> ParsedRichWidget.VoiceOptions(
+                widgetId = widgetId,
+                voices = obj.objList("voices").mapIndexedNotNull { i, v ->
+                    val name = v.str("name") ?: return@mapIndexedNotNull null
+                    RichVoiceOption(
+                        id = v.str("id") ?: "voice_$i",
+                        name = name,
+                        description = v.str("description"),
+                        selected = v.bool("selected")
+                    )
+                }
+            )
+            "markdown" -> ParsedRichWidget.Markdown(
+                widgetId = widgetId,
+                title = obj.str("title"),
+                markdown = obj.rawStr("markdown"),
+                path = obj.str("path")
+            )
+            "hotel_results" -> ParsedRichWidget.HotelResults(
+                widgetId = widgetId,
+                hotels = obj.objList("hotels").mapNotNull { h ->
+                    val name = h.str("name") ?: return@mapNotNull null
+                    RichHotelResult(
+                        name = name,
+                        price = h.str("price"),
+                        rating = h.str("rating"),
+                        url = h.str("url"),
+                        imageUrl = h.str("imageUrl"),
+                        location = h.str("location")
+                    )
+                }
+            )
+            "idea_cards" -> ParsedRichWidget.IdeaCards(
+                widgetId = widgetId,
+                cards = obj.objList("cards").mapIndexedNotNull { i, c ->
+                    val title = c.str("title") ?: return@mapIndexedNotNull null
+                    RichIdeaCard(
+                        id = c.str("id") ?: "idea_$i",
+                        title = title,
+                        subtitle = c.str("subtitle"),
+                        prompt = c.str("prompt")
+                    )
+                }
+            )
+            "grok_form" -> ParsedRichWidget.GrokForm(
+                widgetId = widgetId,
+                formKind = obj.str("formKind") ?: "user-form",
+                entryId = obj.str("entryId").orEmpty(),
+                title = obj.str("title"),
+                subtitle = obj.str("subtitle"),
+                fields = obj.objList("fields").mapIndexedNotNull { i, f ->
+                    val label = f.str("label") ?: f.str("id") ?: return@mapIndexedNotNull null
+                    val opts = (f["options"] as? JsonArray)?.mapNotNull { el ->
+                        when (el) {
+                            is JsonObject -> el.str("label") ?: el.str("id")
+                            is JsonPrimitive -> el.contentOrNull?.takeIf { it.isNotBlank() }
+                            else -> null
+                        }
+                    }.orEmpty()
+                    RichGrokFormField(
+                        id = f.str("id") ?: "field_$i",
+                        label = label,
+                        type = f.str("type"),
+                        required = f.bool("required"),
+                        placeholder = f.str("placeholder"),
+                        secret = f.bool("secret"),
+                        options = opts
+                    )
+                },
+                submitted = obj.bool("submitted")
+            )
+            "session_card" -> ParsedRichWidget.SessionCard(
+                widgetId = widgetId,
+                cardType = obj.str("cardType") ?: "browser",
+                title = obj.str("title") ?: "Session",
+                subtitle = obj.str("subtitle"),
+                status = obj.str("status"),
+                url = obj.str("url"),
+                taskId = obj.str("taskId"),
+                actionLabel = obj.str("actionLabel")
+            )
+            else -> {
+                val title = obj.str("title") ?: obj.str("label") ?: obj.str("name")
+                val body = obj.str("summary")
+                    ?: obj.str("text")
+                    ?: obj.str("body")
+                    ?: obj.str("description")
+                    ?: obj.str("markdown")
+                    ?: obj.str("subtitle")
+                    ?: obj.str("message")
+                val summary = listOfNotNull(title, body?.takeIf { it != title })
+                    .joinToString(" — ")
+                    .ifBlank { kind }
+                ParsedRichWidget.Unknown(
+                    kind = kind,
+                    summary = summary,
+                    widgetId = widgetId,
+                    title = title,
+                    url = obj.str("url")
+                )
+            }
+        }
+    }
+}
+
+fun isSafeExternalUrl(url: String?): Boolean {
+    val trimmed = url?.trim().orEmpty()
+    if (trimmed.isEmpty()) return false
+    if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return false
+    return trimmed.startsWith("https://", ignoreCase = true) ||
+        trimmed.startsWith("http://", ignoreCase = true)
+}
+
+data class ExtractedHtmlLink(val label: String, val url: String)
+
+private val HTML_SCRIPT_STYLE_REGEX = Regex(
+    "<(script|style|noscript)\\b[^>]*>[\\s\\S]*?</\\1>",
+    setOf(RegexOption.IGNORE_CASE)
+)
+private val HTML_COMMENT_REGEX = Regex("<!--[\\s\\S]*?-->")
+private val HTML_BLOCK_BREAK_REGEX = Regex(
+    "</?(br|p|div|li|tr|h[1-6]|section|article|header|footer|blockquote)\\b[^>]*>",
+    setOf(RegexOption.IGNORE_CASE)
+)
+private val HTML_TAG_REGEX = Regex("<[^>]+>")
+private val HTML_ANCHOR_REGEX = Regex(
+    "<a\\b[^>]*\\bhref\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)'|([^\\s>]+))[^>]*>([\\s\\S]*?)</a>",
+    setOf(RegexOption.IGNORE_CASE)
+)
+private val HTML_NUMERIC_ENTITY_REGEX = Regex("&#(x?[0-9a-fA-F]+);")
+
+private fun decodeBasicHtmlEntities(input: String): String {
+    val named = input
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+    return HTML_NUMERIC_ENTITY_REGEX.replace(named) { m ->
+        val raw = m.groupValues[1]
+        val code = if (raw.startsWith("x", ignoreCase = true)) {
+            raw.substring(1).toIntOrNull(16)
+        } else {
+            raw.toIntOrNull(10)
+        }
+        if (code != null && code in 0x20..0x10FFFF) {
+            runCatching { String(Character.toChars(code)) }.getOrElse { m.value }
+        } else {
+            m.value
+        }
+    }
+}
+
+private val HTML_CELL_END_REGEX = Regex("</(td|th)\\s*>", setOf(RegexOption.IGNORE_CASE))
+
+/** Strips HTML tags/scripts/styles into clean readable preview text without executing any markup. */
+fun stripHtmlToPreviewText(html: String, maxChars: Int = 1200): String {
+    if (html.isBlank()) return ""
+    val withoutHidden = HTML_COMMENT_REGEX.replace(
+        HTML_SCRIPT_STYLE_REGEX.replace(html, " "),
+        " "
+    )
+    val withBreaks = HTML_BLOCK_BREAK_REGEX.replace(withoutHidden, "\n")
+    val withCells = HTML_CELL_END_REGEX.replace(withBreaks, " ")
+    val stripped = HTML_TAG_REGEX.replace(withCells, "")
+    val decoded = decodeBasicHtmlEntities(stripped)
+    val lines = decoded
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map { it.replace(Regex("[ \\t]+"), " ").trim() }
+        .filter { it.isNotEmpty() }
+    val joined = lines.joinToString("\n")
+    return if (joined.length > maxChars) joined.take(maxChars).trimEnd() + "…" else joined
+}
+
+/** Extracts safe http(s) hyperlinks from an HTML fragment (e.g. `google_search` or `html` widgets). */
+fun extractSafeHtmlLinks(html: String, limit: Int = 8): List<ExtractedHtmlLink> {
+    if (html.isBlank()) return emptyList()
+    val seen = LinkedHashSet<String>()
+    val result = mutableListOf<ExtractedHtmlLink>()
+    for (match in HTML_ANCHOR_REGEX.findAll(html)) {
+        if (result.size >= limit) break
+        val rawUrl = match.groupValues[1].ifEmpty { match.groupValues[2].ifEmpty { match.groupValues[3] } }
+        val url = decodeBasicHtmlEntities(rawUrl).trim()
+        if (!isSafeExternalUrl(url) || !seen.add(url)) continue
+        val label = stripHtmlToPreviewText(match.groupValues[4], maxChars = 80)
+            .replace("\n", " ")
+            .trim()
+            .ifBlank { runCatching { URI(url).host }.getOrNull().orEmpty().ifBlank { url } }
+        result.add(ExtractedHtmlLink(label = label, url = url))
+    }
+    return result
 }
