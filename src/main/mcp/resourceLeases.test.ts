@@ -54,3 +54,48 @@ describe('ResourceLeaseRegistry', () => {
     expect(clampLeaseTtl('x')).toBe(15 * 60_000)
   })
 })
+
+describe('lease persistence', () => {
+  it('reloads live leases and never reissues a fencing token after a restart', () => {
+    let saved: unknown
+    const store = { load: () => saved as never, save: (s: unknown) => { saved = JSON.parse(JSON.stringify(s)) } }
+    let t = 5_000
+    const first = new ResourceLeaseRegistry({ now: () => t, store })
+    const a = first.acquire({ kind: 'app_bundle', target: '/Applications/BotArk.app', holder: hark })
+    if (!a?.granted) throw new Error('expected grant')
+
+    // Restart: the lease survives and Dot is still refused.
+    const second = new ResourceLeaseRegistry({ now: () => t, store })
+    expect(second.acquire({ kind: 'app_bundle', target: '/Applications/BotArk.app', holder: dot })?.granted).toBe(false)
+    expect(second.isCurrent('app_bundle', '/Applications/BotArk.app', hark.id, a.lease.fencingToken)).toBe(true)
+
+    // After expiry and another restart, the new grant's token is strictly newer.
+    t += LEASE_MAX_TTL_MS
+    const third = new ResourceLeaseRegistry({ now: () => t, store })
+    const b = third.acquire({ kind: 'app_bundle', target: '/Applications/BotArk.app', holder: dot })
+    if (!b?.granted) throw new Error('expected grant')
+    expect(b.lease.fencingToken).toBeGreaterThan(a.lease.fencingToken)
+  })
+
+  it('stays monotonic even if the lease file is lost', () => {
+    let t = 10_000
+    const before = new ResourceLeaseRegistry({ now: () => t })
+    const a = before.acquire({ kind: 'deploy', target: 'x', holder: hark })
+    t += 1
+    const after = new ResourceLeaseRegistry({ now: () => t, store: { load: () => undefined, save: () => undefined } })
+    const b = after.acquire({ kind: 'deploy', target: 'x', holder: dot })
+    if (!a?.granted || !b?.granted) throw new Error('expected grants')
+    expect(b.lease.fencingToken).toBeGreaterThan(a.lease.fencingToken)
+  })
+
+  it('ignores corrupt or expired persisted entries', () => {
+    const reg = new ResourceLeaseRegistry({
+      now: () => 100,
+      store: {
+        load: () => ({ nextFence: 3, leases: [{ key: 'bad' } as never, { key: 'file:a', kind: 'file', target: 'a', holder: hark, fencingToken: 2, acquiredAt: 0, expiresAt: 50 }] }),
+        save: () => undefined
+      }
+    })
+    expect(reg.list()).toEqual([])
+  })
+})

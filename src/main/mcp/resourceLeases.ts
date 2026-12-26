@@ -66,15 +66,82 @@ export function clampLeaseTtl(raw: unknown): number {
   return Math.min(LEASE_MAX_TTL_MS, Math.max(LEASE_MIN_TTL_MS, Math.floor(raw)))
 }
 
+export interface LeaseSnapshot {
+  nextFence: number
+  leases: ResourceLease[]
+}
+
+/** Optional persistence so live leases and fencing order survive an app or connector restart. */
+export interface LeaseStore {
+  load(): LeaseSnapshot | undefined
+  save(snapshot: LeaseSnapshot): void
+}
+
+function isPersistedLease(raw: unknown): raw is ResourceLease {
+  if (!raw || typeof raw !== 'object') return false
+  const l = raw as Record<string, unknown>
+  const holder = l['holder'] as Record<string, unknown> | undefined
+  return (
+    typeof l['key'] === 'string' &&
+    isLeaseKind(l['kind']) &&
+    typeof l['target'] === 'string' &&
+    Boolean(holder) &&
+    typeof holder?.['id'] === 'string' &&
+    typeof holder?.['label'] === 'string' &&
+    typeof l['fencingToken'] === 'number' &&
+    typeof l['acquiredAt'] === 'number' &&
+    typeof l['expiresAt'] === 'number'
+  )
+}
+
 export class ResourceLeaseRegistry {
   private readonly leases = new Map<string, ResourceLease>()
-  private nextFence = 1
+  private nextFence: number
+  private readonly now: () => number
+  private readonly store?: LeaseStore
 
-  constructor(private readonly now: () => number = Date.now) {}
+  constructor(nowOrOpts: (() => number) | { now?: () => number; store?: LeaseStore } = Date.now) {
+    const opts = typeof nowOrOpts === 'function' ? { now: nowOrOpts } : nowOrOpts
+    this.now = opts.now ?? Date.now
+    this.store = opts.store
+    let snapshot: LeaseSnapshot | undefined
+    try {
+      snapshot = this.store?.load()
+    } catch {
+      snapshot = undefined
+    }
+    const t = this.now()
+    let maxFence = 0
+    for (const lease of Array.isArray(snapshot?.leases) ? snapshot!.leases : []) {
+      if (!isPersistedLease(lease) || lease.expiresAt <= t) continue
+      this.leases.set(lease.key, lease)
+      maxFence = Math.max(maxFence, lease.fencingToken)
+    }
+    // Fencing tokens never go backwards: seeded past the persisted counter and past wall-clock ms,
+    // so even a lost or corrupt lease file can't hand out a token an old holder still has.
+    const persistedNext = typeof snapshot?.nextFence === 'number' && Number.isFinite(snapshot.nextFence) ? snapshot.nextFence : 0
+    this.nextFence = Math.max(persistedNext, maxFence + 1, Math.floor(t))
+  }
+
+  private persist(): void {
+    if (!this.store) return
+    try {
+      this.store.save({ nextFence: this.nextFence, leases: [...this.leases.values()] })
+    } catch {
+      /* a failed write never blocks coordination; the next mutation retries */
+    }
+  }
 
   private sweep(): void {
     const t = this.now()
-    for (const [key, lease] of this.leases) if (lease.expiresAt <= t) this.leases.delete(key)
+    let changed = false
+    for (const [key, lease] of this.leases) {
+      if (lease.expiresAt <= t) {
+        this.leases.delete(key)
+        changed = true
+      }
+    }
+    if (changed) this.persist()
   }
 
   /** Atomic check-and-set. The same holder re-acquiring renews its lease and keeps its fencing token. */
@@ -95,6 +162,7 @@ export class ResourceLeaseRegistry {
     if (held) {
       const renewed: ResourceLease = { ...held, expiresAt: t + ttl, ...(reason ? { reason } : {}) }
       this.leases.set(key, renewed)
+      this.persist()
       return { granted: true, lease: renewed, renewed: true }
     }
     if (this.leases.size >= MAX_LEASES) return undefined
@@ -109,6 +177,7 @@ export class ResourceLeaseRegistry {
       expiresAt: t + ttl
     }
     this.leases.set(key, lease)
+    this.persist()
     return { granted: true, lease, renewed: false }
   }
 
@@ -120,6 +189,7 @@ export class ResourceLeaseRegistry {
     const held = this.leases.get(key)
     if (!held || held.holder.id !== input.holder.id || held.fencingToken !== input.fencingToken) return false
     this.leases.delete(key)
+    this.persist()
     return true
   }
 
@@ -141,6 +211,7 @@ export class ResourceLeaseRegistry {
         n++
       }
     }
+    if (n) this.persist()
     return n
   }
 
@@ -158,5 +229,31 @@ export function toPublicLease(lease: Pick<ResourceLease, 'key' | 'holder' | 'rea
     ...(lease.reason ? { reason: lease.reason } : {}),
     ...(lease.fencingToken !== undefined ? { fencing_token: lease.fencingToken } : {}),
     expires_at: new Date(lease.expiresAt).toISOString()
+  }
+}
+
+/** JSON file store with atomic replace (write temp, then rename). */
+export function createFileLeaseStore(
+  path: string,
+  fs: {
+    readFileSync: (p: string, enc: 'utf8') => string
+    writeFileSync: (p: string, data: string, opts: { mode: number }) => void
+    renameSync: (a: string, b: string) => void
+  }
+): LeaseStore {
+  return {
+    load() {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path, 'utf8')) as LeaseSnapshot
+        return parsed && typeof parsed === 'object' ? parsed : undefined
+      } catch {
+        return undefined
+      }
+    },
+    save(snapshot) {
+      const tmp = `${path}.tmp`
+      fs.writeFileSync(tmp, JSON.stringify(snapshot), { mode: 0o600 })
+      fs.renameSync(tmp, path)
+    }
   }
 }

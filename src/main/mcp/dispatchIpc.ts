@@ -1,7 +1,9 @@
 import type { ChildProcessByStdio } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import type { Readable } from 'node:stream'
-import { BrowserWindow, dialog, ipcMain } from 'electron'
+import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { app, BrowserWindow, dialog, ipcMain } from 'electron'
 import {
   DISPATCH_MCP_CHANNEL,
   DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL,
@@ -52,6 +54,7 @@ import {
   type RunningDispatchServer
 } from './dispatchServer'
 import { registerLiveRunsIpc, resetLiveRunsIpcForTests } from './liveRunsIpc'
+import { createFileLeaseStore, ResourceLeaseRegistry } from './resourceLeases'
 import {
   loadDispatchMcpConfig,
   sanitizeDispatchMiniAppIds,
@@ -66,6 +69,18 @@ const LOOPBACK_HOST = '127.0.0.1'
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
 const MIN_ENV_TOKEN_LEN = 16
 const LAST_USED_PERSIST_INTERVAL_MS = 30_000
+
+let leaseRegistry: ResourceLeaseRegistry | undefined
+/** One lease registry per app run, persisted in userData so leases survive connector and app restarts. */
+function getLeaseRegistry(): ResourceLeaseRegistry {
+  if (!leaseRegistry) {
+    leaseRegistry = new ResourceLeaseRegistry({
+      store: createFileLeaseStore(join(app.getPath('userData'), 'dispatch-leases.json'), { readFileSync, writeFileSync, renameSync })
+    })
+  }
+  return leaseRegistry
+}
+
 export const DISPATCH_CLOUDFLARED_TOKEN_VAULT_KEY = 'internal.dispatch.cloudflare-tunnel-token'
 
 /**
@@ -681,6 +696,7 @@ async function startConnectorInternal(
       checkMiniAppCallable: (appId, caller) => getMiniAppService().checkCallable(appId, caller),
       getMiniAppName: (appId) => getMiniAppService().store.get(appId)?.name,
       activeRuns: getActiveRunsRegistry(),
+      leases: getLeaseRegistry(),
       listRooms: listRendererRooms,
       getRoomMessages: getRendererRoomMessages,
       stopRun: stopRendererRun,
