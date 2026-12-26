@@ -353,5 +353,19 @@ describe('E2E: Team mode handoff, artifact evidence, and dispatch lease final ga
     expect(openWorkAfterClose.leases).toEqual([
       expect.objectContaining({ key: 'pull_request:org/repo#999', scope: unrelatedScope })
     ])
+
+    // Clean up the unrelated lease before teardown.
+    expect(
+      parseToolResult(
+        await peerMcp.callTool({
+          name: 'release_resource',
+          arguments: {
+            kind: 'pull_request',
+            target: 'org/repo#999',
+            fencing_token: unrelatedClaim['fencing_token'] as number
+          }
+        })
+      )
+    ).toEqual({ released: true })
   })
 })
