@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { GOOGLE_ROTATE_COOKIES_URL } from '../googleCookieRotation'
 import {
   GEMINI_WEB_AUTH_USER_HOST,
   cancelGeminiWebRun,
@@ -207,6 +208,31 @@ describe('Gemini Web session probing', () => {
     fetchRpc.mockResolvedValueOnce(new Response('Slow down', { status: 429 }))
     await expect(probeGeminiWebSession('acct')).resolves.toMatchObject({ signedIn: false, reason: 'rate-limited' })
     expect(fetchRpc).toHaveBeenCalledOnce()
+  })
+
+  it('recovers from SESSION_EXPIRED bootstrap shell by calling RotateCookies once and retrying', async () => {
+    const loggedOutHtml = '<!doctype html><html><body><script>window.WIZ_global_data = {"FdrFJe":"123"};</script></body></html>'
+    let bootstrapAttempts = 0
+    fetchRpc.mockImplementation(async (url) => {
+      if (url === GOOGLE_ROTATE_COOKIES_URL) {
+        return new Response('["1"]', {
+          status: 200,
+          headers: { 'set-cookie': '__Secure-1PSIDTS=rotated-token; Domain=.google.com; Path=/; Secure' }
+        })
+      }
+      bootstrapAttempts++
+      return bootstrapAttempts === 1
+        ? withUrl(htmlResponse(loggedOutHtml), `${GEMINI_WEB_ORIGIN}/app`)
+        : withUrl(htmlResponse(APP_HTML), `${GEMINI_WEB_ORIGIN}/app`)
+    })
+
+    const probe = await probeGeminiWebSession('acct')
+    expect(probe).toMatchObject({ signedIn: true, profile: { email: 'person@example.com' } })
+    expect(fetchRpc.mock.calls.map(([u]) => u)).toEqual([
+      `${GEMINI_WEB_ORIGIN}/app`,
+      GOOGLE_ROTATE_COOKIES_URL,
+      `${GEMINI_WEB_ORIGIN}/app`
+    ])
   })
 })
 

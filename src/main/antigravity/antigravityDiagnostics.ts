@@ -10,6 +10,7 @@
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { app } from 'electron'
+import { GOOGLE_PSIDTS_COOKIE_NAMES } from '../googleCookieRotation'
 import { loadProxyConfig } from '../muse/accountProxy'
 import {
   ANTIGRAVITY_API_ORIGIN,
@@ -17,6 +18,8 @@ import {
   ANTIGRAVITY_SESSION_COOKIE_NAMES,
   ANTIGRAVITY_SIGNING_COOKIE_NAMES
 } from './antigravityProtocol'
+
+const ANTIGRAVITY_ACCOUNTS_COOKIE_NAMES = ['LSID', '__Host-1PLSID', '__Host-3PLSID'] as const
 
 export type AntigravityAuthStage =
   | 'open-login'
@@ -41,6 +44,8 @@ export interface AntigravityCookiePresence {
   hasSigningCookie: boolean
   signingCookies: string[]
   hasSessionCookie: boolean
+  hasPsidtsCookie?: boolean
+  hasAccountsCookie?: boolean
 }
 
 export interface AntigravityAuthDiagnostic {
@@ -55,6 +60,7 @@ export interface AntigravityAuthDiagnostic {
   cookiePresence: AntigravityCookiePresence
   cookieSource?: 'api-origin' | 'web-origin' | 'none'
   hasAuthHeader?: boolean
+  cookiesRotated?: boolean
   clockSkewMs?: number
   proxyMode?: string
   firefoxCompat?: boolean
@@ -68,7 +74,9 @@ export function summarizeAntigravityCookies(
   return {
     hasSigningCookie: signingCookies.length > 0,
     signingCookies: [...signingCookies],
-    hasSessionCookie: ANTIGRAVITY_SESSION_COOKIE_NAMES.some((name) => names.has(name))
+    hasSessionCookie: ANTIGRAVITY_SESSION_COOKIE_NAMES.some((name) => names.has(name)),
+    hasPsidtsCookie: GOOGLE_PSIDTS_COOKIE_NAMES.some((name) => names.has(name)),
+    hasAccountsCookie: ANTIGRAVITY_ACCOUNTS_COOKIE_NAMES.some((name) => names.has(name))
   }
 }
 
@@ -92,6 +100,12 @@ export function buildAntigravityAuthLogEntry(event: AntigravityAuthDiagnostic): 
     signingCookies: event.cookiePresence.signingCookies,
     hasSessionCookie: event.cookiePresence.hasSessionCookie
   }
+  if (typeof event.cookiePresence.hasPsidtsCookie === 'boolean') {
+    entry.hasPsidtsCookie = event.cookiePresence.hasPsidtsCookie
+  }
+  if (typeof event.cookiePresence.hasAccountsCookie === 'boolean') {
+    entry.hasAccountsCookie = event.cookiePresence.hasAccountsCookie
+  }
   const method = sanitizeMethod(event.method)
   if (method) {
     entry.method = method
@@ -111,6 +125,7 @@ export function buildAntigravityAuthLogEntry(event: AntigravityAuthDiagnostic): 
   if (reason) entry.errorReason = reason
   if (event.cookieSource) entry.cookieSource = event.cookieSource
   if (typeof event.hasAuthHeader === 'boolean') entry.hasAuthHeader = event.hasAuthHeader
+  if (typeof event.cookiesRotated === 'boolean') entry.cookiesRotated = event.cookiesRotated
   if (typeof event.clockSkewMs === 'number' && Number.isFinite(event.clockSkewMs)) {
     entry.clockSkewMs = Math.round(event.clockSkewMs / 1000) * 1000
   }

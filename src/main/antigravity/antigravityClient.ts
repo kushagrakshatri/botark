@@ -11,6 +11,12 @@
 import { session as electronSession } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
+import {
+  createGoogleCookieKeepaliveRegistry,
+  hasGoogleAccountsCookies,
+  rotateGoogleSessionCookies,
+  type GoogleCookieRotationResult
+} from '../googleCookieRotation'
 import { isGoogleFirefoxCompatMode } from '../googleOAuthUaGuard'
 import { applyProxyToPartition } from '../muse/accountProxy'
 import { partitionForAccount } from '../webContentsViewManager'
@@ -84,6 +90,7 @@ interface ActiveRun {
 const accountPrefs = new Map<string, AntigravityAccountPrefs>()
 const activeRuns = new Map<string, ActiveRun>()
 const pendingCancellations = new Map<string, Promise<unknown>>()
+const cookieKeepalive = createGoogleCookieKeepaliveRegistry()
 
 // Store the verified index with the partition so it follows the Google cookies
 // across restarts and sign-outs. This reserved origin is only used for storage.
@@ -126,6 +133,8 @@ export function setAntigravityAccountPrefs(
 
 export function clearAntigravityAccountState(accountId: string): void {
   cancelAntigravityRun(accountId)
+  cookieKeepalive.stopKeepalive(accountId)
+  cookieKeepalive.clearCooldown(accountId)
   accountPrefs.delete(accountId)
 }
 
@@ -150,9 +159,34 @@ export function cancelAntigravityRun(accountId: string): void {
 export function cancelAllAntigravityRuns(target: string): void {
   if (target === '*') {
     for (const id of [...activeRuns.keys()]) cancelAntigravityRun(id)
+    cookieKeepalive.stopAll()
   } else {
     cancelAntigravityRun(target)
   }
+}
+
+export async function rotateAntigravityCookies(
+  accountId: string,
+  signal?: AbortSignal
+): Promise<GoogleCookieRotationResult> {
+  try {
+    await applyProxyToPartition(accountId)
+  } catch (error) {
+    return {
+      attempted: false,
+      rotated: false,
+      hasAccountsCookie: false,
+      error: error instanceof Error ? error.message : String(error)
+    }
+  }
+  const ses = electronSession.fromPartition(partitionForAccount(accountId))
+  const userAgent = cleanAntigravityChromeUserAgent(ses.getUserAgent())
+  return rotateGoogleSessionCookies({
+    ses,
+    origin: ANTIGRAVITY_ORIGIN,
+    userAgent,
+    signal
+  })
 }
 
 // Google validates the timestamp inside SAPISIDHASH against its server clock.
@@ -190,12 +224,17 @@ async function getPartitionCookieDiagnostics(accountId: string): Promise<{
   cookieSource: 'api-origin' | 'web-origin' | 'none'
 }> {
   const ses = electronSession.fromPartition(partitionForAccount(accountId))
-  const [apiCookies, mergedCookies] = await Promise.all([
+  const [apiCookies, mergedCookies, hasAccounts] = await Promise.all([
     ses.cookies.get({ url: ANTIGRAVITY_API_ORIGIN }).catch(() => []),
-    getPartitionCookies(accountId)
+    getPartitionCookies(accountId),
+    hasGoogleAccountsCookies(ses)
   ])
   const apiHasSigning = apiCookies.some((c) => c.value && isAntigravitySigningCookie(c.name))
-  const cookiePresence = summarizeAntigravityCookies(mergedCookies)
+  const summarized = summarizeAntigravityCookies(mergedCookies)
+  const cookiePresence: AntigravityCookiePresence = {
+    ...summarized,
+    hasAccountsCookie: Boolean(summarized.hasAccountsCookie || hasAccounts)
+  }
   return {
     cookiePresence,
     cookieSource: apiHasSigning ? 'api-origin' : cookiePresence.hasSigningCookie ? 'web-origin' : 'none'
@@ -243,7 +282,8 @@ async function logRpcDiagnostic(
   method: string,
   outcome: 'unauthorized' | 'forbidden' | 'network' | 'error',
   error: AntigravityRpcError,
-  authUser?: string
+  authUser?: string,
+  cookiesRotated?: boolean
 ): Promise<void> {
   try {
     const ses = electronSession.fromPartition(partitionForAccount(accountId))
@@ -262,6 +302,7 @@ async function logRpcDiagnostic(
       cookiePresence,
       cookieSource,
       hasAuthHeader: cookiePresence.hasSigningCookie,
+      cookiesRotated,
       clockSkewMs: serverClockOffsetMs,
       proxyMode,
       firefoxCompat: isGoogleFirefoxCompatMode(ses)
@@ -308,7 +349,21 @@ export async function callAntigravityRpc(
   bodyArray: unknown[] = [],
   signal?: AbortSignal,
   authUser?: string,
-  stage: AntigravityAuthStage = 'rpc'
+  stage: AntigravityAuthStage = 'rpc',
+  allowRotationRetry = true
+): Promise<unknown> {
+  return callAntigravityRpcInternal(accountId, method, bodyArray, signal, authUser, stage, allowRotationRetry, false)
+}
+
+async function callAntigravityRpcInternal(
+  accountId: string,
+  method: string,
+  bodyArray: unknown[],
+  signal: AbortSignal | undefined,
+  authUser: string | undefined,
+  stage: AntigravityAuthStage,
+  allowRotationRetry: boolean,
+  cookiesRotated: boolean
 ): Promise<unknown> {
   signal?.throwIfAborted()
   const setupDeadline = AbortSignal.timeout(ANTIGRAVITY_RPC_TIMEOUT_MS)
@@ -317,7 +372,7 @@ export async function callAntigravityRpc(
   signal?.throwIfAborted()
   if (!prepared) {
     const error = new AntigravityRpcError(401, 'Not signed in to Google Antigravity (missing SAPISID cookies)', 16, 'CREDENTIALS_MISSING')
-    if (stage !== 'rpc') await logRpcDiagnostic(accountId, stage, method, 'unauthorized', error, authUser)
+    if (stage !== 'rpc') await logRpcDiagnostic(accountId, stage, method, 'unauthorized', error, authUser, cookiesRotated || undefined)
     throw error
   }
   const url = `${ANTIGRAVITY_API_ORIGIN}${ANTIGRAVITY_RPC_PREFIX}/${method}`
@@ -374,9 +429,42 @@ export async function callAntigravityRpc(
       return parsed
     } catch (error) {
       if (error instanceof AntigravityRpcError) {
+        const isAuthError = error.status === 401 || error.grpcCode === 16
+        let rotatedOnDemand: boolean | undefined = cookiesRotated ? true : undefined
+        if (
+          isAuthError &&
+          allowRotationRetry &&
+          !signal?.aborted &&
+          cookieKeepalive.shouldAttemptOnDemandRotation(accountId)
+        ) {
+          cookieKeepalive.markRotationAttempted(accountId)
+          const rotation = await rotateAntigravityCookies(accountId, signal)
+          signal?.throwIfAborted()
+          rotatedOnDemand = rotation.rotated
+          if (rotation.rotated || rotation.httpStatus === 200) {
+            return await callAntigravityRpcInternal(
+              accountId,
+              method,
+              bodyArray,
+              signal,
+              authUser,
+              stage,
+              false,
+              true
+            )
+          }
+        }
         if (stage !== 'rpc' && !signal?.aborted) {
           const outcome = error.status === 401 ? 'unauthorized' : error.status === 403 ? 'forbidden' : 'error'
-          await logRpcDiagnostic(accountId, stage, method, outcome, error, prepared.headers['X-Goog-AuthUser'])
+          await logRpcDiagnostic(
+            accountId,
+            stage,
+            method,
+            outcome,
+            error,
+            prepared.headers['X-Goog-AuthUser'],
+            rotatedOnDemand
+          )
         }
         throw error
       }
@@ -390,7 +478,7 @@ export async function callAntigravityRpc(
               : String(error)
         const wrapped = new AntigravityRpcError(504, msg)
         if (stage !== 'rpc' && !signal?.aborted) {
-          await logRpcDiagnostic(accountId, stage, method, 'network', wrapped, prepared.headers['X-Goog-AuthUser'])
+          await logRpcDiagnostic(accountId, stage, method, 'network', wrapped, prepared.headers['X-Goog-AuthUser'], cookiesRotated || undefined)
         }
         throw wrapped
       }
@@ -417,62 +505,84 @@ export async function probeAntigravitySession(
   const authUserIndices = buildAntigravityAuthUserCandidates(preferredAuthUser, savedAuthUser)
   const attemptedAuthUsers: string[] = []
   let lastAuthError: AntigravityRpcError | undefined
+  let cookiesRotated: boolean | undefined
 
-  for (const authUser of authUserIndices) {
-    attemptedAuthUsers.push(authUser)
-    try {
-      const raw = await callAntigravityRpc(accountId, 'GetUserProfile', [], undefined, authUser, stage)
-      const profile = parseUserProfile(raw)
-      if (!profile) {
-        // HTTP 200 means this Google account IS authenticated, but has no
-        // Antigravity profile yet. Do not fall through to a different account.
-        return {
-          signedIn: false,
-          reason: 'unauthorized',
-          message: 'Antigravity 未返回可验证的用户资料。请先在浏览器中打开 antigravity.google.com 完成账号开通/条款确认后重试。'
-        }
-      }
-      if (authUser !== savedAuthUser) {
-        try {
-          await setAntigravityAuthUser(accountId, authUser)
-        } catch {
-          return { signedIn: false, reason: 'network', message: '无法保存 Antigravity 的 Google 账号索引。请重试。' }
-        }
-      }
+  const tryCandidates = async (): Promise<AntigravitySessionProbe | null> => {
+    for (const authUser of authUserIndices) {
+      if (!attemptedAuthUsers.includes(authUser)) attemptedAuthUsers.push(authUser)
       try {
-        const [{ cookiePresence, cookieSource }, proxyMode] = await Promise.all([
-          getPartitionCookieDiagnostics(accountId),
-          getAntigravityProxyModeForDiagnostics(accountId)
-        ])
-        logAntigravityAuthDiagnostic({
-          stage,
-          method: 'GetUserProfile',
-          outcome: 'ok',
-          httpStatus: 200,
-          authUser,
-          attemptedAuthUsers,
-          cookiePresence,
-          cookieSource,
-          hasAuthHeader: true,
-          clockSkewMs: serverClockOffsetMs,
-          proxyMode
-        })
-      } catch {
-        /* ignore diagnostic failures */
-      }
-      return { signedIn: true, profile }
-    } catch (error) {
-      if (error instanceof AntigravityRpcError) {
-        if (error.grpcCode === 16 && error.message.includes('missing SAPISID cookies')) {
-          return { signedIn: false, reason: 'no-cookies', message: '未找到 Google 登录 Cookie（SAPISID）。' }
+        const raw = await callAntigravityRpc(accountId, 'GetUserProfile', [], undefined, authUser, stage, false)
+        const profile = parseUserProfile(raw)
+        if (!profile) {
+          // HTTP 200 means this Google account IS authenticated, but has no
+          // Antigravity profile yet. Do not fall through to a different account.
+          return {
+            signedIn: false,
+            reason: 'unauthorized',
+            message: 'Antigravity 未返回可验证的用户资料。请先在浏览器中打开 antigravity.google.com 完成账号开通/条款确认后重试。'
+          }
         }
-        if (error.status === 401 || error.status === 403) {
-          lastAuthError = error
-          continue
+        if (authUser !== savedAuthUser) {
+          try {
+            await setAntigravityAuthUser(accountId, authUser)
+          } catch {
+            return { signedIn: false, reason: 'network', message: '无法保存 Antigravity 的 Google 账号索引。请重试。' }
+          }
         }
-        return { signedIn: false, reason: 'network', message: `Antigravity 会话验证失败（HTTP ${error.status}）。请检查网络或账号代理后重试。` }
+        try {
+          const [{ cookiePresence, cookieSource }, proxyMode] = await Promise.all([
+            getPartitionCookieDiagnostics(accountId),
+            getAntigravityProxyModeForDiagnostics(accountId)
+          ])
+          logAntigravityAuthDiagnostic({
+            stage,
+            method: 'GetUserProfile',
+            outcome: 'ok',
+            httpStatus: 200,
+            authUser,
+            attemptedAuthUsers,
+            cookiePresence,
+            cookieSource,
+            hasAuthHeader: true,
+            cookiesRotated,
+            clockSkewMs: serverClockOffsetMs,
+            proxyMode
+          })
+        } catch {
+          /* ignore diagnostic failures */
+        }
+        cookieKeepalive.ensureKeepalive(accountId, () => rotateAntigravityCookies(accountId))
+        return { signedIn: true, profile }
+      } catch (error) {
+        if (error instanceof AntigravityRpcError) {
+          if (error.grpcCode === 16 && error.message.includes('missing SAPISID cookies')) {
+            return { signedIn: false, reason: 'no-cookies', message: '未找到 Google 登录 Cookie（SAPISID）。' }
+          }
+          if (error.status === 401 || error.status === 403) {
+            lastAuthError = error
+            continue
+          }
+          return { signedIn: false, reason: 'network', message: `Antigravity 会话验证失败（HTTP ${error.status}）。请检查网络或账号代理后重试。` }
+        }
+        return { signedIn: false, reason: 'network', message: '无法连接 Antigravity 验证 Google 会话。请检查网络或账号代理后重试。' }
       }
-      return { signedIn: false, reason: 'network', message: '无法连接 Antigravity 验证 Google 会话。请检查网络或账号代理后重试。' }
+    }
+    return null
+  }
+
+  const firstPass = await tryCandidates()
+  if (firstPass) return firstPass
+
+  if (
+    (lastAuthError?.status === 401 || lastAuthError?.grpcCode === 16) &&
+    cookieKeepalive.shouldAttemptOnDemandRotation(accountId)
+  ) {
+    cookieKeepalive.markRotationAttempted(accountId)
+    const rotation = await rotateAntigravityCookies(accountId)
+    cookiesRotated = rotation.rotated
+    if (rotation.rotated || rotation.httpStatus === 200) {
+      const secondPass = await tryCandidates()
+      if (secondPass) return secondPass
     }
   }
 
@@ -482,6 +592,13 @@ export async function probeAntigravitySession(
     const { cookiePresence } = await getPartitionCookieDiagnostics(accountId)
     if (status === 401 && cookiePresence.hasSigningCookie && !cookiePresence.hasSessionCookie) {
       message += ' 当前缺少 SID / __Secure-1PSID 会话 Cookie：如果使用粘贴导入，请在浏览器开发者工具 Network 面板复制请求的 Cookie 标头或「Copy as cURL」（不要只复制 document.cookie）。'
+    } else if (
+      status === 401 &&
+      cookiePresence.hasSigningCookie &&
+      cookiePresence.hasSessionCookie &&
+      !cookiePresence.hasAccountsCookie
+    ) {
+      message += ' 当前缺少 accounts.google.com 的会话轮换 Cookie（__Host-1PLSID / LSID）：仅通过 Copy as cURL 从 antigravity.google.com 导入的 Cookie 无法自动刷新，通常数小时后会过期。建议直接通过 Antigravity 登录窗口重新登录，或导出包含 accounts.google.com 的完整 Cookie JSON 导入。'
     }
     logAntigravityAuthDiagnostic({
       stage,
@@ -492,6 +609,7 @@ export async function probeAntigravitySession(
       errorReason: lastAuthError?.errorReason,
       attemptedAuthUsers,
       cookiePresence,
+      cookiesRotated,
       clockSkewMs: serverClockOffsetMs
     })
   } catch {

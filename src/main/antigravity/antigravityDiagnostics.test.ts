@@ -81,7 +81,22 @@ describe('antigravityDiagnostics', () => {
     ])).toEqual({
       hasSigningCookie: true,
       signingCookies: ['SAPISID'],
-      hasSessionCookie: true
+      hasSessionCookie: true,
+      hasPsidtsCookie: false,
+      hasAccountsCookie: false
+    })
+
+    expect(summarizeAntigravityCookies([
+      { name: 'SAPISID', value: 'SECRET_SAPISID_VALUE' },
+      { name: '__Secure-1PSID', value: 'SECRET_1PSID_VALUE' },
+      { name: '__Secure-1PSIDTS', value: 'SECRET_PSIDTS_VALUE' },
+      { name: '__Host-1PLSID', value: 'SECRET_1PLSID_VALUE' }
+    ])).toEqual({
+      hasSigningCookie: true,
+      signingCookies: ['SAPISID'],
+      hasSessionCookie: true,
+      hasPsidtsCookie: true,
+      hasAccountsCookie: true
     })
   })
 
@@ -97,10 +112,13 @@ describe('antigravityDiagnostics', () => {
       authUser: '0',
       cookiePresence: summarizeAntigravityCookies([
         { name: 'SAPISID', value: 'SECRET_SAPISID_VALUE' },
-        { name: 'SID', value: 'SECRET_SID_VALUE' }
+        { name: 'SID', value: 'SECRET_SID_VALUE' },
+        { name: '__Secure-1PSIDTS', value: 'SECRET_PSIDTS_VALUE' },
+        { name: 'LSID', value: 'SECRET_LSID_VALUE' }
       ]),
       cookieSource: 'api-origin',
       hasAuthHeader: true,
+      cookiesRotated: true,
       clockSkewMs: 12_345,
       proxyMode: 'socks5',
       firefoxCompat: false
@@ -125,7 +143,10 @@ describe('antigravityDiagnostics', () => {
       hasSigningCookie: true,
       signingCookies: ['SAPISID'],
       hasSessionCookie: true,
+      hasPsidtsCookie: true,
+      hasAccountsCookie: true,
       hasAuthHeader: true,
+      cookiesRotated: true,
       clockSkewMs: 12_000,
       proxyMode: 'socks5'
     })
