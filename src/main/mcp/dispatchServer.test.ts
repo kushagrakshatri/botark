@@ -1059,4 +1059,124 @@ describe('dispatch MCP HTTP server', () => {
     expect(await call(tokens.hark, 'use_action_approval', { ...res, approval_id: id, fencing_token: fence, action })).toEqual({ authorized: false, reason: 'already_used' })
   })
 
+  it('supports wait_ms: 0 for immediate async fan-out and completes via get_task_result', async () => {
+    const token = generateDispatchToken()
+    const resolvers = new Map<string, (value: string) => void>()
+    server = await startDispatchMcpServer({
+      getTokenHash: () => hashDispatchToken(token),
+      getAllowlist: () => [
+        { accountId: 'acc-1', agentId: 'botark_agy' },
+        { accountId: 'acc-2', agentId: 'botark_hark' }
+      ],
+      listAgents: async () => [
+        {
+          accountId: 'acc-1',
+          agentId: 'botark_agy',
+          id: 'acc-1:botark_agy',
+          name: 'Antigravity',
+          description: 'Antigravity coder',
+          accountLabel: 'dev@example.com',
+          platformId: 'antigravity',
+          online: true
+        },
+        {
+          accountId: 'acc-2',
+          agentId: 'botark_hark',
+          id: 'acc-2:botark_hark',
+          name: 'Hark',
+          description: 'Hark browser researcher',
+          accountLabel: 'hark@example.com',
+          platformId: 'hark',
+          online: false
+        }
+      ],
+      runTask: (target, task) =>
+        new Promise<string>((resolve) => {
+          resolvers.set(`${target.agentId}:${task}`, resolve)
+        })
+    })
+
+    const client = await connectClient(server.mcpUrl, token)
+    const listed = parseToolJson(await client.callTool({ name: 'list_agents', arguments: {} }))
+    expect(listed['agents']).toEqual([
+      {
+        id: 'acc-1:botark_agy',
+        name: 'Antigravity',
+        description: 'Antigravity coder',
+        platform: 'antigravity',
+        online: true
+      },
+      {
+        id: 'acc-2:botark_hark',
+        name: 'Hark',
+        description: 'Hark browser researcher',
+        platform: 'hark',
+        online: false
+      }
+    ])
+
+    const [t1, t2] = await Promise.all([
+      client.callTool({ name: 'delegate_task', arguments: { agent_id: 'acc-1:botark_agy', task: 'fan1', wait_ms: 0 } }),
+      client.callTool({ name: 'delegate_task', arguments: { agent_id: 'acc-2:botark_hark', task: 'fan2', wait_ms: 0 } })
+    ])
+    const p1 = parseToolJson(t1)
+    const p2 = parseToolJson(t2)
+    expect(p1['status']).toBe('running')
+    expect(p2['status']).toBe('running')
+
+    await vi.waitFor(() => expect(resolvers.size).toBe(2))
+    resolvers.get('botark_agy:fan1')!('agy result')
+    resolvers.get('botark_hark:fan2')!('hark result')
+
+    await vi.waitFor(async () => {
+      const r1 = parseToolJson(await client.callTool({ name: 'get_task_result', arguments: { task_id: p1['task_id'] } }))
+      const r2 = parseToolJson(await client.callTool({ name: 'get_task_result', arguments: { task_id: p2['task_id'] } }))
+      expect(r1).toEqual({ task_id: p1['task_id'], status: 'completed', result: 'agy result' })
+      expect(r2).toEqual({ task_id: p2['task_id'], status: 'completed', result: 'hark result' })
+    })
+  })
+
+  it('decouples taskHardTimeoutMs from maxWaitMs so slow tasks complete asynchronously after the inline wait expires', async () => {
+    const token = generateDispatchToken()
+    server = await startDispatchMcpServer({
+      getTokenHash: () => hashDispatchToken(token),
+      getAllowlist: () => [{ accountId: 'acc-1', agentId: 'botark_hark' }],
+      listAgents: async () => [
+        {
+          accountId: 'acc-1',
+          agentId: 'botark_hark',
+          id: 'acc-1:botark_hark',
+          name: 'Hark',
+          description: 'Slow researcher',
+          accountLabel: 'hark@example.com',
+          platformId: 'hark',
+          online: true
+        }
+      ],
+      defaultWaitMs: 25,
+      maxWaitMs: 40,
+      taskHardTimeoutMs: 500,
+      runTask: async (_target, task, signal) => {
+        await new Promise((resolve) => setTimeout(resolve, 120))
+        expect(signal.aborted).toBe(false)
+        return `slow-ok:${task}`
+      }
+    })
+
+    const client = await connectClient(server.mcpUrl, token)
+    const started = parseToolJson(
+      await client.callTool({ name: 'delegate_task', arguments: { agent_id: 'acc-1:botark_hark', task: 'deep search' } })
+    )
+    expect(started['status']).toBe('running')
+
+    await vi.waitFor(
+      async () => {
+        const res = parseToolJson(
+          await client.callTool({ name: 'get_task_result', arguments: { task_id: started['task_id'] } })
+        )
+        expect(res).toEqual({ task_id: started['task_id'], status: 'completed', result: 'slow-ok:deep search' })
+      },
+      { timeout: 1_000 }
+    )
+  })
 })

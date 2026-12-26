@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronDown, Code2, Copy, Eye, Globe, KeyRound, Lock, Plus, Power, RefreshCw, RotateCw, ScrollText, ShieldCheck, Trash2, X } from 'lucide-react'
+import { PLATFORMS } from '@adapters/platforms'
 import {
   DEFAULT_DISPATCH_CATEGORY_POLICIES,
   DISPATCH_DOT_INSTRUCTION,
+  DISPATCH_LOCAL_LOOPBACK_DEFAULT_PORT,
   DISPATCH_OPERATION_CATEGORIES,
   type DispatchAgentTarget,
   type DispatchAuditDecision,
@@ -28,6 +30,12 @@ import { useBotStore } from '@/store/botStore'
 type CopyTarget = 'url' | 'token' | 'issued-token' | 'instruction'
 
 const HARD_DENIED_CATEGORIES: ReadonlySet<DispatchOperationCategory> = new Set(['credentials', 'payment'])
+const PLATFORM_LABELS = new Map<string, string>(PLATFORMS.map((platform) => [platform.id, platform.name]))
+
+function platformDisplayName(platformId?: string): string | undefined {
+  if (!platformId) return undefined
+  return PLATFORM_LABELS.get(platformId) ?? platformId
+}
 
 const CATEGORY_DESCRIPTION_KEYS: Record<DispatchOperationCategory, string> = {
   read: 'List allowed agents, in-scope rooms, live runs, connector status, and task results',
@@ -139,6 +147,7 @@ export function DispatchMcpSettingsPanel() {
   const [teamDomainDraft, setTeamDomainDraft] = useState('')
   const [audienceDraft, setAudienceDraft] = useState('')
   const [accessDraftOpen, setAccessDraftOpen] = useState(false)
+  const [loopbackPortDraft, setLoopbackPortDraft] = useState(String(DISPATCH_LOCAL_LOOPBACK_DEFAULT_PORT))
   const mounted = useRef(false)
   const tunnelConfigHydrated = useRef(false)
 
@@ -240,6 +249,7 @@ export function DispatchMcpSettingsPanel() {
     setPublicUrlDraft(state.config.namedTunnel?.publicUrl ?? '')
     setTeamDomainDraft(state.config.cloudflareAccess?.teamDomain ?? '')
     setAudienceDraft(state.config.cloudflareAccess?.audience ?? '')
+    setLoopbackPortDraft(String(state.config.localLoopback?.port ?? DISPATCH_LOCAL_LOOPBACK_DEFAULT_PORT))
   }, [state])
 
   const options = useMemo(() => {
@@ -371,6 +381,37 @@ export function DispatchMcpSettingsPanel() {
     }
   }
 
+  const saveLocalLoopback = async (enabled: boolean, rawPort?: string) => {
+    const bridge = getBridge()?.dispatchMcp
+    if (!bridge || busy) return
+    const text = (rawPort ?? loopbackPortDraft).trim()
+    const parsed = /^\d+$/.test(text) ? Number.parseInt(text, 10) : Number.NaN
+    if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65_535) {
+      setError(tr('Port must be an integer between 1024 and 65535.'))
+      return
+    }
+    setBusy(true)
+    setError(undefined)
+    try {
+      const next = await bridge.request({
+        op: 'set-local-loopback',
+        enabled,
+        port: parsed
+      })
+      if (!mounted.current) return
+      applyState(next)
+      if (next.runtime.error) {
+        setError(next.runtime.error)
+      } else if (next.config.localLoopback) {
+        setLoopbackPortDraft(String(next.config.localLoopback.port))
+      }
+    } catch (err) {
+      if (mounted.current) setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      if (mounted.current) setBusy(false)
+    }
+  }
+
   const saveAccessSettings = async (enabled: boolean) => {
     const bridge = getBridge()?.dispatchMcp
     if (!bridge || busy) return
@@ -452,8 +493,13 @@ export function DispatchMcpSettingsPanel() {
   const running = Boolean(state?.runtime.running)
   const tunnelMode = state?.config.tunnelMode ?? 'quick'
   const namedTunnel = state?.config.namedTunnel
+  const localLoopback = state?.config.localLoopback
   const mcpUrl = state?.runtime.mcpUrl
-  const displayMcpUrl = mcpUrl ?? (tunnelMode === 'named' ? state?.runtime.configuredMcpUrl : undefined)
+  const configuredLocalLoopbackUrl =
+    tunnelMode === 'off' && localLoopback?.enabled
+      ? `http://127.0.0.1:${localLoopback.port}/mcp`
+      : undefined
+  const displayMcpUrl = mcpUrl ?? (tunnelMode === 'named' ? state?.runtime.configuredMcpUrl : configuredLocalLoopbackUrl)
   const token = state?.token
   const expiryText = state?.runtime.expiresAt
     ? new Date(state.runtime.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -520,6 +566,7 @@ export function DispatchMcpSettingsPanel() {
           <ul className="mt-3 flex flex-col divide-y divide-line/60 rounded-xl bg-main ring-1 ring-line/60">
             {options.map((option) => {
               const checked = allowedSet.has(option.id)
+              const platformLabel = platformDisplayName(option.platformId)
               return (
                 <li key={option.id}>
                   <label className="flex cursor-pointer items-start gap-3 px-3.5 py-2.5 hover:bg-hover/50">
@@ -531,7 +578,36 @@ export function DispatchMcpSettingsPanel() {
                       className="mt-0.5 size-4 shrink-0 accent-accent-600"
                     />
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[13px] font-medium text-ink">{option.name}</span>
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-[13px] font-medium text-ink">{option.name}</span>
+                        {platformLabel && (
+                          <span
+                            data-agent-platform-badge={option.platformId}
+                            className="rounded-full bg-accent-600/10 px-2 py-0.5 text-[10.5px] font-medium text-accent-700"
+                          >
+                            {platformLabel}
+                          </span>
+                        )}
+                        {typeof option.online === 'boolean' && (
+                          <span
+                            data-agent-online-badge={option.online ? 'online' : 'offline'}
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium',
+                              option.online
+                                ? 'bg-status-online/12 text-status-online-ink'
+                                : 'bg-sunken text-ink-muted'
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                'size-1.5 rounded-full',
+                                option.online ? 'bg-status-online' : 'bg-ink-faint'
+                              )}
+                            />
+                            {option.online ? tr('Online') : tr('Offline')}
+                          </span>
+                        )}
+                      </span>
                       <span className="block truncate text-[11.5px] text-ink-muted">
                         {option.accountLabel}
                         {option.description ? ` · ${option.description}` : ''}
@@ -761,9 +837,60 @@ export function DispatchMcpSettingsPanel() {
         </div>
 
         {tunnelMode === 'off' && (
-          <p className="mt-3 rounded-xl bg-main px-3.5 py-2.5 text-[12px] text-ink-muted ring-1 ring-line/60">
-            {tr('Tunnel is off. Enabling the connector listens on 127.0.0.1 only; switching to Off immediately stops any running tunnel.')}
-          </p>
+          <div className="mt-3 flex flex-col gap-3">
+            <p className="rounded-xl bg-main px-3.5 py-2.5 text-[12px] text-ink-muted ring-1 ring-line/60">
+              {tr('Tunnel is off. Enabling the connector listens on 127.0.0.1 only; switching to Off immediately stops any running tunnel.')}
+            </p>
+            <div className="flex flex-col gap-3 rounded-xl bg-main p-3.5 ring-1 ring-line/60">
+              <label className="flex cursor-pointer items-start gap-2.5 text-[12.5px] text-ink">
+                <input
+                  type="checkbox"
+                  data-local-loopback-enabled-input="true"
+                  checked={Boolean(localLoopback?.enabled)}
+                  disabled={busy}
+                  onChange={(event) => void saveLocalLoopback(event.target.checked)}
+                  className="mt-0.5 size-4 shrink-0 accent-accent-600"
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium text-ink">
+                    {tr('Local loopback auto-start (127.0.0.1)')}
+                  </span>
+                  <span className="mt-0.5 block text-[11.5px] text-ink-muted">
+                    {tr('Automatically start on a fixed 127.0.0.1 port when BotArk launches, running persistently with no idle disconnect for local MCP clients such as Hermes.')}
+                  </span>
+                </span>
+              </label>
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="w-36">
+                  <label className="mb-1 block text-[12px] font-medium text-ink-secondary">
+                    {tr('Loopback port')}
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    data-local-loopback-port-input="true"
+                    value={loopbackPortDraft}
+                    disabled={busy}
+                    onChange={(event) => setLoopbackPortDraft(event.target.value)}
+                    placeholder={String(DISPATCH_LOCAL_LOOPBACK_DEFAULT_PORT)}
+                    aria-label={tr('Loopback port')}
+                    className="h-9 w-full rounded-lg border border-line bg-surface px-3 font-mono text-[12px] text-ink"
+                  />
+                </div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy || loopbackPortDraft.trim() === String(localLoopback?.port ?? DISPATCH_LOCAL_LOOPBACK_DEFAULT_PORT)}
+                  onClick={() => void saveLocalLoopback(Boolean(localLoopback?.enabled), loopbackPortDraft)}
+                >
+                  {tr('Save port')}
+                </Button>
+                <span className="pb-2 text-[11.5px] text-ink-muted">
+                  {tr('Valid range: 1024–65535 (default 19473).')}
+                </span>
+              </div>
+            </div>
+          </div>
         )}
 
         {tunnelMode === 'quick' && (
@@ -963,7 +1090,9 @@ export function DispatchMcpSettingsPanel() {
             </div>
             {!running && displayMcpUrl && (
               <p className="mt-1 text-[11.5px] text-ink-muted">
-                {tr('Configured named tunnel URL — click Enable connector to start serving traffic.')}
+                {tunnelMode === 'named'
+                  ? tr('Configured named tunnel URL — click Enable connector to start serving traffic.')
+                  : tr('Configured local loopback URL — auto-starts on launch or click Enable connector now.')}
               </p>
             )}
           </div>

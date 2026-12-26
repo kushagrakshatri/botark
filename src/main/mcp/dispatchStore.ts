@@ -1,6 +1,11 @@
 import { join } from 'node:path'
 import { app } from 'electron'
-import type { DispatchAgentTarget, DispatchCategoryPolicies, DispatchTunnelMode } from '@shared/dispatchMcp'
+import {
+  DISPATCH_LOCAL_LOOPBACK_DEFAULT_PORT,
+  type DispatchAgentTarget,
+  type DispatchCategoryPolicies,
+  type DispatchTunnelMode
+} from '@shared/dispatchMcp'
 import { MINI_APP_MAX_APPS } from '@shared/miniApps'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
 import { tryNormalizeCloudflareAccessTeamDomain } from './cloudflareAccess'
@@ -37,6 +42,11 @@ export interface StoredDispatchCloudflareAccessConfig {
   audience: string
 }
 
+export interface StoredDispatchLocalLoopbackConfig {
+  enabled: boolean
+  port: number
+}
+
 export interface StoredDispatchMcpConfig {
   allowedTargets: DispatchAgentTarget[]
   categoryPolicies: DispatchCategoryPolicies
@@ -44,6 +54,7 @@ export interface StoredDispatchMcpConfig {
   tunnelMode: DispatchTunnelMode
   namedTunnel: StoredDispatchNamedTunnelConfig
   cloudflareAccess: StoredDispatchCloudflareAccessConfig
+  localLoopback: StoredDispatchLocalLoopbackConfig
 }
 
 /** Accepted when writing so legacy callers migrate cleanly onto the multi-token schema. */
@@ -187,6 +198,26 @@ function sanitizeCloudflareAccessConfig(raw: unknown): StoredDispatchCloudflareA
   }
 }
 
+export function sanitizeLocalLoopbackPort(raw: unknown): number {
+  const parsed =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+        ? Number.parseInt(raw.trim(), 10)
+        : Number.NaN
+  return Number.isInteger(parsed) && parsed >= 1024 && parsed <= 65_535
+    ? parsed
+    : DISPATCH_LOCAL_LOOPBACK_DEFAULT_PORT
+}
+
+export function sanitizeLocalLoopbackConfig(raw: unknown): StoredDispatchLocalLoopbackConfig {
+  const rec = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  return {
+    enabled: rec['enabled'] === true,
+    port: sanitizeLocalLoopbackPort(rec['port'])
+  }
+}
+
 function normalizeConfig(raw: Record<string, unknown>): StoredDispatchMcpConfig {
   const allowedTargets = sanitizeDispatchTargets(raw['allowedTargets'])
   const legacyConfirm = typeof raw['confirmEachTask'] === 'boolean' ? raw['confirmEachTask'] : undefined
@@ -215,7 +246,8 @@ function normalizeConfig(raw: Record<string, unknown>): StoredDispatchMcpConfig 
     tokens,
     tunnelMode: sanitizeTunnelMode(raw['tunnelMode']),
     namedTunnel: sanitizeNamedTunnelConfig(raw['namedTunnel']),
-    cloudflareAccess: sanitizeCloudflareAccessConfig(raw['cloudflareAccess'])
+    cloudflareAccess: sanitizeCloudflareAccessConfig(raw['cloudflareAccess']),
+    localLoopback: sanitizeLocalLoopbackConfig(raw['localLoopback'])
   }
 }
 

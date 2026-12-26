@@ -51,7 +51,7 @@ export async function fetchOpenDispatchWork(scope: { roomId: string; taskId: str
 }
 
 const PR_REF_RE = /(?:\bPR\s*#?|\/pull\/|(?<![\w/])#)(\d{1,7})\b/gi
-const TEST_CLAIM_RE = /\b(?:tests? (?:pass|passed|passing|green)|\d[\d,]*\s+tests?\b|suite (?:pass|passed|green))/i
+const TEST_CLAIM_RE = /\b(?:tests? (?:pass|passed|passing|green)|\d[\d,]*\s+tests?\b|suite (?:pass|passed|passing|green))/i
 const MERGE_CLAIM_RE = /\bmerged\b/i
 const COMMIT_CLAIM_RE = /\b(?:pushed|committed)\b/i
 const SHA_RE = /\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b/gi

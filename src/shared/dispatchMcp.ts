@@ -16,6 +16,19 @@ export const DISPATCH_RUNS_CHANGED_CHANNEL = 'dispatch:runs:changed'
 export const DISPATCH_DOT_INSTRUCTION =
   'When I ask you to delegate to a BotArk/Grok agent, call delegate_task with only the current task content.'
 
+export const BOTARK_DISPATCH_AGENT_PREFIX = 'botark_'
+export const DISPATCH_LOCAL_LOOPBACK_DEFAULT_PORT = 19473
+
+export function makeBotArkDispatchAgentId(botId: string): string {
+  return `${BOTARK_DISPATCH_AGENT_PREFIX}${botId.trim()}`
+}
+
+export function parseBotArkDispatchAgentId(agentId: string): string | undefined {
+  if (typeof agentId !== 'string' || !agentId.startsWith(BOTARK_DISPATCH_AGENT_PREFIX)) return undefined
+  const botId = agentId.slice(BOTARK_DISPATCH_AGENT_PREFIX.length).trim()
+  return botId || undefined
+}
+
 export interface DispatchAgentTarget {
   accountId: string
   agentId: string
@@ -29,7 +42,11 @@ export interface DispatchGrokAgentOption {
   name: string
   description: string
   accountLabel: string
+  platformId?: string
+  online?: boolean
 }
+
+export type DispatchAgentOption = DispatchGrokAgentOption
 
 export type DispatchOperationCategory = 'read' | 'send' | 'manage' | 'tools' | 'file' | 'credentials' | 'payment'
 
@@ -81,6 +98,11 @@ export interface DispatchCloudflareAccessView {
   enabled: boolean
   teamDomain: string
   audience: string
+}
+
+export interface DispatchLocalLoopbackConfigView {
+  enabled: boolean
+  port: number
 }
 
 export interface DispatchTokenView {
@@ -153,6 +175,7 @@ export interface DispatchMcpConfigView {
   tunnelMode?: DispatchTunnelMode
   namedTunnel?: DispatchNamedTunnelConfigView
   cloudflareAccess?: DispatchCloudflareAccessView
+  localLoopback?: DispatchLocalLoopbackConfigView
 }
 
 export interface DispatchMcpRuntimeView {
@@ -170,6 +193,7 @@ export interface DispatchMcpRuntimeView {
 export interface DispatchMcpStateView {
   config: DispatchMcpConfigView
   runtime: DispatchMcpRuntimeView
+  localLoopback?: DispatchLocalLoopbackConfigView
   /** Populated on `listAgents` for the allowlist picker in Settings. */
   agents?: DispatchGrokAgentOption[]
   /** Present only when the current process generated or revealed the default session token. */
@@ -215,6 +239,7 @@ export type DispatchMcpRequest =
   | { op: 'setTunnelMode'; mode: DispatchTunnelMode }
   | { op: 'setNamedTunnelConfig'; publicUrl: string; tunnelToken?: string; clearToken?: boolean; persistent?: boolean }
   | { op: 'setCloudflareAccess'; enabled: boolean; teamDomain: string; audience: string }
+  | { op: 'set-local-loopback'; enabled: boolean; port?: number }
   | { op: 'start' }
   | { op: 'stop' }
 
@@ -344,15 +369,31 @@ export interface DispatchRoomMessagesSnapshot {
   hasMore: boolean
 }
 
+export interface DispatchRendererBotSnapshot {
+  botId: string
+  accountId: string
+  name: string
+  platformId: string
+  online: boolean
+  description: string
+  accountLabel: string
+}
+
 export type DispatchRendererRuntimeRequest =
   | { op: 'list_rooms' }
   | { op: 'get_room_messages'; roomId: string; limit: number; before?: string }
   | { op: 'stop_run'; runId: string; kind: DispatchActiveRunKind; roomId?: string; botId?: string }
+  | { op: 'list_bots' }
+  | { op: 'run_bot_task'; taskId: string; botId: string; accountId: string; task: string }
+  | { op: 'abort_bot_task'; taskId: string }
 
 export type DispatchRendererRuntimeResponse =
   | { op: 'list_rooms'; ok: true; rooms: DispatchRoomSnapshot[] }
   | { op: 'get_room_messages'; ok: true; page: DispatchRoomMessagesSnapshot | null }
   | { op: 'stop_run'; ok: true; stopped: boolean }
+  | { op: 'list_bots'; ok: true; bots: DispatchRendererBotSnapshot[] }
+  | { op: 'run_bot_task'; ok: true; reply: string }
+  | { op: 'abort_bot_task'; ok: true; aborted: boolean }
   | { op: DispatchRendererRuntimeRequest['op']; ok: false; error: string; message: string }
 
 export interface DispatchRuntimeBridge {

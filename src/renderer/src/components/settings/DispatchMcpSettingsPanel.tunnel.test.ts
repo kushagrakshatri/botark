@@ -396,4 +396,79 @@ describe('DispatchMcpSettingsPanel named tunnel & Cloudflare Access UI (#245)', 
     expect(access).toEqual({ enabled: true, teamDomain: 'myteam.cloudflareaccess.com', audience: 'aud-tag-123' })
     expect(consoleError).not.toHaveBeenCalled()
   })
+
+  it('displays non-Grok platform/online badges and configures local loopback auto-start when Tunnel Mode is Off', async () => {
+    const requests: DispatchMcpRequest[] = []
+    let mode: DispatchTunnelMode = 'off'
+    let localLoopback = { enabled: false, port: 19473 }
+    const snapshot = (): DispatchMcpStateView => ({
+      ...makeState({
+        tunnelMode: mode,
+        localLoopback
+      }),
+      localLoopback,
+      runtime: { running: false, tunnelMode: mode }
+    })
+    const request = vi.fn<DispatchMcpBridge['request']>(async (req) => {
+      requests.push(req)
+      if (req.op === 'listAgents') {
+        return {
+          ...snapshot(),
+          agents: [
+            {
+              accountId: 'acc_hark_1',
+              agentId: 'botark_hark_1',
+              id: 'acc_hark_1:botark_hark_1',
+              name: 'Hark Research',
+              description: 'Hark · researcher@example.com',
+              accountLabel: 'researcher@example.com',
+              platformId: 'hark',
+              online: true
+            },
+            {
+              accountId: 'acc_agy_1',
+              agentId: 'botark_agy_1',
+              id: 'acc_agy_1:botark_agy_1',
+              name: 'Antigravity Dev',
+              description: 'Antigravity · dev@example.com',
+              accountLabel: 'dev@example.com',
+              platformId: 'antigravity',
+              online: false
+            }
+          ]
+        }
+      }
+      if (req.op === 'set-local-loopback') {
+        localLoopback = { enabled: req.enabled, port: req.port ?? localLoopback.port }
+      }
+      return snapshot()
+    })
+    Object.assign(window, { electron: { dispatchMcp: { request } } })
+
+    await act(async () => {
+      root.render(createElement(DispatchMcpSettingsPanel))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    expect(container.textContent).toContain('Hark Research')
+    expect(container.textContent).toContain('Antigravity Dev')
+    expect(container.textContent).toContain('Local loopback auto-start (127.0.0.1)')
+    expect(allNodes(container).some((n) => n.attributes['data-agent-platform-badge'] === 'hark')).toBe(true)
+    expect(allNodes(container).some((n) => n.attributes['data-agent-online-badge'] === 'online')).toBe(true)
+    expect(allNodes(container).some((n) => n.attributes['data-agent-online-badge'] === 'offline')).toBe(true)
+
+    const portInput = allNodes(container).find((n) => n.attributes['data-local-loopback-port-input'] === 'true')!
+    await setInput(portInput, '19500')
+    await click(findButton(container, 'Save port')!)
+    expect(requests).toContainEqual({ op: 'set-local-loopback', enabled: false, port: 19500 })
+
+    const toggle = allNodes(container).find((n) => n.attributes['data-local-loopback-enabled-input'] === 'true')!
+    await act(async () => {
+      toggle.checked = true
+      toggle.dispatchEvent(new Event('click', { bubbles: true }))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(requests).toContainEqual({ op: 'set-local-loopback', enabled: true, port: 19500 })
+    expect(consoleError).not.toHaveBeenCalled()
+  })
 })

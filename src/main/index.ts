@@ -4,7 +4,12 @@ import { registerSlackIpc, stopSlack } from './slack/slackIpc'
 import { registerWorkspaceIpc, stopWorkspaces } from './mcp/hub'
 import { registerWorkspacePortalIpc, stopWorkspacePortals } from './mcp/workspacePortal'
 import { disposeCredentialBroker, registerCredentialVaultIpc } from './credentials/credentialIpc'
-import { maybeStartDispatchConnectorFromEnv, registerDispatchMcpIpc, stopDispatchConnector } from './mcp/dispatchIpc'
+import {
+  maybeStartDispatchConnectorFromEnv,
+  maybeStartLocalLoopbackDispatch,
+  registerDispatchMcpIpc,
+  stopDispatchConnector
+} from './mcp/dispatchIpc'
 import { join } from 'node:path'
 import { app, autoUpdater, BrowserWindow, ipcMain, Menu, shell } from 'electron'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
@@ -352,7 +357,9 @@ app.whenReady().then(async () => {
   registerWorkspacePortalIpc(() => mainWindow)
   registerDispatchMcpIpc(() => mainWindow)
   registerCredentialVaultIpc(() => mainWindow)
-  void maybeStartDispatchConnectorFromEnv()
+  void maybeStartDispatchConnectorFromEnv().then((started) => {
+    if (!started) void maybeStartLocalLoopbackDispatch()
+  })
   registerSlackIpc(() => mainWindow)
   registerDisplayIpc()
   if (process.platform === 'win32') {

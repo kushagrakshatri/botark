@@ -1,14 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { adapterRegistry } from '@adapters/registry'
+import type { ConnectionStatus, IncomingMessage, OutgoingMessage, PlatformAdapter, SendReceipt } from '@adapters/types'
 import type { DispatchRunLifecycleEvent } from '@shared/dispatchMcp'
 import type { CollabRoom } from '@/rooms/model'
 import { useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
 import type { Bot, BotAccount } from '@/types'
 import {
+  abortRendererBotTask,
   createDispatchRunTracker,
   handleDispatchRuntimeRequest,
+  projectDispatchBots,
   projectRoomMessagesPage,
-  projectRoomSnapshots
+  projectRoomSnapshots,
+  runRendererBotTask
 } from './dispatchRuntimeBridge'
 
 function makeRoom(overrides: Partial<CollabRoom> = {}): CollabRoom {
@@ -292,5 +297,248 @@ describe('handleDispatchRuntimeRequest stop_run liveness', () => {
     useRooms.setState({ rooms: [makeRoom()], speakers: {} })
     const idle = await handleDispatchRuntimeRequest({ op: 'stop_run', runId: 'room:room-1', kind: 'room', roomId: 'room-1' })
     expect(idle).toEqual({ op: 'stop_run', ok: true, stopped: false })
+  })
+})
+
+describe('projectDispatchBots', () => {
+  it('excludes hermes and grok, includes other platforms with online state, and sanitizes descriptions', () => {
+    const bots: Bot[] = [
+      makeBot({ id: 'bot-hermes', name: 'Hermes Local', platformId: 'hermes', activeAccountId: 'acc-hermes', accountIds: ['acc-hermes'] }),
+      makeBot({ id: 'bot-grok', name: 'Grok Agent', platformId: 'grok', activeAccountId: 'acc-grok', accountIds: ['acc-grok'] }),
+      makeBot({
+        id: 'bot-agy',
+        name: 'Antigravity Coder',
+        platformId: 'antigravity',
+        activeAccountId: 'acc-agy',
+        accountIds: ['acc-agy'],
+        notes: 'Senior engineer. Bearer supersecrettoken12345 api_key=sk-1234567890abcdef'
+      }),
+      makeBot({
+        id: 'bot-dot',
+        name: 'Dot Planner',
+        platformId: 'dot',
+        activeAccountId: 'acc-dot',
+        accountIds: ['acc-dot'],
+        description: 'Long-term memory planner'
+      }),
+      makeBot({
+        id: 'bot-muse',
+        name: 'Meta Muse',
+        platformId: 'meta-muse',
+        activeAccountId: 'acc-muse',
+        accountIds: ['acc-muse']
+      }),
+      makeBot({
+        id: 'bot-hark',
+        name: 'Hark Researcher',
+        platformId: 'hark',
+        activeAccountId: 'acc-hark',
+        accountIds: ['acc-hark'],
+        notes: 'A'.repeat(400)
+      })
+    ]
+    const accounts: Record<string, BotAccount> = {
+      'acc-hermes': { id: 'acc-hermes', platformId: 'hermes', displayName: 'Hermes', handle: 'local', status: 'online' },
+      'acc-grok': { id: 'acc-grok', platformId: 'grok', displayName: 'Grok', handle: '@grok', status: 'online' },
+      'acc-agy': { id: 'acc-agy', platformId: 'antigravity', displayName: 'Google AGY', handle: 'dev@example.com', status: 'online' },
+      'acc-dot': { id: 'acc-dot', platformId: 'dot', displayName: 'Dot', handle: '@dot', status: 'offline' },
+      'acc-muse': { id: 'acc-muse', platformId: 'meta-muse', displayName: 'Muse', handle: 'muse@example.com', status: 'attention' },
+      'acc-hark': { id: 'acc-hark', platformId: 'hark', displayName: 'Hark', handle: 'hark@example.com', status: 'offline' }
+    }
+
+    const snapshots = projectDispatchBots(bots, accounts, (platform, accountId) =>
+      platform === 'hark' && accountId === 'acc-hark' ? 'online' : undefined
+    )
+
+    expect(snapshots.map((b) => b.platformId)).toEqual(['antigravity', 'dot', 'meta-muse', 'hark'])
+    expect(snapshots.find((b) => b.botId === 'bot-agy')).toMatchObject({
+      botId: 'bot-agy',
+      accountId: 'acc-agy',
+      name: 'Antigravity Coder',
+      platformId: 'antigravity',
+      online: true,
+      accountLabel: 'Google AGY'
+    })
+    const agyDesc = snapshots.find((b) => b.botId === 'bot-agy')!.description
+    expect(agyDesc).toContain('Antigravity')
+    expect(agyDesc).toContain('dev@example.com')
+    expect(agyDesc).not.toContain('supersecrettoken12345')
+    expect(agyDesc).not.toContain('sk-1234567890abcdef')
+    expect(snapshots.find((b) => b.botId === 'bot-dot')!.online).toBe(false)
+    expect(snapshots.find((b) => b.botId === 'bot-muse')!.online).toBe(true)
+    expect(snapshots.find((b) => b.botId === 'bot-hark')!.online).toBe(true)
+    expect(snapshots.find((b) => b.botId === 'bot-hark')!.description.length).toBeLessThanOrEqual(300)
+  })
+})
+
+describe('run_bot_task and abort_bot_task', () => {
+  const snapshot = {
+    bots: useBotStore.getState().bots,
+    accounts: useBotStore.getState().accounts
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    useBotStore.setState(snapshot)
+  })
+
+  it('dispatches through adapterRegistry, captures reply via onMessage, and cleans up listeners', async () => {
+    const messageListeners = new Set<(m: IncomingMessage) => void>()
+    const sendMessage = vi.fn(async (msg: OutgoingMessage): Promise<SendReceipt> => {
+      // Unrelated conversation message must be ignored.
+      for (const listener of messageListeners) {
+        listener({
+          id: 'm-other',
+          conversationId: 'other-conv',
+          accountId: msg.accountId,
+          text: 'wrong conversation',
+          createdAt: Date.now()
+        })
+        listener({
+          id: 'm-reply-1',
+          conversationId: msg.conversationId,
+          accountId: msg.accountId,
+          text: 'Analysis complete: 42',
+          createdAt: Date.now()
+        })
+      }
+      return { messageId: 'out-1', acceptedAt: Date.now() }
+    })
+    const fakeAdapter: Pick<PlatformAdapter, 'id' | 'name' | 'getStatus' | 'onMessage' | 'sendMessage'> = {
+      id: 'hark',
+      name: 'Hark',
+      getStatus: () => 'online',
+      onMessage: (listener) => {
+        messageListeners.add(listener)
+        return () => messageListeners.delete(listener)
+      },
+      sendMessage
+    }
+    vi.spyOn(adapterRegistry, 'get').mockImplementation((platform) =>
+      platform === 'hark' ? (fakeAdapter as PlatformAdapter) : undefined
+    )
+
+    useBotStore.setState({
+      bots: [
+        makeBot({
+          id: 'bot-hark',
+          name: 'Hark Researcher',
+          platformId: 'hark',
+          activeAccountId: 'acc-hark',
+          accountIds: ['acc-hark'],
+          selectedAgentId: undefined
+        })
+      ],
+      accounts: {
+        'acc-hark': { id: 'acc-hark', platformId: 'hark', displayName: 'Hark', handle: 'hark@example.com', status: 'online' }
+      }
+    })
+
+    const res = await handleDispatchRuntimeRequest({
+      op: 'run_bot_task',
+      taskId: 'task-123',
+      botId: 'bot-hark',
+      accountId: 'acc-hark',
+      task: 'Research quantum error correction'
+    })
+
+    expect(res).toEqual({ op: 'run_bot_task', ok: true, reply: 'Analysis complete: 42' })
+    expect(sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'dispatch_task-123',
+        accountId: 'acc-hark',
+        text: 'Research quantum error correction'
+      })
+    )
+    expect(messageListeners.size).toBe(0)
+  })
+
+  it('aborts an in-flight bot task via abort_bot_task and cleans up listeners', async () => {
+    const messageListeners = new Set<(m: IncomingMessage) => void>()
+    let observedSignal: AbortSignal | undefined
+    const fakeAdapter: Pick<PlatformAdapter, 'id' | 'name' | 'getStatus' | 'onMessage' | 'sendMessage'> = {
+      id: 'dot',
+      name: 'Dot',
+      getStatus: () => 'online',
+      onMessage: (listener) => {
+        messageListeners.add(listener)
+        return () => messageListeners.delete(listener)
+      },
+      sendMessage: (msg) => {
+        observedSignal = msg.signal
+        return new Promise<SendReceipt>(() => {
+          /* stays pending until aborted */
+        })
+      }
+    }
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue(fakeAdapter as PlatformAdapter)
+
+    useBotStore.setState({
+      bots: [
+        makeBot({
+          id: 'bot-dot',
+          name: 'Dot',
+          platformId: 'dot',
+          activeAccountId: 'acc-dot',
+          accountIds: ['acc-dot'],
+          selectedAgentId: undefined
+        })
+      ],
+      accounts: {
+        'acc-dot': { id: 'acc-dot', platformId: 'dot', displayName: 'Dot', handle: '@dot', status: 'online' }
+      }
+    })
+
+    const pending = runRendererBotTask({
+      taskId: 'task-abort-1',
+      botId: 'bot-dot',
+      accountId: 'acc-dot',
+      task: 'Long task'
+    })
+    await vi.waitFor(() => expect(observedSignal).toBeDefined())
+    expect(observedSignal!.aborted).toBe(false)
+
+    const abortRes = await handleDispatchRuntimeRequest({ op: 'abort_bot_task', taskId: 'task-abort-1' })
+    expect(abortRes).toEqual({ op: 'abort_bot_task', ok: true, aborted: true })
+    expect(observedSignal!.aborted).toBe(true)
+
+    const result = await pending
+    expect(result).toMatchObject({ op: 'run_bot_task', ok: false, error: 'aborted' })
+    expect(messageListeners.size).toBe(0)
+    expect(abortRendererBotTask('task-abort-1')).toEqual({ op: 'abort_bot_task', ok: true, aborted: false })
+  })
+
+  it('fails fast for offline, missing, or hermes bots', async () => {
+    let status: ConnectionStatus = 'offline'
+    const fakeAdapter: Pick<PlatformAdapter, 'id' | 'name' | 'getStatus' | 'onMessage' | 'sendMessage'> = {
+      id: 'antigravity',
+      name: 'Antigravity',
+      getStatus: () => status,
+      onMessage: () => () => undefined,
+      sendMessage: vi.fn()
+    }
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue(fakeAdapter as PlatformAdapter)
+
+    useBotStore.setState({
+      bots: [
+        makeBot({ id: 'bot-hermes', name: 'Hermes', platformId: 'hermes', activeAccountId: 'acc-h', accountIds: ['acc-h'] }),
+        makeBot({ id: 'bot-agy', name: 'AGY', platformId: 'antigravity', activeAccountId: 'acc-a', accountIds: ['acc-a'] })
+      ],
+      accounts: {
+        'acc-h': { id: 'acc-h', platformId: 'hermes', displayName: 'Hermes', handle: 'local', status: 'online' },
+        'acc-a': { id: 'acc-a', platformId: 'antigravity', displayName: 'AGY', handle: 'a@example.com', status: 'offline' }
+      }
+    })
+
+    expect(
+      await runRendererBotTask({ taskId: 't1', botId: 'missing', accountId: 'acc-a', task: 'hi' })
+    ).toMatchObject({ op: 'run_bot_task', ok: false, error: 'bot_unavailable' })
+    expect(
+      await runRendererBotTask({ taskId: 't2', botId: 'bot-hermes', accountId: 'acc-h', task: 'hi' })
+    ).toMatchObject({ op: 'run_bot_task', ok: false, error: 'bot_unavailable' })
+    expect(
+      await runRendererBotTask({ taskId: 't3', botId: 'bot-agy', accountId: 'acc-a', task: 'hi' })
+    ).toMatchObject({ op: 'run_bot_task', ok: false, error: 'bot_unavailable' })
+    expect(fakeAdapter.sendMessage).not.toHaveBeenCalled()
   })
 })

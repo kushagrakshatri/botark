@@ -5,6 +5,7 @@ vi.mock('@/lib/bridge', () => ({ getBridge: () => ({ dispatchMcp: { request } })
 
 import { fetchOpenDispatchWork, hasRecordedTaskEvidence, roomWorkScope } from './roomOpenWork'
 import { recordReplyArtifacts, resetRoomArtifactStoreForTests } from './roomArtifactRuntime'
+import { evaluateFinalGate } from './teamBoard'
 
 afterEach(() => {
   request.mockReset()
@@ -108,6 +109,46 @@ describe('evidence must match the claim (PR #4 blocker 3)', () => {
     recordReplyArtifacts({ roomId: 'r4', taskId: 't3', botId: 'b', botName: 'B', text: 'https://github.com/a/b/commit/d4423410' })
     expect(hasRecordedTaskEvidence('r4', board, 'Merged.')).toBe(false)
     expect(hasRecordedTaskEvidence('r4', board, 'Pushed d442341.')).toBe(true)
+  })
+
+  it('composes hasRecordedTaskEvidence with evaluateFinalGate for commit and test-status claims', () => {
+    const check = (roomId: string, finalText: string) =>
+      evaluateFinalGate(board, 'lead', finalText, {
+        hasRecordedEvidence: hasRecordedTaskEvidence(roomId, board, finalText)
+      })
+
+    // Without recorded evidence, commit and test-status claims must be held by the final gate.
+    for (const claim of ['Pushed abc1234.', 'Committed abc1234.', 'Suite green.', 'Tests green.', 'Suite passing.']) {
+      expect(check('r5', claim), claim).toEqual({
+        ok: false,
+        kind: 'checkpoint',
+        reasons: ['done claim without recorded evidence']
+      })
+    }
+
+    // Normal conversation with no done claim still passes without recorded evidence.
+    expect(check('r5', 'Here is the summary you asked for.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
+    expect(check('r5', 'Let us review the test suite plan tomorrow.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
+
+    // A mismatched commit or PR link does not satisfy commit SHA or test-status claims.
+    recordReplyArtifacts({ roomId: 'r5', taskId: 't3', botId: 'b', botName: 'B', text: 'https://github.com/a/b/pull/4 https://github.com/a/b/commit/36b7caf9' })
+    for (const claim of ['Pushed abc1234.', 'Committed abc1234.', 'Suite green.', 'Tests green.', 'Suite passing.']) {
+      expect(check('r5', claim).ok, claim).toBe(false)
+    }
+
+    // Matching commit evidence passes push/commit claims, while test-status claims still need test_result evidence.
+    recordReplyArtifacts({ roomId: 'r5', taskId: 't3', botId: 'b', botName: 'B', text: 'https://github.com/a/b/commit/abc12349' })
+    expect(check('r5', 'Pushed abc1234.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
+    expect(check('r5', 'Committed abc1234.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
+    expect(check('r5', 'Suite green.').ok).toBe(false)
+    expect(check('r5', 'Tests green.').ok).toBe(false)
+    expect(check('r5', 'Suite passing.').ok).toBe(false)
+
+    // Matching test_result evidence passes suite/test-status claims.
+    recordReplyArtifacts({ roomId: 'r5', taskId: 't3', botId: 'b', botName: 'B', text: 'CI: https://github.com/a/b/actions/runs/123456' })
+    expect(check('r5', 'Suite green.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
+    expect(check('r5', 'Tests green.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
+    expect(check('r5', 'Suite passing.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
   })
 })
 

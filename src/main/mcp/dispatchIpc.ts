@@ -7,7 +7,10 @@ import { app, BrowserWindow, dialog, ipcMain } from 'electron'
 import {
   DISPATCH_MCP_CHANNEL,
   DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL,
+  makeBotArkDispatchAgentId,
+  parseBotArkDispatchAgentId,
   type DispatchAgentTarget,
+  type DispatchGrokAgentOption,
   type DispatchMcpRequest,
   type DispatchMcpStateView,
   type DispatchTokenView,
@@ -38,13 +41,17 @@ import { listGrokAgentsForAccounts, runDelegatedGrokTask } from './dispatchGrok'
 import { effectiveDispatchTargets, isHardDeniedDispatchCategory, resolveDispatchCategoryPolicy, sanitizeDispatchCategoryPolicies } from './dispatchPolicy'
 import {
   clearDispatchRuntimeState,
+  DISPATCH_BOT_TASK_TIMEOUT_MS,
   getActiveRunsRegistry,
   getRendererRoomMessages,
+  listRendererBots,
   listRendererRooms,
   registerDispatchRuntimeIpc,
+  runRendererBotTask,
   stopRendererRun
 } from './dispatchRuntimeBridge'
 import {
+  canonicalDispatchAgentId,
   dispatchTokenHashMatches,
   extractDispatchBearerToken,
   generateDispatchToken,
@@ -59,6 +66,7 @@ import {
   loadDispatchMcpConfig,
   sanitizeDispatchMiniAppIds,
   sanitizeDispatchTargets,
+  sanitizeLocalLoopbackPort,
   saveDispatchMcpConfig,
   type StoredDispatchMcpConfig,
   type StoredDispatchToken
@@ -486,8 +494,10 @@ function stateView(opts: { includeToken?: boolean; error?: string } = {}): Dispa
         hasToken: hasVaultTunnelToken,
         persistent: cfg.namedTunnel.persistent
       },
-      cloudflareAccess: { ...cfg.cloudflareAccess }
+      cloudflareAccess: { ...cfg.cloudflareAccess },
+      localLoopback: { ...cfg.localLoopback }
     },
+    localLoopback: { ...cfg.localLoopback },
     runtime: {
       running: Boolean(active),
       ...(active ? { mcpUrl: active.mcpUrl } : {}),
@@ -562,18 +572,66 @@ async function confirmPublicTunnel(
   return choice.response === 1
 }
 
-async function listAllowedAgents(targets: readonly DispatchAgentTarget[]) {
+function mapRendererBotsToOptions(
+  bots: Awaited<ReturnType<typeof listRendererBots>>
+): DispatchGrokAgentOption[] {
+  return bots.map((bot) => {
+    const agentId = makeBotArkDispatchAgentId(bot.botId)
+    return {
+      accountId: bot.accountId,
+      agentId,
+      id: canonicalDispatchAgentId(bot.accountId, agentId),
+      name: bot.name,
+      description: bot.description,
+      accountLabel: bot.accountLabel,
+      platformId: bot.platformId,
+      online: bot.online
+    }
+  })
+}
+
+async function listAllAvailableAgents(): Promise<DispatchGrokAgentOption[]> {
+  const [grokResult, rendererResult] = await Promise.allSettled([
+    listGrokAgentsForAccounts(),
+    listRendererBots()
+  ])
+  const grokAgents = grokResult.status === 'fulfilled' ? grokResult.value : []
+  const rendererBots = rendererResult.status === 'fulfilled' ? mapRendererBotsToOptions(rendererResult.value) : []
+  return [...grokAgents, ...rendererBots]
+}
+
+async function listAllowedAgents(targets: readonly DispatchAgentTarget[]): Promise<DispatchGrokAgentOption[]> {
   if (targets.length === 0) return []
   const allowedKeys = new Set(targets.map((t) => `${t.accountId}:${t.agentId}`))
-  const accountIds = [...new Set(targets.map((t) => t.accountId))]
-  const agents = await listGrokAgentsForAccounts(accountIds)
-  return agents.filter((agent) => allowedKeys.has(`${agent.accountId}:${agent.agentId}`))
+  const grokAccountIds = [
+    ...new Set(targets.filter((t) => !parseBotArkDispatchAgentId(t.agentId)).map((t) => t.accountId))
+  ]
+  const hasBotArkTargets = targets.some((t) => Boolean(parseBotArkDispatchAgentId(t.agentId)))
+  const [grokResult, rendererResult] = await Promise.allSettled([
+    grokAccountIds.length > 0 ? listGrokAgentsForAccounts(grokAccountIds) : Promise.resolve([]),
+    hasBotArkTargets ? listRendererBots() : Promise.resolve([])
+  ])
+  const grokAgents = grokResult.status === 'fulfilled' ? grokResult.value : []
+  const rendererBots = rendererResult.status === 'fulfilled' ? mapRendererBotsToOptions(rendererResult.value) : []
+  return [...grokAgents, ...rendererBots].filter((agent) => allowedKeys.has(`${agent.accountId}:${agent.agentId}`))
+}
+
+async function runDelegatedAgentTask(
+  target: DispatchAgentTarget,
+  task: string,
+  signal: AbortSignal
+): Promise<string> {
+  const botId = parseBotArkDispatchAgentId(target.agentId)
+  if (botId) {
+    return runRendererBotTask({ taskId: randomUUID(), botId, accountId: target.accountId, task }, signal)
+  }
+  return runDelegatedGrokTask(target, task, signal)
 }
 
 async function startConnectorInternal(
   owner: BrowserWindow | null,
   pending: PendingStart,
-  options: { envConfig?: DispatchServerEnvConfig; headless?: boolean } = {}
+  options: { envConfig?: DispatchServerEnvConfig; headless?: boolean; preserveStoredTokens?: boolean } = {}
 ): Promise<DispatchMcpStateView> {
   const { generation } = pending
   const isCurrent = (): boolean => generation === stopGeneration && !pending.abortController.signal.aborted
@@ -581,8 +639,6 @@ async function startConnectorInternal(
   const cfg = config()
   // Apply env overrides strictly for headless autostart; manual UI starts always use explicit desktop defaults.
   const envCfg = isHeadless ? (options.envConfig ?? readDispatchServerEnvConfig()) : undefined
-  const host = envCfg?.host ?? LOOPBACK_HOST
-  const port = envCfg?.port ?? 0
   const tunnelMode: DispatchTunnelMode = envCfg
     ? envCfg.tunnel
       ? 'quick'
@@ -590,13 +646,16 @@ async function startConnectorInternal(
     : tunnelEnabled
       ? cfg.tunnelMode
       : 'off'
+  const localLoopbackActive = !envCfg && tunnelMode === 'off' && cfg.tunnelMode === 'off' && cfg.localLoopback.enabled
+  const host = envCfg?.host ?? LOOPBACK_HOST
+  const port = envCfg ? envCfg.port : localLoopbackActive ? cfg.localLoopback.port : 0
   const namedPersistent = !envCfg && tunnelMode === 'named' && cfg.namedTunnel.persistent
   const effectiveIdleTimeoutMs = envCfg
     ? (envCfg.persistent ? 0 : (envCfg.idleTimeoutMs ?? idleTimeoutMs))
-    : namedPersistent
+    : namedPersistent || localLoopbackActive
       ? 0
       : idleTimeoutMs
-  const persistent = Boolean(envCfg?.persistent || namedPersistent || effectiveIdleTimeoutMs <= 0)
+  const persistent = Boolean(envCfg?.persistent || namedPersistent || localLoopbackActive || effectiveIdleTimeoutMs <= 0)
 
   const failStart = (error: string): DispatchMcpStateView => {
     lastRuntimeError = error
@@ -606,8 +665,8 @@ async function startConnectorInternal(
   if (cfg.allowedTargets.length === 0) {
     return failStart(
       nativeDisplayCopy(
-        '请先在下方勾选至少一个允许委派的 Grok Bot 智能体。',
-        'Select at least one Grok Bot agent below before enabling the connector.'
+        '请先在下方勾选至少一个允许委派的 BotArk 智能体。',
+        'Select at least one BotArk agent below before enabling the connector.'
       )
     )
   }
@@ -670,6 +729,10 @@ async function startConnectorInternal(
         'Set BOTARK_DISPATCH_TOKEN_SHA256 (or configure a token in Settings) before enabling headless autostart.'
       )
     }
+  } else if (options.preserveStoredTokens) {
+    if (!hasActiveStoredToken(config())) {
+      return failStart('Configure a Dispatch access token in Settings before enabling local loopback autostart.')
+    }
   } else {
     ensureSessionToken()
   }
@@ -685,7 +748,8 @@ async function startConnectorInternal(
       getCallerMiniAppScope: resolveCallerMiniAppScope,
       getPolicy: (category) => resolveDispatchCategoryPolicy(config().categoryPolicies, category),
       listAgents: listAllowedAgents,
-      runTask: runDelegatedGrokTask,
+      runTask: runDelegatedAgentTask,
+      taskHardTimeoutMs: DISPATCH_BOT_TASK_TIMEOUT_MS,
       requestApproval: (request) => getApprovals().requestApproval({ ...request, timeoutMs: approvalTimeoutMs }),
       onAudit: (entry) => getAuditLog().record(entry),
       submitMiniApp: (input, caller, clientAddress, accessIdentity) =>
@@ -780,6 +844,7 @@ function launchConnectorStart(
   options: {
     envConfig?: DispatchServerEnvConfig
     headless?: boolean
+    preserveStoredTokens?: boolean
     onSettled?: (view: DispatchMcpStateView) => DispatchMcpStateView
     onError?: (message: string) => void
   } = {}
@@ -837,6 +902,41 @@ export async function maybeStartDispatchConnectorFromEnv(
   })
 }
 
+/**
+ * Auto-start the local loopback Dispatch MCP server (127.0.0.1:<port>, persistent, no tunnel, no modal)
+ * when enabled in Settings with tunnelMode === 'off', at least one allowed agent, and an active stored token.
+ */
+export async function maybeStartLocalLoopbackDispatch(): Promise<DispatchMcpStateView | null> {
+  if (active) return stateView()
+  if (pendingStart && pendingStart.generation === stopGeneration && pendingStart.promise) {
+    return pendingStart.promise
+  }
+  const cfg = config()
+  if (
+    !cfg.localLoopback.enabled ||
+    cfg.tunnelMode !== 'off' ||
+    cfg.allowedTargets.length === 0 ||
+    !hasActiveStoredToken(cfg)
+  ) {
+    return null
+  }
+  return launchConnectorStart(currentOwner?.() ?? null, {
+    preserveStoredTokens: true,
+    onSettled: (view) => {
+      if (view.runtime.running && active) {
+        console.info(
+          `[dispatch] local loopback listening on ${active.mcpUrl} (health: ${active.server.healthUrl}, persistent=${active.persistent})`
+        )
+      } else if (view.runtime.error) {
+        lastRuntimeError = view.runtime.error
+        console.warn(`[dispatch] local loopback autostart skipped: ${view.runtime.error}`)
+      }
+      return view
+    },
+    onError: (msg) => console.error(`[dispatch] local loopback autostart failed: ${msg}`)
+  })
+}
+
 export async function stopDispatchConnector(opts: { awaitPending?: boolean } = {}): Promise<void> {
   stopGeneration += 1
   lastRuntimeError = undefined
@@ -872,7 +972,8 @@ export async function handleDispatchAccountPurged(accountId: string): Promise<vo
   if (id === '*') miniAppService?.purge()
   const cfg = config()
   const affectsAllowlist = id === '*' || cfg.allowedTargets.some((t) => t.accountId === id)
-  const noGrokAccountsLeft = id !== '*' && listGrokAccountIds().length === 0
+  const hasGrokTargets = cfg.allowedTargets.some((t) => !parseBotArkDispatchAgentId(t.agentId))
+  const noGrokAccountsLeft = id !== '*' && hasGrokTargets && listGrokAccountIds().length === 0
   if (!affectsAllowlist && !noGrokAccountsLeft) return
   await stopDispatchConnector({ awaitPending: true })
   const matches = (target: DispatchAgentTarget): boolean => id !== '*' && target.accountId !== id
@@ -908,7 +1009,7 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         await ensureVaultTunnelTokenLoaded()
         return stateView()
       case 'listAgents': {
-        const [agents] = await Promise.all([listGrokAgentsForAccounts(), ensureVaultTunnelTokenLoaded()])
+        const [agents] = await Promise.all([listAllAvailableAgents(), ensureVaultTunnelTokenLoaded()])
         return { ...stateView(), agents }
       }
       case 'setAllowlist': {
@@ -1193,6 +1294,20 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         persist({
           ...config(),
           cloudflareAccess: nextAccess
+        })
+        return stateView()
+      }
+      case 'set-local-loopback': {
+        const prev = config()
+        const enabled = request.enabled === true
+        const port = request.port !== undefined ? sanitizeLocalLoopbackPort(request.port) : prev.localLoopback.port
+        const changed = enabled !== prev.localLoopback.enabled || port !== prev.localLoopback.port
+        if (changed && ((active && active.tunnelMode === 'off') || (pendingStart && prev.tunnelMode === 'off'))) {
+          await stopDispatchConnector()
+        }
+        persist({
+          ...config(),
+          localLoopback: { enabled, port }
         })
         return stateView()
       }

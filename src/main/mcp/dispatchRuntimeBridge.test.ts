@@ -27,9 +27,12 @@ import {
   clearDispatchRuntimeState,
   getActiveRunsRegistry,
   getRendererRoomMessages,
+  listRendererBots,
   listRendererRooms,
   registerDispatchRuntimeIpc,
   resetDispatchRuntimeForTests,
+  runRendererBotTask,
+  sanitizeBotSnapshots,
   sanitizeRoomMessagesSnapshot,
   sanitizeRoomSnapshots,
   sanitizeRunLifecycleEvent,
@@ -287,7 +290,57 @@ describe('dispatchRuntimeBridge IPC', () => {
   it('fails closed when no desktop renderer is available', async () => {
     mocks.windows = []
     expect(await listRendererRooms()).toEqual([])
+    expect(await listRendererBots()).toEqual([])
     expect(await getRendererRoomMessages('room-1', { limit: 20 })).toBeUndefined()
     expect(await stopRendererRun({ runId: 'bot:1', kind: 'bot', botId: '1' })).toMatchObject({ ok: false, stopped: false })
+    await expect(
+      runRendererBotTask({ taskId: 't1', botId: 'b1', accountId: 'acc-1', task: 'hi' })
+    ).rejects.toThrow(/unavailable/i)
+  })
+
+  it('sanitizes listRendererBots and round-trips runRendererBotTask with AbortSignal cancellation', async () => {
+    expect(
+      sanitizeBotSnapshots([
+        { botId: 'h1', accountId: 'acc-h', name: 'Hermes', platformId: 'hermes', online: true, description: '', accountLabel: 'h' },
+        { botId: 'g1', accountId: 'acc-g', name: 'Grok', platformId: 'grok', online: true, description: '', accountLabel: 'g' },
+        { botId: 'a1', accountId: 'acc-a', name: 'Antigravity', platformId: 'antigravity', online: true, description: 'Coder', accountLabel: 'dev@example.com' }
+      ])
+    ).toEqual([
+      { botId: 'a1', accountId: 'acc-a', name: 'Antigravity', platformId: 'antigravity', online: true, description: 'Coder', accountLabel: 'dev@example.com' }
+    ])
+
+    contents.autoRespond = (request) => {
+      if (request.op === 'list_bots') {
+        return {
+          op: 'list_bots',
+          ok: true,
+          bots: [
+            { botId: 'bot-hark', accountId: 'acc-hark', name: 'Hark', platformId: 'hark', online: true, description: 'Hark', accountLabel: 'hark@example.com' }
+          ]
+        }
+      }
+      if (request.op === 'run_bot_task') {
+        return { op: 'run_bot_task', ok: true, reply: `done:${request.botId}:${request.task}` }
+      }
+      return { op: 'abort_bot_task', ok: true, aborted: true }
+    }
+
+    const bots = await listRendererBots()
+    expect(bots).toHaveLength(1)
+    expect(bots[0]).toMatchObject({ botId: 'bot-hark', platformId: 'hark', online: true })
+
+    const reply = await runRendererBotTask({ taskId: 'task-ok', botId: 'bot-hark', accountId: 'acc-hark', task: 'hello' })
+    expect(reply).toBe('done:bot-hark:hello')
+
+    // Abort in-flight run_bot_task -> sends best-effort abort_bot_task and rejects with AbortError.
+    contents.autoRespond = undefined
+    const controller = new AbortController()
+    const inFlight = runRendererBotTask(
+      { taskId: 'task-cancel', botId: 'bot-hark', accountId: 'acc-hark', task: 'slow' },
+      controller.signal
+    )
+    controller.abort()
+    await expect(inFlight).rejects.toMatchObject({ name: 'AbortError' })
+    expect(contents.sent.at(-1)?.request).toEqual({ op: 'abort_bot_task', taskId: 'task-cancel' })
   })
 })

@@ -3196,4 +3196,12 @@ export const JA: Record<string, string> = {
   "liveRunsOverview.jump": "移動",
   "liveRunsOverview.targetMissing": "この会話またはルームは存在しません。",
   "liveRunsOverview.refresh": "更新",
+  "Local loopback auto-start (127.0.0.1)": "ローカル ループバック自動起動 (127.0.0.1)",
+  "Automatically start on a fixed 127.0.0.1 port when BotArk launches, running persistently with no idle disconnect for local MCP clients such as Hermes.": "BotArk の起動時に固定の 127.0.0.1 ポートで自動起動し、Hermes などのローカル MCP クライアント向けにアイドル切断なしで常駐稼働します。",
+  "Loopback port": "ループバック ポート",
+  "Save port": "ポートを保存",
+  "Valid range: 1024–65535 (default 19473).": "有効範囲：1024–65535（デフォルト：19473）。",
+  "Port must be an integer between 1024 and 65535.": "ポートは 1024〜65535 の整数で指定してください。",
+  "Configured local loopback URL — auto-starts on launch or click Enable connector now.": "設定済みのローカル ループバック URL — 起動時に自動開始するか、今すぐ「コネクタを有効にする」をクリックしてください。",
+  "Select at least one BotArk agent below before enabling the connector.": "コネクタを有効にする前に、下の一覧から BotArk エージェントを少なくとも 1 つ選択してください。",
 }

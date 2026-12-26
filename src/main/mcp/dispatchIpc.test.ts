@@ -40,6 +40,7 @@ import {
 } from './dispatchServer'
 import {
   maybeStartDispatchConnectorFromEnv,
+  maybeStartLocalLoopbackDispatch,
   readDispatchServerEnvConfig,
   registerDispatchMcpIpc,
   resetDispatchMcpForTests,
@@ -938,5 +939,53 @@ describe('dispatch MCP IPC controller', () => {
     const blocked = await callTool('delegate_task', { agent_id: 'acc-1:agent-2', task: 'Escalate scope' })
     expect(blocked.result.isError).toBe(true)
     expect(JSON.parse(blocked.result.content[0]!.text)['error']).toBe('agent_not_allowed')
+  })
+
+  it('binds localLoopback to a fixed 127.0.0.1 port persistently without idle disconnect or tunnel, and auto-starts on launch', async () => {
+    // Pick an available free port first, then release it for localLoopback binding.
+    const probe = createServer()
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve))
+    const addr = probe.address()
+    const freePort = typeof addr === 'object' && addr ? addr.port : 19473
+    await new Promise<void>((resolve) => probe.close(() => resolve()))
+
+    setDispatchTunnelEnabled(true)
+    setDispatchIdleTimeoutMs(40)
+    await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    await ipc({ op: 'setTunnelMode', mode: 'off' })
+    const configured = await ipc({ op: 'set-local-loopback', enabled: true, port: freePort })
+    expect(configured.config.localLoopback).toEqual({ enabled: true, port: freePort })
+    expect(configured.localLoopback).toEqual({ enabled: true, port: freePort })
+
+    // Issue a named token (like Hermes) before auto-starting.
+    const issued = await ipc({
+      op: 'issueToken',
+      label: 'Hermes Local',
+      targets: [{ accountId: 'acc-1', agentId: 'agent-1' }]
+    })
+    const hermesToken = issued.issuedToken!.token
+
+    // Auto-start without opening any tunnel or confirmation modal, and without overwriting stored tokens.
+    const autoStarted = await maybeStartLocalLoopbackDispatch()
+    expect(autoStarted?.runtime.running).toBe(true)
+    expect(autoStarted?.runtime.mcpUrl).toBe(`http://127.0.0.1:${freePort}/mcp`)
+    expect(autoStarted?.runtime.expiresAt).toBeUndefined()
+    expect(mocks.startTunnel).not.toHaveBeenCalled()
+    expect(mocks.confirm).not.toHaveBeenCalled()
+
+    // Wait well past idleTimeoutMs (40ms) to verify persistent=true keeps it alive.
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect((await ipc({ op: 'getState' })).runtime.running).toBe(true)
+
+    const res = await fetch(`http://127.0.0.1:${freePort}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${hermesToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream'
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_status', arguments: {} } })
+    })
+    expect(res.status).toBe(200)
   })
 })

@@ -10,7 +10,13 @@ vi.mock('electron', () => ({
   app: { getPath: () => mocks.userDataDir }
 }))
 
-import { loadDispatchMcpConfig, sanitizeDispatchTargets, saveDispatchMcpConfig } from './dispatchStore'
+import {
+  loadDispatchMcpConfig,
+  sanitizeDispatchTargets,
+  sanitizeLocalLoopbackConfig,
+  sanitizeLocalLoopbackPort,
+  saveDispatchMcpConfig
+} from './dispatchStore'
 
 describe('dispatchStore', () => {
   let dir: string
@@ -147,9 +153,29 @@ describe('dispatchStore', () => {
       },
       tunnelMode: 'quick',
       namedTunnel: { publicUrl: '', persistent: true },
-      cloudflareAccess: { enabled: false, teamDomain: '', audience: '' }
+      cloudflareAccess: { enabled: false, teamDomain: '', audience: '' },
+      localLoopback: { enabled: false, port: 19473 }
     })
     expect(loadDispatchMcpConfig()).toEqual(parsed)
+  })
+
+  it('sanitizes localLoopback config and falls back to port 19473 for invalid ports', () => {
+    expect(sanitizeLocalLoopbackPort(19473)).toBe(19473)
+    expect(sanitizeLocalLoopbackPort(1024)).toBe(1024)
+    expect(sanitizeLocalLoopbackPort(65535)).toBe(65535)
+    expect(sanitizeLocalLoopbackPort('24000')).toBe(24000)
+    expect(sanitizeLocalLoopbackPort(80)).toBe(19473)
+    expect(sanitizeLocalLoopbackPort(1023)).toBe(19473)
+    expect(sanitizeLocalLoopbackPort(65536)).toBe(19473)
+    expect(sanitizeLocalLoopbackPort(19473.5)).toBe(19473)
+    expect(sanitizeLocalLoopbackPort('not-a-port')).toBe(19473)
+    expect(sanitizeLocalLoopbackPort(undefined)).toBe(19473)
+
+    expect(sanitizeLocalLoopbackConfig({ enabled: true, port: 28111 })).toEqual({ enabled: true, port: 28111 })
+    expect(sanitizeLocalLoopbackConfig({ enabled: 'yes', port: 100 })).toEqual({ enabled: false, port: 19473 })
+
+    saveDispatchMcpConfig({ localLoopback: { enabled: true, port: 22222 } })
+    expect(loadDispatchMcpConfig().localLoopback).toEqual({ enabled: true, port: 22222 })
   })
 
   it('drops malformed allowlist entries', () => {

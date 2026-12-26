@@ -7,6 +7,7 @@ import {
   DISPATCH_MCP_RUNTIME_RESULT_CHANNEL,
   type DispatchActiveRunKind,
   type DispatchActiveRunPhase,
+  type DispatchRendererBotSnapshot,
   type DispatchRendererRuntimeRequest,
   type DispatchRendererRuntimeResponse,
   type DispatchRoomMessageRole,
@@ -29,7 +30,9 @@ import {
 } from './dispatchRooms'
 
 export const DISPATCH_RUNTIME_REQUEST_TIMEOUT_MS = 3_000
+export const DISPATCH_BOT_TASK_TIMEOUT_MS = 660_000
 const MAX_ROOM_MEMBERS = 64
+const MAX_DISPATCH_BOTS = 200
 
 const VALID_PHASES: ReadonlySet<string> = new Set<DispatchActiveRunPhase>(DISPATCH_ACTIVE_RUN_PHASES)
 const VALID_ROLES: ReadonlySet<string> = new Set<DispatchRoomMessageRole>(['user', 'assistant', 'member'])
@@ -59,6 +62,42 @@ function str(raw: unknown, maxChars: number): string {
 function optionalStr(raw: unknown, maxChars: number): string | undefined {
   const value = str(raw, maxChars)
   return value || undefined
+}
+
+function makeAbortError(message = 'Aborted'): Error {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  return err
+}
+
+/** Validate an untrusted renderer -> main non-Grok bot list snapshot. */
+export function sanitizeBotSnapshots(raw: unknown): DispatchRendererBotSnapshot[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: DispatchRendererBotSnapshot[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    const botId = str(item['botId'], 256)
+    const accountId = str(item['accountId'], 256)
+    const platformId = str(item['platformId'], 64)
+    if (!botId || !accountId || !platformId) continue
+    if (botId.includes(':') || accountId.includes(':')) continue
+    if (platformId === 'hermes' || platformId === 'grok') continue
+    const key = `${accountId}:${botId}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      botId,
+      accountId,
+      name: str(item['name'], 160) || botId,
+      platformId,
+      online: item['online'] === true,
+      description: str(item['description'], 300),
+      accountLabel: str(item['accountLabel'], 120) || accountId
+    })
+    if (out.length >= MAX_DISPATCH_BOTS) break
+  }
+  return out
 }
 
 /** Validate an untrusted renderer -> main run lifecycle event. */
@@ -233,21 +272,48 @@ function unavailable(op: DispatchRendererRuntimeRequest['op']): DispatchRenderer
 /** Send a bounded request/response command to the desktop renderer. */
 export function requestRendererRuntime(
   request: DispatchRendererRuntimeRequest,
-  opts: { timeoutMs?: number } = {}
+  opts: { timeoutMs?: number; signal?: AbortSignal } = {}
 ): Promise<DispatchRendererRuntimeResponse> {
+  if (opts.signal?.aborted) {
+    return Promise.reject(makeAbortError())
+  }
   const contents = findRendererContents()
   if (!contents) return Promise.resolve(unavailable(request.op))
   attachCleanup(contents)
   const requestId = randomUUID()
   const timeoutMs = Math.max(1, opts.timeoutMs ?? DISPATCH_RUNTIME_REQUEST_TIMEOUT_MS)
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => finish(unavailable(request.op)), timeoutMs)
-    timer.unref?.()
-    const finish = (response: DispatchRendererRuntimeResponse): void => {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const cleanup = (): void => {
       clearTimeout(timer)
       pendingRequests.delete(requestId)
+      opts.signal?.removeEventListener('abort', onAbort)
+    }
+    const finish = (response: DispatchRendererRuntimeResponse): void => {
+      if (settled) return
+      settled = true
+      cleanup()
       resolve(response)
     }
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (request.op === 'run_bot_task' && !contents.isDestroyed?.()) {
+        try {
+          contents.send(DISPATCH_MCP_RUNTIME_REQUEST_CHANNEL, randomUUID(), {
+            op: 'abort_bot_task',
+            taskId: request.taskId
+          } satisfies DispatchRendererRuntimeRequest)
+        } catch {
+          /* best-effort abort */
+        }
+      }
+      reject(makeAbortError())
+    }
+    const timer = setTimeout(() => finish(unavailable(request.op)), timeoutMs)
+    timer.unref?.()
+    opts.signal?.addEventListener('abort', onAbort, { once: true })
     pendingRequests.set(requestId, { contents, op: request.op, finish })
     try {
       contents.send(DISPATCH_MCP_RUNTIME_REQUEST_CHANNEL, requestId, request)
@@ -255,6 +321,33 @@ export function requestRendererRuntime(
       finish(unavailable(request.op))
     }
   })
+}
+
+export async function listRendererBots(): Promise<DispatchRendererBotSnapshot[]> {
+  const response = await requestRendererRuntime({ op: 'list_bots' })
+  if (!response.ok || response.op !== 'list_bots') return []
+  return sanitizeBotSnapshots(response.bots)
+}
+
+export async function runRendererBotTask(
+  params: { taskId: string; botId: string; accountId: string; task: string },
+  signal?: AbortSignal
+): Promise<string> {
+  const response = await requestRendererRuntime(
+    {
+      op: 'run_bot_task',
+      taskId: params.taskId,
+      botId: params.botId,
+      accountId: params.accountId,
+      task: params.task
+    },
+    { timeoutMs: DISPATCH_BOT_TASK_TIMEOUT_MS, ...(signal ? { signal } : {}) }
+  )
+  if (!response.ok || response.op !== 'run_bot_task') {
+    const message = !response.ok ? response.message : 'Desktop renderer is unavailable'
+    throw new Error(message || 'Delegated bot task failed')
+  }
+  return response.reply
 }
 
 export async function listRendererRooms(): Promise<DispatchRoomSnapshot[]> {

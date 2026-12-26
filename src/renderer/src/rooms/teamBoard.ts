@@ -707,7 +707,7 @@ export function checkpointMarker(text: string): RoomBoardCheckpoint['kind'] | un
   return /^(?:STATUS|CHECKPOINT)$/i.test(m[1]!) ? 'checkpoint' : 'needs_user'
 }
 
-const DONE_CLAIM_RE = /\b(?:verified|deployed|merged|swapped|shipped|tests? (?:pass|passed|passing)|all (?:\d[\d,]*\s+)?tests pass)\b/i
+const DONE_CLAIM_RE = /\b(?:verified|deployed|merged|pushed|committed|swapped|shipped|(?:tests?|suite) (?:pass|passed|passing|green)|all (?:\d[\d,]*\s+)?tests pass)\b/i
 
 export interface FinalGate {
   ok: boolean

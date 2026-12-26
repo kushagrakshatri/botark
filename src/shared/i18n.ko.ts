@@ -3198,4 +3198,12 @@ export const KO: Record<string, string> = {
   "liveRunsOverview.jump": "이동",
   "liveRunsOverview.targetMissing": "이 대화 또는 방은 더 이상 존재하지 않아요.",
   "liveRunsOverview.refresh": "새로고침",
+  "Local loopback auto-start (127.0.0.1)": "로컬 루프백 자동 시작 (127.0.0.1)",
+  "Automatically start on a fixed 127.0.0.1 port when BotArk launches, running persistently with no idle disconnect for local MCP clients such as Hermes.": "BotArk 실행 시 고정된 127.0.0.1 포트에서 자동으로 시작되며, Hermes 같은 로컬 MCP 클라이언트를 위해 유휴 연결 끊김 없이 상시 실행돼요.",
+  "Loopback port": "루프백 포트",
+  "Save port": "포트 저장",
+  "Valid range: 1024–65535 (default 19473).": "유효 범위: 1024–65535 (기본값 19473).",
+  "Port must be an integer between 1024 and 65535.": "포트는 1024에서 65535 사이의 정수여야 해요.",
+  "Configured local loopback URL — auto-starts on launch or click Enable connector now.": "설정된 로컬 루프백 URL이에요. 앱 실행 시 자동으로 시작되거나, 지금 커넥터 사용을 클릭해 바로 시작할 수 있어요.",
+  "Select at least one BotArk agent below before enabling the connector.": "커넥터를 사용하기 전에 아래에서 BotArk 에이전트를 하나 이상 선택해 주세요.",
 }

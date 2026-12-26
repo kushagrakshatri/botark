@@ -3,14 +3,15 @@ import { createServer, type IncomingHttpHeaders, type Server as HttpServer } fro
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js'
-import type {
-  DispatchAgentTarget,
-  DispatchGrokAgentOption,
-  DispatchOperationCategory,
-  DispatchPolicyMode,
-  DispatchRoomMessagesSnapshot,
-  DispatchRoomSnapshot,
-  DispatchTokenKind
+import {
+  parseBotArkDispatchAgentId,
+  type DispatchAgentTarget,
+  type DispatchGrokAgentOption,
+  type DispatchOperationCategory,
+  type DispatchPolicyMode,
+  type DispatchRoomMessagesSnapshot,
+  type DispatchRoomSnapshot,
+  type DispatchTokenKind
 } from '@shared/dispatchMcp'
 import { MINI_APP_UNTRUSTED_NOTICE, type MiniAppSummaryView } from '@shared/miniApps'
 import type { MiniAppToolResponse } from '../miniapps/service'
@@ -57,20 +58,28 @@ const DISPATCH_TOOLS: Tool[] = [
   {
     name: 'list_agents',
     description:
-      'List the BotArk / Grok Bot agents this token is allowed to delegate tasks to. Returns { agents: [{ id, name, description }] }.',
+      'List the BotArk agents this token is allowed to delegate tasks to. Returns { agents: [{ id, name, description, platform?, online? }] }.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false }
   },
   {
     name: 'delegate_task',
     description:
-      'Delegate one self-contained task to an allowlisted BotArk / Grok Bot agent in a fresh, isolated conversation. ' +
+      'Delegate one self-contained task to an allowlisted BotArk agent in a fresh, isolated conversation. ' +
       'Pass only the current task text in `task` (never forward chat history or private transcripts). ' +
+      'Pass `wait_ms: 0` to start asynchronously and immediately receive { task_id, status: "running" } for parallel fan-out. ' +
       'Returns { task_id, status, result } when finished, or { task_id, status: "running" } if still working—poll get_task_result with that task_id.',
     inputSchema: {
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'The `id` of an agent returned by list_agents.' },
-        task: { type: 'string', description: 'The self-contained task instruction to send to the agent.' }
+        task: { type: 'string', description: 'The self-contained task instruction to send to the agent.' },
+        wait_ms: {
+          type: 'integer',
+          minimum: 0,
+          maximum: DISPATCH_MAX_WAIT_MS,
+          description:
+            'Optional milliseconds to wait for completion before returning { task_id, status: "running" }. Set to 0 for immediate async return.'
+        }
       },
       required: ['agent_id', 'task'],
       additionalProperties: false
@@ -314,6 +323,8 @@ export interface DispatchServerDeps {
   registry?: DispatchTaskRegistry
   defaultWaitMs?: number
   maxWaitMs?: number
+  /** Hard execution timeout before aborting an in-flight task. Defaults to `maxWaitMs`. */
+  taskHardTimeoutMs?: number
   /** Mini-app registry & sandbox handlers (#298). */
   submitMiniApp?: (
     input: MiniAppSubmissionInput,
@@ -481,6 +492,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
     return true
   }
   const maxWaitMs = deps.maxWaitMs ?? DISPATCH_MAX_WAIT_MS
+  const taskHardTimeoutMs = Math.max(1, deps.taskHardTimeoutMs ?? maxWaitMs)
   const defaultWaitMs = Math.min(maxWaitMs, deps.defaultWaitMs ?? DISPATCH_DEFAULT_WAIT_MS)
   const confirmTimeoutMs = deps.confirmTimeoutMs ?? DISPATCH_CONFIRM_TIMEOUT_MS
   const host = deps.host?.trim() || LOOPBACK_HOST
@@ -749,7 +761,9 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         agents: agents.map((agent) => ({
           id: agent.id,
           name: agent.name,
-          description: agent.description
+          description: agent.description,
+          ...(agent.platformId ? { platform: agent.platformId } : {}),
+          ...(typeof agent.online === 'boolean' ? { online: agent.online } : {})
         }))
       })
     }
@@ -819,6 +833,28 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         )
       }
 
+      const rawWaitMs = args['wait_ms']
+      let waitMs = defaultWaitMs
+      if (rawWaitMs !== undefined) {
+        if (typeof rawWaitMs !== 'number' || !Number.isFinite(rawWaitMs) || rawWaitMs < 0) {
+          emitAudit({
+            ...auditBase,
+            target: targetId,
+            decision: 'allow',
+            outcome: 'error',
+            errorCategory: 'invalid_request'
+          })
+          return jsonResult(
+            {
+              error: 'invalid_wait_ms',
+              message: `wait_ms must be an integer between 0 and ${maxWaitMs}.`
+            },
+            true
+          )
+        }
+        waitMs = Math.min(maxWaitMs, Math.floor(rawWaitMs))
+      }
+
       let decision: 'allow' | 'approved' = 'allow'
       let agentName = target.agentId
       if (policy === 'ask') {
@@ -882,13 +918,14 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       inFlight.set(taskId, controller)
       const localRun = { controller, stoppedByUser: false }
       localRunAborts.set(runId, localRun)
+      const delegatedBotId = parseBotArkDispatchAgentId(target.agentId)
       activeRuns.upsert(
         {
           runId,
           kind: 'bot',
-          botId: target.agentId,
+          botId: delegatedBotId ?? target.agentId,
           botName: agentName,
-          platformId: 'grok',
+          platformId: delegatedBotId ? 'botark' : 'grok',
           accountId: target.accountId,
           agentId: target.agentId,
           phase: 'connecting',
@@ -912,7 +949,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         revocationListeners.set(callerCredKey, tokenRevListeners)
       }
       tokenRevListeners.add(notifyRevoked)
-      const timeout = setTimeout(() => controller.abort(), maxWaitMs)
+      const timeout = setTimeout(() => controller.abort(), taskHardTimeoutMs)
       timeout.unref?.()
 
       const execution = deps
@@ -938,7 +975,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
             : localRun.stoppedByUser
               ? 'Task was stopped.'
               : controller.signal.aborted
-                ? 'Timed out waiting for the Grok agent reply.'
+                ? 'Timed out waiting for the agent reply.'
                 : error instanceof Error
                   ? error.message
                   : String(error)
@@ -955,16 +992,18 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
           if (tokenRevListeners.size === 0) revocationListeners.delete(callerCredKey)
         })
 
-      let timer: ReturnType<typeof setTimeout> | undefined
-      await Promise.race([
-        execution,
-        revokedDuringRun,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, defaultWaitMs)
-          timer.unref?.()
-        })
-      ])
-      clearTimeout(timer)
+      if (waitMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        await Promise.race([
+          execution,
+          revokedDuringRun,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, waitMs)
+            timer.unref?.()
+          })
+        ])
+        clearTimeout(timer)
+      }
       tokenRevListeners.delete(notifyRevoked)
       if (tokenRevListeners.size === 0) revocationListeners.delete(callerCredKey)
       deps.onActivity?.()
