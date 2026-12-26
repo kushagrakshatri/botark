@@ -8,6 +8,7 @@ import com.qybaihe.botark.model.DecideDecisionApiResponse
 import com.qybaihe.botark.model.DecideDecisionRequest
 import com.qybaihe.botark.model.DirectHermesCredential
 import com.qybaihe.botark.model.ExecuteIdeaCardResponse
+import com.qybaihe.botark.model.HarkCardActionResponse
 import com.qybaihe.botark.model.MOBILE_CLIENT_CAPABILITIES
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.MobileWsEnvelope
@@ -18,6 +19,7 @@ import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.PromptTemplatesApiResponse
 import com.qybaihe.botark.model.SnapshotFetchResult
 import com.qybaihe.botark.model.StopLiveRunApiResponse
+import com.qybaihe.botark.model.SyncedFilePreviewResponse
 import com.qybaihe.botark.model.SyncedPromptTemplate
 import com.qybaihe.botark.model.SyncedSurfacesResponse
 import com.qybaihe.botark.model.TranscriptExportApiResponse
@@ -86,6 +88,15 @@ private data class SendConclusionBody(val messageId: String)
 private data class ExecuteIdeaCardBody(
     val accountId: String,
     val ideaCardId: String
+)
+
+@Serializable
+private data class HarkCardActionBody(
+    val accountId: String,
+    val botId: String? = null,
+    val cardId: String,
+    val kind: String,
+    val prompt: String? = null
 )
 
 @Serializable
@@ -313,6 +324,40 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .build()
             .toString()
 
+    internal fun filePreviewUrl(
+        desktop: PairedDesktopInfo,
+        provider: String,
+        accountId: String? = null,
+        path: String? = null,
+        artifactId: String? = null,
+        name: String? = null,
+        mimeType: String? = null
+    ): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/file-preview")
+            .addQueryParameter("provider", provider)
+            .apply {
+                accountId?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("accountId", it) }
+                path?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("path", it) }
+                artifactId?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("artifactId", it) }
+                name?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("name", it) }
+                mimeType?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("mimeType", it) }
+            }
+            .build()
+            .toString()
+
+    internal fun harkCardActionUrl(desktop: PairedDesktopInfo): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/hark-card-action")
+            .build()
+            .toString()
+
     suspend fun pair(
         payload: PairingPayload
     ): Triple<PairedDesktopInfo, WorkspaceSnapshot, List<DirectHermesCredential>> = withContext(Dispatchers.IO) {
@@ -514,6 +559,74 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             if (!resp.isSuccessful || payload == null || !payload.ok) {
                 throw DesktopBridgeException(
                     payload?.message?.let { tr(it) } ?: tr("执行任务卡片失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Fetches a Muse / Hark / BotArk file or artifact preview (`GET /api/mobile/v1/surfaces/file-preview`). */
+    suspend fun fetchFilePreview(
+        desktop: PairedDesktopInfo,
+        provider: String,
+        accountId: String? = null,
+        path: String? = null,
+        artifactId: String? = null,
+        name: String? = null,
+        mimeType: String? = null
+    ): SyncedFilePreviewResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(filePreviewUrl(desktop, provider, accountId, path, artifactId, name, mimeType))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<SyncedFilePreviewResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("加载文件预览失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Runs a Hark home card action (`POST /api/mobile/v1/surfaces/hark-card-action`). */
+    suspend fun runHarkCardAction(
+        desktop: PairedDesktopInfo,
+        accountId: String,
+        botId: String? = null,
+        cardId: String,
+        kind: String,
+        prompt: String? = null
+    ): HarkCardActionResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            HarkCardActionBody(
+                accountId = accountId,
+                botId = botId?.trim()?.takeIf { it.isNotEmpty() },
+                cardId = cardId,
+                kind = kind,
+                prompt = prompt?.trim()?.takeIf { it.isNotEmpty() }
+            )
+        ).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(harkCardActionUrl(desktop))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<HarkCardActionResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("执行卡片操作失败（HTTP ${resp.code}）"),
                     code = payload?.code
                 )
             }

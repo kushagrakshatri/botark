@@ -681,6 +681,27 @@ data class TranscriptExportApiResponse(
     val message: String? = null
 )
 
+/** Interactive action on a Unified Agent Surface item (e.g. Hark widget button). */
+@Serializable
+data class SyncedSurfaceAction(
+    val id: String = "",
+    val label: String = "",
+    val type: String = "prompt",
+    val prompt: String? = null,
+    val url: String? = null
+)
+
+/** File / artifact reference attached to a Unified Agent Surface item. */
+@Serializable
+data class SyncedSurfaceFileRef(
+    val path: String? = null,
+    val artifactId: String? = null,
+    val mimeType: String? = null,
+    val name: String? = null,
+    val inlineText: String? = null,
+    val inlineHtml: String? = null
+)
+
 /** Unified Agent Surface item (`GET /api/mobile/v1/surfaces`). */
 @Serializable
 data class SyncedSurfaceItem(
@@ -695,7 +716,35 @@ data class SyncedSurfaceItem(
     val botId: String? = null,
     val url: String? = null,
     val updatedAt: Long? = null,
-    val actionKind: String? = null
+    val actionKind: String? = null,
+    val cardKind: String? = null,
+    val widgetHtml: String? = null,
+    val refreshable: Boolean = false,
+    val actions: List<SyncedSurfaceAction> = emptyList(),
+    val fileRef: SyncedSurfaceFileRef? = null
+)
+
+/** File / artifact preview payload (`GET /api/mobile/v1/surfaces/file-preview`). */
+@Serializable
+data class SyncedFilePreviewResponse(
+    val ok: Boolean = false,
+    val name: String = "",
+    val mimeType: String = "",
+    val kind: String = "text",
+    val text: String? = null,
+    val html: String? = null,
+    val dataBase64: String? = null,
+    val truncated: Boolean = false,
+    val code: String? = null,
+    val message: String? = null
+)
+
+/** Result of running a Hark home card action (`POST /api/mobile/v1/surfaces/hark-card-action`). */
+@Serializable
+data class HarkCardActionResponse(
+    val ok: Boolean = false,
+    val code: String? = null,
+    val message: String? = null
 )
 
 /** Unified Agent Surface group (`GET /api/mobile/v1/surfaces`). */

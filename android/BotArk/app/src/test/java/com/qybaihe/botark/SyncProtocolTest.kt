@@ -9,6 +9,7 @@ import com.qybaihe.botark.model.DecisionIconKind
 import com.qybaihe.botark.model.DecisionRequestTracker
 import com.qybaihe.botark.model.DirectHermesCredential
 import com.qybaihe.botark.model.ExecuteIdeaCardResponse
+import com.qybaihe.botark.model.HarkCardActionResponse
 import com.qybaihe.botark.model.iconKind
 import com.qybaihe.botark.model.MOBILE_CAP_DECISIONS
 import com.qybaihe.botark.model.MOBILE_CAP_LIVE_RUNS
@@ -29,6 +30,7 @@ import com.qybaihe.botark.model.SyncedApproval
 import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedDecision
 import com.qybaihe.botark.model.SyncedDecisionOption
+import com.qybaihe.botark.model.SyncedFilePreviewResponse
 import com.qybaihe.botark.model.SyncedLiveRun
 import com.qybaihe.botark.model.SyncedMessage
 import com.qybaihe.botark.model.SyncedMiniAppDecision
@@ -1573,6 +1575,139 @@ class SyncProtocolTest {
         val execOk = json.decodeFromString<ExecuteIdeaCardResponse>("""{"ok":true,"message":"Started"}""")
         assertTrue(execOk.ok)
         assertEquals("Started", execOk.message)
+    }
+
+    @Test
+    fun decodesHarkWidgetsSurfaceActionsFileRefAndPreviewResponses() {
+        val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+        val surfaces = json.decodeFromString<SyncedSurfacesResponse>(
+            """
+            {
+              "ok": true,
+              "fetchedAtMs": 1735000100000,
+              "home": [
+                {
+                  "key": "hark_home",
+                  "title": "Hark Home",
+                  "provider": "hark",
+                  "accountId": "acc_hark_1",
+                  "botId": "bot_hark_1",
+                  "status": "ok",
+                  "items": [
+                    {
+                      "id": "widget_water",
+                      "title": "Water Tracker",
+                      "subtitle": "5 / 8 glasses",
+                      "badge": "Daily Health",
+                      "provider": "hark",
+                      "accountId": "acc_hark_1",
+                      "botId": "bot_hark_1",
+                      "cardKind": "widget",
+                      "widgetHtml": "<div class='stat'><strong>1.25L</strong> / 2.0L</div>",
+                      "refreshable": true,
+                      "actions": [
+                        {"id": "log_250", "label": "Log 250ml", "type": "prompt", "prompt": "Log 250ml of water"},
+                        {"id": "open_app", "label": "Details", "type": "open_url", "url": "https://app.hark.com/widgets/water"}
+                      ],
+                      "actionKind": "open_bot"
+                    }
+                  ]
+                }
+              ],
+              "files": [
+                {
+                  "key": "muse_files",
+                  "title": "Muse Files",
+                  "provider": "muse",
+                  "accountId": "acc_muse_1",
+                  "status": "ok",
+                  "items": [
+                    {
+                      "id": "artifact:slides_1",
+                      "title": "Q4 Launch Deck.html",
+                      "provider": "muse",
+                      "accountId": "acc_muse_1",
+                      "cardKind": "artifact",
+                      "actionKind": "preview_file",
+                      "fileRef": {
+                        "path": "muse-artifact://slides_1",
+                        "artifactId": "slides_1",
+                        "mimeType": "text/html",
+                        "name": "Q4 Launch Deck.html",
+                        "inlineHtml": "<h1>Q4 Launch</h1>"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        assertTrue(surfaces.ok)
+        val widget = surfaces.home.single().items.single()
+        assertEquals("widget", widget.cardKind)
+        assertEquals("<div class='stat'><strong>1.25L</strong> / 2.0L</div>", widget.widgetHtml)
+        assertTrue(widget.refreshable)
+        assertEquals(2, widget.actions.size)
+        assertEquals("log_250", widget.actions[0].id)
+        assertEquals("prompt", widget.actions[0].type)
+        assertEquals("Log 250ml of water", widget.actions[0].prompt)
+        assertEquals("open_url", widget.actions[1].type)
+        assertEquals("https://app.hark.com/widgets/water", widget.actions[1].url)
+
+        val fileItem = surfaces.files.single().items.single()
+        assertEquals("artifact", fileItem.cardKind)
+        assertEquals("preview_file", fileItem.actionKind)
+        val ref = fileItem.fileRef
+        assertNotNull(ref)
+        assertEquals("muse-artifact://slides_1", ref!!.path)
+        assertEquals("slides_1", ref.artifactId)
+        assertEquals("text/html", ref.mimeType)
+        assertEquals("Q4 Launch Deck.html", ref.name)
+        assertEquals("<h1>Q4 Launch</h1>", ref.inlineHtml)
+        assertNull(ref.inlineText)
+
+        val htmlPreview = json.decodeFromString<SyncedFilePreviewResponse>(
+            """
+            {
+              "ok": true,
+              "name": "deck.html",
+              "mimeType": "text/html",
+              "kind": "html",
+              "html": "<html><body>Slide 1</body></html>",
+              "truncated": false
+            }
+            """.trimIndent()
+        )
+        assertTrue(htmlPreview.ok)
+        assertEquals("deck.html", htmlPreview.name)
+        assertEquals("text/html", htmlPreview.mimeType)
+        assertEquals("html", htmlPreview.kind)
+        assertEquals("<html><body>Slide 1</body></html>", htmlPreview.html)
+        assertFalse(htmlPreview.truncated)
+
+        val imagePreview = json.decodeFromString<SyncedFilePreviewResponse>(
+            """
+            {
+              "ok": true,
+              "name": "chart.png",
+              "mimeType": "image/png",
+              "kind": "image",
+              "dataBase64": "iVBORw0KGgo=",
+              "truncated": true
+            }
+            """.trimIndent()
+        )
+        assertTrue(imagePreview.ok)
+        assertEquals("image", imagePreview.kind)
+        assertEquals("iVBORw0KGgo=", imagePreview.dataBase64)
+        assertTrue(imagePreview.truncated)
+
+        val actionResp = json.decodeFromString<HarkCardActionResponse>(
+            """{"ok":true,"message":"Logged 250ml"}"""
+        )
+        assertTrue(actionResp.ok)
+        assertEquals("Logged 250ml", actionResp.message)
     }
 
     private fun jsonError(code: String): DecideDecisionApiResponse =

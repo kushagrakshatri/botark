@@ -366,4 +366,41 @@ class UiTextTest {
         assertEquals("Hotel results", en("酒店推荐"))
         assertEquals("Google Search", en("Google 搜索"))
     }
+
+    @Test
+    fun homeRedesignAndArtifactPreviewStringsTranslateAcrossLocales() {
+        val plainSamples = listOf(
+            "加载文件预览失败", "执行卡片操作失败", "文件预览", "已发送给 Hark",
+            "分享", "预览", "源码", "文件较大，当前展示已截断预览",
+            "正在加载预览…", "二进制文件",
+            "此文件暂不支持内嵌预览，可分享或使用其他应用打开。",
+            "分享 / 打开方式…", "此文件需要从电脑端打开",
+            "待你处理", "Hark 实时卡片", "建议与灵感", "进行中的目标与项目",
+            "忽略", "点击预览文件"
+        )
+        for (zh in plainSamples) {
+            val e = en(zh)
+            val j = ja(zh)
+            val k = ko(zh)
+            assertTrue("EN should translate $zh", e != zh)
+            assertTrue("JA should translate $zh", j != zh)
+            assertTrue("KO should translate $zh", k != zh)
+            assertTrue("KO should not equal JA for $zh", k != j)
+        }
+        assertEquals("Preview", en("预览"))
+        assertEquals("Source", en("源码"))
+        assertEquals("Share", en("分享"))
+        assertEquals("Dismiss", en("忽略"))
+        assertEquals("Needs you", en("待你处理"))
+        assertEquals("Hark Live Widgets", en("Hark 实时卡片"))
+        assertEquals("3 need review", en("3 项待确认"))
+        assertEquals("3 件の確認待ち", ja("3 项待确认"))
+        assertEquals("3건 확인 필요", ko("3 项待确认"))
+        assertEquals("2 active", en("2 个运行中"))
+        assertEquals("Show all 12", en("显示全部 12 项"))
+        assertEquals("全 12 件を表示", ja("显示全部 12 项"))
+        assertEquals("전체 12개 보기", ko("显示全部 12 项"))
+        assertEquals("Couldn't load file preview (HTTP 502)", en("加载文件预览失败（HTTP 502）"))
+        assertEquals("Couldn't run card action (HTTP 400)", en("执行卡片操作失败（HTTP 400）"))
+    }
 }

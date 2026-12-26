@@ -89,7 +89,10 @@ import androidx.compose.ui.window.Dialog
 import com.qybaihe.botark.model.BridgeConnectionState
 import com.qybaihe.botark.model.ConnectionStatus
 import com.qybaihe.botark.model.CreateRoomRequest
+import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.RoomCreateRequestTracker
+import com.qybaihe.botark.model.SyncedBot
+import com.qybaihe.botark.model.SyncedMediaPart
 import com.qybaihe.botark.model.SyncedRoom
 import com.qybaihe.botark.model.SyncedRoomBoard
 import com.qybaihe.botark.model.SyncedRoomBoardItem
@@ -110,6 +113,7 @@ import com.qybaihe.botark.ui.components.MarkdownMessageBody
 import com.qybaihe.botark.ui.components.PendingTemplateFill
 import com.qybaihe.botark.ui.components.PromptTemplateFillDialog
 import com.qybaihe.botark.ui.components.PromptTemplateSlashPopup
+import com.qybaihe.botark.ui.components.RichArtifactPreviewRequest
 import com.qybaihe.botark.ui.components.RichWidgetsSection
 import com.qybaihe.botark.ui.components.TranscriptExportMenu
 import com.qybaihe.botark.ui.components.buildTemplateInsertion
@@ -505,7 +509,18 @@ fun RoomChatScreen(
     onSendConclusion: (roomId: String, messageId: String, onSent: () -> Unit) -> Unit = { _, _, _ -> },
     onContinueGoal: (String) -> Unit = {},
     onMarkGoalDone: (String) -> Unit = {},
-    onExportTranscript: (String, String, (Result<TranscriptExportApiResponse>) -> Unit) -> Unit = { _, _, _ -> }
+    onExportTranscript: (String, String, (Result<TranscriptExportApiResponse>) -> Unit) -> Unit = { _, _, _ -> },
+    onOpenArtifactPreview: (
+        provider: String,
+        accountId: String?,
+        path: String?,
+        artifactId: String?,
+        name: String?,
+        mimeType: String?,
+        inlineText: String?,
+        inlineHtml: String?,
+        title: String?
+    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> }
 ) {
     val palette = ArkColors.current
     val context = LocalContext.current
@@ -893,6 +908,13 @@ fun RoomChatScreen(
             }
             items(room.messages, key = { it.id }) { msg ->
                 val canSendConclusion = branchOrigin != null && canSend && parentRoom != null && msg.isAssistantReply
+                val authorBot = state.snapshot.bots.firstOrNull { it.id == msg.authorBotId }
+                val authorMember = room.members.firstOrNull { it.botId == msg.authorBotId }
+                val msgProvider = when (authorBot?.platformId ?: authorMember?.platform) {
+                    PlatformId.META_MUSE -> "muse"
+                    PlatformId.HARK -> "hark"
+                    else -> "botark"
+                }
                 RoomMessageRow(
                     message = msg,
                     members = room.members,
@@ -910,12 +932,47 @@ fun RoomChatScreen(
                         val clean = optionText.trim()
                         if (canSend && clean.isNotEmpty()) onSend(room.id, clean)
                     },
-                    onOpenUrl = openExternalUrl
+                    onOpenUrl = openExternalUrl,
+                    onOpenFilePart = { part ->
+                        val fileName = part.name?.takeIf { it.isNotBlank() }
+                            ?: part.path.substringAfterLast('/').takeIf { it.isNotBlank() }
+                        onOpenArtifactPreview(
+                            msgProvider,
+                            authorBot?.activeAccountId,
+                            part.path.takeIf { it.isNotBlank() },
+                            null,
+                            fileName,
+                            part.mimeType,
+                            null,
+                            null,
+                            fileName
+                        )
+                    },
+                    onPreviewRichArtifact = { req ->
+                        onOpenArtifactPreview(
+                            msgProvider,
+                            authorBot?.activeAccountId,
+                            req.path,
+                            null,
+                            req.title,
+                            req.mimeType,
+                            req.inlineText,
+                            req.inlineHtml,
+                            req.title
+                        )
+                    }
                 )
             }
             val live = room.liveReply
             if (live != null && (live.text.isNotEmpty() || !live.richWidgets.isNullOrEmpty() || !live.widgets.isNullOrEmpty() || !live.media.isNullOrEmpty())) {
                 item(key = "live-reply") {
+                    val liveBot = state.snapshot.bots.firstOrNull { it.id == live.authorBotId }
+                    val liveMember = room.members.firstOrNull { it.botId == live.authorBotId }
+                    val liveProvider = when (liveBot?.platformId ?: liveMember?.platform) {
+                        PlatformId.META_MUSE -> "muse"
+                        PlatformId.HARK -> "hark"
+                        else -> "botark"
+                    }
                     RoomMessageRow(
                         message = live,
                         members = room.members,
@@ -923,7 +980,35 @@ fun RoomChatScreen(
                             val clean = optionText.trim()
                             if (canSend && clean.isNotEmpty()) onSend(room.id, clean)
                         },
-                        onOpenUrl = openExternalUrl
+                        onOpenUrl = openExternalUrl,
+                        onOpenFilePart = { part ->
+                            val fileName = part.name?.takeIf { it.isNotBlank() }
+                                ?: part.path.substringAfterLast('/').takeIf { it.isNotBlank() }
+                            onOpenArtifactPreview(
+                                liveProvider,
+                                liveBot?.activeAccountId,
+                                part.path.takeIf { it.isNotBlank() },
+                                null,
+                                fileName,
+                                part.mimeType,
+                                null,
+                                null,
+                                fileName
+                            )
+                        },
+                        onPreviewRichArtifact = { req ->
+                            onOpenArtifactPreview(
+                                liveProvider,
+                                liveBot?.activeAccountId,
+                                req.path,
+                                null,
+                                req.title,
+                                req.mimeType,
+                                req.inlineText,
+                                req.inlineHtml,
+                                req.title
+                            )
+                        }
                     )
                 }
             } else if (room.running) {
@@ -1794,7 +1879,9 @@ private fun RoomMessageRow(
     onSendConclusion: (() -> Unit)? = null,
     conclusionSent: Boolean = false,
     onSendOption: (String) -> Unit = {},
-    onOpenUrl: (String) -> Unit = {}
+    onOpenUrl: (String) -> Unit = {},
+    onOpenFilePart: ((SyncedMediaPart) -> Unit)? = null,
+    onPreviewRichArtifact: ((RichArtifactPreviewRequest) -> Unit)? = null
 ) {
     val palette = ArkColors.current
     if (message.notice == true) {
@@ -1880,18 +1967,37 @@ private fun RoomMessageRow(
                             .heightIn(max = 220.dp)
                             .clip(RoundedCornerShape(12.dp))
                     )
-                } else if (!part.name.isNullOrEmpty()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AttachFile,
-                            contentDescription = null,
-                            tint = palette.textSecondary,
-                            modifier = Modifier.size(12.dp)
-                        )
-                        Text(part.name, fontSize = 11.sp, fontFamily = ArkSansFamily, color = palette.textSecondary)
+                } else {
+                    val label = part.name?.takeIf { it.isNotBlank() }
+                        ?: part.path.substringAfterLast('/').takeIf { it.isNotBlank() }
+                    if (label != null) {
+                        val canTap = onOpenFilePart != null && part.path.isNotBlank()
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.surface)
+                                .border(0.8.dp, palette.hairline, RoundedCornerShape(10.dp))
+                                .then(if (canTap) Modifier.clickable { onOpenFilePart?.invoke(part) } else Modifier)
+                                .padding(horizontal = 9.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AttachFile,
+                                contentDescription = null,
+                                tint = if (canTap) palette.accent else palette.textSecondary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = label,
+                                fontSize = 11.5.sp,
+                                fontFamily = ArkSansFamily,
+                                fontWeight = if (canTap) FontWeight.Medium else FontWeight.Normal,
+                                color = if (canTap) palette.textPrimary else palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -1920,7 +2026,8 @@ private fun RoomMessageRow(
                     richWidgets = message.richWidgets,
                     optionWidgets = message.widgets,
                     onSendOption = onSendOption,
-                    onOpenUrl = onOpenUrl
+                    onOpenUrl = onOpenUrl,
+                    onPreviewArtifact = onPreviewRichArtifact
                 )
             }
             if (!message.error.isNullOrEmpty()) {

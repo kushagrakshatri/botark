@@ -64,6 +64,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.service.LocalNotificationPoster
 import com.qybaihe.botark.service.VisibleScreen
+import com.qybaihe.botark.ui.components.ArtifactPreviewSheet
 import com.qybaihe.botark.ui.screens.AddBotPickerSheet
 import com.qybaihe.botark.ui.screens.AddHermesDialog
 import com.qybaihe.botark.ui.screens.AddStandaloneWebBotSheet
@@ -312,6 +313,19 @@ private fun BotArkRoot(
                     onDecideApproval = { item, dec -> viewModel.decideApproval(item, dec) },
                     onExportTranscript = { id, format, onResult ->
                         viewModel.exportBotTranscript(id, format, onResult)
+                    },
+                    onOpenArtifactPreview = { provider, accountId, path, artifactId, name, mimeType, inlineText, inlineHtml, title ->
+                        viewModel.openFileArtifactPreview(
+                            provider = provider,
+                            accountId = accountId,
+                            path = path,
+                            artifactId = artifactId,
+                            name = name,
+                            mimeType = mimeType,
+                            inlineText = inlineText,
+                            inlineHtml = inlineHtml,
+                            title = title
+                        )
                     }
                 )
             }
@@ -330,6 +344,19 @@ private fun BotArkRoot(
                 onMarkGoalDone = { viewModel.markRoomGoalDone(it) },
                 onExportTranscript = { id, format, onResult ->
                     viewModel.exportRoomTranscript(id, format, onResult)
+                },
+                onOpenArtifactPreview = { provider, accountId, path, artifactId, name, mimeType, inlineText, inlineHtml, title ->
+                    viewModel.openFileArtifactPreview(
+                        provider = provider,
+                        accountId = accountId,
+                        path = path,
+                        artifactId = artifactId,
+                        name = name,
+                        mimeType = mimeType,
+                        inlineText = inlineText,
+                        inlineHtml = inlineHtml,
+                        title = title
+                    )
                 }
             )
         } else {
@@ -341,12 +368,32 @@ private fun BotArkRoot(
                         currentTab = MainTab.CHATS
                         activeBotId = botId
                     },
+                    onOpenApprovals = {
+                        activeBotId = null
+                        activeRoomId = null
+                        currentTab = MainTab.APPROVALS
+                    },
+                    onOpenLiveRuns = {
+                        activeBotId = null
+                        activeRoomId = null
+                        currentTab = if (state.liveRuns.isNotEmpty() && state.liveRuns.all { it.isRoom }) {
+                            MainTab.ROOMS
+                        } else {
+                            MainTab.CHATS
+                        }
+                    },
                     onOpenScanner = { showScanner = true },
                     onOpenSync = { currentTab = MainTab.SYNC },
                     onReconnect = { viewModel.reconnectDesktop() },
                     onRefreshSurfaces = { section -> viewModel.refreshSurfaces(section) },
                     onExecuteIdeaCard = { accountId, ideaCardId ->
                         viewModel.executeIdeaCard(accountId, ideaCardId)
+                    },
+                    onHarkCardAction = { accountId, botId, cardId, kind, prompt ->
+                        viewModel.runHarkCardAction(accountId, botId, cardId, kind, prompt)
+                    },
+                    onPreviewArtifact = { item, fallbackAccountId ->
+                        viewModel.openArtifactPreview(item, fallbackAccountId)
                     }
                 )
                 MainTab.CHATS -> BotListScreen(
@@ -480,6 +527,14 @@ private fun BotArkRoot(
             },
             onSwitchToQR = { showScanner = true },
             onDismiss = { pendingWebPlatform = null }
+        )
+    }
+
+    state.artifactPreview?.let { previewState ->
+        ArtifactPreviewSheet(
+            state = previewState,
+            onDismiss = { viewModel.dismissArtifactPreview() },
+            onRetry = { viewModel.retryArtifactPreview() }
         )
     }
 }

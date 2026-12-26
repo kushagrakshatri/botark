@@ -27,12 +27,14 @@ import com.qybaihe.botark.model.SyncedAccount
 import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedDecision
 import com.qybaihe.botark.model.SyncedDecisionOption
+import com.qybaihe.botark.model.SyncedFilePreviewResponse
 import com.qybaihe.botark.model.SyncedGroup
 import com.qybaihe.botark.model.SyncedLiveRun
 import com.qybaihe.botark.model.SyncedMediaPart
 import com.qybaihe.botark.model.SyncedMessage
 import com.qybaihe.botark.model.SyncedPromptTemplate
 import com.qybaihe.botark.model.SyncedRoomMessage
+import com.qybaihe.botark.model.SyncedSurfaceItem
 import com.qybaihe.botark.model.SyncedSurfacesResponse
 import com.qybaihe.botark.model.TranscriptExportApiResponse
 import com.qybaihe.botark.model.WorkspaceSnapshot
@@ -62,6 +64,19 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import java.util.UUID
 
+data class ArtifactPreviewState(
+    val title: String,
+    val provider: String,
+    val loading: Boolean = false,
+    val error: String? = null,
+    val preview: SyncedFilePreviewResponse? = null,
+    val accountId: String? = null,
+    val path: String? = null,
+    val artifactId: String? = null,
+    val name: String? = null,
+    val mimeType: String? = null
+)
+
 data class BotArkUiState(
     val snapshot: WorkspaceSnapshot = WorkspaceSnapshot.EMPTY,
     val pairedDesktop: PairedDesktopInfo? = null,
@@ -81,6 +96,8 @@ data class BotArkUiState(
     val surfacesLoading: Boolean = false,
     val surfacesError: String? = null,
     val executingIdeaCardId: String? = null,
+    val busyHarkCardId: String? = null,
+    val artifactPreview: ArtifactPreviewState? = null,
     val lastError: String? = null,
     val lastDisconnectDiagnostic: String? = null
 ) {
@@ -276,6 +293,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     private val pendingLiveRunStops = mutableSetOf<String>()
     private var promptTemplatesJob: Job? = null
     private var surfacesJob: Job? = null
+    private var filePreviewJob: Job? = null
     @Volatile private var transcriptExportInFlight: Boolean = false
     /** Monotonic counter bumped on every applied snapshot/patch so a slow HTTP resync never clobbers newer WS state. */
     private var snapshotSeq: Long = 0L
@@ -510,6 +528,8 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         promptTemplatesJob = null
         surfacesJob?.cancel()
         surfacesJob = null
+        filePreviewJob?.cancel()
+        filePreviewJob = null
         vault.clearPairedDesktop()
         pendingDecisionIds.clear()
         pendingConclusionKeys.clear()
@@ -530,6 +550,8 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 surfacesLoading = false,
                 surfacesError = null,
                 executingIdeaCardId = null,
+                busyHarkCardId = null,
+                artifactPreview = null,
                 lastDisconnectDiagnostic = null
             )
         }
@@ -995,6 +1017,308 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
             } catch (e: Exception) {
                 _uiState.update { it.copy(executingIdeaCardId = null) }
                 commandErrorChannel.send(e.message ?: tr("执行任务卡片失败"))
+            }
+        }
+    }
+
+    /** Opens the native artifact preview modal for a surface item (Files / Artifacts). */
+    fun openArtifactPreview(item: SyncedSurfaceItem, fallbackAccountId: String? = null) {
+        val ref = item.fileRef
+        val title = item.title.ifBlank { ref?.name ?: item.id }
+        val provider = item.provider.ifBlank { "botark" }
+        val accountId = item.accountId?.takeIf { it.isNotBlank() } ?: fallbackAccountId?.takeIf { it.isNotBlank() }
+        val path = ref?.path?.takeIf { it.isNotBlank() } ?: item.url?.takeIf { it.isNotBlank() }
+        val artifactId = ref?.artifactId?.takeIf { it.isNotBlank() }
+            ?: if (path == null && provider == "botark") item.id.takeIf { it.isNotBlank() } else null
+        openFileArtifactPreview(
+            provider = provider,
+            accountId = accountId,
+            path = path,
+            artifactId = artifactId,
+            name = ref?.name ?: title,
+            mimeType = ref?.mimeType,
+            inlineText = ref?.inlineText,
+            inlineHtml = ref?.inlineHtml,
+            title = title
+        )
+    }
+
+    /**
+     * Opens the native artifact previewer. Populates immediately when [inlineHtml] or
+     * [inlineText] is already provided; otherwise fetches from `/api/mobile/v1/surfaces/file-preview`.
+     */
+    fun openFileArtifactPreview(
+        provider: String,
+        accountId: String? = null,
+        path: String? = null,
+        artifactId: String? = null,
+        name: String? = null,
+        mimeType: String? = null,
+        inlineText: String? = null,
+        inlineHtml: String? = null,
+        title: String? = null
+    ) {
+        filePreviewJob?.cancel()
+        val displayTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: name?.trim()?.takeIf { it.isNotEmpty() }
+            ?: path?.substringAfterLast('/')?.trim()?.takeIf { it.isNotEmpty() }
+            ?: tr("文件预览")
+        val resolvedName = name?.trim()?.takeIf { it.isNotEmpty() } ?: displayTitle
+
+        if (!inlineHtml.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(
+                    artifactPreview = ArtifactPreviewState(
+                        title = displayTitle,
+                        provider = provider,
+                        loading = false,
+                        preview = SyncedFilePreviewResponse(
+                            ok = true,
+                            name = resolvedName,
+                            mimeType = mimeType?.takeIf { m -> m.isNotBlank() } ?: "text/html",
+                            kind = "html",
+                            html = inlineHtml
+                        ),
+                        accountId = accountId,
+                        path = path,
+                        artifactId = artifactId,
+                        name = resolvedName,
+                        mimeType = mimeType
+                    )
+                )
+            }
+            return
+        }
+
+        if (!inlineText.isNullOrBlank()) {
+            val lowerMime = mimeType?.lowercase().orEmpty()
+            val lowerName = resolvedName.lowercase()
+            val isMarkdown = lowerMime.contains("markdown") ||
+                lowerName.endsWith(".md") ||
+                lowerName.endsWith(".markdown") ||
+                lowerName.endsWith(".mdx")
+            val kind = if (isMarkdown) "markdown" else "text"
+            _uiState.update {
+                it.copy(
+                    artifactPreview = ArtifactPreviewState(
+                        title = displayTitle,
+                        provider = provider,
+                        loading = false,
+                        preview = SyncedFilePreviewResponse(
+                            ok = true,
+                            name = resolvedName,
+                            mimeType = mimeType?.takeIf { m -> m.isNotBlank() }
+                                ?: if (isMarkdown) "text/markdown" else "text/plain",
+                            kind = kind,
+                            text = inlineText
+                        ),
+                        accountId = accountId,
+                        path = path,
+                        artifactId = artifactId,
+                        name = resolvedName,
+                        mimeType = mimeType
+                    )
+                )
+            }
+            return
+        }
+
+        if (path != null && path.startsWith("data:image/", ignoreCase = true)) {
+            val comma = path.indexOf(',')
+            if (comma > 0) {
+                val detectedMime = path.substring(5, comma).substringBefore(';').ifBlank { mimeType ?: "image/png" }
+                val b64 = path.substring(comma + 1)
+                _uiState.update {
+                    it.copy(
+                        artifactPreview = ArtifactPreviewState(
+                            title = displayTitle,
+                            provider = provider,
+                            loading = false,
+                            preview = SyncedFilePreviewResponse(
+                                ok = true,
+                                name = resolvedName,
+                                mimeType = detectedMime,
+                                kind = "image",
+                                dataBase64 = b64
+                            ),
+                            accountId = accountId,
+                            path = path,
+                            artifactId = artifactId,
+                            name = resolvedName,
+                            mimeType = detectedMime
+                        )
+                    )
+                }
+                return
+            }
+        }
+
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            _uiState.update {
+                it.copy(
+                    artifactPreview = ArtifactPreviewState(
+                        title = displayTitle,
+                        provider = provider,
+                        loading = false,
+                        error = tr("电脑端未连接"),
+                        accountId = accountId,
+                        path = path,
+                        artifactId = artifactId,
+                        name = resolvedName,
+                        mimeType = mimeType
+                    )
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                artifactPreview = ArtifactPreviewState(
+                    title = displayTitle,
+                    provider = provider,
+                    loading = true,
+                    error = null,
+                    preview = null,
+                    accountId = accountId,
+                    path = path,
+                    artifactId = artifactId,
+                    name = resolvedName,
+                    mimeType = mimeType
+                )
+            )
+        }
+
+        filePreviewJob = viewModelScope.launch {
+            try {
+                val resp = bridge.fetchFilePreview(
+                    desktop = desktop,
+                    provider = provider,
+                    accountId = accountId,
+                    path = path,
+                    artifactId = artifactId,
+                    name = resolvedName,
+                    mimeType = mimeType
+                )
+                _uiState.update { current ->
+                    val active = current.artifactPreview ?: return@update current
+                    current.copy(
+                        artifactPreview = active.copy(
+                            loading = false,
+                            error = null,
+                            preview = resp
+                        )
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DesktopBridgeException) {
+                _uiState.update { current ->
+                    val active = current.artifactPreview ?: return@update current
+                    current.copy(
+                        artifactPreview = active.copy(
+                            loading = false,
+                            error = e.message ?: tr("加载文件预览失败")
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { current ->
+                    val active = current.artifactPreview ?: return@update current
+                    current.copy(
+                        artifactPreview = active.copy(
+                            loading = false,
+                            error = e.message ?: tr("加载文件预览失败")
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun retryArtifactPreview() {
+        val active = _uiState.value.artifactPreview ?: return
+        openFileArtifactPreview(
+            provider = active.provider,
+            accountId = active.accountId,
+            path = active.path,
+            artifactId = active.artifactId,
+            name = active.name,
+            mimeType = active.mimeType,
+            title = active.title
+        )
+    }
+
+    fun dismissArtifactPreview() {
+        filePreviewJob?.cancel()
+        filePreviewJob = null
+        _uiState.update { it.copy(artifactPreview = null) }
+    }
+
+    /** Runs a Hark Home card action (`dismiss`, `refresh`, or `prompt`). */
+    fun runHarkCardAction(
+        accountId: String,
+        botId: String? = null,
+        cardId: String,
+        kind: String,
+        prompt: String? = null
+    ) {
+        if (accountId.isBlank() || cardId.isBlank()) return
+        val state = _uiState.value
+        if (state.busyHarkCardId != null) return
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        _uiState.update { it.copy(busyHarkCardId = cardId) }
+        viewModelScope.launch {
+            try {
+                val response = bridge.runHarkCardAction(
+                    desktop = desktop,
+                    accountId = accountId,
+                    botId = botId,
+                    cardId = cardId,
+                    kind = kind,
+                    prompt = prompt
+                )
+                _uiState.update { current ->
+                    val updatedSurfaces = if (kind == "dismiss" && current.surfaces != null) {
+                        current.surfaces.copy(
+                            home = current.surfaces.home.map { group ->
+                                if (group.provider == "hark" && (group.accountId == null || group.accountId == accountId)) {
+                                    group.copy(items = group.items.filterNot { item -> item.id == cardId })
+                                } else {
+                                    group
+                                }
+                            }
+                        )
+                    } else {
+                        current.surfaces
+                    }
+                    current.copy(busyHarkCardId = null, surfaces = updatedSurfaces)
+                }
+                when (kind) {
+                    "prompt" -> {
+                        val notice = response.message?.trim()?.takeIf { it.isNotEmpty() }?.let { tr(it) }
+                            ?: tr("已发送给 Hark")
+                        commandErrorChannel.send(notice)
+                    }
+                    "dismiss", "refresh" -> {
+                        refreshSurfaces("home")
+                    }
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(busyHarkCardId = null) }
+                throw e
+            } catch (e: DesktopBridgeException) {
+                _uiState.update { it.copy(busyHarkCardId = null) }
+                commandErrorChannel.send(e.message ?: tr("执行卡片操作失败"))
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busyHarkCardId = null) }
+                commandErrorChannel.send(e.message ?: tr("执行卡片操作失败"))
             }
         }
     }

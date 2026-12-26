@@ -565,6 +565,127 @@ class DesktopBridgeClientTest {
         assertTrue(unauthDone.unauthorized)
     }
 
+    @Test
+    fun buildsAndInvokesFilePreviewAndHarkCardActionRoutes() {
+        val urlBridge = bridgeResponding { 200 }
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/file-preview?provider=muse&accountId=acc_1&path=docs%2Fplan.md&artifactId=art_9&name=plan.md&mimeType=text%2Fmarkdown",
+            urlBridge.filePreviewUrl(
+                desktop = desktop,
+                provider = "muse",
+                accountId = "acc_1",
+                path = "docs/plan.md",
+                artifactId = "art_9",
+                name = "plan.md",
+                mimeType = "text/markdown"
+            )
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/file-preview?provider=botark&artifactId=art_1",
+            urlBridge.filePreviewUrl(
+                desktop = desktop,
+                provider = "botark",
+                accountId = "  ",
+                artifactId = "art_1"
+            )
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/hark-card-action",
+            urlBridge.harkCardActionUrl(desktop)
+        )
+
+        val previewBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/file-preview") 200 else 404 },
+            responseBody = {
+                """
+                {
+                  "ok": true,
+                  "name": "report.md",
+                  "mimeType": "text/markdown",
+                  "kind": "markdown",
+                  "text": "# Summary\nAll good.",
+                  "truncated": false
+                }
+                """.trimIndent()
+            }
+        )
+        val preview = runBlocking {
+            previewBridge.fetchFilePreview(
+                desktop = desktop,
+                provider = "muse",
+                accountId = "acc_muse",
+                path = "muse-artifact://rep_1",
+                artifactId = "rep_1",
+                name = "report.md",
+                mimeType = "text/markdown"
+            )
+        }
+        assertTrue(preview.ok)
+        assertEquals("markdown", preview.kind)
+        assertEquals("# Summary\nAll good.", preview.text)
+        val previewReq = commands.last()
+        assertEquals("GET", previewReq.method)
+        assertEquals("Bearer test-token", previewReq.header("Authorization"))
+        assertEquals("muse", previewReq.url.queryParameter("provider"))
+        assertEquals("acc_muse", previewReq.url.queryParameter("accountId"))
+        assertEquals("muse-artifact://rep_1", previewReq.url.queryParameter("path"))
+        assertEquals("rep_1", previewReq.url.queryParameter("artifactId"))
+
+        val actionBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/hark-card-action") 200 else 404 },
+            responseBody = { """{"ok":true,"message":"Water logged"}""" }
+        )
+        val actionResp = runBlocking {
+            actionBridge.runHarkCardAction(
+                desktop = desktop,
+                accountId = "acc_hark",
+                botId = "bot_hark",
+                cardId = "card_water",
+                kind = "prompt",
+                prompt = "Log 250ml"
+            )
+        }
+        assertTrue(actionResp.ok)
+        assertEquals("Water logged", actionResp.message)
+        val promptReq = commands.last()
+        assertEquals("POST", promptReq.method)
+        assertEquals("Bearer test-token", promptReq.header("Authorization"))
+        assertEquals(
+            JsonObject(
+                mapOf(
+                    "accountId" to JsonPrimitive("acc_hark"),
+                    "botId" to JsonPrimitive("bot_hark"),
+                    "cardId" to JsonPrimitive("card_water"),
+                    "kind" to JsonPrimitive("prompt"),
+                    "prompt" to JsonPrimitive("Log 250ml")
+                )
+            ),
+            Json.parseToJsonElement(bodyOf(promptReq))
+        )
+
+        runBlocking {
+            actionBridge.runHarkCardAction(
+                desktop = desktop,
+                accountId = "acc_hark",
+                cardId = "card_water",
+                kind = "dismiss"
+            )
+        }
+        val dismissBody = Json.parseToJsonElement(bodyOf(commands.last())) as JsonObject
+        assertTrue("botId" !in dismissBody && "prompt" !in dismissBody)
+        assertEquals(JsonPrimitive("dismiss"), dismissBody["kind"])
+
+        val unauthPreview = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).fetchFilePreview(desktop, "hark", "acc_1", path = "a.txt") }
+        }
+        assertTrue(unauthPreview.unauthorized)
+
+        val unauthAction = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).runHarkCardAction(desktop, "acc_1", cardId = "c1", kind = "refresh") }
+        }
+        assertTrue(unauthAction.unauthorized)
+    }
+
     private fun bridgeResponding(
         responseBody: (Request) -> String = { "" },
         status: (Request) -> Int

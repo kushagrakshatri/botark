@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.ShoppingCart
 import androidx.compose.material.icons.rounded.Slideshow
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Storefront
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.Widgets
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -74,13 +75,22 @@ import kotlinx.serialization.json.JsonObject
 import java.net.URLEncoder
 import java.util.Locale
 
+data class RichArtifactPreviewRequest(
+    val title: String,
+    val path: String? = null,
+    val mimeType: String? = null,
+    val inlineText: String? = null,
+    val inlineHtml: String? = null
+)
+
 @Composable
 fun RichWidgetsSection(
     richWidgets: List<JsonObject>?,
     optionWidgets: List<SyncedOptionWidget>?,
     onSendOption: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onPreviewArtifact: ((RichArtifactPreviewRequest) -> Unit)? = null
 ) {
     val parsed = remember(richWidgets) { parseSyncedRichWidgets(richWidgets) }
     val options = remember(optionWidgets) {
@@ -94,7 +104,7 @@ fun RichWidgetsSection(
     ) {
         parsed.forEach { widget ->
             when (widget) {
-                is ParsedRichWidget.Markdown -> MarkdownWidgetCard(widget, onOpenUrl)
+                is ParsedRichWidget.Markdown -> MarkdownWidgetCard(widget, onOpenUrl, onPreviewArtifact)
                 is ParsedRichWidget.TextWithButton -> TextWithButtonWidgetCard(widget, onSendOption, onOpenUrl)
                 is ParsedRichWidget.ShoppingResults -> ShoppingResultsWidgetCard(widget, onOpenUrl)
                 is ParsedRichWidget.ShoppingCart -> ShoppingCartWidgetCard(widget)
@@ -103,7 +113,7 @@ fun RichWidgetsSection(
                 is ParsedRichWidget.MarketplaceMap -> MarketplaceMapWidgetCard(widget, onOpenUrl)
                 is ParsedRichWidget.GenericList -> GenericListWidgetCard(widget, onSendOption, onOpenUrl)
                 is ParsedRichWidget.IdeaCards -> IdeaCardsWidgetCard(widget, onSendOption)
-                is ParsedRichWidget.Slides -> SlidesWidgetCard(widget)
+                is ParsedRichWidget.Slides -> SlidesWidgetCard(widget, onPreviewArtifact)
                 is ParsedRichWidget.SessionCard -> SessionCardWidgetCard(widget, onOpenUrl)
                 is ParsedRichWidget.GrokForm -> GrokFormWidgetCard(widget)
                 is ParsedRichWidget.VoiceOptions -> VoiceOptionsWidgetCard(widget, onSendOption)
@@ -112,13 +122,25 @@ fun RichWidgetsSection(
                     title = tr("HTML 预览"),
                     icon = Icons.Rounded.Code,
                     html = widget.html,
-                    onOpenUrl = onOpenUrl
+                    onOpenUrl = onOpenUrl,
+                    onPreviewArtifact = onPreviewArtifact?.let { opener ->
+                        {
+                            opener(
+                                RichArtifactPreviewRequest(
+                                    title = tr("HTML 预览"),
+                                    mimeType = "text/html",
+                                    inlineHtml = widget.html
+                                )
+                            )
+                        }
+                    }
                 )
                 is ParsedRichWidget.GoogleSearch -> HtmlPreviewWidgetCard(
                     title = tr("Google 搜索"),
                     icon = Icons.Rounded.Search,
                     html = widget.html,
-                    onOpenUrl = onOpenUrl
+                    onOpenUrl = onOpenUrl,
+                    onPreviewArtifact = null
                 )
                 is ParsedRichWidget.Unknown -> UnknownWidgetCard(widget, onOpenUrl)
             }
@@ -243,22 +265,69 @@ private fun BadgePill(text: String, bg: Color, fg: Color) {
 }
 
 @Composable
+private fun PreviewPillButton(onClick: () -> Unit) {
+    val palette = ArkColors.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.5.dp),
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(palette.accent.copy(alpha = 0.11f))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 3.5.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Visibility,
+            contentDescription = tr("预览"),
+            tint = palette.accent,
+            modifier = Modifier.size(12.dp)
+        )
+        Text(
+            text = tr("预览"),
+            fontSize = 10.5.sp,
+            fontFamily = ArkSansFamily,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.accent
+        )
+    }
+}
+
+@Composable
 private fun MarkdownWidgetCard(
     widget: ParsedRichWidget.Markdown,
-    onOpenUrl: (String) -> Unit
+    onOpenUrl: (String) -> Unit,
+    onPreviewArtifact: ((RichArtifactPreviewRequest) -> Unit)? = null
 ) {
     val palette = ArkColors.current
     val docTitle = widget.title?.takeIf { it.isNotBlank() }
         ?: widget.path?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
         ?: tr("Markdown 文档")
+    val canPreview = onPreviewArtifact != null && (widget.markdown.isNotBlank() || !widget.path.isNullOrBlank())
 
     WidgetCardSurface {
         WidgetCardHeader(
             icon = Icons.Rounded.Description,
             title = docTitle,
             trailing = {
-                if (widget.markdown.isNotBlank()) {
-                    CopyPillButton(textToCopy = widget.markdown)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (canPreview) {
+                        PreviewPillButton {
+                            onPreviewArtifact?.invoke(
+                                RichArtifactPreviewRequest(
+                                    title = docTitle,
+                                    path = widget.path,
+                                    mimeType = "text/markdown",
+                                    inlineText = widget.markdown.takeIf { it.isNotBlank() }
+                                )
+                            )
+                        }
+                    }
+                    if (widget.markdown.isNotBlank()) {
+                        CopyPillButton(textToCopy = widget.markdown)
+                    }
                 }
             }
         )
@@ -892,19 +961,42 @@ private fun IdeaCardsWidgetCard(
 }
 
 @Composable
-private fun SlidesWidgetCard(widget: ParsedRichWidget.Slides) {
+private fun SlidesWidgetCard(
+    widget: ParsedRichWidget.Slides,
+    onPreviewArtifact: ((RichArtifactPreviewRequest) -> Unit)? = null
+) {
     val palette = ArkColors.current
-    WidgetCardSurface {
+    val canPreview = onPreviewArtifact != null && (!widget.path.isNullOrBlank() || widget.slug.isNotBlank())
+    val openPreview: () -> Unit = {
+        onPreviewArtifact?.invoke(
+            RichArtifactPreviewRequest(
+                title = widget.label,
+                path = widget.path?.takeIf { it.isNotBlank() } ?: widget.slug.takeIf { it.isNotBlank() },
+                mimeType = "text/html"
+            )
+        )
+    }
+    WidgetCardSurface(
+        modifier = if (canPreview) Modifier.clickable(onClick = openPreview) else Modifier
+    ) {
         WidgetCardHeader(
             icon = Icons.Rounded.Slideshow,
             title = widget.label,
             iconTint = palette.prismViolet,
             trailing = {
-                BadgePill(
-                    text = tr("幻灯片"),
-                    bg = palette.prismViolet.copy(alpha = 0.12f),
-                    fg = palette.prismViolet
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (canPreview) {
+                        PreviewPillButton(onClick = openPreview)
+                    }
+                    BadgePill(
+                        text = tr("幻灯片"),
+                        bg = palette.prismViolet.copy(alpha = 0.12f),
+                        fg = palette.prismViolet
+                    )
+                }
             }
         )
         val meta = listOfNotNull(
@@ -1183,7 +1275,8 @@ private fun HtmlPreviewWidgetCard(
     title: String,
     icon: ImageVector,
     html: String,
-    onOpenUrl: (String) -> Unit
+    onOpenUrl: (String) -> Unit,
+    onPreviewArtifact: (() -> Unit)? = null
 ) {
     val palette = ArkColors.current
     val previewText = remember(html) { stripHtmlToPreviewText(html, maxChars = 1600) }
@@ -1195,9 +1288,17 @@ private fun HtmlPreviewWidgetCard(
             icon = icon,
             title = title,
             trailing = {
-                val copySource = previewText.ifBlank { html }
-                if (copySource.isNotBlank()) {
-                    CopyPillButton(textToCopy = copySource)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (onPreviewArtifact != null && html.isNotBlank()) {
+                        PreviewPillButton(onClick = onPreviewArtifact)
+                    }
+                    val copySource = previewText.ifBlank { html }
+                    if (copySource.isNotBlank()) {
+                        CopyPillButton(textToCopy = copySource)
+                    }
                 }
             }
         )

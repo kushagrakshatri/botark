@@ -384,6 +384,26 @@ object UiText {
         "电脑会话" to "コンピュータセッション",
         "保险库" to "ボールト",
         "无纯文本预览" to "テキストプレビューなし",
+        // Task 10: Redesigned Home Panel & Native Artifact Previewer
+        "加载文件预览失败" to "ファイルプレビューの読み込みに失敗",
+        "执行卡片操作失败" to "カード操作の実行に失敗",
+        "文件预览" to "ファイルプレビュー",
+        "已发送给 Hark" to "Hark に送信しました",
+        "分享" to "共有",
+        "预览" to "プレビュー",
+        "源码" to "ソース",
+        "文件较大，当前展示已截断预览" to "ファイルが大きいため、一部を省略して表示しています",
+        "正在加载预览…" to "プレビューを読み込み中…",
+        "二进制文件" to "バイナリファイル",
+        "此文件暂不支持内嵌预览，可分享或使用其他应用打开。" to "このファイルはインラインプレビューに対応していません。共有するか他のアプリで開けます。",
+        "分享 / 打开方式…" to "共有 / 他のアプリで開く…",
+        "此文件需要从电脑端打开" to "このファイルは PC 側から開く必要があります",
+        "待你处理" to "対応が必要",
+        "Hark 实时卡片" to "Hark ライブウィジェット",
+        "建议与灵感" to "おすすめとアイデア",
+        "进行中的目标与项目" to "進行中の目標とプロジェクト",
+        "忽略" to "非表示",
+        "点击预览文件" to "タップしてプレビュー",
     )
 
     internal val rules: List<Pair<Regex, String>> = listOf(
@@ -457,6 +477,11 @@ object UiText {
         Regex("^继续协作失败（HTTP (.+?)）$") to "協働の再開に失敗（HTTP $1）",
         Regex("^加载首页内容失败（HTTP (.+?)）$") to "ホーム内容の読み込みに失敗（HTTP $1）",
         Regex("^执行任务卡片失败（HTTP (.+?)）$") to "アイデアカードの実行に失敗（HTTP $1）",
+        Regex("^加载文件预览失败（HTTP (.+?)）$") to "ファイルプレビューの読み込みに失敗（HTTP $1）",
+        Regex("^执行卡片操作失败（HTTP (.+?)）$") to "カード操作の実行に失敗（HTTP $1）",
+        Regex("^(\\d+) 项待确认$") to "$1 件の確認待ち",
+        Regex("^(\\d+) 个运行中$") to "$1 件実行中",
+        Regex("^显示全部 (\\d+) 项$") to "全 $1 件を表示",
     )
 
 
@@ -820,6 +845,26 @@ object UiText {
         "电脑会话" to "컴퓨터 세션",
         "保险库" to "금고",
         "无纯文本预览" to "텍스트 미리보기 없음",
+        // Task 10: Redesigned Home Panel & Native Artifact Previewer
+        "加载文件预览失败" to "파일 미리보기를 불러오지 못했어요",
+        "执行卡片操作失败" to "카드 작업을 실행하지 못했어요",
+        "文件预览" to "파일 미리보기",
+        "已发送给 Hark" to "Hark에 보냈어요",
+        "分享" to "공유",
+        "预览" to "미리보기",
+        "源码" to "소스",
+        "文件较大，当前展示已截断预览" to "파일이 커서 일부만 미리보기로 표시해요",
+        "正在加载预览…" to "미리보기를 불러오는 중…",
+        "二进制文件" to "바이너리 파일",
+        "此文件暂不支持内嵌预览，可分享或使用其他应用打开。" to "이 파일은 내장 미리보기를 지원하지 않아요. 공유하거나 다른 앱으로 열 수 있어요.",
+        "分享 / 打开方式…" to "공유 / 다른 앱으로 열기…",
+        "此文件需要从电脑端打开" to "이 파일은 데스크톱에서 열어야 해요",
+        "待你处理" to "확인 필요",
+        "Hark 实时卡片" to "Hark 실시간 위젯",
+        "建议与灵感" to "제안 및 아이디어",
+        "进行中的目标与项目" to "진행 중인 목표 및 프로젝트",
+        "忽略" to "닫기",
+        "点击预览文件" to "탭해서 미리보기",
     )
 
     internal val koreanRules: List<Pair<Regex, String>> = listOf(
@@ -892,6 +937,11 @@ object UiText {
         Regex("^继续协作失败（HTTP (.+?)）$") to "협업을 계속하지 못했어요(HTTP $1)",
         Regex("^加载首页内容失败（HTTP (.+?)）$") to "홈 콘텐츠를 불러오지 못했어요(HTTP $1)",
         Regex("^执行任务卡片失败（HTTP (.+?)）$") to "아이디어 카드를 실행하지 못했어요(HTTP $1)",
+        Regex("^加载文件预览失败（HTTP (.+?)）$") to "파일 미리보기를 불러오지 못했어요(HTTP $1)",
+        Regex("^执行卡片操作失败（HTTP (.+?)）$") to "카드 작업을 실행하지 못했어요(HTTP $1)",
+        Regex("^(\\d+) 项待确认$") to "$1건 확인 필요",
+        Regex("^(\\d+) 个运行中$") to "$1개 실행 중",
+        Regex("^显示全部 (\\d+) 项$") to "전체 $1개 보기",
     )
 
     internal val englishPlain: Map<String, String> = mapOf(
@@ -1253,6 +1303,26 @@ object UiText {
         "电脑会话" to "Computer session",
         "保险库" to "Vault",
         "无纯文本预览" to "No text preview available",
+        // Task 10: Redesigned Home Panel & Native Artifact Previewer
+        "加载文件预览失败" to "Couldn't load file preview",
+        "执行卡片操作失败" to "Couldn't run card action",
+        "文件预览" to "File preview",
+        "已发送给 Hark" to "Sent to Hark",
+        "分享" to "Share",
+        "预览" to "Preview",
+        "源码" to "Source",
+        "文件较大，当前展示已截断预览" to "File is large; showing a truncated preview",
+        "正在加载预览…" to "Loading preview…",
+        "二进制文件" to "Binary file",
+        "此文件暂不支持内嵌预览，可分享或使用其他应用打开。" to "Inline preview isn't supported for this file. Share it or open it in another app.",
+        "分享 / 打开方式…" to "Share / Open with…",
+        "此文件需要从电脑端打开" to "Open this file on your desktop",
+        "待你处理" to "Needs you",
+        "Hark 实时卡片" to "Hark Live Widgets",
+        "建议与灵感" to "Suggestions & Ideas",
+        "进行中的目标与项目" to "Active Goals & Projects",
+        "忽略" to "Dismiss",
+        "点击预览文件" to "Tap to preview file",
     )
 
     internal val englishRules: List<Pair<Regex, String>> = listOf(
@@ -1325,6 +1395,11 @@ object UiText {
         Regex("^继续协作失败（HTTP (.+?)）$") to "Couldn't continue goal (HTTP $1)",
         Regex("^加载首页内容失败（HTTP (.+?)）$") to "Couldn't load home surfaces (HTTP $1)",
         Regex("^执行任务卡片失败（HTTP (.+?)）$") to "Couldn't run idea card (HTTP $1)",
+        Regex("^加载文件预览失败（HTTP (.+?)）$") to "Couldn't load file preview (HTTP $1)",
+        Regex("^执行卡片操作失败（HTTP (.+?)）$") to "Couldn't run card action (HTTP $1)",
+        Regex("^(\\d+) 项待确认$") to "$1 need review",
+        Regex("^(\\d+) 个运行中$") to "$1 active",
+        Regex("^显示全部 (\\d+) 项$") to "Show all $1",
     )
 
     fun tr(zh: String): String = tr(zh, language)

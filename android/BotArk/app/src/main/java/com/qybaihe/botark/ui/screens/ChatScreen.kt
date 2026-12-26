@@ -94,6 +94,7 @@ import com.qybaihe.botark.model.AttachmentTooLargeException
 import com.qybaihe.botark.model.ConnectionStatus
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.PendingApprovalItem
+import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedMediaPart
 import com.qybaihe.botark.model.SyncedMessage
@@ -112,6 +113,7 @@ import com.qybaihe.botark.ui.components.MarkdownMessageBody
 import com.qybaihe.botark.ui.components.PendingTemplateFill
 import com.qybaihe.botark.ui.components.PromptTemplateFillDialog
 import com.qybaihe.botark.ui.components.PromptTemplateSlashPopup
+import com.qybaihe.botark.ui.components.RichArtifactPreviewRequest
 import com.qybaihe.botark.ui.components.RichWidgetsSection
 import com.qybaihe.botark.ui.components.TranscriptExportMenu
 import com.qybaihe.botark.ui.components.buildTemplateInsertion
@@ -150,7 +152,18 @@ fun ChatScreen(
     onStop: (SyncedBot) -> Unit,
     onNewSession: (SyncedBot) -> Unit,
     onDecideApproval: (PendingApprovalItem, String) -> Unit,
-    onExportTranscript: (String, String, (Result<TranscriptExportApiResponse>) -> Unit) -> Unit = { _, _, _ -> }
+    onExportTranscript: (String, String, (Result<TranscriptExportApiResponse>) -> Unit) -> Unit = { _, _, _ -> },
+    onOpenArtifactPreview: (
+        provider: String,
+        accountId: String?,
+        path: String?,
+        artifactId: String?,
+        name: String?,
+        mimeType: String?,
+        inlineText: String?,
+        inlineHtml: String?,
+        title: String?
+    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> }
 ) {
     val palette = ArkColors.current
     val context = LocalContext.current
@@ -410,9 +423,16 @@ fun ChatScreen(
                     }
                 }
             } else {
+                val surfaceProvider = when (bot.platformId) {
+                    PlatformId.META_MUSE -> "muse"
+                    PlatformId.HARK -> "hark"
+                    else -> "botark"
+                }
                 items(messages, key = { it.id }) { msg ->
+                    val resolvedAccountId = msg.accountId.takeIf { it.isNotBlank() } ?: bot.activeAccountId
                     MessageBubbleRow(
                         message = msg,
+                        canPreviewRemoteFiles = surfaceProvider == "muse" || surfaceProvider == "hark",
                         onOpenImage = { previewImage = it },
                         onOpenVideo = { part ->
                             scope.launch {
@@ -423,6 +443,34 @@ fun ChatScreen(
                                     attachError = tr("视频正在同步，请稍候重试")
                                 }
                             }
+                        },
+                        onOpenFilePart = { part ->
+                            val fileName = part.name?.takeIf { it.isNotBlank() }
+                                ?: part.path.substringAfterLast('/').takeIf { it.isNotBlank() }
+                            onOpenArtifactPreview(
+                                surfaceProvider,
+                                resolvedAccountId,
+                                part.path.takeIf { it.isNotBlank() },
+                                null,
+                                fileName,
+                                part.mimeType,
+                                null,
+                                null,
+                                fileName
+                            )
+                        },
+                        onPreviewRichArtifact = { req ->
+                            onOpenArtifactPreview(
+                                surfaceProvider,
+                                resolvedAccountId,
+                                req.path,
+                                null,
+                                req.title,
+                                req.mimeType,
+                                req.inlineText,
+                                req.inlineHtml,
+                                req.title
+                            )
                         },
                         onSendOption = { optionText ->
                             val clean = optionText.trim()
@@ -821,8 +869,11 @@ private fun PendingAttachmentChip(
 @Composable
 private fun MessageBubbleRow(
     message: SyncedMessage,
+    canPreviewRemoteFiles: Boolean = false,
     onOpenImage: (ImageBitmap) -> Unit,
     onOpenVideo: (SyncedMediaPart) -> Unit,
+    onOpenFilePart: ((SyncedMediaPart) -> Unit)? = null,
+    onPreviewRichArtifact: ((RichArtifactPreviewRequest) -> Unit)? = null,
     onSendOption: (String) -> Unit = {},
     onOpenUrl: (String) -> Unit = {}
 ) {
@@ -887,12 +938,15 @@ private fun MessageBubbleRow(
                             )
                         }
                         else -> {
+                            val canTapFile = onOpenFilePart != null &&
+                                part.path.isNotBlank() &&
+                                (canPreviewRemoteFiles || part.kind == "file")
                             MediaCardPill(
                                 title = part.name ?: part.path.substringAfterLast('/'),
-                                subtitle = part.mimeType ?: tr("文件附件"),
+                                subtitle = part.mimeType ?: if (canTapFile) tr("点击预览文件") else tr("文件附件"),
                                 isSyncing = false,
                                 isVideo = false,
-                                onClick = null
+                                onClick = if (canTapFile) ({ onOpenFilePart?.invoke(part) }) else null
                             )
                         }
                     }
@@ -929,7 +983,8 @@ private fun MessageBubbleRow(
                     richWidgets = message.richWidgets,
                     optionWidgets = message.widgets,
                     onSendOption = onSendOption,
-                    onOpenUrl = onOpenUrl
+                    onOpenUrl = onOpenUrl,
+                    onPreviewArtifact = onPreviewRichArtifact
                 )
             }
 
