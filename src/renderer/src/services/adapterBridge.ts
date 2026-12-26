@@ -74,7 +74,7 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
       watchdog.touch(bot.id)
       const forwardToRooms = shouldForwardSpontaneousMessage(store, bot, message)
       store.receiveMessage({ ...message, conversationId: bot.id })
-      if (forwardToRooms) appendSpontaneousBotMessage(bot.id, message.text, message.id)
+      if (forwardToRooms) appendSpontaneousBotMessage(bot.id, message.text, message.id, message.sessionId ? { sessionId: message.sessionId } : undefined)
       notifyBotReply(bot, message)
       break
     }

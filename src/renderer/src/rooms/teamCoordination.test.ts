@@ -1,0 +1,147 @@
+import { describe, expect, it } from 'vitest'
+import type { RoomBoard, RoomMember, RoomMessage } from './model'
+import { applyReplyUpdatesToBoard, findBackgroundBoardItems, formatTeamBoardBlock, normalizeRoomBoard } from './teamBoard'
+import {
+  applyClaims,
+  CLAIM_TTL_MS,
+  carryOverClaims,
+  claimKey,
+  classifyTeamBrief,
+  extractClaims,
+  pickRoutedResponder
+} from './teamCoordination'
+
+const member = (botId: string, name: string): RoomMember => ({ botId, name } as RoomMember)
+const hark = member('bot_hark', 'Hark')
+const dot = member('bot_dot', 'Dot')
+const grok = member('bot_grok', 'Grok Bot')
+
+const board = (patch: Partial<RoomBoard> = {}): RoomBoard => ({
+  taskId: 'task-1',
+  brief: 'ship the fix',
+  phase: 'executing',
+  wave: 1,
+  items: [],
+  decisions: [],
+  openQuestions: [],
+  updatedAt: 1,
+  ...patch
+})
+
+describe('classifyTeamBrief', () => {
+  it.each([
+    ['yup go ahead', 'continue'],
+    ['go ahead and do the steps', 'continue'],
+    ['yes go ahead and push', 'continue'],
+    ['app swap done?', 'quick'],
+    ['where is fhe link', 'quick'],
+    ['the link is broken, fix the app', 'full'],
+    ['where is the link?', 'quick'],
+    ['working in background?', 'quick'],
+    ['anything else to improve? specifically in terms of collaboration?', 'full'],
+    ['what do you all think about the platform?', 'full'],
+    ['yes, everyone weigh in', 'full']
+  ])('%s -> %s', (text, kind) => {
+    expect(classifyTeamBrief(text, true)).toBe(kind)
+  })
+
+  it('always runs a full kickoff for the first brief in a room', () => {
+    expect(classifyTeamBrief('yup go ahead', false)).toBe('full')
+    expect(classifyTeamBrief('done?', false)).toBe('full')
+  })
+})
+
+describe('pickRoutedResponder', () => {
+  const messages = [{ id: 'm1', authorBotId: 'bot_grok' }] as RoomMessage[]
+
+  it('sends a go-ahead to the previous lead', () => {
+    expect(pickRoutedResponder('continue', [hark, dot, grok], board({ leadBotId: 'bot_dot' }), messages)).toBe(dot)
+  })
+
+  it('falls back to the last speaker when there was no lead', () => {
+    expect(pickRoutedResponder('continue', [hark, dot, grok], board(), messages)).toBe(grok)
+  })
+
+  it('sends a status question to whoever most recently finished work', () => {
+    const b = board({
+      leadBotId: 'bot_dot',
+      items: [
+        { id: 'a', ownerBotId: 'bot_dot', ownerName: 'Dot', summary: 'x', status: 'done', updatedAt: 5 },
+        { id: 'b', ownerBotId: 'bot_hark', ownerName: 'Hark', summary: 'swapped app', status: 'done', updatedAt: 9 }
+      ]
+    })
+    expect(pickRoutedResponder('quick', [hark, dot, grok], b, messages)).toBe(hark)
+  })
+
+  it('skips members that are offline', () => {
+    expect(pickRoutedResponder('continue', [hark, grok], board({ leadBotId: 'bot_dot' }), messages)).toBe(grok)
+  })
+})
+
+describe('claims', () => {
+  it('reads claim and release lines in both styles, ignoring code fences', () => {
+    const text = ['Claim: swap the BotArk app', '[CLAIM] push branch feat/x', '```', 'Claim: not this', '```', '[RELEASE] old task'].join('\n')
+    expect(extractClaims(text)).toEqual({ claims: ['swap the BotArk app', 'push branch feat/x'], releases: ['old task'] })
+  })
+
+  it('normalizes labels so near-duplicates collide', () => {
+    expect(claimKey('Swap the BotArk app')).toBe(claimKey('swap BotArk app.'))
+  })
+
+  it('keeps the first claim and reports a conflict for the second claimer', () => {
+    const first = applyClaims([], 'bot_hark', 'Hark', 'Claim: swap the BotArk app', 10)
+    const second = applyClaims(first.claims, 'bot_dot', 'Dot', 'Claim: swap BotArk app', 11)
+    expect(second.claims).toHaveLength(1)
+    expect(second.claims[0]).toMatchObject({ ownerBotId: 'bot_hark' })
+    expect(second.conflicts[0]).toContain('already claimed by Hark')
+  })
+
+  it('lets only the owner release a claim', () => {
+    const first = applyClaims([], 'bot_hark', 'Hark', 'Claim: merge PR 2', 10)
+    expect(applyClaims(first.claims, 'bot_dot', 'Dot', '[RELEASE] merge PR 2', 11).claims).toHaveLength(1)
+    expect(applyClaims(first.claims, 'bot_hark', 'Hark', '[RELEASE] merge PR 2', 11).claims).toHaveLength(0)
+  })
+
+  it('carries live claims to the next brief and drops expired ones', () => {
+    const claims = [
+      { key: 'a', label: 'a', ownerBotId: 'x', ownerName: 'X', claimedAt: 0 },
+      { key: 'b', label: 'b', ownerBotId: 'x', ownerName: 'X', claimedAt: CLAIM_TTL_MS }
+    ]
+    expect(carryOverClaims(claims, CLAIM_TTL_MS + 1).map((c) => c.key)).toEqual(['b'])
+  })
+
+  it('records claims and conflicts on the board, shows them, and survives a reload', () => {
+    let b = applyReplyUpdatesToBoard(board(), 'bot_hark', 'Hark', 'Claim: swap the BotArk app\nSwapping now.', 'done', 20)
+    b = applyReplyUpdatesToBoard(b, 'bot_dot', 'Dot', 'Claim: swap BotArk app', 'done', 21)
+    expect(b.claims).toHaveLength(1)
+    expect(b.openQuestions.some((q) => q.includes('already claimed by Hark'))).toBe(true)
+    const room = { title: 'Room', brief: '', members: [hark, dot], board: b } as never
+    expect(formatTeamBoardBlock(room, true)).toContain('swap the BotArk app — Hark')
+    expect(normalizeRoomBoard(JSON.parse(JSON.stringify(b)))?.claims).toEqual(b.claims)
+  })
+
+  it('leaves boards without claims unchanged on reload (older clients)', () => {
+    expect(normalizeRoomBoard(board())).not.toHaveProperty('claims')
+  })
+})
+
+describe('late reply session correlation', () => {
+  const parked = board({
+    items: [
+      { id: 'i1', ownerBotId: 'bot_hark', ownerName: 'Hark', summary: 'bg', status: 'background', updatedAt: 1, sessionId: 'sess_room' }
+    ]
+  })
+
+  it('never completes a parked turn from a reply on a different session', () => {
+    expect(findBackgroundBoardItems(parked, 'bot_hark', { sessionId: 'sess_other_chat' })).toHaveLength(0)
+  })
+
+  it('completes it from a reply on the same session, or one with no session info', () => {
+    expect(findBackgroundBoardItems(parked, 'bot_hark', { sessionId: 'sess_room' })).toHaveLength(1)
+    expect(findBackgroundBoardItems(parked, 'bot_hark')).toHaveLength(1)
+  })
+
+  it('keeps the session through a reload', () => {
+    expect(normalizeRoomBoard(JSON.parse(JSON.stringify(parked)))?.items[0]?.sessionId).toBe('sess_room')
+  })
+})

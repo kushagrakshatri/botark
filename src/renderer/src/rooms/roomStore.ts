@@ -62,6 +62,7 @@ import {
 import { createShardedRoomStorage } from './roomStorage'
 import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
 import { requestedTool } from './toolRequests'
+import { carryOverClaims, classifyTeamBrief, pickRoutedResponder } from './teamCoordination'
 
 export interface RoomTurnProgress {
   turn: number
@@ -2020,15 +2021,24 @@ async function executeTeamMemberTurn(
       useRooms.setState((s) => ({
         rooms: s.rooms.map((r) => {
           if (r.id !== id || !r.board) return r
+          const parked = upsertBoardItem(r.board, {
+            ownerBotId: member.botId,
+            ownerName: member.name,
+            summary: 'Working in background (delivered, awaiting reply)',
+            status: 'background',
+            taskId: r.board.taskId
+          })
+          const sessionId = r.members.find((m) => m.botId === member.botId)?.sessionId
           return {
             ...r,
-            board: upsertBoardItem(r.board, {
-              ownerBotId: member.botId,
-              ownerName: member.name,
-              summary: 'Working in background (delivered, awaiting reply)',
-              status: 'background',
-              taskId: r.board.taskId
-            })
+            board: sessionId
+              ? {
+                  ...parked,
+                  items: parked.items.map((item) =>
+                    item.ownerBotId === member.botId && item.status === 'background' ? { ...item, sessionId } : item
+                  )
+                }
+              : parked
           }
         }),
         ...removeRoomActiveSpeakerPatch(s, id, member.name),
@@ -2409,19 +2419,33 @@ async function runTeamModeBrief(
     openQuestions: [],
     updatedAt: now
   }
+  const priorBoard = room.board
+  const liveClaims = carryOverClaims(priorBoard?.claims, now)
+  if (liveClaims.length) initialBoard = { ...initialBoard, claims: liveClaims }
 
   const mentioned = mentions(text, room.members)
   const mentionedHealthy = mentioned.filter((m) => healthyIds.has(m.botId))
 
-  // Case A: User explicitly @mentions exactly one healthy member -> elect immediately as Lead.
-  if (mentioned.length === 1 && mentionedHealthy.length === 1) {
-    const lead = mentionedHealthy[0]!
+  // Short go-aheads and status questions on an ongoing task go to one member, not a full kickoff.
+  const briefKind = mentioned.length === 0 ? classifyTeamBrief(text, Boolean(priorBoard)) : 'full'
+  const routed = briefKind === 'full'
+    ? undefined
+    : pickRoutedResponder(briefKind, healthyMembers, priorBoard, room.messages.filter((m) => m.id !== message.id))
+
+  // Case A: User explicitly @mentions exactly one healthy member, or a routed follow-up -> one Lead.
+  const directLead = mentioned.length === 1 && mentionedHealthy.length === 1 ? mentionedHealthy[0] : routed
+  if (directLead) {
+    const lead = directLead
     initialBoard = upsertBoardItem(
       { ...initialBoard, leadBotId: lead.botId, phase: 'executing', wave: 1 },
       {
         ownerBotId: lead.botId,
         ownerName: lead.name,
-        summary: 'Elected Lead (direct @mention)',
+        summary: routed
+          ? briefKind === 'continue'
+            ? 'Continuing the task (routed go-ahead)'
+            : 'Answering status question (routed)'
+          : 'Elected Lead (direct @mention)',
         status: 'running',
         updatedAt: now
       }

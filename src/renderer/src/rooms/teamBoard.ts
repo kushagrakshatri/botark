@@ -11,6 +11,7 @@ import {
   type RoomMember
 } from './model'
 import { sanitizeArtifactPath, sanitizeArtifactUrl, sliceSafe } from './roomMemory'
+import { applyClaims, normalizeClaims } from './teamCoordination'
 
 export const MAX_LEAD_HISTORY = 32
 const MAX_BOARD_ITEMS = 32
@@ -301,6 +302,8 @@ export interface BoardItemCorrelation {
   taskId?: string
   itemId?: string
   attemptId?: string
+  /** Session the late reply arrived on, when the platform reports one. */
+  sessionId?: string
 }
 
 const TERMINAL_BOARD_STATUSES = new Set<RoomBoardItemStatus>(['done', 'failed', 'skipped'])
@@ -338,6 +341,8 @@ export function boardItemMatchesCorrelation(
   board: RoomBoard,
   correlation?: BoardItemCorrelation
 ): boolean {
+  // A reply from a different session than the parked turn is unrelated, even with no other correlation.
+  if (item.sessionId && correlation?.sessionId && item.sessionId !== correlation.sessionId) return false
   if (!correlation) return true
   if (correlation.itemId && item.id !== correlation.itemId) return false
   if (correlation.attemptId && item.attemptId !== correlation.attemptId) return false
@@ -443,10 +448,16 @@ export function completeBackgroundBoardItem(
     ...(artifactUrl ? { artifactUrl } : {}),
     updatedAt: now
   })
+  const claimed = applyClaims(withItem.claims, ownerBotId, ownerName, replyText, now)
   return {
     ...withItem,
     decisions: mergeUniqueStrings(withItem.decisions, extracted.decisions, MAX_BOARD_DECISIONS),
-    openQuestions: mergeUniqueStrings(withItem.openQuestions, extracted.openQuestions, MAX_BOARD_QUESTIONS),
+    openQuestions: mergeUniqueStrings(
+      withItem.openQuestions,
+      [...extracted.openQuestions, ...claimed.conflicts.map((c) => cleanEntry(c, MAX_BOARD_ENTRY_CHARS))],
+      MAX_BOARD_QUESTIONS
+    ),
+    ...(claimed.claims.length ? { claims: claimed.claims } : withItem.claims ? { claims: [] } : {}),
     updatedAt: now
   }
 }
@@ -470,10 +481,16 @@ export function applyReplyUpdatesToBoard(
     ...(artifactUrl ? { artifactUrl } : {}),
     updatedAt: now
   })
+  const claimed = applyClaims(withItem.claims, ownerBotId, ownerName, replyText, now)
   return {
     ...withItem,
     decisions: mergeUniqueStrings(withItem.decisions, extracted.decisions, MAX_BOARD_DECISIONS),
-    openQuestions: mergeUniqueStrings(withItem.openQuestions, extracted.openQuestions, MAX_BOARD_QUESTIONS),
+    openQuestions: mergeUniqueStrings(
+      withItem.openQuestions,
+      [...extracted.openQuestions, ...claimed.conflicts.map((c) => cleanEntry(c, MAX_BOARD_ENTRY_CHARS))],
+      MAX_BOARD_QUESTIONS
+    ),
+    ...(claimed.claims.length ? { claims: claimed.claims } : withItem.claims ? { claims: [] } : {}),
     updatedAt: now
   }
 }
@@ -523,6 +540,10 @@ export function formatTeamBoardBlock(
         lines.push(`- ${item.ownerName} (${PLAIN_STATUS_LABELS[item.status]}): ${item.summary}${artifact}`)
       }
     }
+    if (board.claims?.length) {
+      lines.push('Claimed actions (only the claimer does these; others review):')
+      for (const c of board.claims.slice(-8)) lines.push(`- ${c.label} — ${c.ownerName}`)
+    }
     if (board.decisions.length > 0) {
       lines.push('Decisions so far:')
       for (const d of board.decisions.slice(-8)) lines.push(`- ${d}`)
@@ -541,6 +562,10 @@ export function formatTeamBoardBlock(
         const artifact = item.artifactUrl ? ` · Artifact: ${item.artifactUrl}` : ''
         lines.push(`- @${item.ownerName} [${item.status}]: ${item.summary}${artifact}`)
       }
+    }
+    if (board.claims?.length) {
+      lines.push('Claims (do not duplicate; review instead):')
+      for (const c of board.claims.slice(-8)) lines.push(`- ${c.label} — @${c.ownerName}`)
     }
     if (board.decisions.length > 0) {
       lines.push('Decisions:')
@@ -591,6 +616,7 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
               : undefined
           const itemTaskId = optionalId(item.taskId)
           const attemptId = optionalId(item.attemptId)
+          const itemSessionId = optionalId(item.sessionId)
           return {
             id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : createId('item'),
             ownerBotId,
@@ -600,6 +626,7 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
             ...(artifactUrl ? { artifactUrl } : {}),
             ...(itemTaskId ? { taskId: itemTaskId } : {}),
             ...(attemptId ? { attemptId } : {}),
+            ...(itemSessionId ? { sessionId: itemSessionId } : {}),
             updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : updatedAt
           }
         })
@@ -619,6 +646,8 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
         .slice(-MAX_BOARD_QUESTIONS)
     : []
 
+  const claims = normalizeClaims(rec.claims)
+
   return {
     taskId,
     brief,
@@ -628,6 +657,7 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
     items,
     decisions,
     openQuestions,
+    ...(claims ? { claims } : {}),
     updatedAt
   }
 }

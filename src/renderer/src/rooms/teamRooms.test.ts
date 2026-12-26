@@ -271,6 +271,37 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(room.leadHistory).toEqual(['bot_hark'])
   })
 
+  it('routes a short go-ahead to the previous lead and a status question to the last finisher, without a kickoff', async () => {
+    const roster = makeRoster().slice(0, 3)
+    const called: string[] = []
+    setupTeamRoom({
+      roster,
+      handler: async (member) => {
+        called.push(member.botId)
+        return member.botId === 'bot_dot'
+          ? '[FINAL]\nClaim: swap the BotArk app\nSwapped; PID 91523.'
+          : '[FINAL]\nDone.'
+      }
+    })
+
+    await submitBrief('room_team', '@Dot plan the release')
+    called.length = 0
+    await submitBrief('room_team', 'yup go ahead')
+    expect(called).toEqual(['bot_dot'])
+    expect(useRooms.getState().rooms[0]!.board?.claims?.[0]).toMatchObject({ ownerBotId: 'bot_dot' })
+
+    called.length = 0
+    await submitBrief('room_team', 'app swap done?')
+    expect(called).toEqual(['bot_dot'])
+    // The claim survives into the next brief so nobody else repeats the swap.
+    expect(useRooms.getState().rooms[0]!.board?.claims?.[0]?.label).toBe('swap the BotArk app')
+
+    called.length = 0
+    await submitBrief('room_team', 'what should we improve next for collaboration?')
+    // An open-ended brief still gets a full parallel kickoff.
+    expect(new Set(called)).toEqual(new Set(['bot_dot', 'bot_muse', 'bot_hark']))
+  })
+
   it('dispatches 3 peers concurrently from Elected Lead and returns control to Lead ONLY ONCE after all 3 settle', async () => {
     const roster = makeRoster() // Dot, Muse, Hark, Hermes
     const peerGates = {

@@ -18,6 +18,7 @@ import type { ChatMediaPart } from '@/types'
 import { t, translate } from '@/lib/i18n'
 import type { Locale } from '@/store/prefsStore'
 import { formatTeamBoardBlock } from './teamBoard'
+import { TEAM_WORKING_RULES_PLAIN, TEAM_WORKING_RULES_PROTOCOL } from './teamCoordination'
 
 export { advanceRoomMemory } from './roomMemory'
 export type { RoomMemory, RoomPromptBudget, RoomPromptBudgetPreset, TurnPromptOptions } from './roomMemory'
@@ -123,6 +124,18 @@ export interface RoomBoardItem {
   taskId?: string
   /** Optional in-flight attempt id stamped when a turn is parked as background. */
   attemptId?: string
+  /** Optional member session the parked turn was sent on; late replies from another session never complete it. */
+  sessionId?: string
+}
+
+/** A member's claim on an action (push, build, swap...), so no one else performs it too. */
+export interface RoomBoardClaim {
+  /** Normalized label used for matching. */
+  key: string
+  label: string
+  ownerBotId: string
+  ownerName: string
+  claimedAt: number
 }
 
 export interface RoomBoard {
@@ -134,6 +147,8 @@ export interface RoomBoard {
   items: RoomBoardItem[]
   decisions: string[]
   openQuestions: string[]
+  /** Optional, additive: live action claims carried across briefs. */
+  claims?: RoomBoardClaim[]
   updatedAt: number
 }
 
@@ -569,10 +584,10 @@ export function turnPrompt(
   const teamFrame = isTeam
     ? plainAssistant
       ? teamPhase === 'kickoff'
-        ? 'Please help with the user’s request below. Share your sharpest angle, risks, or evidence concisely, and state the concrete part you propose to own. Skip filler pleasantries.'
+        ? `Please help with the user’s request below. Share your sharpest angle, risks, or evidence concisely, and state the concrete part you propose to own. Skip filler pleasantries.\n\n${TEAM_WORKING_RULES_PLAIN}`
         : isTeamLead
-          ? 'You are leading this task for the team. Coordinate teammates by @Name when parallel input or review is needed, or provide a clear final synthesis covering consensus, disagreements, artifacts, and next action.'
-          : 'Please focus directly on executing or critiquing your assigned part of the user’s request using the team status and discussion below. Skip filler pleasantries; your output will be folded into the lead’s next review.'
+          ? `You are leading this task for the team. Coordinate teammates by @Name when parallel input or review is needed, or provide a clear final synthesis covering consensus, disagreements, artifacts, and next action.\n\n${TEAM_WORKING_RULES_PLAIN}`
+          : `Please focus directly on executing or critiquing your assigned part of the user’s request using the team status and discussion below. Skip filler pleasantries; your output will be folded into the lead’s next review.\n\n${TEAM_WORKING_RULES_PLAIN}`
       : [
           `Collaboration room: ${room.title}. You are @${member.name}.`,
           `Members: ${room.members.map((m) => '@' + m.name).join(', ')}.`,
@@ -585,7 +600,8 @@ export function turnPrompt(
                   `Bot IDs: ${botIds}.`,
                   'Emit [FINAL] on its own first line ONLY when synthesizing the final output (Consensus · Disagreements · Artifacts · Next Action).'
                 ].join('\n\n')
-              : `Focus directly on executing or critiquing your assigned piece (no filler pleasantries). Your output returns automatically to the Elected Lead${teamLeadMember ? ` (@${teamLeadMember.name})` : ''} once this parallel wave settles. Optional board lines: [DECISION] ..., [QUESTION] ..., [ARTIFACT] <url>.`
+              : `Focus directly on executing or critiquing your assigned piece (no filler pleasantries). Your output returns automatically to the Elected Lead${teamLeadMember ? ` (@${teamLeadMember.name})` : ''} once this parallel wave settles. Optional board lines: [DECISION] ..., [QUESTION] ..., [ARTIFACT] <url>.`,
+          TEAM_WORKING_RULES_PROTOCOL
         ].filter(Boolean).join('\n\n')
     : undefined
 
