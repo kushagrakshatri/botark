@@ -68,7 +68,12 @@ import {
   submitBrief,
   useRooms
 } from '@/rooms/roomStore'
-import { executeMobileIdeaCard, fetchMobileSurfaces } from './mobileSurfaces'
+import {
+  executeMobileIdeaCard,
+  fetchMobileSurfaces,
+  previewMobileSurfaceFile,
+  runMobileHarkCardAction
+} from './mobileSurfaces'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import {
@@ -767,6 +772,12 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
   const unsubscribeExecuteIdeaCard = mobileSync.onExecuteIdeaCardCommand?.((command) =>
     executeMobileIdeaCard(command)
   )
+  const unsubscribeSurfaceFilePreview = mobileSync.onSurfaceFilePreviewCommand?.((command) =>
+    previewMobileSurfaceFile(command)
+  )
+  const unsubscribeHarkCardAction = mobileSync.onHarkCardActionCommand?.((command) =>
+    runMobileHarkCardAction(command)
+  )
 
   // Execute the remaining commands sent from paired devices.
   const unsubCommands = mobileSync.onCommand((cmd) => {
@@ -899,6 +910,8 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     unsubscribeExportTranscript?.()
     unsubscribeSurfaces?.()
     unsubscribeExecuteIdeaCard?.()
+    unsubscribeSurfaceFilePreview?.()
+    unsubscribeHarkCardAction?.()
     unsubCommands()
     unsubState()
     unsubDispatchDecisions?.()

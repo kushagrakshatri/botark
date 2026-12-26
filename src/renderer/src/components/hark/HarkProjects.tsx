@@ -10,6 +10,7 @@ import {
   Loader2,
   Plus
 } from 'lucide-react'
+import { filterCleanHarkProjects } from '@shared/harkHomeCards'
 import {
   HARK_PROJECTS_POLL_MS,
   harkProjects,
@@ -27,6 +28,7 @@ import { MENU_SURFACE } from '@/components/ui/Menu'
 import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { useOverlayLock } from '@/lib/overlay'
+import { useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
 
 async function rpc(request: HarkRpcRequest) {
@@ -37,9 +39,18 @@ async function rpc(request: HarkRpcRequest) {
 
 const PROJECTS_CHANGED = 'bothub:hark-projects'
 
-export function HarkProjects({ botId, compact }: { botId: string; compact?: boolean }) {
+export function HarkProjects({
+  botId,
+  compact,
+  hideRoomThreads = false
+}: {
+  botId: string
+  compact?: boolean
+  hideRoomThreads?: boolean
+}) {
   useDesktopLocale()
   const bot = useBotStore((s) => s.bots.find((b) => b.id === botId))!
+  const rooms = useRooms((s) => s.rooms)
   const accountId = bot.activeAccountId
   const connected = useBotStore((s) =>
     ['online', 'busy'].includes(s.accounts[accountId]?.status ?? '')
@@ -125,7 +136,13 @@ export function HarkProjects({ botId, compact }: { botId: string; compact?: bool
     }
   }, [accountId, connected, revision])
 
-  const projects = mergePendingHarkProjects(serverProjects, pending, Date.now())
+  const mergedProjects = mergePendingHarkProjects(serverProjects, pending, Date.now())
+  const projects = hideRoomThreads
+    ? filterCleanHarkProjects(
+        mergedProjects,
+        rooms.map((r) => r.title)
+      )
+    : mergedProjects
 
   useEffect(() => {
     const hark = getBridge()?.hark

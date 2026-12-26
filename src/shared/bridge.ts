@@ -110,6 +110,8 @@ import type {
   MobileBridgeLiveEvent,
   MobileExecuteIdeaCardCommand,
   MobileExecuteIdeaCardResult,
+  MobileHarkCardActionCommand,
+  MobileHarkCardActionResult,
   MobileRelayCommand,
   MobileRoomCreateCommand,
   MobileRoomCreateResult,
@@ -118,6 +120,8 @@ import type {
   MobileRoomSendConclusionResult,
   MobileSendCommand,
   MobileSendResult,
+  MobileSurfaceFilePreviewCommand,
+  MobileSurfaceFilePreviewResult,
   MobileSurfacesCommand,
   MobileSurfacesResult,
   MobileSyncStateView,
@@ -394,6 +398,16 @@ export interface MobileSyncBridge {
     listener: (
       command: MobileExecuteIdeaCardCommand
     ) => Promise<MobileExecuteIdeaCardResult> | MobileExecuteIdeaCardResult
+  ): () => void
+  onSurfaceFilePreviewCommand?(
+    listener: (
+      command: MobileSurfaceFilePreviewCommand
+    ) => Promise<MobileSurfaceFilePreviewResult> | MobileSurfaceFilePreviewResult
+  ): () => void
+  onHarkCardActionCommand?(
+    listener: (
+      command: MobileHarkCardActionCommand
+    ) => Promise<MobileHarkCardActionResult> | MobileHarkCardActionResult
   ): () => void
 }
 

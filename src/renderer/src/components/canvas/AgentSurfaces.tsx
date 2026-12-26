@@ -186,7 +186,11 @@ export function AgentHomeSurfaces({ hark, muse }: AgentSurfacesProps) {
           resetKey={`hark-home:${selectedHark.accountId}`}
         >
           <HarkHomeCardsSection accountId={selectedHark.accountId} botId={selectedHark.botId} />
-          <HarkConversationsSection accountId={selectedHark.accountId} botId={selectedHark.botId} />
+          <HarkConversationsSection
+            accountId={selectedHark.accountId}
+            botId={selectedHark.botId}
+            hideRoomThreads
+          />
         </SurfaceCard>
       )}
       {selectedMuse && (

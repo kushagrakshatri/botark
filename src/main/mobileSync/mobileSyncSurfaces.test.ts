@@ -1,9 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS,
+  MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES,
   parsePairingUri,
   type MobileExecuteIdeaCardCommand,
   type MobileExecuteIdeaCardResult,
+  type MobileHarkCardActionCommand,
+  type MobileHarkCardActionResult,
   type MobileRelayCommand,
+  type MobileSurfaceFilePreviewCommand,
+  type MobileSurfaceFilePreviewResult,
   type MobileSurfacesCommand,
   type MobileSurfacesResponse,
   type MobileSurfacesResult
@@ -17,6 +23,8 @@ vi.mock('electron', () => ({
 
 import {
   validateExecuteIdeaCardCommandResult,
+  validateHarkCardActionCommandResult,
+  validateSurfaceFilePreviewCommandResult,
   validateSurfacesCommandResult
 } from './mobileSyncIpc'
 import { MobileSyncServer } from './mobileSyncServer'
@@ -327,5 +335,286 @@ describe('Mobile Sync: Room goal actions + Unified Agent Surfaces endpoints', ()
       message: 'Upstream rejected'
     })
     expect(validateExecuteIdeaCardCommandResult({ ok: false, status: 418, code: 'bad', message: 'no' })).toBeNull()
+
+    // Validate extended surface item fields (widgetHtml, cardKind, actions, fileRef, preview_file)
+    const richSurfaces: MobileSurfacesResponse = {
+      ...valid,
+      home: [
+        {
+          key: 'hark_home',
+          title: 'Hark Home',
+          provider: 'hark',
+          status: 'ok',
+          items: [
+            {
+              id: 'w1',
+              title: 'Santa Clara County, CA',
+              body: '56°F · Moderate Rain',
+              provider: 'hark',
+              cardKind: 'widget',
+              widgetHtml: '<div>56°F</div>',
+              refreshable: true,
+              actions: [{ id: 'a1', label: 'Details', type: 'prompt', prompt: 'Show details' }],
+              actionKind: 'open_bot'
+            }
+          ]
+        }
+      ],
+      files: [
+        {
+          key: 'muse_files',
+          title: 'Muse Files',
+          provider: 'muse',
+          status: 'ok',
+          items: [
+            {
+              id: 'artifact:1',
+              title: 'deck.html',
+              provider: 'muse',
+              cardKind: 'artifact',
+              actionKind: 'preview_file',
+              fileRef: { artifactId: '1', name: 'deck.html', mimeType: 'text/html' }
+            }
+          ]
+        }
+      ]
+    }
+    expect(validateSurfacesCommandResult(richSurfaces)).toEqual(richSurfaces)
+
+    // Validate file-preview and hark-card-action IPC validators
+    expect(
+      validateSurfaceFilePreviewCommandResult({
+        ok: true,
+        name: 'notes.md',
+        mimeType: 'text/markdown',
+        kind: 'markdown',
+        text: '# Hello'
+      })
+    ).toEqual({
+      ok: true,
+      name: 'notes.md',
+      mimeType: 'text/markdown',
+      kind: 'markdown',
+      text: '# Hello'
+    })
+    expect(
+      validateSurfaceFilePreviewCommandResult({
+        ok: true,
+        name: 'notes.md',
+        mimeType: 'text/plain',
+        kind: 'invalid_kind'
+      })
+    ).toBeNull()
+    expect(validateHarkCardActionCommandResult({ ok: true, message: 'Dismissed' })).toEqual({
+      ok: true,
+      message: 'Dismissed'
+    })
+    expect(validateHarkCardActionCommandResult({ ok: false, status: 418, code: 'bad', message: 'no' })).toBeNull()
+  })
+
+  it('requires bearer auth, validates provider/paths, and enforces size bounds on GET /api/mobile/v1/surfaces/file-preview', async () => {
+    const received: MobileSurfaceFilePreviewCommand[] = []
+    server = new MobileSyncServer({
+      defaultPort: 0,
+      hostName: 'Test',
+      onSurfaceFilePreview: async (cmd): Promise<MobileSurfaceFilePreviewResult> => {
+        received.push(cmd)
+        if (cmd.artifactId === 'oversized_text') {
+          return {
+            ok: true,
+            name: 'huge.txt',
+            mimeType: 'text/plain',
+            kind: 'text',
+            text: 'a'.repeat(MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES + 1_024)
+          }
+        }
+        if (cmd.artifactId === 'oversized_img') {
+          return {
+            ok: true,
+            name: 'huge.png',
+            mimeType: 'image/png',
+            kind: 'image',
+            dataBase64: 'B'.repeat(MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS + 100)
+          }
+        }
+        if (cmd.provider === 'hark') {
+          return {
+            ok: true,
+            name: cmd.name || 'report.md',
+            mimeType: 'text/markdown',
+            kind: 'markdown',
+            text: '# Hark Report'
+          }
+        }
+        return {
+          ok: true,
+          name: cmd.name || 'deck.html',
+          mimeType: 'text/html',
+          kind: 'html',
+          html: '<h1>Muse Deck</h1>'
+        }
+      }
+    })
+    const { base, deviceToken } = await pair(server)
+
+    // Unauthenticated request rejected with 401
+    expect(
+      (await fetch(`${base}/api/mobile/v1/surfaces/file-preview?provider=muse&accountId=acc_1&artifactId=art_1`)).status
+    ).toBe(401)
+
+    // Invalid provider / unsafe paths rejected with 400
+    for (const qs of [
+      'provider=unknown&accountId=acc_1&path=foo.txt',
+      'provider=muse&path=foo.txt',
+      'provider=muse&accountId=acc_1&path=../../etc/passwd',
+      'provider=muse&accountId=acc_1&path=..%2Fsecret.txt',
+      'provider=hark&accountId=acc_1&path=file:///etc/passwd',
+      'provider=hark&accountId=acc_1&path=javascript:alert(1)'
+    ]) {
+      const bad = await fetch(`${base}/api/mobile/v1/surfaces/file-preview?${qs}`, {
+        headers: { Authorization: `Bearer ${deviceToken}` }
+      })
+      expect(bad.status).toBe(400)
+      expect(await bad.json()).toMatchObject({ ok: false, code: 'invalid_request' })
+    }
+    expect(received).toEqual([])
+
+    // Muse artifact preview succeeds
+    const museRes = await fetch(
+      `${base}/api/mobile/v1/surfaces/file-preview?provider=muse&accountId=acc_muse&artifactId=art_1&name=deck.html&mimeType=text/html`,
+      { headers: { Authorization: `Bearer ${deviceToken}` } }
+    )
+    expect(museRes.status).toBe(200)
+    expect(await museRes.json()).toEqual({
+      ok: true,
+      name: 'deck.html',
+      mimeType: 'text/html',
+      kind: 'html',
+      html: '<h1>Muse Deck</h1>'
+    })
+
+    // Hark artifact preview succeeds
+    const harkRes = await fetch(
+      `${base}/api/mobile/v1/surfaces/file-preview?provider=hark&accountId=acc_hark&artifactId=s3_1&name=report.md`,
+      { headers: { Authorization: `Bearer ${deviceToken}` } }
+    )
+    expect(harkRes.status).toBe(200)
+    expect(await harkRes.json()).toEqual({
+      ok: true,
+      name: 'report.md',
+      mimeType: 'text/markdown',
+      kind: 'markdown',
+      text: '# Hark Report'
+    })
+
+    // Size bounds enforced by server even if handler returns oversized payloads
+    const hugeTextRes = await fetch(
+      `${base}/api/mobile/v1/surfaces/file-preview?provider=muse&accountId=acc_muse&artifactId=oversized_text`,
+      { headers: { Authorization: `Bearer ${deviceToken}` } }
+    )
+    expect(hugeTextRes.status).toBe(200)
+    const hugeTextJson = (await hugeTextRes.json()) as { ok: true; text: string; truncated: boolean }
+    expect(hugeTextJson.truncated).toBe(true)
+    expect(Buffer.byteLength(hugeTextJson.text, 'utf8')).toBeLessThanOrEqual(
+      MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES
+    )
+
+    const hugeImgRes = await fetch(
+      `${base}/api/mobile/v1/surfaces/file-preview?provider=hark&accountId=acc_hark&artifactId=oversized_img`,
+      { headers: { Authorization: `Bearer ${deviceToken}` } }
+    )
+    expect(hugeImgRes.status).toBe(200)
+    expect(await hugeImgRes.json()).toEqual({
+      ok: true,
+      name: 'huge.png',
+      mimeType: 'image/png',
+      kind: 'binary',
+      truncated: true
+    })
+  })
+
+  it('requires bearer auth, validates input, and delegates POST /api/mobile/v1/surfaces/hark-card-action', async () => {
+    const actions: MobileHarkCardActionCommand[] = []
+    server = new MobileSyncServer({
+      defaultPort: 0,
+      hostName: 'Test',
+      onHarkCardAction: async (cmd): Promise<MobileHarkCardActionResult> => {
+        actions.push(cmd)
+        if (cmd.cardId === 'missing') {
+          return { ok: false, status: 404, code: 'not_found', message: 'Card not found' }
+        }
+        return { ok: true, message: `Handled ${cmd.kind}` }
+      }
+    })
+    const { base, deviceToken } = await pair(server)
+
+    // Unauthenticated request rejected with 401
+    expect(
+      (
+        await fetch(`${base}/api/mobile/v1/surfaces/hark-card-action`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accountId: 'acc_hark', cardId: 'c1', kind: 'dismiss' })
+        })
+      ).status
+    ).toBe(401)
+
+    // Invalid payloads rejected with 400
+    for (const badBody of [
+      {},
+      { accountId: '', cardId: 'c1', kind: 'dismiss' },
+      { accountId: 'acc_hark', cardId: 'c1', kind: 'unknown' },
+      { accountId: 'acc_hark', cardId: 'c1', kind: 'prompt' },
+      { accountId: 'acc_hark', cardId: 'c1', kind: 'prompt', prompt: '   ' }
+    ]) {
+      const res = await fetch(`${base}/api/mobile/v1/surfaces/hark-card-action`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(badBody)
+      })
+      expect(res.status).toBe(400)
+      expect(await res.json()).toMatchObject({ ok: false, code: 'invalid_request' })
+    }
+    expect(actions).toEqual([])
+
+    // Dismiss, refresh, and prompt all succeed
+    for (const payload of [
+      { accountId: 'acc_hark', cardId: 'c1', kind: 'dismiss' },
+      { accountId: 'acc_hark', cardId: 'c1', kind: 'refresh' },
+      { accountId: 'acc_hark', botId: 'bot_hark', cardId: 'c1', kind: 'prompt', prompt: 'Show forecast' }
+    ]) {
+      const res = await fetch(`${base}/api/mobile/v1/surfaces/hark-card-action`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+      })
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ ok: true, message: `Handled ${payload.kind}` })
+    }
+
+    // Handler 404 propagates cleanly
+    const notFoundRes = await fetch(`${base}/api/mobile/v1/surfaces/hark-card-action`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ accountId: 'acc_hark', cardId: 'missing', kind: 'dismiss' })
+    })
+    expect(notFoundRes.status).toBe(404)
+    expect(await notFoundRes.json()).toEqual({ ok: false, code: 'not_found', message: 'Card not found' })
+
+    expect(actions).toEqual([
+      { accountId: 'acc_hark', cardId: 'c1', kind: 'dismiss' },
+      { accountId: 'acc_hark', cardId: 'c1', kind: 'refresh' },
+      { accountId: 'acc_hark', botId: 'bot_hark', cardId: 'c1', kind: 'prompt', prompt: 'Show forecast' },
+      { accountId: 'acc_hark', cardId: 'missing', kind: 'dismiss' }
+    ])
   })
 })

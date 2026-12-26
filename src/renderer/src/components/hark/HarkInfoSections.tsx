@@ -2,7 +2,7 @@ import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { HarkProjects } from './HarkProjects'
 import { HarkScreenshot } from './HarkScreenshot'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Download, FileText, Globe, KeyRound, Monitor, ShieldAlert, Terminal } from 'lucide-react'
+import { Download, ExternalLink, FileText, Globe, KeyRound, Monitor, RefreshCw, ShieldAlert, Terminal } from 'lucide-react'
 import { EmptyLine, Section } from '@/components/info/Section'
 import { Button } from '@/components/ui/Button'
 import { ConnectorIcon } from '@/components/ui/ConnectorIcon'
@@ -12,6 +12,7 @@ import { getBridge } from '@/lib/bridge'
 import { harkRpc } from '@adapters/hark/harkRequests'
 import { createId } from '@shared/id'
 import { currentHarkBrowser, harkScreenshotReference } from '@shared/harkBrowserPreview'
+import { parseHarkHomeCards, type ParsedHarkHomeCard } from '@shared/harkHomeCards'
 import { asObj, str } from '@shared/parse'
 import { cleanSidebarError } from '@/lib/sidebarCompat'
 import { useBotStore } from '@/store/botStore'
@@ -181,6 +182,10 @@ export function HarkBillingSection({ accountId }: { accountId: string }) {
   )
 }
 
+function buildHarkWidgetSrcDoc(widgetHtml: string): string {
+  return `<!doctype html><html><head><meta charset="utf-8"/><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;"><style>html,body{margin:0;padding:8px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:12px;line-height:1.4;color:#111827;background:#ffffff;overflow-x:hidden;overflow-y:auto;}@media (prefers-color-scheme: dark){html,body{color:#f3f4f6;background:#18181b;}}img{max-width:100%;height:auto;}</style></head><body>${widgetHtml}</body></html>`
+}
+
 /**
  * 2. Hark Home Cards & Proactive Actions (`/home/cards`, `/act`, `/dismiss`, `/refresh`)
  */
@@ -188,16 +193,7 @@ export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; 
   useDesktopLocale()
   const connected = useHarkConnected(accountId)
   const sendMessage = useBotStore((s) => s.sendMessage)
-  const [cards, setCards] = useState<
-    Array<{
-      id: string
-      kind: string
-      title: string
-      subtitle?: string
-      taskPrompt?: string
-      provider?: string
-    }>
-  >([])
+  const [cards, setCards] = useState<ParsedHarkHomeCard[]>([])
   const [loading, setLoading] = useState(false)
   const [busyId, setBusyId] = useState<string>()
 
@@ -207,34 +203,7 @@ export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; 
       const raw = await callHark(accountId, '/home/cards', {
         query: { widgetRuntimeVersion: '3.1.0' }
       })
-      const o = asObj(raw) || {}
-      const list = Array.isArray(o['cards']) ? o['cards'] : []
-      const parsed: typeof cards = []
-      for (const item of list) {
-        const c = asObj(item)
-        if (!c) continue
-        const id = str(c['id'])
-        const kind = str(c['kind'])
-        const payload = asObj(c['payload']) || {}
-        const action = str(payload['action'])
-        const sentence = str(payload['sentence'])
-        const title =
-          action && sentence
-            ? `${action} ${sentence}`
-            : str(payload['title'] ?? payload['headline'] ?? c['dedupKey'] ?? kind)
-        const subtitle = str(payload['reason'] ?? payload['description'] ?? '') || undefined
-        const taskPrompt = str(payload['task'] ?? '') || (action && sentence ? `${action} ${sentence}` : undefined)
-        const providers = Array.isArray(payload['providers']) ? payload['providers'] : []
-        parsed.push({
-          id,
-          kind,
-          title,
-          subtitle,
-          taskPrompt,
-          provider: typeof providers[0] === 'string' ? providers[0] : undefined
-        })
-      }
-      setCards(parsed)
+      setCards(parseHarkHomeCards(raw))
     } catch {
       setCards([])
     } finally {
@@ -259,6 +228,19 @@ export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; 
     }
   }
 
+  const refreshCard = async (id: string) => {
+    setBusyId(id)
+    try {
+      await callHark(accountId, `/home/cards/${encodeURIComponent(id)}/refresh`, {
+        method: 'POST',
+        body: {}
+      })
+      await refresh()
+    } finally {
+      setBusyId(undefined)
+    }
+  }
+
   if (cards.length === 0 && !loading) return null
 
   return (
@@ -267,29 +249,110 @@ export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; 
       count={cards.length || undefined}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
-      <div className="flex flex-col gap-1.5 text-[12px]">
-        {cards.map((c) => (
-          <div key={c.id} className="rounded-lg border border-line bg-surface p-2.5">
-            <p className="font-medium text-ink">{c.title}</p>
-            {c.subtitle && <p className="mt-0.5 text-[11px] text-ink-secondary">{c.subtitle}</p>}
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {c.taskPrompt && (
+      <div className="flex flex-col gap-2 text-[12px]">
+        {cards.map((c) => {
+          const isBusy = busyId === c.id
+          if (c.cardKind === 'widget') {
+            return (
+              <div key={c.id} className="rounded-lg border border-line bg-surface p-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="min-w-0 font-medium text-ink">{c.title}</p>
+                  {c.attribution && (
+                    <span className="shrink-0 rounded-full bg-hover px-2 py-0.5 text-[10px] font-medium text-ink-secondary">
+                      {c.attribution}
+                    </span>
+                  )}
+                </div>
+                {c.summary && <p className="mt-1 text-[11.5px] leading-4 text-ink-secondary">{c.summary}</p>}
+                {c.widgetHtml && (
+                  <iframe
+                    title={c.title}
+                    sandbox=""
+                    srcDoc={buildHarkWidgetSrcDoc(c.widgetHtml)}
+                    className="mt-2 h-40 w-full rounded-md border border-line bg-canvas"
+                  />
+                )}
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  {c.actions.map((act) =>
+                    act.type === 'prompt' && act.prompt ? (
+                      <Button
+                        key={act.id}
+                        size="sm"
+                        variant="primary"
+                        disabled={isBusy}
+                        onClick={() => void sendMessage(botId, act.prompt!)}
+                      >
+                        {act.label}
+                      </Button>
+                    ) : act.type === 'open_url' && act.url ? (
+                      <Button
+                        key={act.id}
+                        size="sm"
+                        variant="secondary"
+                        disabled={isBusy}
+                        onClick={() => {
+                          window.open(act.url, '_blank', 'noopener,noreferrer')
+                        }}
+                      >
+                        <ExternalLink className="mr-1 size-3" aria-hidden />
+                        {act.label}
+                      </Button>
+                    ) : null
+                  )}
+                  {c.refreshable && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={isBusy}
+                      onClick={() => void refreshCard(c.id)}
+                    >
+                      <RefreshCw className="mr-1 size-3" aria-hidden />
+                      {desktopCopy("刷新", "Refresh")}
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={isBusy}
+                    onClick={() => void dismissCard(c.id)}
+                  >
+                    {desktopCopy("忽略", "Dismiss")}
+                  </Button>
+                </div>
+              </div>
+            )
+          }
+
+          return (
+            <div key={c.id} className="rounded-lg border border-line bg-surface p-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <p className="min-w-0 font-medium text-ink">{c.title}</p>
+                {c.provider && (
+                  <span className="shrink-0 rounded-full bg-hover px-2 py-0.5 text-[10px] font-medium text-ink-secondary">
+                    {c.provider}
+                  </span>
+                )}
+              </div>
+              {c.subtitle && <p className="mt-0.5 text-[11px] text-ink-secondary">{c.subtitle}</p>}
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {c.taskPrompt && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={isBusy}
+                    onClick={() => void sendMessage(botId, c.taskPrompt!)}
+                  >{desktopCopy("执行", "Run")}</Button>
+                )}
                 <Button
                   size="sm"
-                  variant="primary"
-                  disabled={busyId === c.id}
-                  onClick={() => void sendMessage(botId, c.taskPrompt!)}
-                >{desktopCopy("执行", "Run")}</Button>
-              )}
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={busyId === c.id}
-                onClick={() => void dismissCard(c.id)}
-              >{desktopCopy("忽略", "Ignore")}</Button>
+                  variant="ghost"
+                  disabled={isBusy}
+                  onClick={() => void dismissCard(c.id)}
+                >{desktopCopy("忽略", "Ignore")}</Button>
+              </div>
             </div>
-          </div>
-        ))}
+          )
+        })}
       </div>
     </Section>
   )
@@ -299,7 +362,15 @@ export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; 
  * 3. Hark Conversations & Message Search
  * (`/conversations`, `/conversations/clear`, `/search/messages`)
  */
-export function HarkConversationsSection({ accountId, botId }: { accountId: string; botId: string }) {
+export function HarkConversationsSection({
+  accountId,
+  botId,
+  hideRoomThreads = false
+}: {
+  accountId: string
+  botId: string
+  hideRoomThreads?: boolean
+}) {
   useDesktopLocale()
   const [query, setQuery] = useState('')
   const [hits, setHits] = useState<Array<{ id: string; text: string }> | null>(null)
@@ -344,7 +415,7 @@ export function HarkConversationsSection({ accountId, botId }: { accountId: stri
   return (
     <Section title={desktopCopy("项目", "Projects")}>
       <div className="flex flex-col gap-2 text-[12px]">
-        <HarkProjects key={accountId} botId={botId} />
+        <HarkProjects key={accountId} botId={botId} hideRoomThreads={hideRoomThreads} />
         {error && <p className="text-status-error">{desktopNotice(error)}</p>}
 
         <div className="flex gap-1.5 pt-1">

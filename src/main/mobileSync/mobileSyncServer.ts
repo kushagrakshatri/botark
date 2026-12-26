@@ -20,6 +20,8 @@ import {
   isMobileSurfaceSection,
   MOBILE_LIVE_RUNS_MAX_ENTRIES,
   MOBILE_ROOM_CONCLUSION_MESSAGE_ID_MAX_CHARS,
+  MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS,
+  MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES,
   MOBILE_SYNC_DECISIONS_CAPABILITY,
   MOBILE_SYNC_EXTENDED_PLATFORMS_CAPABILITY,
   MOBILE_SYNC_LIVE_RUNS_CAPABILITY,
@@ -45,13 +47,17 @@ import {
   stripUnsupportedPlatformsFromMobileSnapshot,
   validateMobileDecisionDecideInput,
   validateMobileExecuteIdeaCardInput,
+  validateMobileHarkCardActionInput,
   validateMobileRoomCreateInput,
+  validateMobileSurfaceFilePreviewInput,
   type DirectHermesCredential,
   type MobileBridgeLiveEvent,
   type MobileDecisionDecideCommand,
   type MobileDecisionDecideResult,
   type MobileExecuteIdeaCardCommand,
   type MobileExecuteIdeaCardResult,
+  type MobileHarkCardActionCommand,
+  type MobileHarkCardActionResult,
   type MobileLiveRunStopResult,
   type MobilePlatformId,
   type MobilePromptTemplate,
@@ -63,6 +69,9 @@ import {
   type MobileRoomSendConclusionResult,
   type MobileSendCommand,
   type MobileSendResult,
+  type MobileSurfaceFilePreviewCommand,
+  type MobileSurfaceFilePreviewKind,
+  type MobileSurfaceFilePreviewResult,
   type MobileSurfacesCommand,
   type MobileSurfacesResult,
   type MobileSyncedDecision,
@@ -75,6 +84,7 @@ import {
   type MobileWorkspaceSnapshotPatch,
   type PairedMobileDeviceView
 } from '@shared/mobileSync'
+import { capUtf8String } from '@shared/harkHomeCards'
 import {
   clampTranscriptContentBytes,
   isTranscriptExportFormat,
@@ -247,6 +257,10 @@ export interface MobileSyncServerOptions {
   onGetSurfaces?: (command: MobileSurfacesCommand) => Promise<MobileSurfacesResult>
   /** Execute a Muse Idea Card (`POST /api/mobile/v1/surfaces/idea-cards/execute`). */
   onExecuteIdeaCard?: (command: MobileExecuteIdeaCardCommand) => Promise<MobileExecuteIdeaCardResult>
+  /** Preview a Muse/Hark/BotArk file or artifact (`GET /api/mobile/v1/surfaces/file-preview`). */
+  onSurfaceFilePreview?: (command: MobileSurfaceFilePreviewCommand) => Promise<MobileSurfaceFilePreviewResult>
+  /** Perform a Hark home card action (`POST /api/mobile/v1/surfaces/hark-card-action`). */
+  onHarkCardAction?: (command: MobileHarkCardActionCommand) => Promise<MobileHarkCardActionResult>
   sendAckTimeoutMs?: number
   surfacesTimeoutMs?: number
   heartbeatIntervalMs?: number
@@ -300,6 +314,20 @@ export const MOBILE_EXECUTE_IDEA_CARD_UNCONFIRMED = {
   status: 503,
   code: 'unavailable',
   message: 'Desktop did not confirm executing the idea card'
+} as const
+
+export const MOBILE_SURFACE_FILE_PREVIEW_UNCONFIRMED = {
+  ok: false,
+  status: 503,
+  code: 'unavailable',
+  message: 'Desktop did not confirm the file preview request'
+} as const
+
+export const MOBILE_HARK_CARD_ACTION_UNCONFIRMED = {
+  ok: false,
+  status: 503,
+  code: 'unavailable',
+  message: 'Desktop did not confirm the Hark card action'
 } as const
 
 /**
@@ -1862,6 +1890,62 @@ export class MobileSyncServer {
         return
       }
 
+      if (method === 'GET' && pathname === '/api/mobile/v1/surfaces/file-preview') {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        const parsed = validateMobileSurfaceFilePreviewInput({
+          provider: searchParams.get('provider'),
+          accountId: searchParams.get('accountId'),
+          path: searchParams.get('path'),
+          artifactId: searchParams.get('artifactId'),
+          name: searchParams.get('name'),
+          mimeType: searchParams.get('mimeType')
+        })
+        if (!parsed.ok) {
+          sendJson(res, 400, { ok: false, code: parsed.code, message: parsed.message })
+          return
+        }
+        const result = await this.getSurfaceFilePreview(parsed.command)
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else {
+          sendJson(res, 200, result)
+        }
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/mobile/v1/surfaces/hark-card-action') {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        let body: Record<string, unknown>
+        try {
+          body = await readJsonBody(req)
+        } catch (error) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'invalid_request',
+            message: error instanceof Error ? error.message : 'Invalid JSON body'
+          })
+          return
+        }
+        const parsed = validateMobileHarkCardActionInput(body)
+        if (!parsed.ok) {
+          sendJson(res, 400, { ok: false, code: parsed.code, message: parsed.message })
+          return
+        }
+        const result = await this.runHarkCardAction(parsed.command)
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else {
+          sendJson(res, 200, { ok: true, ...(result.message ? { message: result.message } : {}) })
+        }
+        return
+      }
+
       const liveRunStopMatch = /^\/api\/mobile\/v1\/live-runs\/([^/]+)\/stop$/.exec(pathname)
       if (method === 'POST' && liveRunStopMatch) {
         if (!this.devices.has(device.deviceId) || !this.server) {
@@ -2402,6 +2486,147 @@ export class MobileSyncServer {
         status,
         code,
         message: typeof raw.message === 'string' ? raw.message : 'Failed to execute idea card'
+      }
+    }
+    return {
+      ok: true,
+      ...(typeof raw.message === 'string' && raw.message.trim() ? { message: raw.message.trim() } : {})
+    }
+  }
+
+  private async getSurfaceFilePreview(
+    command: MobileSurfaceFilePreviewCommand
+  ): Promise<MobileSurfaceFilePreviewResult> {
+    const dispatch = this.options.onSurfaceFilePreview
+    if (!dispatch) return { ok: false, status: 503, code: 'unavailable', message: 'Desktop is unavailable' }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<MobileSurfaceFilePreviewResult>((resolve) => {
+      timer = setTimeout(
+        () => resolve(MOBILE_SURFACE_FILE_PREVIEW_UNCONFIRMED),
+        this.options.surfacesTimeoutMs ?? SURFACES_TIMEOUT_MS
+      )
+      timer.unref?.()
+    })
+    let raw: MobileSurfaceFilePreviewResult
+    try {
+      raw = await Promise.race([
+        Promise.resolve()
+          .then(() => dispatch(command))
+          .catch((): MobileSurfaceFilePreviewResult => MOBILE_SURFACE_FILE_PREVIEW_UNCONFIRMED),
+        timeout
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    if (!raw || typeof raw !== 'object') return MOBILE_SURFACE_FILE_PREVIEW_UNCONFIRMED
+    if (!raw.ok) {
+      const status =
+        raw.status === 400 || raw.status === 404 || raw.status === 500 || raw.status === 502
+          ? raw.status
+          : 503
+      const code =
+        status === 400
+          ? 'invalid_request'
+          : status === 404
+            ? 'not_found'
+            : status === 500 || status === 502
+              ? 'failed'
+              : 'unavailable'
+      return {
+        ok: false,
+        status,
+        code,
+        message: typeof raw.message === 'string' ? raw.message : 'Failed to load file preview'
+      }
+    }
+
+    let kind: MobileSurfaceFilePreviewKind =
+      raw.kind === 'html' ||
+      raw.kind === 'markdown' ||
+      raw.kind === 'text' ||
+      raw.kind === 'image' ||
+      raw.kind === 'binary'
+        ? raw.kind
+        : 'binary'
+    let truncated = raw.truncated === true
+    let text: string | undefined
+    let html: string | undefined
+    let dataBase64: string | undefined
+
+    if (typeof raw.text === 'string') {
+      const capped = capUtf8String(raw.text, MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES)
+      text = capped.value
+      if (capped.truncated) truncated = true
+    }
+    if (typeof raw.html === 'string') {
+      const capped = capUtf8String(raw.html, MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES)
+      html = capped.value
+      if (capped.truncated) truncated = true
+    }
+    if (typeof raw.dataBase64 === 'string') {
+      if (raw.dataBase64.length > MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS) {
+        if (kind === 'image') kind = 'binary'
+        truncated = true
+      } else {
+        dataBase64 = raw.dataBase64
+      }
+    }
+
+    return {
+      ok: true,
+      name: typeof raw.name === 'string' && raw.name ? raw.name : command.name || 'file',
+      mimeType: typeof raw.mimeType === 'string' && raw.mimeType ? raw.mimeType : 'application/octet-stream',
+      kind,
+      ...(text !== undefined ? { text } : {}),
+      ...(html !== undefined ? { html } : {}),
+      ...(dataBase64 !== undefined ? { dataBase64 } : {}),
+      ...(truncated ? { truncated: true } : {})
+    }
+  }
+
+  private async runHarkCardAction(
+    command: MobileHarkCardActionCommand
+  ): Promise<MobileHarkCardActionResult> {
+    const dispatch = this.options.onHarkCardAction
+    if (!dispatch) return { ok: false, status: 503, code: 'unavailable', message: 'Desktop is unavailable' }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<MobileHarkCardActionResult>((resolve) => {
+      timer = setTimeout(
+        () => resolve(MOBILE_HARK_CARD_ACTION_UNCONFIRMED),
+        this.options.surfacesTimeoutMs ?? SURFACES_TIMEOUT_MS
+      )
+      timer.unref?.()
+    })
+    let raw: MobileHarkCardActionResult
+    try {
+      raw = await Promise.race([
+        Promise.resolve()
+          .then(() => dispatch(command))
+          .catch((): MobileHarkCardActionResult => MOBILE_HARK_CARD_ACTION_UNCONFIRMED),
+        timeout
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    if (!raw || typeof raw !== 'object') return MOBILE_HARK_CARD_ACTION_UNCONFIRMED
+    if (!raw.ok) {
+      const status =
+        raw.status === 400 || raw.status === 404 || raw.status === 500 || raw.status === 502
+          ? raw.status
+          : 503
+      const code =
+        status === 400
+          ? 'invalid_request'
+          : status === 404
+            ? 'not_found'
+            : status === 500 || status === 502
+              ? 'failed'
+              : 'unavailable'
+      return {
+        ok: false,
+        status,
+        code,
+        message: typeof raw.message === 'string' ? raw.message : 'Failed to execute Hark card action'
       }
     }
     return {

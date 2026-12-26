@@ -107,7 +107,11 @@ export const MOBILE_SYNC_CHANNELS = {
   surfacesCommand: 'bothub:mobile-sync:surfaces-command',
   surfacesCommandResult: 'bothub:mobile-sync:surfaces-command-result',
   executeIdeaCardCommand: 'bothub:mobile-sync:execute-idea-card-command',
-  executeIdeaCardCommandResult: 'bothub:mobile-sync:execute-idea-card-command-result'
+  executeIdeaCardCommandResult: 'bothub:mobile-sync:execute-idea-card-command-result',
+  surfaceFilePreviewCommand: 'bothub:mobile-sync:surface-file-preview-command',
+  surfaceFilePreviewCommandResult: 'bothub:mobile-sync:surface-file-preview-command-result',
+  harkCardActionCommand: 'bothub:mobile-sync:hark-card-action-command',
+  harkCardActionCommandResult: 'bothub:mobile-sync:hark-card-action-command-result'
 } as const
 
 export interface MobileSyncedAccount {
@@ -1593,8 +1597,41 @@ export function isMobileSurfaceSection(value: unknown): value is MobileSurfaceSe
 }
 
 export type MobileSurfaceProvider = 'hark' | 'muse' | 'botark'
-export type MobileSurfaceActionKind = 'execute_idea_card' | 'open_bot' | 'open_url'
+export type MobileSurfaceActionKind = 'execute_idea_card' | 'open_bot' | 'open_url' | 'preview_file'
 export type MobileSurfaceGroupStatus = 'ok' | 'error' | 'not_connected'
+export type MobileSurfaceCardKind =
+  | 'widget'
+  | 'suggestion'
+  | 'project'
+  | 'goal'
+  | 'artifact'
+  | 'file'
+  | 'schedule'
+  | 'memory'
+  | 'skill'
+  | 'connector'
+
+export interface MobileSurfaceItemAction {
+  id: string
+  label: string
+  type: 'prompt' | 'open_url'
+  prompt?: string
+  url?: string
+}
+
+export interface MobileSurfaceFileRef {
+  path?: string
+  artifactId?: string
+  mimeType?: string
+  name?: string
+  inlineText?: string
+  inlineHtml?: string
+}
+
+export const MOBILE_SURFACE_WIDGET_HTML_MAX_BYTES = 32 * 1024
+export const MOBILE_SURFACE_INLINE_TEXT_MAX_BYTES = 64 * 1024
+export const MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES = 256 * 1024
+export const MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS = 2 * 1024 * 1024
 
 export interface MobileSurfaceItem {
   id: string
@@ -1609,6 +1646,11 @@ export interface MobileSurfaceItem {
   url?: string
   updatedAt?: number
   actionKind?: MobileSurfaceActionKind
+  cardKind?: MobileSurfaceCardKind
+  widgetHtml?: string
+  refreshable?: boolean
+  actions?: MobileSurfaceItemAction[]
+  fileRef?: MobileSurfaceFileRef
 }
 
 export interface MobileSurfaceGroup {
@@ -1686,6 +1728,269 @@ export function validateMobileExecuteIdeaCardInput(
     return { ok: false, code: 'invalid_request', message: 'ideaCardId must be a non-empty string' }
   }
   return { ok: true, command: { accountId, ideaCardId } }
+}
+
+export type MobileSurfaceFilePreviewKind = 'html' | 'markdown' | 'text' | 'image' | 'binary'
+
+export interface MobileSurfaceFilePreviewCommand {
+  provider: MobileSurfaceProvider
+  accountId?: string
+  path?: string
+  artifactId?: string
+  name?: string
+  mimeType?: string
+}
+
+export type MobileSurfaceFilePreviewErrorCode =
+  | 'invalid_request'
+  | 'not_found'
+  | 'unavailable'
+  | 'failed'
+
+export type MobileSurfaceFilePreviewResult =
+  | {
+      ok: true
+      name: string
+      mimeType: string
+      kind: MobileSurfaceFilePreviewKind
+      text?: string
+      html?: string
+      dataBase64?: string
+      truncated?: boolean
+    }
+  | {
+      ok: false
+      status: 400 | 404 | 500 | 502 | 503
+      code: MobileSurfaceFilePreviewErrorCode
+      message: string
+    }
+
+const ALLOWED_PREVIEW_URI_SCHEMES = new Set([
+  'https:',
+  'http:',
+  'muse-artifact:',
+  'harkatt:',
+  'harkfile:'
+])
+const PREVIEW_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/
+const PATH_TRAVERSAL_SEGMENT_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/
+const URI_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:)/
+
+function isSafePreviewPath(rawPath: string): boolean {
+  if (PREVIEW_CONTROL_CHARS_RE.test(rawPath)) return false
+  if (rawPath.startsWith('\\\\')) return false
+  if (PATH_TRAVERSAL_SEGMENT_RE.test(rawPath)) return false
+
+  let decoded = rawPath
+  try {
+    decoded = decodeURIComponent(rawPath)
+  } catch {
+    return false
+  }
+  if (PREVIEW_CONTROL_CHARS_RE.test(decoded) || PATH_TRAVERSAL_SEGMENT_RE.test(decoded)) {
+    return false
+  }
+
+  const schemeMatch = URI_SCHEME_RE.exec(rawPath)
+  if (schemeMatch) {
+    const scheme = schemeMatch[1]!.toLowerCase()
+    if (!ALLOWED_PREVIEW_URI_SCHEMES.has(scheme)) return false
+    if (scheme === 'http:' || scheme === 'https:') {
+      try {
+        const parsed = new URL(rawPath)
+        if (parsed.username || parsed.password) return false
+      } catch {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+export function validateMobileSurfaceFilePreviewInput(
+  raw: unknown
+):
+  | { ok: true; command: MobileSurfaceFilePreviewCommand }
+  | { ok: false; code: 'invalid_request'; message: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'invalid_request', message: 'Invalid file preview parameters' }
+  }
+  const input = raw as Record<string, unknown>
+  const provider = input['provider']
+  if (provider !== 'muse' && provider !== 'hark' && provider !== 'botark') {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      message: 'provider must be "muse", "hark", or "botark"'
+    }
+  }
+
+  const readOptional = (key: string, maxLen: number): string | undefined | null => {
+    const val = input[key]
+    if (val === undefined || val === null || val === '') return undefined
+    if (typeof val !== 'string') return null
+    const trimmed = val.trim()
+    if (!trimmed) return undefined
+    if (trimmed.length > maxLen || PREVIEW_CONTROL_CHARS_RE.test(trimmed)) return null
+    return trimmed
+  }
+
+  const accountId = readOptional('accountId', 128)
+  const path = readOptional('path', 2_048)
+  const artifactId = readOptional('artifactId', 512)
+  const name = readOptional('name', 256)
+  const mimeType = readOptional('mimeType', 128)
+
+  if (
+    accountId === null ||
+    path === null ||
+    artifactId === null ||
+    name === null ||
+    mimeType === null
+  ) {
+    return { ok: false, code: 'invalid_request', message: 'Invalid file preview parameter value' }
+  }
+
+  if (path !== undefined && !isSafePreviewPath(path)) {
+    return { ok: false, code: 'invalid_request', message: 'Unsafe file path' }
+  }
+  if (artifactId !== undefined && PATH_TRAVERSAL_SEGMENT_RE.test(artifactId)) {
+    return { ok: false, code: 'invalid_request', message: 'Unsafe artifactId' }
+  }
+
+  if (provider === 'muse' || provider === 'hark') {
+    if (!accountId) {
+      return {
+        ok: false,
+        code: 'invalid_request',
+        message: 'accountId is required for muse and hark previews'
+      }
+    }
+    if (!path && !artifactId && (provider === 'hark' || !name)) {
+      return {
+        ok: false,
+        code: 'invalid_request',
+        message: 'A file path or artifactId is required'
+      }
+    }
+  } else if (!artifactId && !path) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      message: 'artifactId or path is required for botark previews'
+    }
+  }
+
+  return {
+    ok: true,
+    command: {
+      provider,
+      ...(accountId ? { accountId } : {}),
+      ...(path ? { path } : {}),
+      ...(artifactId ? { artifactId } : {}),
+      ...(name ? { name } : {}),
+      ...(mimeType ? { mimeType } : {})
+    }
+  }
+}
+
+export type MobileHarkCardActionKind = 'dismiss' | 'refresh' | 'prompt'
+
+export interface MobileHarkCardActionCommand {
+  accountId: string
+  botId?: string
+  cardId: string
+  kind: MobileHarkCardActionKind
+  prompt?: string
+}
+
+export type MobileHarkCardActionErrorCode =
+  | 'invalid_request'
+  | 'not_found'
+  | 'unavailable'
+  | 'failed'
+
+export type MobileHarkCardActionResult =
+  | {
+      ok: true
+      message?: string
+    }
+  | {
+      ok: false
+      status: 400 | 404 | 500 | 502 | 503
+      code: MobileHarkCardActionErrorCode
+      message: string
+    }
+
+const MOBILE_HARK_CARD_PROMPT_MAX_CHARS = 8_000
+
+export function validateMobileHarkCardActionInput(
+  raw: unknown
+):
+  | { ok: true; command: MobileHarkCardActionCommand }
+  | { ok: false; code: 'invalid_request'; message: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'invalid_request', message: 'JSON object expected' }
+  }
+  const body = raw as Record<string, unknown>
+
+  const rawAccountId = body['accountId']
+  const accountId = typeof rawAccountId === 'string' ? rawAccountId.trim() : ''
+  if (!accountId || accountId.length > 128 || accountId !== rawAccountId) {
+    return { ok: false, code: 'invalid_request', message: 'accountId must be a non-empty string' }
+  }
+
+  let botId: string | undefined
+  if (body['botId'] !== undefined && body['botId'] !== null && body['botId'] !== '') {
+    const rawBotId = body['botId']
+    const trimmedBotId = typeof rawBotId === 'string' ? rawBotId.trim() : ''
+    if (!trimmedBotId || trimmedBotId.length > 128 || trimmedBotId !== rawBotId) {
+      return { ok: false, code: 'invalid_request', message: 'botId must be a valid string' }
+    }
+    botId = trimmedBotId
+  }
+
+  const rawCardId = body['cardId']
+  const cardId = typeof rawCardId === 'string' ? rawCardId.trim() : ''
+  if (!cardId || cardId.length > 256 || cardId !== rawCardId) {
+    return { ok: false, code: 'invalid_request', message: 'cardId must be a non-empty string' }
+  }
+
+  const kind = body['kind']
+  if (kind !== 'dismiss' && kind !== 'refresh' && kind !== 'prompt') {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      message: 'kind must be "dismiss", "refresh", or "prompt"'
+    }
+  }
+
+  let prompt: string | undefined
+  if (kind === 'prompt') {
+    const rawPrompt = body['prompt']
+    const trimmedPrompt = typeof rawPrompt === 'string' ? rawPrompt.trim() : ''
+    if (!trimmedPrompt || trimmedPrompt.length > MOBILE_HARK_CARD_PROMPT_MAX_CHARS) {
+      return {
+        ok: false,
+        code: 'invalid_request',
+        message: 'prompt must be a non-empty string when kind is "prompt"'
+      }
+    }
+    prompt = trimmedPrompt
+  } else if (body['prompt'] !== undefined && typeof body['prompt'] !== 'string') {
+    return { ok: false, code: 'invalid_request', message: 'prompt must be a string' }
+  }
+
+  return {
+    ok: true,
+    command: {
+      accountId,
+      ...(botId ? { botId } : {}),
+      cardId,
+      kind,
+      ...(prompt ? { prompt } : {})
+    }
+  }
 }
 
 export interface PairingUriParts {

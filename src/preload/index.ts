@@ -683,6 +683,40 @@ const bridge: BotHubBridge = {
       }
       ipcRenderer.on(MOBILE_SYNC_CHANNELS.executeIdeaCardCommand, handler)
       return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.executeIdeaCardCommand, handler)
+    },
+    onSurfaceFilePreviewCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileSurfaceFilePreviewCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileSurfaceFilePreviewResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not preview the file'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.surfaceFilePreviewCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.surfaceFilePreviewCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.surfaceFilePreviewCommand, handler)
+    },
+    onHarkCardActionCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileHarkCardActionCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileHarkCardActionResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not perform the Hark card action'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.harkCardActionCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.harkCardActionCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.harkCardActionCommand, handler)
     }
   },
   vault: {

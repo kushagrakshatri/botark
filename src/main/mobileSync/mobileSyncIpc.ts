@@ -4,6 +4,10 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { app, BrowserWindow, dialog, ipcMain, type WebContents } from 'electron'
 import {
+  MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS,
+  MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES,
+  MOBILE_SURFACE_INLINE_TEXT_MAX_BYTES,
+  MOBILE_SURFACE_WIDGET_HTML_MAX_BYTES,
   MOBILE_SYNC_CHANNELS,
   type DirectHermesCredential,
   type MobileBridgeLiveEvent,
@@ -11,6 +15,8 @@ import {
   type MobileDecisionDecideResult,
   type MobileExecuteIdeaCardCommand,
   type MobileExecuteIdeaCardResult,
+  type MobileHarkCardActionCommand,
+  type MobileHarkCardActionResult,
   type MobileRelayCommand,
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
@@ -19,8 +25,13 @@ import {
   type MobileRoomSendConclusionResult,
   type MobileSendCommand,
   type MobileSendResult,
+  type MobileSurfaceFilePreviewCommand,
+  type MobileSurfaceFilePreviewKind,
+  type MobileSurfaceFilePreviewResult,
+  type MobileSurfaceFileRef,
   type MobileSurfaceGroup,
   type MobileSurfaceItem,
+  type MobileSurfaceItemAction,
   type MobileSurfacesCommand,
   type MobileSurfacesResult,
   type MobileSyncStateView,
@@ -29,6 +40,7 @@ import {
   type MobileWorkspaceSnapshotPatch,
   type MobileWorkspaceSnapshotUpdate
 } from '@shared/mobileSync'
+import { capUtf8String } from '@shared/harkHomeCards'
 import type { TranscriptExportFormat } from '@shared/transcriptExport'
 import { getHermesAccount, listHermesAccountRecords } from '../hermes/hermesStore'
 import { stopMobileLiveRun } from '../mcp/liveRunsIpc'
@@ -38,8 +50,10 @@ import {
   defaultMobileSyncDevicesPath,
   MOBILE_DECISION_DECIDE_UNCONFIRMED,
   MOBILE_EXECUTE_IDEA_CARD_UNCONFIRMED,
+  MOBILE_HARK_CARD_ACTION_UNCONFIRMED,
   MOBILE_ROOM_CREATE_UNCONFIRMED,
   MOBILE_SEND_UNCONFIRMED,
+  MOBILE_SURFACE_FILE_PREVIEW_UNCONFIRMED,
   MOBILE_SURFACES_UNCONFIRMED,
   MOBILE_TRANSCRIPT_EXPORT_UNCONFIRMED,
   MobileSyncServer,
@@ -67,6 +81,14 @@ const pendingSurfaces = new Map<
 const pendingExecuteIdeaCards = new Map<
   string,
   { contents: WebContents; finish: (result: MobileExecuteIdeaCardResult) => void }
+>()
+const pendingSurfaceFilePreviews = new Map<
+  string,
+  { contents: WebContents; finish: (result: MobileSurfaceFilePreviewResult) => void }
+>()
+const pendingHarkCardActions = new Map<
+  string,
+  { contents: WebContents; finish: (result: MobileHarkCardActionResult) => void }
 >()
 
 const ALLOWED_DECISION_ERROR_STATUSES = new Set([400, 401, 404, 409, 410, 503])
@@ -177,11 +199,64 @@ export function validateTranscriptExportCommandResult(
 
 const ALLOWED_SURFACE_PROVIDERS = new Set(['hark', 'muse', 'botark'])
 const ALLOWED_SURFACE_GROUP_STATUSES = new Set(['ok', 'error', 'not_connected'])
-const ALLOWED_SURFACE_ACTION_KINDS = new Set(['execute_idea_card', 'open_bot', 'open_url'])
+const ALLOWED_SURFACE_ACTION_KINDS = new Set(['execute_idea_card', 'open_bot', 'open_url', 'preview_file'])
+const ALLOWED_SURFACE_CARD_KINDS = new Set([
+  'widget',
+  'suggestion',
+  'project',
+  'goal',
+  'artifact',
+  'file',
+  'schedule',
+  'memory',
+  'skill',
+  'connector'
+])
+const ALLOWED_FILE_PREVIEW_KINDS = new Set(['html', 'markdown', 'text', 'image', 'binary'])
 const ALLOWED_SURFACES_ERROR_STATUSES = new Set([400, 500, 503])
 const ALLOWED_SURFACES_ERROR_CODES = new Set(['invalid_request', 'unavailable', 'failed'])
 const ALLOWED_EXECUTE_IDEA_ERROR_STATUSES = new Set([400, 404, 500, 502, 503])
 const ALLOWED_EXECUTE_IDEA_ERROR_CODES = new Set(['invalid_request', 'not_found', 'unavailable', 'failed'])
+
+function validateSurfaceActions(raw: unknown): MobileSurfaceItemAction[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: MobileSurfaceItemAction[] = []
+  for (const entry of raw.slice(0, 8)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const a = entry as Record<string, unknown>
+    const id = typeof a['id'] === 'string' ? a['id'].trim() : ''
+    const label = typeof a['label'] === 'string' ? a['label'].trim() : ''
+    const type = a['type']
+    if (!id || !label || (type !== 'prompt' && type !== 'open_url')) continue
+    if (type === 'prompt') {
+      const prompt = typeof a['prompt'] === 'string' ? a['prompt'].trim() : ''
+      if (!prompt) continue
+      out.push({ id, label, type, prompt })
+    } else {
+      const url = typeof a['url'] === 'string' ? a['url'].trim() : ''
+      if (!url) continue
+      out.push({ id, label, type, url })
+    }
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function validateSurfaceFileRef(raw: unknown): MobileSurfaceFileRef | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const r = raw as Record<string, unknown>
+  const out: MobileSurfaceFileRef = {}
+  if (typeof r['path'] === 'string' && r['path']) out.path = r['path']
+  if (typeof r['artifactId'] === 'string' && r['artifactId']) out.artifactId = r['artifactId']
+  if (typeof r['mimeType'] === 'string' && r['mimeType']) out.mimeType = r['mimeType']
+  if (typeof r['name'] === 'string' && r['name']) out.name = r['name']
+  if (typeof r['inlineText'] === 'string' && r['inlineText']) {
+    out.inlineText = capUtf8String(r['inlineText'], MOBILE_SURFACE_INLINE_TEXT_MAX_BYTES).value
+  }
+  if (typeof r['inlineHtml'] === 'string' && r['inlineHtml']) {
+    out.inlineHtml = capUtf8String(r['inlineHtml'], MOBILE_SURFACE_INLINE_TEXT_MAX_BYTES).value
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
 
 function validateSurfaceItem(raw: unknown): MobileSurfaceItem | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
@@ -210,6 +285,17 @@ function validateSurfaceItem(raw: unknown): MobileSurfaceItem | null {
   if (typeof r['actionKind'] === 'string' && ALLOWED_SURFACE_ACTION_KINDS.has(r['actionKind'])) {
     out.actionKind = r['actionKind'] as MobileSurfaceItem['actionKind']
   }
+  if (typeof r['cardKind'] === 'string' && ALLOWED_SURFACE_CARD_KINDS.has(r['cardKind'])) {
+    out.cardKind = r['cardKind'] as MobileSurfaceItem['cardKind']
+  }
+  if (typeof r['widgetHtml'] === 'string' && r['widgetHtml']) {
+    out.widgetHtml = capUtf8String(r['widgetHtml'], MOBILE_SURFACE_WIDGET_HTML_MAX_BYTES).value
+  }
+  if (typeof r['refreshable'] === 'boolean') out.refreshable = r['refreshable']
+  const actions = validateSurfaceActions(r['actions'])
+  if (actions) out.actions = actions
+  const fileRef = validateSurfaceFileRef(r['fileRef'])
+  if (fileRef) out.fileRef = fileRef
   return out
 }
 
@@ -323,6 +409,117 @@ export function validateExecuteIdeaCardCommandResult(raw: unknown): MobileExecut
     ok: false,
     status: status as 400 | 404 | 500 | 502 | 503,
     code: code as Extract<MobileExecuteIdeaCardResult, { ok: false }>['code'],
+    message
+  }
+}
+
+/** Strict validator for untrusted renderer replies to a surface file-preview request. */
+export function validateSurfaceFilePreviewCommandResult(
+  raw: unknown
+): MobileSurfaceFilePreviewResult | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  if (typeof rec['ok'] !== 'boolean') return null
+  if (rec['ok'] === true) {
+    if (
+      typeof rec['name'] !== 'string' ||
+      typeof rec['mimeType'] !== 'string' ||
+      typeof rec['kind'] !== 'string' ||
+      !ALLOWED_FILE_PREVIEW_KINDS.has(rec['kind'])
+    ) {
+      return null
+    }
+    if (rec['text'] !== undefined && typeof rec['text'] !== 'string') return null
+    if (rec['html'] !== undefined && typeof rec['html'] !== 'string') return null
+    if (rec['dataBase64'] !== undefined && typeof rec['dataBase64'] !== 'string') return null
+    if (rec['truncated'] !== undefined && typeof rec['truncated'] !== 'boolean') return null
+
+    let kind = rec['kind'] as MobileSurfaceFilePreviewKind
+    let text: string | undefined
+    let html: string | undefined
+    let dataBase64: string | undefined
+    let truncated = rec['truncated'] === true
+
+    if (typeof rec['text'] === 'string') {
+      const capped = capUtf8String(rec['text'], MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES)
+      text = capped.value
+      if (capped.truncated) truncated = true
+    }
+    if (typeof rec['html'] === 'string') {
+      const capped = capUtf8String(rec['html'], MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES)
+      html = capped.value
+      if (capped.truncated) truncated = true
+    }
+    if (typeof rec['dataBase64'] === 'string') {
+      if (rec['dataBase64'].length > MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS) {
+        if (kind === 'image') kind = 'binary'
+        truncated = true
+      } else {
+        dataBase64 = rec['dataBase64']
+      }
+    }
+
+    return {
+      ok: true,
+      name: rec['name'],
+      mimeType: rec['mimeType'],
+      kind,
+      ...(text !== undefined ? { text } : {}),
+      ...(html !== undefined ? { html } : {}),
+      ...(dataBase64 !== undefined ? { dataBase64 } : {}),
+      ...(truncated ? { truncated: true } : {})
+    }
+  }
+  const status = rec['status']
+  const code = rec['code']
+  const message = rec['message']
+  if (
+    typeof status !== 'number' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_STATUSES.has(status) ||
+    typeof code !== 'string' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_CODES.has(code) ||
+    typeof message !== 'string'
+  ) {
+    return null
+  }
+  return {
+    ok: false,
+    status: status as 400 | 404 | 500 | 502 | 503,
+    code: code as Extract<MobileSurfaceFilePreviewResult, { ok: false }>['code'],
+    message
+  }
+}
+
+/** Strict validator for untrusted renderer replies to a Hark card action request. */
+export function validateHarkCardActionCommandResult(
+  raw: unknown
+): MobileHarkCardActionResult | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  if (typeof rec['ok'] !== 'boolean') return null
+  if (rec['ok'] === true) {
+    if (rec['message'] !== undefined && typeof rec['message'] !== 'string') return null
+    return {
+      ok: true,
+      ...(typeof rec['message'] === 'string' ? { message: rec['message'] } : {})
+    }
+  }
+  const status = rec['status']
+  const code = rec['code']
+  const message = rec['message']
+  if (
+    typeof status !== 'number' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_STATUSES.has(status) ||
+    typeof code !== 'string' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_CODES.has(code) ||
+    typeof message !== 'string'
+  ) {
+    return null
+  }
+  return {
+    ok: false,
+    status: status as 400 | 404 | 500 | 502 | 503,
+    code: code as Extract<MobileHarkCardActionResult, { ok: false }>['code'],
     message
   }
 }
@@ -616,6 +813,70 @@ function dispatchExecuteIdeaCardToRenderer(
   })
 }
 
+function dispatchSurfaceFilePreviewToRenderer(
+  command: MobileSurfaceFilePreviewCommand
+): Promise<MobileSurfaceFilePreviewResult> {
+  const win = getPrimaryRendererWindow()
+  const unavailable: MobileSurfaceFilePreviewResult = {
+    ok: false,
+    status: 503,
+    code: 'unavailable',
+    message: 'Desktop renderer is unavailable'
+  }
+  if (!win) return Promise.resolve(unavailable)
+  const contents = win.webContents
+  const id = randomUUID()
+  return new Promise((resolve) => {
+    const onDestroyed = () => finish(MOBILE_SURFACE_FILE_PREVIEW_UNCONFIRMED)
+    const timer = setTimeout(onDestroyed, SEND_RETRY_TTL_MS).unref()
+    const finish = (result: MobileSurfaceFilePreviewResult) => {
+      clearTimeout(timer)
+      pendingSurfaceFilePreviews.delete(id)
+      contents.removeListener('destroyed', onDestroyed)
+      resolve(result)
+    }
+    pendingSurfaceFilePreviews.set(id, { contents, finish })
+    contents.once('destroyed', onDestroyed)
+    try {
+      contents.send(MOBILE_SYNC_CHANNELS.surfaceFilePreviewCommand, id, command)
+    } catch {
+      finish(unavailable)
+    }
+  })
+}
+
+function dispatchHarkCardActionToRenderer(
+  command: MobileHarkCardActionCommand
+): Promise<MobileHarkCardActionResult> {
+  const win = getPrimaryRendererWindow()
+  const unavailable: MobileHarkCardActionResult = {
+    ok: false,
+    status: 503,
+    code: 'unavailable',
+    message: 'Desktop renderer is unavailable'
+  }
+  if (!win) return Promise.resolve(unavailable)
+  const contents = win.webContents
+  const id = randomUUID()
+  return new Promise((resolve) => {
+    const onDestroyed = () => finish(MOBILE_HARK_CARD_ACTION_UNCONFIRMED)
+    const timer = setTimeout(onDestroyed, SEND_RETRY_TTL_MS).unref()
+    const finish = (result: MobileHarkCardActionResult) => {
+      clearTimeout(timer)
+      pendingHarkCardActions.delete(id)
+      contents.removeListener('destroyed', onDestroyed)
+      resolve(result)
+    }
+    pendingHarkCardActions.set(id, { contents, finish })
+    contents.once('destroyed', onDestroyed)
+    try {
+      contents.send(MOBILE_SYNC_CHANNELS.harkCardActionCommand, id, command)
+    } catch {
+      finish(unavailable)
+    }
+  })
+}
+
 function listPromptTemplatesForMobile() {
   const store = getPromptTemplateStoreForMobile()
   return store ? toMobilePromptTemplates(store.templates) : []
@@ -689,6 +950,8 @@ function ensureServer(): MobileSyncServer {
       onExportTranscript: dispatchExportTranscriptToRenderer,
       onGetSurfaces: dispatchSurfacesToRenderer,
       onExecuteIdeaCard: dispatchExecuteIdeaCardToRenderer,
+      onSurfaceFilePreview: dispatchSurfaceFilePreviewToRenderer,
+      onHarkCardAction: dispatchHarkCardActionToRenderer,
       refreshSnapshot: requestRendererSnapshot,
       onStateChange: broadcastState
     })
@@ -787,6 +1050,22 @@ export function registerMobileSyncIpc(): void {
     if (pending?.contents !== event.sender) return
     const validated = validateExecuteIdeaCardCommandResult(result)
     pending.finish(validated ?? MOBILE_EXECUTE_IDEA_CARD_UNCONFIRMED)
+  })
+
+  ipcMain.on(MOBILE_SYNC_CHANNELS.surfaceFilePreviewCommandResult, (event, requestId: string, result: unknown) => {
+    if (typeof requestId !== 'string') return
+    const pending = pendingSurfaceFilePreviews.get(requestId)
+    if (pending?.contents !== event.sender) return
+    const validated = validateSurfaceFilePreviewCommandResult(result)
+    pending.finish(validated ?? MOBILE_SURFACE_FILE_PREVIEW_UNCONFIRMED)
+  })
+
+  ipcMain.on(MOBILE_SYNC_CHANNELS.harkCardActionCommandResult, (event, requestId: string, result: unknown) => {
+    if (typeof requestId !== 'string') return
+    const pending = pendingHarkCardActions.get(requestId)
+    if (pending?.contents !== event.sender) return
+    const validated = validateHarkCardActionCommandResult(result)
+    pending.finish(validated ?? MOBILE_HARK_CARD_ACTION_UNCONFIRMED)
   })
 
   ipcMain.handle(MOBILE_SYNC_CHANNELS.getState, (event) => {

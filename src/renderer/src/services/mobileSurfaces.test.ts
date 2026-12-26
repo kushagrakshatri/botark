@@ -4,7 +4,11 @@ import type { ScheduleItem } from '@shared/schedules'
 import type {
   MobileExecuteIdeaCardCommand,
   MobileExecuteIdeaCardResult,
+  MobileHarkCardActionCommand,
+  MobileHarkCardActionResult,
   MobileRelayCommand,
+  MobileSurfaceFilePreviewCommand,
+  MobileSurfaceFilePreviewResult,
   MobileSurfacesCommand,
   MobileSurfacesResult
 } from '@shared/mobileSync'
@@ -12,7 +16,12 @@ import { useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
 import { useSchedulesStore } from '@/store/schedulesStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
-import { executeMobileIdeaCard, fetchMobileSurfaces } from './mobileSurfaces'
+import {
+  executeMobileIdeaCard,
+  fetchMobileSurfaces,
+  previewMobileSurfaceFile,
+  runMobileHarkCardAction
+} from './mobileSurfaces'
 import { startMobileSyncBridge } from './mobileSyncBridge'
 
 const AT = Date.UTC(2026, 11, 26, 10, 0, 0)
@@ -110,6 +119,11 @@ describe('mobileSurfaces', () => {
     museListSchedules?: (accountId: string) => Promise<unknown>
     museListFiles?: (accountId: string) => Promise<unknown>
     museListConnectors?: (accountId: string) => Promise<unknown>
+    musePreviewWorkspaceFile?: (
+      accountId: string,
+      path: string,
+      options?: { artifactId?: string; name?: string }
+    ) => Promise<unknown>
   }) {
     const harkRpc = vi.fn(
       overrides.harkRpc ??
@@ -119,6 +133,54 @@ describe('mobileSurfaces', () => {
               ok: true,
               data: {
                 cards: [
+                  {
+                    id: 'hc_chrome',
+                    kind: 'create_panel',
+                    payload: { title: 'Create a new panel' }
+                  },
+                  {
+                    id: 'hc_raw_stub',
+                    kind: 'widget',
+                    dedupKey: 'widget:00000000-1111-2222-3333-444444444444',
+                    payload: {}
+                  },
+                  {
+                    id: 'hc_widget',
+                    kind: 'widget',
+                    dedupKey: 'widget:weather-1',
+                    payload: {
+                      v: 1,
+                      requiredRuntimeVersion: 3,
+                      header: {
+                        species: 'widget',
+                        title: 'Santa Clara County, CA',
+                        timestampMs: AT,
+                        attributions: [{ brand: 'Weather' }]
+                      },
+                      body: '<div class="temp">56°F</div>',
+                      actions: [
+                        {
+                          id: 'act_forecast',
+                          placement: 'footer',
+                          type: 'prompt',
+                          label: 'Forecast',
+                          prompt: 'Give me the 5-day forecast'
+                        },
+                        {
+                          id: 'act_link',
+                          placement: 'row',
+                          type: 'open_url',
+                          label: 'Details',
+                          url: 'https://weather.example.com/ca'
+                        }
+                      ],
+                      fallback: {
+                        title: 'Weather',
+                        text: '56°F · Moderate Rain · Sunset 4:56 PM'
+                      },
+                      refreshable: true
+                    }
+                  },
                   {
                     id: 'hc_1',
                     kind: 'proactive',
@@ -140,7 +202,8 @@ describe('mobileSurfaces', () => {
               data: {
                 conversations: [
                   { id: 'c_main', title: null, archivedAt: null },
-                  { id: 'c_proj', title: 'Launch Prep', archivedAt: null }
+                  { id: 'c_proj', title: 'Launch Prep', archivedAt: null },
+                  { id: 'c_room_sync', title: 'Muse · Hark · Grok', archivedAt: null }
                 ]
               }
             }
@@ -248,12 +311,33 @@ describe('mobileSurfaces', () => {
             pinned: true,
             updatedAtMs: AT,
             source: 'library'
+          },
+          {
+            id: 'art_42',
+            name: 'dashboard.html',
+            kind: 'artifact',
+            path: '',
+            sizeBytes: 2048,
+            mimeType: 'text/html',
+            pinned: false,
+            updatedAtMs: AT,
+            source: 'artifact'
           }
         ])
     )
     const museListConnectors = vi.fn(
       overrides.museListConnectors ??
         (async () => [{ id: 'slack', name: 'Slack', connected: true, description: 'Team chat' }])
+    )
+    const musePreviewWorkspaceFile = vi.fn(
+      overrides.musePreviewWorkspaceFile ??
+        (async (_accountId: string, ref: string, opts?: { artifactId?: string; name?: string }) => ({
+          path: ref,
+          mimeType: opts?.name?.endsWith('.html') ? 'text/html' : 'text/markdown',
+          dataBase64: Buffer.from(opts?.name?.endsWith('.html') ? '<h1>Dashboard</h1>' : '# Notes\nHello', 'utf8').toString('base64'),
+          byteLength: 18,
+          truncated: false
+        }))
     )
 
     ;(globalThis as unknown as { window: Record<string, unknown> }).window = {
@@ -264,12 +348,20 @@ describe('mobileSurfaces', () => {
           rpc: museRpc,
           listSchedules: museListSchedules,
           listFiles: museListFiles,
-          listConnectors: museListConnectors
+          listConnectors: museListConnectors,
+          previewWorkspaceFile: musePreviewWorkspaceFile
         }
       }
     }
 
-    return { harkRpc, museRpc, museListSchedules, museListFiles, museListConnectors }
+    return {
+      harkRpc,
+      museRpc,
+      museListSchedules,
+      museListFiles,
+      museListConnectors,
+      musePreviewWorkspaceFile
+    }
   }
 
   it('collects and normalizes all sections cleanly without leaking signed URLs or credentials', async () => {
@@ -282,6 +374,37 @@ describe('mobileSurfaces', () => {
     expect(res.files.map((g) => g.key)).toEqual(['botark_artifacts', 'hark_files', 'muse_files'])
     expect(res.memory.map((g) => g.key)).toEqual(['muse_memory', 'muse_skills', 'muse_connectors', 'hark_connectors'])
 
+    // Verify Hark home cards decoded widget v1 cleanly and filtered out chrome/raw stubs.
+    const harkHome = res.home.find((g) => g.key === 'hark_home')!
+    expect(harkHome.items.map((i) => i.id)).toEqual(['hc_widget', 'hc_1'])
+    expect(harkHome.items[0]).toMatchObject({
+      id: 'hc_widget',
+      title: 'Santa Clara County, CA',
+      body: '56°F · Moderate Rain · Sunset 4:56 PM',
+      badge: 'Weather',
+      cardKind: 'widget',
+      widgetHtml: '<div class="temp">56°F</div>',
+      refreshable: true,
+      actions: [
+        {
+          id: 'act_forecast',
+          label: 'Forecast',
+          type: 'prompt',
+          prompt: 'Give me the 5-day forecast'
+        },
+        {
+          id: 'act_link',
+          label: 'Details',
+          type: 'open_url',
+          url: 'https://weather.example.com/ca'
+        }
+      ]
+    })
+
+    // Verify Hark projects filtered out multi-bot room-sync thread.
+    const harkProjectsGroup = res.home.find((g) => g.key === 'hark_projects')!
+    expect(harkProjectsGroup.items.map((i) => i.id)).toEqual(['c_main', 'c_proj'])
+
     // Verify Muse idea cards have actionKind: 'execute_idea_card'.
     const museIdeas = res.home.find((g) => g.key === 'muse_ideas')!
     expect(museIdeas.status).toBe('ok')
@@ -290,6 +413,7 @@ describe('mobileSurfaces', () => {
         id: 'idea_1',
         title: 'Clean up backlog',
         subtitle: '3 stale items',
+        cardKind: 'suggestion',
         provider: 'muse',
         accountId: 'acc_muse',
         botId: 'bot_muse',
@@ -297,20 +421,54 @@ describe('mobileSurfaces', () => {
       }
     ])
 
-    // Verify Hark signed downloadUrl was stripped while clean public URL was kept.
+    // Verify Hark signed downloadUrl was stripped while fileRef & preview_file were populated.
     const harkFiles = res.files.find((g) => g.key === 'hark_files')!
-    expect(harkFiles.items[0]).toMatchObject({ id: 's3_1', title: 'report.pdf', actionKind: 'open_bot' })
+    expect(harkFiles.items[0]).toMatchObject({
+      id: 's3_1',
+      title: 'report.pdf',
+      actionKind: 'preview_file',
+      fileRef: { path: '/tmp/report.pdf', artifactId: 's3_1', mimeType: 'application/pdf', name: 'report.pdf' }
+    })
     expect(harkFiles.items[0]?.url).toBeUndefined()
     expect(harkFiles.items[1]).toMatchObject({
       title: 'public.txt',
       url: 'https://docs.example.com/public.txt',
-      actionKind: 'open_url'
+      actionKind: 'preview_file',
+      fileRef: { path: 'https://docs.example.com/public.txt', mimeType: 'text/plain', name: 'public.txt' }
     })
 
-    // Ensure no secret query string or managed-credentials email leaked anywhere in the response.
+    // Verify Muse files and artifacts include actionKind: 'preview_file' and fileRef.
+    const museFiles = res.files.find((g) => g.key === 'muse_files')!
+    expect(museFiles.items[0]).toMatchObject({
+      title: 'notes.md',
+      actionKind: 'preview_file',
+      cardKind: 'file',
+      fileRef: { path: 'workspace/notes.md', mimeType: 'text/markdown', name: 'notes.md' }
+    })
+    expect(museFiles.items[1]).toMatchObject({
+      title: 'dashboard.html',
+      actionKind: 'preview_file',
+      cardKind: 'artifact',
+      fileRef: { artifactId: 'art_42', mimeType: 'text/html', name: 'dashboard.html' }
+    })
+
+    // Verify BotArk inline code artifacts include actionKind: 'preview_file' and inlineText.
+    const botarkArtifacts = res.files.find((g) => g.key === 'botark_artifacts')!
+    expect(botarkArtifacts.items[0]).toMatchObject({
+      actionKind: 'preview_file',
+      cardKind: 'artifact',
+      fileRef: {
+        mimeType: 'text/plain',
+        inlineText: 'export const ready = true'
+      }
+    })
+
+    // Ensure no secret query string, chrome card, or managed-credentials email leaked.
     const serialized = JSON.stringify(res)
     expect(serialized).not.toContain('topsecret')
     expect(serialized).not.toContain('secret@example.com')
+    expect(serialized).not.toContain('Create a new panel')
+    expect(serialized).not.toContain('00000000-1111-2222-3333-444444444444')
     expect(mocks.harkRpc).not.toHaveBeenCalledWith(expect.objectContaining({ path: '/managed-credentials' }))
   })
 
@@ -410,12 +568,226 @@ describe('mobileSurfaces', () => {
     })
   })
 
-  it('wires markRoomGoalDone, onSurfacesCommand, and onExecuteIdeaCardCommand through startMobileSyncBridge', async () => {
+  it('previews Muse artifacts/files (with fs.read fallback), Hark artifacts, and BotArk artifacts with size bounds', async () => {
+    const mocks = installBridge({
+      harkRpc: async (req) => {
+        if (req.op === 'downloadArtifact') {
+          if (req.fileId === 'img_key') {
+            return {
+              ok: true,
+              data: {
+                filename: 'chart.png',
+                mimeType: 'image/png',
+                dataBase64: 'iVBORw0KGgo='
+              }
+            }
+          }
+          if (req.fileId === 'huge_img') {
+            return {
+              ok: true,
+              data: {
+                filename: 'huge.png',
+                mimeType: 'image/png',
+                dataBase64: 'A'.repeat(2 * 1024 * 1024 + 10)
+              }
+            }
+          }
+          return {
+            ok: true,
+            data: {
+              filename: 'summary.md',
+              mimeType: 'text/markdown',
+              dataBase64: Buffer.from('# Summary\nDone', 'utf8').toString('base64'),
+              text: '# Summary\nDone'
+            }
+          }
+        }
+        return { ok: false, message: 'Unexpected' }
+      }
+    })
+
+    // Muse artifact preview via previewWorkspaceFile
+    const museHtml = await previewMobileSurfaceFile({
+      provider: 'muse',
+      accountId: 'acc_muse',
+      artifactId: 'art_42',
+      name: 'dashboard.html',
+      mimeType: 'text/html'
+    })
+    expect(museHtml).toEqual({
+      ok: true,
+      name: 'dashboard.html',
+      mimeType: 'text/html',
+      kind: 'html',
+      html: '<h1>Dashboard</h1>'
+    })
+    expect(mocks.musePreviewWorkspaceFile).toHaveBeenCalledWith(
+      'acc_muse',
+      'muse-artifact://art_42',
+      { artifactId: 'art_42', name: 'dashboard.html' }
+    )
+
+    // Muse fallback to fs.read when previewWorkspaceFile fails
+    mocks.musePreviewWorkspaceFile.mockRejectedValueOnce(new Error('not supported'))
+    mocks.museRpc.mockImplementationOnce(async (req) => {
+      if (req.method === 'fs.read') {
+        return { content: 'fallback content', truncated: false }
+      }
+      return {}
+    })
+    const museFallback = await previewMobileSurfaceFile({
+      provider: 'muse',
+      accountId: 'acc_muse',
+      path: 'workspace/readme.txt',
+      name: 'readme.txt'
+    })
+    expect(museFallback).toEqual({
+      ok: true,
+      name: 'readme.txt',
+      mimeType: 'text/plain',
+      kind: 'text',
+      text: 'fallback content'
+    })
+
+    // Hark markdown and image previews
+    const harkDoc = await previewMobileSurfaceFile({
+      provider: 'hark',
+      accountId: 'acc_hark',
+      artifactId: 's3_summary',
+      name: 'summary.md'
+    })
+    expect(harkDoc).toEqual({
+      ok: true,
+      name: 'summary.md',
+      mimeType: 'text/markdown',
+      kind: 'markdown',
+      text: '# Summary\nDone'
+    })
+
+    const harkImg = await previewMobileSurfaceFile({
+      provider: 'hark',
+      accountId: 'acc_hark',
+      artifactId: 'img_key',
+      name: 'chart.png'
+    })
+    expect(harkImg).toEqual({
+      ok: true,
+      name: 'chart.png',
+      mimeType: 'image/png',
+      kind: 'image',
+      dataBase64: 'iVBORw0KGgo='
+    })
+
+    // Oversized image is downgraded cleanly to truncated binary instead of exceeding 2MB
+    const harkHuge = await previewMobileSurfaceFile({
+      provider: 'hark',
+      accountId: 'acc_hark',
+      artifactId: 'huge_img',
+      name: 'huge.png'
+    })
+    expect(harkHuge).toEqual({
+      ok: true,
+      name: 'huge.png',
+      mimeType: 'image/png',
+      kind: 'binary',
+      truncated: true
+    })
+
+    // BotArk inline artifact preview
+    const botarkCode = await previewMobileSurfaceFile({
+      provider: 'botark',
+      artifactId: 'code:m1:0'
+    })
+    expect(botarkCode).toMatchObject({
+      ok: true,
+      kind: 'text',
+      text: 'export const ready = true'
+    })
+
+    // Unsafe path / invalid provider rejected with 400
+    expect(
+      await previewMobileSurfaceFile({
+        provider: 'muse',
+        accountId: 'acc_muse',
+        path: '../../etc/passwd'
+      })
+    ).toMatchObject({ ok: false, status: 400, code: 'invalid_request' })
+  })
+
+  it('executes Hark home card dismiss, refresh, and prompt actions', async () => {
+    const mocks = installBridge({
+      harkRpc: async (req) => {
+        if (req.op === 'call' && req.method === 'POST') {
+          return { ok: true, data: { ok: true } }
+        }
+        return { ok: false, message: 'Unexpected' }
+      }
+    })
+    const sendSpy = vi.spyOn(useBotStore.getState(), 'sendMessage').mockResolvedValue(undefined)
+
+    expect(
+      await runMobileHarkCardAction({
+        accountId: 'acc_hark',
+        cardId: 'card_1',
+        kind: 'dismiss'
+      })
+    ).toEqual({ ok: true, message: 'Card dismissed' })
+    expect(mocks.harkRpc).toHaveBeenCalledWith({
+      accountId: 'acc_hark',
+      op: 'call',
+      method: 'POST',
+      path: '/home/cards/card_1/dismiss',
+      body: { reason: 'rejected' }
+    })
+
+    expect(
+      await runMobileHarkCardAction({
+        accountId: 'acc_hark',
+        cardId: 'card_1',
+        kind: 'refresh'
+      })
+    ).toEqual({ ok: true, message: 'Card refreshed' })
+    expect(mocks.harkRpc).toHaveBeenCalledWith({
+      accountId: 'acc_hark',
+      op: 'call',
+      method: 'POST',
+      path: '/home/cards/card_1/refresh',
+      body: {}
+    })
+
+    expect(
+      await runMobileHarkCardAction({
+        accountId: 'acc_hark',
+        cardId: 'card_1',
+        kind: 'prompt',
+        prompt: 'Show hourly weather'
+      })
+    ).toEqual({ ok: true, message: 'Prompt sent to Hark' })
+    expect(sendSpy).toHaveBeenCalledWith('bot_hark', 'Show hourly weather')
+
+    // Missing prompt for kind='prompt' rejected with 400
+    expect(
+      await runMobileHarkCardAction({
+        accountId: 'acc_hark',
+        cardId: 'card_1',
+        kind: 'prompt',
+        prompt: '   '
+      })
+    ).toMatchObject({ ok: false, status: 400, code: 'invalid_request' })
+  })
+
+  it('wires markRoomGoalDone, onSurfacesCommand, onExecuteIdeaCardCommand, onSurfaceFilePreviewCommand, and onHarkCardActionCommand through startMobileSyncBridge', async () => {
     installBridge({})
     let onCommand: ((cmd: MobileRelayCommand) => void) | undefined
     let onSurfaces: ((cmd: MobileSurfacesCommand) => Promise<MobileSurfacesResult> | MobileSurfacesResult) | undefined
     let onExecuteIdea:
       | ((cmd: MobileExecuteIdeaCardCommand) => Promise<MobileExecuteIdeaCardResult> | MobileExecuteIdeaCardResult)
+      | undefined
+    let onFilePreview:
+      | ((cmd: MobileSurfaceFilePreviewCommand) => Promise<MobileSurfaceFilePreviewResult> | MobileSurfaceFilePreviewResult)
+      | undefined
+    let onHarkCardAction:
+      | ((cmd: MobileHarkCardActionCommand) => Promise<MobileHarkCardActionResult> | MobileHarkCardActionResult)
       | undefined
 
     ;(window as unknown as { electron: Record<string, unknown> }).electron['mobileSync'] = {
@@ -458,6 +830,20 @@ describe('mobileSurfaces', () => {
       ) => {
         onExecuteIdea = cb
         return () => undefined
+      },
+      onSurfaceFilePreviewCommand: (
+        cb: (
+          cmd: MobileSurfaceFilePreviewCommand
+        ) => Promise<MobileSurfaceFilePreviewResult> | MobileSurfaceFilePreviewResult
+      ) => {
+        onFilePreview = cb
+        return () => undefined
+      },
+      onHarkCardActionCommand: (
+        cb: (cmd: MobileHarkCardActionCommand) => Promise<MobileHarkCardActionResult> | MobileHarkCardActionResult
+      ) => {
+        onHarkCardAction = cb
+        return () => undefined
       }
     }
 
@@ -490,11 +876,14 @@ describe('mobileSurfaces', () => {
       ]
     })
 
+    const sendSpy = vi.spyOn(useBotStore.getState(), 'sendMessage').mockResolvedValue(undefined)
     const dispose = startMobileSyncBridge({ decisionSources: [] })
     try {
       expect(onCommand).toBeDefined()
       expect(onSurfaces).toBeDefined()
       expect(onExecuteIdea).toBeDefined()
+      expect(onFilePreview).toBeDefined()
+      expect(onHarkCardAction).toBeDefined()
 
       onCommand!({ kind: 'markRoomGoalDone', roomId: 'room_goal' })
       const updatedBoard = useRooms.getState().rooms.find((r) => r.id === 'room_goal')?.board
@@ -506,6 +895,23 @@ describe('mobileSurfaces', () => {
 
       const executed = await onExecuteIdea!({ accountId: 'acc_muse', ideaCardId: 'idea_1' })
       expect(executed).toEqual({ ok: true, message: 'Suggestion started' })
+
+      const previewed = await onFilePreview!({
+        provider: 'muse',
+        accountId: 'acc_muse',
+        artifactId: 'art_42',
+        name: 'dashboard.html'
+      })
+      expect(previewed).toMatchObject({ ok: true, kind: 'html', html: '<h1>Dashboard</h1>' })
+
+      const acted = await onHarkCardAction!({
+        accountId: 'acc_hark',
+        cardId: 'hc_widget',
+        kind: 'prompt',
+        prompt: 'Check weather'
+      })
+      expect(acted).toEqual({ ok: true, message: 'Prompt sent to Hark' })
+      expect(sendSpy).toHaveBeenCalledWith('bot_hark', 'Check weather')
     } finally {
       dispose()
     }

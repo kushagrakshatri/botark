@@ -1,12 +1,30 @@
+import {
+  capUtf8String,
+  filterCleanHarkProjects,
+  parseHarkHomeCards
+} from '@shared/harkHomeCards'
 import { harkProjects } from '@shared/harkProjects'
 import type { HarkRpcRequest, MuseConnectorView, MuseFileEntryView, MuseSchedule } from '@shared/ipc'
 import {
   isMobileSurfaceSection,
+  MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS,
+  MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES,
+  MOBILE_SURFACE_INLINE_TEXT_MAX_BYTES,
+  MOBILE_SURFACE_WIDGET_HTML_MAX_BYTES,
   validateMobileExecuteIdeaCardInput,
+  validateMobileHarkCardActionInput,
+  validateMobileSurfaceFilePreviewInput,
   type MobileExecuteIdeaCardCommand,
   type MobileExecuteIdeaCardResult,
+  type MobileHarkCardActionCommand,
+  type MobileHarkCardActionResult,
+  type MobileSurfaceFilePreviewCommand,
+  type MobileSurfaceFilePreviewKind,
+  type MobileSurfaceFilePreviewResult,
+  type MobileSurfaceFileRef,
   type MobileSurfaceGroup,
   type MobileSurfaceItem,
+  type MobileSurfaceItemAction,
   type MobileSurfaceProvider,
   type MobileSurfaceSection,
   type MobileSurfacesResponse
@@ -19,6 +37,7 @@ import { ideaCardExecuteFailure, parseIdeaCards } from '@/components/muse/IdeaCa
 import { parseMemoryMarkdownToHits } from '@/components/muse/MemorySection'
 import { getBridge } from '@/lib/bridge'
 import { cleanSidebarError } from '@/lib/sidebarCompat'
+import { stripFinalPrefix } from '@/rooms/model'
 import { useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
 import { useSchedulesStore } from '@/store/schedulesStore'
@@ -199,6 +218,139 @@ function runProviderGroups(
   })
 }
 
+function sanitizeActionUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > MAX_URL_CHARS) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'mailto:') return parsed.toString()
+    return sanitizePublicUrl(trimmed)
+  } catch {
+    return undefined
+  }
+}
+
+function decodeBase64Utf8(b64: string): string {
+  try {
+    if (typeof Buffer !== 'undefined') {
+      return Buffer.from(b64, 'base64').toString('utf8')
+    }
+    const bin = atob(b64)
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+  } catch {
+    return ''
+  }
+}
+
+function classifyPreviewKind(mimeType: string, name: string): MobileSurfaceFilePreviewKind {
+  const mt = mimeType.toLowerCase()
+  const lowerName = name.toLowerCase()
+  if (mt.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i.test(lowerName)) {
+    return 'image'
+  }
+  if (mt.includes('html') || /\.(html?|xhtml)$/i.test(lowerName)) {
+    return 'html'
+  }
+  if (mt.includes('markdown') || /\.(md|markdown|mdx)$/i.test(lowerName)) {
+    return 'markdown'
+  }
+  if (
+    mt.startsWith('text/') ||
+    mt.includes('json') ||
+    mt.includes('xml') ||
+    mt.includes('javascript') ||
+    mt.includes('typescript') ||
+    mt.includes('yaml') ||
+    mt.includes('csv') ||
+    mt.includes('sql') ||
+    /\.(txt|json|py|ts|tsx|js|jsx|sh|bash|zsh|yaml|yml|toml|css|csv|log|sql|xml|kt|java|swift|go|rs|c|cpp|h)$/i.test(
+      lowerName
+    )
+  ) {
+    return 'text'
+  }
+  return 'binary'
+}
+
+function buildBoundedPreviewResult(input: {
+  name: string
+  mimeType?: string
+  dataBase64?: string
+  text?: string
+  html?: string
+  truncated?: boolean
+}): Extract<MobileSurfaceFilePreviewResult, { ok: true }> {
+  const name = cleanText(input.name, MAX_TITLE_CHARS) || 'file'
+  const mimeType = cleanText(input.mimeType || '', 128) || 'application/octet-stream'
+  const kind = classifyPreviewKind(mimeType, name)
+  let truncated = input.truncated === true
+
+  if (kind === 'image') {
+    const b64 = input.dataBase64
+    if (b64 && b64.length <= MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS) {
+      return {
+        ok: true,
+        name,
+        mimeType,
+        kind: 'image',
+        dataBase64: b64,
+        ...(truncated ? { truncated: true } : {})
+      }
+    }
+    return {
+      ok: true,
+      name,
+      mimeType,
+      kind: 'binary',
+      truncated: true
+    }
+  }
+
+  if (kind === 'html') {
+    const rawHtml = input.html ?? input.text ?? (input.dataBase64 ? decodeBase64Utf8(input.dataBase64) : '')
+    const capped = capUtf8String(rawHtml, MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES)
+    if (capped.truncated) truncated = true
+    return {
+      ok: true,
+      name,
+      mimeType: mimeType === 'application/octet-stream' ? 'text/html' : mimeType,
+      kind: 'html',
+      html: capped.value,
+      ...(truncated ? { truncated: true } : {})
+    }
+  }
+
+  if (kind === 'markdown' || kind === 'text') {
+    const rawText = input.text ?? (input.dataBase64 ? decodeBase64Utf8(input.dataBase64) : '')
+    const capped = capUtf8String(rawText, MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES)
+    if (capped.truncated) truncated = true
+    return {
+      ok: true,
+      name,
+      mimeType:
+        mimeType === 'application/octet-stream'
+          ? kind === 'markdown'
+            ? 'text/markdown'
+            : 'text/plain'
+          : mimeType,
+      kind,
+      text: capped.value,
+      ...(truncated ? { truncated: true } : {})
+    }
+  }
+
+  return {
+    ok: true,
+    name,
+    mimeType,
+    kind: 'binary',
+    ...(truncated ? { truncated: true } : {})
+  }
+}
+
 async function fetchHarkHomeItems(
   surface: ConnectedAgentSurface,
   timeoutMs: number
@@ -214,36 +366,49 @@ async function fetchHarkHomeItems(
     timeoutMs,
     'Hark home cards'
   )
-  const o = asObj(raw) || {}
-  const list = Array.isArray(o['cards']) ? o['cards'] : []
+  const parsedCards = parseHarkHomeCards(raw)
   const items: MobileSurfaceItem[] = []
-  for (const row of list) {
-    const c = asObj(row)
-    if (!c) continue
-    const id = cleanText(str(c['id']), 128)
-    const kind = cleanText(str(c['kind']), MAX_BADGE_CHARS)
-    const payload = asObj(c['payload']) || {}
-    const action = str(payload['action'])
-    const sentence = str(payload['sentence'])
-    const rawTitle =
-      action && sentence
-        ? `${action} ${sentence}`
-        : str(payload['title'] ?? payload['headline'] ?? c['dedupKey'] ?? kind)
-    const title = cleanText(rawTitle, MAX_TITLE_CHARS)
+  for (const card of parsedCards) {
+    const id = cleanText(card.id, 128)
+    const title = cleanText(card.title, MAX_TITLE_CHARS)
     if (!id || !title) continue
-    const subtitle = cleanOptionalText(str(payload['reason'] ?? payload['description'] ?? ''), MAX_SUBTITLE_CHARS)
-    const body = cleanOptionalText(str(payload['task'] ?? ''), MAX_BODY_CHARS)
-    const providers = Array.isArray(payload['providers']) ? payload['providers'] : []
+    const subtitle = cleanOptionalText(card.subtitle, MAX_SUBTITLE_CHARS)
+    const body = cleanOptionalText(
+      card.cardKind === 'widget' ? card.summary : (card.taskPrompt ?? card.summary),
+      MAX_BODY_CHARS
+    )
     const badge = cleanOptionalText(
-      typeof providers[0] === 'string' && providers[0].trim() ? providers[0] : kind,
+      card.attribution ?? card.provider ?? (card.cardKind === 'widget' ? undefined : card.kind),
       MAX_BADGE_CHARS
     )
+    const widgetHtml = card.widgetHtml
+      ? capUtf8String(card.widgetHtml, MOBILE_SURFACE_WIDGET_HTML_MAX_BYTES).value
+      : undefined
+    const actions: MobileSurfaceItemAction[] = []
+    for (const act of card.actions) {
+      const actId = cleanText(act.id, 128)
+      const label = cleanText(act.label, 120)
+      if (!actId || !label) continue
+      if (act.type === 'prompt' && act.prompt) {
+        const prompt = cleanText(act.prompt, 4_000)
+        if (prompt) actions.push({ id: actId, label, type: 'prompt', prompt })
+      } else if (act.type === 'open_url' && act.url) {
+        const url = sanitizeActionUrl(act.url)
+        if (url) actions.push({ id: actId, label, type: 'open_url', url })
+      }
+    }
+
     items.push({
       id,
       title,
       ...(subtitle ? { subtitle } : {}),
       ...(body ? { body } : {}),
       ...(badge ? { badge } : {}),
+      ...(card.timestampMs !== undefined ? { updatedAt: card.timestampMs } : {}),
+      cardKind: card.cardKind,
+      ...(widgetHtml ? { widgetHtml } : {}),
+      ...(card.refreshable ? { refreshable: true } : {}),
+      ...(actions.length > 0 ? { actions } : {}),
       provider: 'hark',
       accountId: surface.accountId,
       botId: surface.botId,
@@ -262,12 +427,14 @@ async function fetchHarkProjectItems(
     timeoutMs,
     'Hark projects'
   )
-  const projects = harkProjects(raw)
+  const roomTitles = useRooms.getState().rooms.map((r) => r.title)
+  const projects = filterCleanHarkProjects(harkProjects(raw), roomTitles)
   return projects.map((project): MobileSurfaceItem => ({
     id: cleanText(project.id, 128),
     title: cleanText(project.title, MAX_TITLE_CHARS) || project.id,
     status: project.archived ? 'archived' : project.main ? 'main' : 'active',
     ...(project.main ? { badge: 'Main' } : project.archived ? { badge: 'Archived' } : {}),
+    cardKind: 'project',
     provider: 'hark',
     accountId: surface.accountId,
     botId: surface.botId,
@@ -293,6 +460,7 @@ async function fetchMuseIdeaItems(
       id: cleanText(card.id, 128),
       title: cleanText(card.title, MAX_TITLE_CHARS) || card.id,
       ...(subtitle ? { subtitle } : {}),
+      cardKind: 'suggestion',
       provider: 'muse',
       accountId: surface.accountId,
       botId: surface.botId,
@@ -332,6 +500,7 @@ async function fetchMuseGoalItems(
       title,
       ...(subtitle ? { subtitle } : {}),
       ...(status ? { status } : {}),
+      cardKind: 'goal',
       provider: 'muse',
       accountId: surface.accountId,
       botId: surface.botId,
@@ -371,6 +540,7 @@ async function fetchBotArkScheduleGroup(timeoutMs: number): Promise<MobileSurfac
       ...(body ? { body } : {}),
       status: item.enabled ? 'active' : 'paused',
       badge: cleanOptionalText(item.schedule.kind, MAX_BADGE_CHARS),
+      cardKind: 'schedule',
       provider: 'botark',
       ...(item.target.kind === 'bot' ? { botId: item.target.id, actionKind: 'open_bot' as const } : {}),
       ...(Number.isFinite(updatedAtMs) ? { updatedAt: updatedAtMs } : {})
@@ -415,6 +585,7 @@ async function fetchHarkScheduleItems(
       title,
       ...(subtitle ? { subtitle } : {}),
       status: paused ? 'paused' : 'active',
+      cardKind: 'schedule',
       provider: 'hark',
       accountId: surface.accountId,
       botId: surface.botId,
@@ -445,6 +616,7 @@ async function fetchMuseScheduleItems(
       status: s.enabled ? 'active' : 'paused',
       ...(badge ? { badge } : {}),
       ...(typeof s.nextRunAtUtc === 'number' && Number.isFinite(s.nextRunAtUtc) ? { updatedAt: s.nextRunAtUtc } : {}),
+      cardKind: 'schedule',
       provider: 'muse',
       accountId: surface.accountId,
       botId: surface.botId,
@@ -456,28 +628,82 @@ async function fetchMuseScheduleItems(
 function buildBotArkArtifactsGroup(): MobileSurfaceGroup {
   const botState = useBotStore.getState()
   const roomState = useRooms.getState()
+  const botById = new Map(botState.bots.map((b) => [b.id, b]))
+  const roomById = new Map(roomState.rooms.map((r) => [r.id, r]))
   const artifacts = collectArtifacts({
     bots: botState.bots,
     messages: botState.messages,
     rooms: roomState.rooms
   })
   const items: MobileSurfaceItem[] = artifacts.slice(0, MAX_SURFACE_ITEMS_PER_GROUP).map((artifact) => {
+    const title = cleanText(artifact.title, MAX_TITLE_CHARS) || artifact.id
     const subtitle = cleanOptionalText(
       artifact.language ? `${artifact.authorName} · ${artifact.language}` : artifact.authorName,
       MAX_SUBTITLE_CHARS
     )
     const body = cleanOptionalText(artifact.previewText, MAX_BODY_CHARS)
     const botId = artifact.sourceKind === 'chat' ? artifact.botId : artifact.authorBotId
+    const accountId = botId ? botById.get(botId)?.activeAccountId : undefined
+
+    let fileRef: MobileSurfaceFileRef
+    if (artifact.kind === 'code') {
+      fileRef = {
+        artifactId: artifact.id,
+        name: title,
+        mimeType: 'text/plain',
+        inlineText: capUtf8String(artifact.code, MOBILE_SURFACE_INLINE_TEXT_MAX_BYTES).value
+      }
+    } else if (artifact.kind === 'html') {
+      fileRef = {
+        artifactId: artifact.id,
+        name: title,
+        mimeType: 'text/html',
+        inlineHtml: capUtf8String(artifact.html, MOBILE_SURFACE_INLINE_TEXT_MAX_BYTES).value
+      }
+    } else if (artifact.kind === 'document' || artifact.kind === 'final') {
+      let fullText = artifact.previewText
+      if (artifact.kind === 'final' && artifact.sourceKind === 'room') {
+        const roomMsg = roomById.get(artifact.roomId)?.messages.find((m) => m.id === artifact.messageId)
+        if (roomMsg?.text) fullText = stripFinalPrefix(roomMsg.text).trim()
+      }
+      const inlineText = fullText
+        ? capUtf8String(fullText, MOBILE_SURFACE_INLINE_TEXT_MAX_BYTES).value
+        : undefined
+      fileRef = {
+        artifactId: artifact.id,
+        name: title,
+        mimeType: 'text/markdown',
+        ...(inlineText ? { inlineText } : {})
+      }
+    } else {
+      const firstMedia = artifact.media?.[0]
+      const rawMediaPath = firstMedia?.path?.trim() || ''
+      const safePath = /^https?:\/\//i.test(rawMediaPath)
+        ? sanitizePublicUrl(rawMediaPath)
+        : rawMediaPath && !/^data:/i.test(rawMediaPath)
+          ? rawMediaPath
+          : undefined
+      fileRef = {
+        artifactId: firstMedia?.imageId || artifact.id,
+        ...(safePath ? { path: safePath } : {}),
+        ...(firstMedia?.mimeType ? { mimeType: firstMedia.mimeType } : {}),
+        name: cleanText(firstMedia?.name || title, MAX_TITLE_CHARS) || title
+      }
+    }
+
     return {
       id: cleanText(artifact.id, 128),
-      title: cleanText(artifact.title, MAX_TITLE_CHARS) || artifact.id,
+      title,
       ...(subtitle ? { subtitle } : {}),
       ...(body ? { body } : {}),
       badge: cleanOptionalText(artifact.kind, MAX_BADGE_CHARS),
+      cardKind: 'artifact',
       provider: 'botark',
+      ...(accountId ? { accountId } : {}),
       ...(botId ? { botId } : {}),
       ...(artifact.createdAt > 0 ? { updatedAt: artifact.createdAt } : {}),
-      ...(artifact.sourceKind === 'chat' ? { actionKind: 'open_bot' as const } : {})
+      actionKind: 'preview_file',
+      fileRef
     }
   })
   return {
@@ -520,16 +746,25 @@ async function fetchHarkFileItems(
       MAX_SUBTITLE_CHARS
     )
     const url = sanitizePublicUrl(a['downloadUrl'])
+    const refPath = url || path || undefined
+    const fileRef: MobileSurfaceFileRef = {
+      ...(refPath ? { path: refPath } : {}),
+      ...(s3Key ? { artifactId: s3Key } : {}),
+      ...(mimeType ? { mimeType } : {}),
+      name: title
+    }
     items.push({
       id,
       title,
       ...(subtitle ? { subtitle } : {}),
       ...(mimeType ? { badge: mimeType } : {}),
       ...(url ? { url } : {}),
+      cardKind: 'file',
       provider: 'hark',
       accountId: surface.accountId,
       botId: surface.botId,
-      actionKind: url ? 'open_url' : 'open_bot'
+      actionKind: 'preview_file',
+      fileRef
     })
   }
   return items
@@ -551,17 +786,25 @@ async function fetchMuseFileItems(
       [formatBytes(f.sizeBytes), f.mimeType, f.path].filter(Boolean).join(' · '),
       MAX_SUBTITLE_CHARS
     )
+    const fileRef: MobileSurfaceFileRef = {
+      ...(f.path ? { path: f.path } : {}),
+      ...(f.source === 'artifact' ? { artifactId: f.id } : {}),
+      ...(f.mimeType ? { mimeType: f.mimeType } : {}),
+      name: f.name
+    }
     return {
       id: cleanText(`${f.source}:${f.id}`, 128),
       title: cleanText(f.name, MAX_TITLE_CHARS) || f.id,
       ...(subtitle ? { subtitle } : {}),
       ...(f.pinned ? { status: 'pinned' } : {}),
       badge: cleanOptionalText(f.source, MAX_BADGE_CHARS),
+      cardKind: f.source === 'artifact' ? 'artifact' : 'file',
       ...(typeof f.updatedAtMs === 'number' && Number.isFinite(f.updatedAtMs) ? { updatedAt: f.updatedAtMs } : {}),
       provider: 'muse',
       accountId: surface.accountId,
       botId: surface.botId,
-      actionKind: 'open_bot'
+      actionKind: 'preview_file',
+      fileRef
     }
   })
 }
@@ -649,6 +892,7 @@ async function fetchMuseMemoryItems(
       id: cleanText(hit.id, 128),
       title: cleanText(hit.title, MAX_TITLE_CHARS) || hit.id,
       ...(body ? { body } : {}),
+      cardKind: 'memory',
       provider: 'muse',
       accountId: surface.accountId,
       botId: surface.botId,
@@ -695,6 +939,7 @@ async function fetchMuseSkillItems(
       title,
       ...(subtitle ? { subtitle } : {}),
       status: disabled ? 'disabled' : 'enabled',
+      cardKind: 'skill',
       provider: 'muse',
       accountId: surface.accountId,
       botId: surface.botId,
@@ -722,6 +967,7 @@ async function fetchMuseConnectorItems(
       title: cleanText(c.name, MAX_TITLE_CHARS) || c.id,
       ...(subtitle ? { subtitle } : {}),
       status: c.connected ? 'connected' : 'disconnected',
+      cardKind: 'connector',
       provider: 'muse',
       accountId: surface.accountId,
       botId: surface.botId,
@@ -759,6 +1005,7 @@ async function fetchHarkConnectorItems(
       title,
       ...(subtitle ? { subtitle } : {}),
       status: connected ? 'connected' : 'disconnected',
+      cardKind: 'connector',
       provider: 'hark',
       accountId: surface.accountId,
       botId: surface.botId,
@@ -918,6 +1165,305 @@ export async function executeMobileIdeaCard(
       }
     }
     return { ok: true, message: 'Suggestion started' }
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'failed',
+      message: formatSurfaceError(err)
+    }
+  }
+}
+
+/**
+ * Resolves a file or artifact preview on the desktop for Muse, Hark, or BotArk
+ * companion requests (`GET /api/mobile/v1/surfaces/file-preview`).
+ */
+export async function previewMobileSurfaceFile(
+  command: MobileSurfaceFilePreviewCommand,
+  options: FetchMobileSurfacesOptions = {}
+): Promise<MobileSurfaceFilePreviewResult> {
+  const validated = validateMobileSurfaceFilePreviewInput(command)
+  if (!validated.ok) {
+    return { ok: false, status: 400, code: 'invalid_request', message: validated.message }
+  }
+  const req = validated.command
+  const timeoutMs = options.timeoutMs ?? DEFAULT_MOBILE_SURFACES_TIMEOUT_MS
+
+  if (req.provider === 'muse') {
+    const accountId = req.accountId!
+    const account = useBotStore.getState().accounts[accountId]
+    if (!account || account.platformId !== 'meta-muse') {
+      return { ok: false, status: 404, code: 'not_found', message: 'Muse account not found on the desktop' }
+    }
+    if (account.status === 'offline') {
+      return { ok: false, status: 503, code: 'unavailable', message: 'Muse account is not connected' }
+    }
+    const muse = getBridge()?.muse
+    if (!muse) {
+      return { ok: false, status: 503, code: 'unavailable', message: 'Muse IPC is unavailable' }
+    }
+
+    const cleanPath = req.path || ''
+    const artifactId = req.artifactId
+    const name = req.name || cleanPath.split('/').pop() || artifactId || 'file'
+    const previewRef =
+      cleanPath ||
+      (artifactId
+        ? `muse-artifact://${encodeURIComponent(artifactId)}`
+        : `muse-artifact://by-name/${encodeURIComponent(name)}`)
+
+    let previewError: unknown
+    if (muse.previewWorkspaceFile) {
+      try {
+        const res = await withTimeout(
+          muse.previewWorkspaceFile(accountId, previewRef, { artifactId, name }),
+          timeoutMs,
+          'Muse file preview'
+        )
+        return buildBoundedPreviewResult({
+          name,
+          mimeType: res.mimeType || req.mimeType,
+          dataBase64: res.dataBase64,
+          truncated: res.truncated
+        })
+      } catch (err) {
+        previewError = err
+      }
+    }
+
+    if (muse.rpc && cleanPath) {
+      try {
+        const raw = await withTimeout(
+          muse.rpc({ accountId, method: 'fs.read', params: { path: cleanPath } }),
+          timeoutMs,
+          'Muse fs.read preview'
+        )
+        const o = asObj(raw) || {}
+        const content =
+          typeof o['content'] === 'string'
+            ? o['content']
+            : typeof o['text'] === 'string'
+              ? o['text']
+              : undefined
+        const b64 = typeof o['data_base64'] === 'string' ? o['data_base64'] : undefined
+        return buildBoundedPreviewResult({
+          name,
+          mimeType: req.mimeType || (b64 ? 'application/octet-stream' : 'text/plain'),
+          text: content,
+          dataBase64: b64,
+          truncated: o['truncated'] === true
+        })
+      } catch (err) {
+        previewError = err
+      }
+    }
+
+    return {
+      ok: false,
+      status: 502,
+      code: 'failed',
+      message: formatSurfaceError(previewError ?? new Error('Muse preview unavailable'))
+    }
+  }
+
+  if (req.provider === 'hark') {
+    const accountId = req.accountId!
+    const account = useBotStore.getState().accounts[accountId]
+    if (!account || account.platformId !== 'hark') {
+      return { ok: false, status: 404, code: 'not_found', message: 'Hark account not found on the desktop' }
+    }
+    if (account.status === 'offline') {
+      return { ok: false, status: 503, code: 'unavailable', message: 'Hark account is not connected' }
+    }
+    const hark = getBridge()?.hark
+    if (!hark?.rpc) {
+      return { ok: false, status: 503, code: 'unavailable', message: 'Hark IPC is unavailable' }
+    }
+
+    const isHttp = Boolean(req.path && /^https?:\/\//i.test(req.path))
+    const url = isHttp ? req.path : undefined
+    const fileId = req.artifactId || (!isHttp ? req.path : undefined)
+    const name = req.name || req.path?.split('/').pop() || req.artifactId || 'artifact'
+
+    try {
+      const data = await callHarkRpc(
+        {
+          accountId,
+          op: 'downloadArtifact',
+          ...(url ? { url } : {}),
+          ...(fileId ? { fileId } : {}),
+          ...(name ? { name } : {})
+        },
+        timeoutMs,
+        'Hark artifact preview'
+      )
+      const o = asObj(data) || {}
+      return buildBoundedPreviewResult({
+        name: str(o['filename']) || name,
+        mimeType: str(o['mimeType']) || req.mimeType,
+        dataBase64: typeof o['dataBase64'] === 'string' ? o['dataBase64'] : undefined,
+        text: typeof o['text'] === 'string' ? o['text'] : undefined
+      })
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'failed',
+        message: formatSurfaceError(err)
+      }
+    }
+  }
+
+  // provider === 'botark'
+  const botState = useBotStore.getState()
+  const roomState = useRooms.getState()
+  const artifacts = collectArtifacts({
+    bots: botState.bots,
+    messages: botState.messages,
+    rooms: roomState.rooms
+  })
+  const lookupKey = req.artifactId || req.path || ''
+  const artifact = artifacts.find(
+    (a) =>
+      a.id === lookupKey ||
+      (a.kind === 'image' || a.kind === 'file'
+        ? a.media.some((m) => m.imageId === lookupKey || m.path === lookupKey)
+        : false)
+  )
+  if (!artifact) {
+    return { ok: false, status: 404, code: 'not_found', message: 'Artifact not found on the desktop' }
+  }
+
+  const name = req.name || artifact.title || 'artifact'
+  if (artifact.kind === 'html') {
+    return buildBoundedPreviewResult({ name, mimeType: 'text/html', html: artifact.html })
+  }
+  if (artifact.kind === 'code') {
+    return buildBoundedPreviewResult({ name, mimeType: 'text/plain', text: artifact.code })
+  }
+  if (artifact.kind === 'document' || artifact.kind === 'final') {
+    let text = artifact.previewText || ''
+    if (artifact.kind === 'final' && artifact.sourceKind === 'room') {
+      const roomMsg = roomState.rooms
+        .find((r) => r.id === artifact.roomId)
+        ?.messages.find((m) => m.id === artifact.messageId)
+      if (roomMsg?.text) text = stripFinalPrefix(roomMsg.text).trim()
+    }
+    return buildBoundedPreviewResult({ name, mimeType: 'text/markdown', text })
+  }
+
+  const firstMedia = artifact.media?.[0]
+  const rawPath = firstMedia?.path || ''
+  const dataUrlMatch = /^data:([^;,]+)?;base64,(.+)$/i.exec(rawPath)
+  if (dataUrlMatch) {
+    return buildBoundedPreviewResult({
+      name: firstMedia?.name || name,
+      mimeType: dataUrlMatch[1] || firstMedia?.mimeType || req.mimeType,
+      dataBase64: dataUrlMatch[2]
+    })
+  }
+  const botId = artifact.sourceKind === 'chat' ? artifact.botId : artifact.authorBotId
+  const bot = botId ? botState.bots.find((b) => b.id === botId) : undefined
+  if (bot && (bot.platformId === 'meta-muse' || bot.platformId === 'hark')) {
+    return previewMobileSurfaceFile(
+      {
+        provider: bot.platformId === 'meta-muse' ? 'muse' : 'hark',
+        accountId: bot.activeAccountId,
+        path: rawPath || undefined,
+        artifactId: firstMedia?.imageId || undefined,
+        name: firstMedia?.name || name,
+        mimeType: firstMedia?.mimeType || req.mimeType
+      },
+      options
+    )
+  }
+
+  return buildBoundedPreviewResult({
+    name: firstMedia?.name || name,
+    mimeType: firstMedia?.mimeType || req.mimeType
+  })
+}
+
+/**
+ * Performs a Hark Home Card action (`dismiss`, `refresh`, or `prompt`) on behalf
+ * of an authenticated mobile companion client (`POST /api/mobile/v1/surfaces/hark-card-action`).
+ */
+export async function runMobileHarkCardAction(
+  command: MobileHarkCardActionCommand,
+  options: FetchMobileSurfacesOptions = {}
+): Promise<MobileHarkCardActionResult> {
+  const validated = validateMobileHarkCardActionInput(command)
+  if (!validated.ok) {
+    return { ok: false, status: 400, code: 'invalid_request', message: validated.message }
+  }
+  const { accountId, botId, cardId, kind, prompt } = validated.command
+  const state = useBotStore.getState()
+  const account = state.accounts[accountId]
+  if (!account || account.platformId !== 'hark') {
+    return { ok: false, status: 404, code: 'not_found', message: 'Hark account not found on the desktop' }
+  }
+  if (account.status === 'offline') {
+    return { ok: false, status: 503, code: 'unavailable', message: 'Hark account is not connected' }
+  }
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_MOBILE_SURFACES_TIMEOUT_MS
+
+  if (kind === 'prompt') {
+    const resolvedBot =
+      (botId
+        ? state.bots.find(
+            (b) =>
+              b.id === botId &&
+              b.platformId === 'hark' &&
+              (b.activeAccountId === accountId || b.accountIds.includes(accountId))
+          )
+        : undefined) ??
+      state.bots.find((b) => b.platformId === 'hark' && b.activeAccountId === accountId) ??
+      state.bots.find((b) => b.platformId === 'hark' && b.accountIds.includes(accountId))
+
+    if (!resolvedBot) {
+      return { ok: false, status: 404, code: 'not_found', message: 'Hark bot not found on the desktop' }
+    }
+    try {
+      await withTimeout(
+        Promise.resolve(state.sendMessage(resolvedBot.id, prompt!)),
+        timeoutMs,
+        'Hark card prompt'
+      )
+      return { ok: true, message: 'Prompt sent to Hark' }
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'failed',
+        message: formatSurfaceError(err)
+      }
+    }
+  }
+
+  const path =
+    kind === 'dismiss'
+      ? `/home/cards/${encodeURIComponent(cardId)}/dismiss`
+      : `/home/cards/${encodeURIComponent(cardId)}/refresh`
+  const body = kind === 'dismiss' ? { reason: 'rejected' } : {}
+
+  try {
+    await callHarkRpc(
+      {
+        accountId,
+        op: 'call',
+        method: 'POST',
+        path,
+        body
+      },
+      timeoutMs,
+      kind === 'dismiss' ? 'Hark dismiss card' : 'Hark refresh card'
+    )
+    return {
+      ok: true,
+      message: kind === 'dismiss' ? 'Card dismissed' : 'Card refreshed'
+    }
   } catch (err) {
     return {
       ok: false,
