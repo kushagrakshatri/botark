@@ -19,6 +19,7 @@ import { t, translate } from '@/lib/i18n'
 import type { Locale } from '@/store/prefsStore'
 import { formatTeamBoardBlock } from './teamBoard'
 import { TEAM_WORKING_RULES_PLAIN, TEAM_WORKING_RULES_PROTOCOL } from './teamCoordination'
+import { formatTaskArtifactsForPrompt } from './roomArtifactRuntime'
 
 export { advanceRoomMemory } from './roomMemory'
 export type { RoomMemory, RoomPromptBudget, RoomPromptBudgetPreset, TurnPromptOptions } from './roomMemory'
@@ -629,6 +630,9 @@ export function turnPrompt(
   const teamBoardSection = isTeam && room.board
     ? formatTeamBoardBlock(room, plainAssistant, Math.min(1_800, Math.max(320, Math.floor(opts.maxChars * 0.25))))
     : ''
+  const artifactsSection = isTeam && room.board
+    ? formatTaskArtifactsForPrompt(room.id, room.board.taskId, plainAssistant, Math.min(900, Math.max(200, Math.floor(opts.maxChars * 0.1))))
+    : ''
 
   const briefIndex = room.messages.findLastIndex(isHumanRoomMessage)
   const currentBriefKey = roomBriefKey(room)
@@ -672,7 +676,7 @@ export function turnPrompt(
   let briefSection = buildBriefSection(provisionalBrief)
   let triggerSection = buildTriggerSection(provisionalTrigger)
   const reservedMemory = wantsMemory(windowStart) ? memoryCap + 2 : 0
-  const reservedFixed = frame.length + teamBoardSection.length + briefSection.length + triggerSection.length + reservedMemory + 20
+  const reservedFixed = frame.length + teamBoardSection.length + artifactsSection.length + briefSection.length + triggerSection.length + reservedMemory + 20
 
   let chosen: Array<{ index: number; message: RoomMessage; formatted: string }> = []
   const selectRecent = (budget: number, startIndex = windowStart) => {
@@ -730,7 +734,7 @@ export function turnPrompt(
   const assemble = (): string => {
     const joined = chosen.map((c) => c.formatted).join('\n')
     const context = joined ? (plainAssistant ? `Recent discussion:\n${joined}` : joined) : ''
-    return [frame, teamBoardSection, briefSection, triggerSection, memorySection, context].filter(Boolean).join('\n\n')
+    return [frame, teamBoardSection, artifactsSection, briefSection, triggerSection, memorySection, context].filter(Boolean).join('\n\n')
   }
 
   selectRecent(Math.max(120, opts.maxChars - reservedFixed))

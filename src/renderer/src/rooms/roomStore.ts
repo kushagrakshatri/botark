@@ -63,6 +63,7 @@ import { createShardedRoomStorage } from './roomStorage'
 import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
 import { requestedTool } from './toolRequests'
 import { carryOverClaims, classifyTeamBrief, pickRoutedResponder } from './teamCoordination'
+import { recordReplyArtifacts } from './roomArtifactRuntime'
 
 export interface RoomTurnProgress {
   turn: number
@@ -514,18 +515,27 @@ export function appendSpontaneousBotMessage(
     update(room.id, (r) => {
       const next = advanceRoomMemory({ ...r, messages: [...r.messages, post] })
       if (!next.board || !completionTarget || completionTarget.roomId !== r.id) return next
-      return {
-        ...next,
-        board: completeBackgroundBoardItem(next.board, botId, member.name, body, {
+      const completed = completeBackgroundBoardItem(next.board, botId, member.name, body, {
+        itemId: completionTarget.item.id,
+        ...(completionTarget.item.taskId ? { taskId: completionTarget.item.taskId } : {}),
+        ...(completionTarget.item.attemptId ? { attemptId: completionTarget.item.attemptId } : {}),
+        ...(correlation?.taskId ? { taskId: correlation.taskId } : {}),
+        ...(correlation?.itemId ? { itemId: correlation.itemId } : {}),
+        ...(correlation?.attemptId ? { attemptId: correlation.attemptId } : {}),
+        ...(completionTarget.item.sessionId ? { sessionId: completionTarget.item.sessionId } : {})
+      })
+      if (completed !== next.board) {
+        recordReplyArtifacts({
+          roomId: r.id,
+          taskId: completionTarget.item.taskId ?? next.board.taskId,
           itemId: completionTarget.item.id,
-          ...(completionTarget.item.taskId ? { taskId: completionTarget.item.taskId } : {}),
           ...(completionTarget.item.attemptId ? { attemptId: completionTarget.item.attemptId } : {}),
-          ...(correlation?.taskId ? { taskId: correlation.taskId } : {}),
-          ...(correlation?.itemId ? { itemId: correlation.itemId } : {}),
-          ...(correlation?.attemptId ? { attemptId: correlation.attemptId } : {}),
-          ...(completionTarget.item.sessionId ? { sessionId: completionTarget.item.sessionId } : {})
+          botId,
+          botName: member.name,
+          text: body
         })
       }
+      return { ...next, board: completed }
     })
   }
 }
@@ -2154,6 +2164,7 @@ async function executeTeamMemberTurn(
       if (board) {
         board = applyReplyUpdatesToBoard(board, member.botId, member.name, post.text, 'done')
         if (done) board = { ...board, phase: 'done', updatedAt: Date.now() }
+        recordReplyArtifacts({ roomId: r.id, taskId: board.taskId, botId: member.botId, botName: member.name, text: post.text })
       }
       return withRoomUnread(
         r,
