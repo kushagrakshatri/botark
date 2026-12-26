@@ -1,6 +1,12 @@
 import type { Session } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
-import { HarkConversationSyncState, readHarkStream, watchHarkConversationSync } from './harkClient'
+import {
+  HarkConversationSyncState,
+  combineHarkContent,
+  formatPresentationMarkdown,
+  readHarkStream,
+  watchHarkConversationSync
+} from './harkClient'
 
 const { sessionFetch } = vi.hoisted(() => ({ sessionFetch: vi.fn<typeof fetch>() }))
 vi.mock('electron', () => ({ session: { fromPartition: () => ({ fetch: sessionFetch }) } }))
@@ -355,4 +361,162 @@ it('does not promote an older reply or a running turn progress line when respons
     onUpdate
   })).resolves.toEqual({ reply: null, outcome: 'timed-out' })
   expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(0)
+})
+
+it('preserves both framing content and text_template presentation in snapshot messages', () => {
+  const framing = "Here it is in your usual short lines. Send it yourself, or say the word and I'll send it from your WhatsApp."
+  const draftBody = 'hey\nyou free around 5?\nwant to catch up quickly'
+  const state = new HarkConversationSyncState()
+  state.applyFrame(snapshot([{
+    id: 'm1',
+    role: 'assistant',
+    content: framing,
+    presentation: {
+      kind: 'text_template',
+      text_template: {
+        title: 'WhatsApp to Harshwardhan',
+        body: draftBody
+      }
+    },
+    jobStatus: 'completed'
+  }]))
+
+  const msg = state.messages.get('m1')
+  expect(msg?.content).toBe(`${framing}\n\n**WhatsApp to Harshwardhan**\n\n${draftBody}`)
+})
+
+it('combines content and presentation across message_update patches in any order without overwriting or duplicating', () => {
+  const framing = 'Here it is in your usual short lines.'
+  const pres = {
+    kind: 'text_template',
+    text_template: { title: 'WhatsApp to Harshwardhan', body: 'hey\nfree at 5?' }
+  }
+  const expected = `${framing}\n\n**WhatsApp to Harshwardhan**\n\nhey\nfree at 5?`
+
+  // 1) content first, then presentation, then repeated presentation patch
+  const state1 = new HarkConversationSyncState()
+  state1.applyFrame(snapshot([{ id: 'm1', role: 'assistant', content: framing, isStreaming: true }]))
+  state1.applyFrame(patch('m1', { presentation: pres, isStreaming: false, jobStatus: 'completed' }))
+  expect(state1.messages.get('m1')?.content).toBe(expected)
+  state1.applyFrame(patch('m1', { presentation: pres }))
+  expect(state1.messages.get('m1')?.content).toBe(expected)
+
+  // 2) both content and presentation in the same message_update patch
+  const state2 = new HarkConversationSyncState()
+  state2.applyFrame(snapshot([{ id: 'm2', role: 'assistant', content: '', isStreaming: true }]))
+  state2.applyFrame(patch('m2', { content: framing, presentation: pres, isStreaming: false, jobStatus: 'completed' }))
+  expect(state2.messages.get('m2')?.content).toBe(expected)
+
+  // 3) presentation arrives before content
+  const state3 = new HarkConversationSyncState()
+  state3.applyFrame(snapshot([{ id: 'm3', role: 'assistant', content: '', presentation: pres, isStreaming: true }]))
+  expect(state3.messages.get('m3')?.content).toBe('**WhatsApp to Harshwardhan**\n\nhey\nfree at 5?')
+  state3.applyFrame(patch('m3', { content: framing, isStreaming: false, jobStatus: 'completed' }))
+  expect(state3.messages.get('m3')?.content).toBe(expected)
+
+  // Pure helper idempotence
+  expect(combineHarkContent(expected, '**WhatsApp to Harshwardhan**\n\nhey\nfree at 5?')).toBe(expected)
+  expect(combineHarkContent('', '  **Draft**\n\nhi  ')).toBe('**Draft**\n\nhi')
+  expect(combineHarkContent('only text', '   ')).toBe('only text')
+})
+
+it('formats multi-line text_template/draft messages, cards, generic fallbacks, and array presentations', () => {
+  const state = new HarkConversationSyncState()
+  state.applyFrame(snapshot([{
+    id: 'm1',
+    role: 'assistant',
+    content: 'Two options for you:',
+    presentations: [
+      {
+        kind: 'whatsapp',
+        whatsapp: {
+          title: 'WhatsApp',
+          to: 'Harshwardhan',
+          messages: ['hey', 'running 10 mins late', 'see you soon']
+        }
+      },
+      {
+        kind: 'draft',
+        draft: {
+          to: 'alex@example.com',
+          subject: 'Quick check-in',
+          lines: ['Hi Alex,', 'Are we still on for 3pm?']
+        }
+      }
+    ]
+  }]))
+
+  expect(state.messages.get('m1')?.content).toBe(
+    [
+      'Two options for you:',
+      '**WhatsApp** (To: Harshwardhan)\n\nhey\nrunning 10 mins late\nsee you soon',
+      '**To: alex@example.com**\nSubject: Quick check-in\n\nHi Alex,\nAre we still on for 3pm?'
+    ].join('\n\n')
+  )
+
+  expect(formatPresentationMarkdown({
+    kind: 'cards',
+    title: 'Options',
+    cards: [
+      { title: 'Option A', body: 'Ship today' },
+      { title: 'Option B', text: 'Ship Monday' }
+    ]
+  })).toBe('### Options\n\n**Option A**\nShip today\n\n**Option B**\nShip Monday')
+
+  expect(formatPresentationMarkdown({
+    kind: 'custom_callout',
+    custom_callout: { title: 'Note', text: 'Keep it concise' }
+  })).toBe('**Note**\n\nKeep it concise')
+})
+
+it('keeps media presentations (image, gallery, artifact) in artifacts without polluting text content', () => {
+  const state = new HarkConversationSyncState()
+  state.applyFrame(snapshot([
+    {
+      id: 'img1',
+      role: 'assistant',
+      content: 'Rendered image',
+      presentation: {
+        kind: 'image',
+        image: { url: 'https://cdn.example.com/pic.png', title: 'pic.png', text: 'do not append' }
+      }
+    },
+    {
+      id: 'gal1',
+      role: 'assistant',
+      content: '',
+      presentation: {
+        kind: 'gallery',
+        gallery: {
+          items: [
+            { url: 'https://cdn.example.com/1.png', name: '1.png' },
+            { url: 'https://cdn.example.com/2.png', name: '2.png' }
+          ]
+        }
+      }
+    },
+    {
+      id: 'art1',
+      role: 'assistant',
+      content: 'Attached report',
+      presentation: {
+        kind: 'artifact',
+        artifact: { s3Key: 'files/report.pdf', name: 'report.pdf', body: 'ignore media body' }
+      }
+    }
+  ]))
+
+  const img = state.messages.get('img1')
+  expect(img?.content).toBe('Rendered image')
+  expect(img?.artifacts).toHaveLength(1)
+  expect(img?.artifacts?.[0]).toMatchObject({ downloadUrl: 'https://cdn.example.com/pic.png' })
+
+  const gal = state.messages.get('gal1')
+  expect(gal?.content).toBe('')
+  expect(gal?.artifacts).toHaveLength(2)
+
+  const art = state.messages.get('art1')
+  expect(art?.content).toBe('Attached report')
+  expect(art?.artifacts).toHaveLength(1)
+  expect(art?.artifacts?.[0]).toMatchObject({ s3Key: 'files/report.pdf', name: 'report.pdf' })
 })

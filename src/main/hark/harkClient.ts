@@ -868,9 +868,17 @@ export class HarkConversationSyncState {
   readonly asks = new Map<string, Record<string, unknown>>()
   readonly order: string[] = []
   private readonly panelsByWindow = new Map<string, Map<string | symbol, Record<string, unknown>>>()
+  private readonly presentationsByMessage = new Map<string, string>()
   historyRevision = 0
   activeActivity: string | null = null
   narration: string | null = null
+
+  private setMessageFromRaw(id: string, raw: Record<string, unknown>): void {
+    const presMarkdown = extractPresentationMarkdownFromRaw(raw)
+    if (presMarkdown) this.presentationsByMessage.set(id, presMarkdown)
+    else this.presentationsByMessage.delete(id)
+    this.messages.set(id, normalizeSyncMessage(id, raw))
+  }
 
   private setWindowPanels(id: string, raw: unknown): void {
     const panels = new Map<string | symbol, Record<string, unknown>>()
@@ -895,6 +903,7 @@ export class HarkConversationSyncState {
     if (type === 'snapshot') {
       const data = (parsed['data'] ?? {}) as Record<string, unknown>
       this.messages.clear()
+      this.presentationsByMessage.clear()
       this.panelsByWindow.clear()
       this.asks.clear()
       this.order.length = 0
@@ -924,21 +933,20 @@ export class HarkConversationSyncState {
           if (!id) continue
           const m = msgMap[id]
           if (m) {
-            this.messages.set(id, normalizeSyncMessage(id, m))
+            this.setMessageFromRaw(id, m)
             this.order.push(id)
           }
         }
         for (const [id, m] of Object.entries(msgMap)) {
           if (!this.messages.has(id)) {
-            this.messages.set(id, normalizeSyncMessage(id, m))
+            this.setMessageFromRaw(id, m)
             this.order.push(id)
           }
         }
       } else {
-        const list = extractMessages(data)
-        for (const m of list) {
-          this.messages.set(m.id, m)
-          this.order.push(m.id)
+        for (const [id, raw] of extractRawMessageEntries(data)) {
+          this.setMessageFromRaw(id, raw)
+          this.order.push(id)
         }
       }
       this.historyRevision++
@@ -966,7 +974,7 @@ export class HarkConversationSyncState {
           changed = true
           continue
         }
-        this.messages.set(id, normalizeSyncMessage(id, val))
+        this.setMessageFromRaw(id, val)
         if (!this.order.includes(id)) this.order.push(id)
         changed = true
       } else if (op === 'window_update') {
@@ -1008,10 +1016,38 @@ export class HarkConversationSyncState {
         const existing = this.messages.get(id)
         if (existing) {
           const patched = normalizeSyncMessage(id, fields)
-          const nextContent =
+          const incomingText =
             (typeof fields['content'] === 'string' && fields['content']) ||
             (typeof fields['text'] === 'string' && fields['text']) ||
-            (fields['presentation'] ? patched.content : undefined)
+            ''
+          const hasPresField =
+            'presentation' in fields || 'presentations' in fields || 'draft' in fields
+          const incomingPres = hasPresField ? extractPresentationMarkdownFromRaw(fields) : ''
+          const prevPres = this.presentationsByMessage.get(id) ?? ''
+          const clearedPres =
+            hasPresField &&
+            !incomingPres &&
+            (fields['presentation'] === null || fields['presentations'] === null)
+          if (incomingPres) {
+            this.presentationsByMessage.set(id, incomingPres)
+          } else if (clearedPres) {
+            this.presentationsByMessage.delete(id)
+          }
+          const effectivePres = incomingPres || (clearedPres ? '' : prevPres)
+          let nextContent: string | undefined
+          if (incomingText || incomingPres) {
+            let baseText = incomingText || existing.content
+            if (
+              !incomingText &&
+              prevPres &&
+              incomingPres &&
+              incomingPres !== prevPres &&
+              baseText.endsWith(prevPres)
+            ) {
+              baseText = baseText.slice(0, baseText.length - prevPres.length).trimEnd()
+            }
+            nextContent = combineHarkContent(baseText, effectivePres)
+          }
           const terminalJob = harkJobOutcome(fields['jobStatus'])
           const nextStreaming =
             typeof fields['isStreaming'] === 'boolean'
@@ -1057,7 +1093,7 @@ export class HarkConversationSyncState {
           if (Object.keys(fields).some((key) => key !== 'narration' && key !== 'thought')) changed = true
           else activityChanged = true
         } else if (id) {
-          this.messages.set(id, normalizeSyncMessage(id, fields))
+          this.setMessageFromRaw(id, fields)
           if (!this.order.includes(id)) this.order.push(id)
           changed = true
         }
@@ -1238,80 +1274,291 @@ export class HarkConversationSyncState {
   }
 }
 
-function formatPresentationMarkdown(presRaw: unknown): string {
-  if (!presRaw || typeof presRaw !== 'object') return ''
-  const pres = presRaw as Record<string, unknown>
-  const kind = String(pres['kind'] ?? '')
+const MEDIA_PRESENTATION_KIND_RE =
+  /^(image|images|image_stack|gallery|video|videos|audio|media|file|files|artifact|artifacts)$/i
 
-  if (kind === 'summary' && pres['summary'] && typeof pres['summary'] === 'object') {
-    const s = pres['summary'] as Record<string, unknown>
-    const title = typeof s['title'] === 'string' && s['title'].trim() ? `### ${s['title'].trim()}\n\n` : ''
-    const md = typeof s['markdown'] === 'string' ? s['markdown'].trim() : ''
-    return md ? `${title}${md}` : ''
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+function firstNonEmptyString(...values: unknown[]): string {
+  for (const v of values) {
+    if (typeof v === 'string' && v.trim()) return v.trim()
+  }
+  return ''
+}
+
+function extractLinesFromArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const lines: string[] = []
+  for (const item of value) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim()
+      if (trimmed) lines.push(trimmed)
+    } else if (isRecord(item)) {
+      const line = firstNonEmptyString(
+        item['body'],
+        item['text'],
+        item['content'],
+        item['markdown'],
+        item['message']
+      )
+      if (line) lines.push(line)
+    }
+  }
+  return lines
+}
+
+function extractPresentationBody(obj: Record<string, unknown>, includeSource = false): string {
+  const textBody = firstNonEmptyString(
+    obj['body'],
+    obj['text'],
+    obj['content'],
+    obj['markdown'],
+    obj['message'],
+    ...(includeSource ? [obj['source']] : [])
+  )
+  if (textBody) return textBody
+  const lines = extractLinesFromArray(obj['messages'] ?? obj['lines'])
+  if (lines.length > 0) return lines.join('\n')
+  return ''
+}
+
+function formatDraftHeader(primary: Record<string, unknown>, fallback?: Record<string, unknown>): string {
+  const title = firstNonEmptyString(
+    primary['title'],
+    primary['label'],
+    fallback?.['title'],
+    fallback?.['label']
+  )
+  const recipient = firstNonEmptyString(
+    primary['recipient'],
+    primary['to'],
+    fallback?.['recipient'],
+    fallback?.['to']
+  )
+  const subject = firstNonEmptyString(primary['subject'], fallback?.['subject'])
+
+  const lines: string[] = []
+  if (title) {
+    if (recipient && !title.toLowerCase().includes(recipient.toLowerCase())) {
+      lines.push(`**${title}** (To: ${recipient})`)
+    } else {
+      lines.push(`**${title}**`)
+    }
+  } else if (recipient) {
+    lines.push(`**To: ${recipient}**`)
+  }
+  if (subject) {
+    if (lines.length === 0) lines.push(`**${subject}**`)
+    else if (!lines[0]!.toLowerCase().includes(subject.toLowerCase())) lines.push(`Subject: ${subject}`)
+  }
+  return lines.join('\n')
+}
+
+export function combineHarkContent(baseText: string, presMarkdown: string): string {
+  const pres = presMarkdown.trim()
+  if (!pres) return baseText
+  if (!baseText.trim()) return pres
+  if (baseText.includes(pres)) return baseText
+  return `${baseText.trimEnd()}\n\n${pres}`
+}
+
+export function formatPresentationMarkdown(presRaw: unknown): string {
+  if (Array.isArray(presRaw)) {
+    return presRaw
+      .map((item) => formatPresentationMarkdown(item))
+      .filter((chunk) => chunk.trim().length > 0)
+      .join('\n\n')
+  }
+  if (!isRecord(presRaw)) return ''
+  const pres = presRaw
+  const kindRaw = typeof pres['kind'] === 'string' ? pres['kind'].trim() : ''
+  const kind = kindRaw.toLowerCase()
+
+  if (kind && MEDIA_PRESENTATION_KIND_RE.test(kind)) {
+    return ''
   }
 
-  if (
-    (kind === 'document' || kind === 'markdown' || kind === 'article' || kind === 'report') &&
-    (pres[kind] || pres['document'] || pres['markdown'])
-  ) {
-    const d = (pres[kind] ?? pres['document'] ?? pres) as Record<string, unknown>
-    const title = typeof d['title'] === 'string' && d['title'].trim() ? `# ${d['title'].trim()}\n\n` : ''
+  if (kind === 'summary') {
+    const s = isRecord(pres['summary']) ? pres['summary'] : pres
+    const title = firstNonEmptyString(s['title'], pres['title'])
     const md =
-      typeof d['markdown'] === 'string'
-        ? d['markdown'].trim()
-        : typeof d['content'] === 'string'
-          ? d['content'].trim()
-          : typeof d['body'] === 'string'
-            ? d['body'].trim()
-            : ''
-    return md ? `${title}${md}` : ''
+      firstNonEmptyString(s['markdown'], s['body'], s['text'], s['content']) ||
+      extractPresentationBody(s)
+    if (!md) return ''
+    return title ? `### ${title}\n\n${md}` : md
   }
 
-  if (kind === 'code' && pres['code'] && typeof pres['code'] === 'object') {
-    const c = pres['code'] as Record<string, unknown>
+  if (kind === 'document' || kind === 'markdown' || kind === 'article' || kind === 'report') {
+    const d = isRecord(pres[kindRaw])
+      ? (pres[kindRaw] as Record<string, unknown>)
+      : isRecord(pres[kind])
+        ? (pres[kind] as Record<string, unknown>)
+        : isRecord(pres['document'])
+          ? (pres['document'] as Record<string, unknown>)
+          : pres
+    const title = firstNonEmptyString(d['title'], pres['title'])
+    const md =
+      firstNonEmptyString(d['markdown'], d['content'], d['body'], d['text']) ||
+      extractPresentationBody(d)
+    if (!md) return ''
+    return title ? `# ${title}\n\n${md}` : md
+  }
+
+  if (kind === 'code') {
+    const c = isRecord(pres['code']) ? pres['code'] : pres
     const lang = typeof c['language'] === 'string' ? c['language'].trim() : ''
-    const src = typeof c['source'] === 'string' ? c['source'] : ''
+    const src =
+      typeof c['source'] === 'string'
+        ? c['source']
+        : typeof c['code'] === 'string'
+          ? c['code']
+          : typeof c['body'] === 'string'
+            ? c['body']
+            : ''
     return src ? `\`\`\`${lang}\n${src}\n\`\`\`` : ''
   }
 
-  if (kind === 'text_template' && pres['text_template'] && typeof pres['text_template'] === 'object') {
-    const t = pres['text_template'] as Record<string, unknown>
-    const title = typeof t['title'] === 'string' && t['title'].trim() ? `**${t['title'].trim()}**\n\n` : ''
-    const body = typeof t['body'] === 'string' ? t['body'].trim() : ''
-    return body ? `${title}${body}` : ''
+  if (
+    kind === 'text_template' ||
+    kind === 'draft' ||
+    kind === 'message' ||
+    kind === 'message_draft' ||
+    kind === 'whatsapp' ||
+    kind === 'email' ||
+    kind === 'sms' ||
+    kind === 'reply' ||
+    kind === 'copyable'
+  ) {
+    const nested = isRecord(pres[kindRaw])
+      ? (pres[kindRaw] as Record<string, unknown>)
+      : isRecord(pres[kind])
+        ? (pres[kind] as Record<string, unknown>)
+        : isRecord(pres['text_template'])
+          ? (pres['text_template'] as Record<string, unknown>)
+          : isRecord(pres['draft'])
+            ? (pres['draft'] as Record<string, unknown>)
+            : pres
+    const header = formatDraftHeader(nested, pres)
+    const body = extractPresentationBody(nested)
+    if (!body) return ''
+    return header ? `${header}\n\n${body}` : body
   }
 
-  if (kind === 'links' && Array.isArray(pres['links'])) {
+  if (kind === 'links') {
+    const rawLinks = Array.isArray(pres['links'])
+      ? pres['links']
+      : isRecord(pres['links']) && Array.isArray(pres['links']['items'])
+        ? (pres['links']['items'] as unknown[])
+        : Array.isArray(pres['items'])
+          ? pres['items']
+          : []
     const lines: string[] = []
-    for (const item of pres['links'] as Array<Record<string, unknown>>) {
-      if (!item || typeof item !== 'object') continue
+    for (const item of rawLinks) {
+      if (!isRecord(item)) continue
       const url = typeof item['url'] === 'string' ? item['url'].trim() : ''
       if (!url) continue
-      const label =
-        (typeof item['title'] === 'string' && item['title'].trim()) ||
-        (typeof item['label'] === 'string' && item['label'].trim()) ||
-        url
+      const label = firstNonEmptyString(item['title'], item['label']) || url
       lines.push(`- [${label}](${url})`)
     }
     return lines.join('\n')
   }
 
-  if (kind === 'table' && pres['table'] && typeof pres['table'] === 'object') {
-    const tbl = pres['table'] as Record<string, unknown>
+  if (kind === 'table') {
+    const tbl = isRecord(pres['table']) ? pres['table'] : pres
     const cols = Array.isArray(tbl['columns']) ? (tbl['columns'] as unknown[]).map((c) => String(c ?? '')) : []
     const rows = Array.isArray(tbl['rows']) ? (tbl['rows'] as unknown[][]) : []
     if (cols.length > 0) {
-      const title = typeof tbl['title'] === 'string' && tbl['title'].trim() ? `### ${tbl['title'].trim()}\n\n` : ''
+      const title = firstNonEmptyString(tbl['title'], pres['title'])
       const header = `| ${cols.join(' | ')} |`
       const sep = `| ${cols.map(() => '---').join(' | ')} |`
       const body = rows
         .map((r) => `| ${(Array.isArray(r) ? r : []).map((cell) => String(cell ?? '').replace(/\|/g, '\\|')).join(' | ')} |`)
         .join('\n')
-      return `${title}${header}\n${sep}${body ? `\n${body}` : ''}`
+      return `${title ? `### ${title}\n\n` : ''}${header}\n${sep}${body ? `\n${body}` : ''}`
     }
   }
 
-  return ''
+  if (kind === 'cards' || kind === 'list' || kind === 'items' || kind === 'multi' || kind === 'sections') {
+    const nested = pres[kindRaw] ?? pres[kind]
+    const nestedObj = isRecord(nested) ? nested : undefined
+    const rawItems = Array.isArray(nested)
+      ? nested
+      : Array.isArray(nestedObj?.['items'])
+        ? (nestedObj['items'] as unknown[])
+        : Array.isArray(nestedObj?.[kind])
+          ? (nestedObj[kind] as unknown[])
+          : Array.isArray(pres['items'])
+            ? (pres['items'] as unknown[])
+            : Array.isArray(pres['presentations'])
+              ? (pres['presentations'] as unknown[])
+              : Array.isArray(pres['cards'])
+                ? (pres['cards'] as unknown[])
+                : Array.isArray(pres['sections'])
+                  ? (pres['sections'] as unknown[])
+                  : []
+    const containerTitle = firstNonEmptyString(nestedObj?.['title'], pres['title'])
+    const formattedItems: string[] = []
+    for (const item of rawItems) {
+      if (typeof item === 'string') {
+        const s = item.trim()
+        if (s) formattedItems.push(`- ${s}`)
+        continue
+      }
+      if (!isRecord(item)) continue
+      if (typeof item['kind'] === 'string' && item['kind'].trim()) {
+        const sub = formatPresentationMarkdown(item)
+        if (sub) formattedItems.push(sub)
+        continue
+      }
+      const itemTitle = firstNonEmptyString(item['title'], item['heading'], item['label'], item['name'])
+      const itemBody = extractPresentationBody(item)
+      const itemUrl = typeof item['url'] === 'string' ? item['url'].trim() : ''
+      if (itemTitle && itemBody) {
+        formattedItems.push(`**${itemTitle}**\n${itemBody}`)
+      } else if (itemTitle && itemUrl) {
+        formattedItems.push(`- [${itemTitle}](${itemUrl})`)
+      } else if (itemBody) {
+        formattedItems.push(itemBody)
+      } else if (itemTitle) {
+        formattedItems.push(`- ${itemTitle}`)
+      }
+    }
+    if (formattedItems.length === 0) return ''
+    const allSingleBullets = formattedItems.every((s) => s.startsWith('- ') && !s.includes('\n'))
+    const joined = formattedItems.join(allSingleBullets ? '\n' : '\n\n')
+    return containerTitle ? `### ${containerTitle}\n\n${joined}` : joined
+  }
+
+  // Safe generic fallback for any other non-media presentation object
+  const nestedByKind = kindRaw ? pres[kindRaw] ?? pres[kind] : undefined
+  if (Array.isArray(nestedByKind)) {
+    const fromArray = formatPresentationMarkdown(nestedByKind)
+    if (fromArray) return fromArray
+  }
+  const target = isRecord(nestedByKind) ? nestedByKind : pres
+  const fallbackBody =
+    extractPresentationBody(target, true) ||
+    (target !== pres ? extractPresentationBody(pres, true) : '') ||
+    (typeof nestedByKind === 'string' && nestedByKind.trim() ? nestedByKind.trim() : '')
+  if (!fallbackBody) return ''
+  const fallbackHeader = formatDraftHeader(target, pres)
+  return fallbackHeader ? `${fallbackHeader}\n\n${fallbackBody}` : fallbackBody
+}
+
+function extractPresentationMarkdownFromRaw(raw: Record<string, unknown>): string {
+  let out = ''
+  for (const key of ['presentation', 'presentations', 'draft'] as const) {
+    const candidate = raw[key]
+    if (candidate === undefined || candidate === null) continue
+    const formatted =
+      key === 'draft' && typeof candidate === 'string'
+        ? candidate.trim()
+        : formatPresentationMarkdown(candidate)
+    if (formatted) out = combineHarkContent(out, formatted)
+  }
+  return out
 }
 
 type HarkArtifactItem = NonNullable<HarkChatMessage['artifacts']>[number]
@@ -1493,8 +1740,8 @@ function normalizeSyncMessage(id: string, raw: Record<string, unknown>): HarkCha
     (typeof raw['text'] === 'string' && raw['text']) ||
     (typeof raw['message'] === 'string' && raw['message']) ||
     ''
-  const presMarkdown = formatPresentationMarkdown(raw['presentation'])
-  const content = rawContent.trim() ? rawContent : presMarkdown || rawContent
+  const presMarkdown = extractPresentationMarkdownFromRaw(raw)
+  const content = combineHarkContent(rawContent, presMarkdown)
 
   const actionsRaw = Array.isArray(raw['actions']) ? (raw['actions'] as Record<string, unknown>[]) : []
   const actions = actionsRaw
@@ -1935,7 +2182,7 @@ export function conversationIdFromPayload(payload: unknown, allowMain = true): s
   return undefined
 }
 
-export function extractMessages(payload: unknown): HarkChatMessage[] {
+function extractRawMessageEntries(payload: unknown): Array<[string, Record<string, unknown>]> {
   if (!payload || typeof payload !== 'object') return []
   const root = payload as Record<string, unknown>
   let list: unknown[] = []
@@ -1945,11 +2192,15 @@ export function extractMessages(payload: unknown): HarkChatMessage[] {
     const msgs = (root['conversation'] as { messages?: unknown }).messages
     if (Array.isArray(msgs)) list = msgs
   }
-  const out: HarkChatMessage[] = []
+  const out: Array<[string, Record<string, unknown>]> = []
   for (const item of list) {
     const raw = (item ?? {}) as Record<string, unknown>
     const id = String(raw['id'] ?? raw['messageId'] ?? raw['message_id'] ?? `${out.length}`)
-    out.push(normalizeSyncMessage(id, raw))
+    out.push([id, raw])
   }
   return out
+}
+
+export function extractMessages(payload: unknown): HarkChatMessage[] {
+  return extractRawMessageEntries(payload).map(([id, raw]) => normalizeSyncMessage(id, raw))
 }
