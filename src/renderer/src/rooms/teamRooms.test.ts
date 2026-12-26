@@ -286,8 +286,14 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
 
     await submitBrief('room_team', '@Dot plan the release')
     const planTask = useRooms.getState().rooms[0]!.board?.taskId
+    // Grok still owes a background reply on this task.
+    useRooms.setState((st) => ({
+      rooms: st.rooms.map((r) => r.board ? { ...r, board: { ...r.board, items: [...r.board.items, { id: 'bg_grok', ownerBotId: 'bot_grok', ownerName: 'Grok Bot', summary: 'Long run', status: 'background', updatedAt: 1, sessionId: 'sess-g' }] } } : r)
+    }))
     called.length = 0
     await submitBrief('room_team', 'yup go ahead')
+    // The pending background item survives the go-ahead with its correlation intact.
+    expect(useRooms.getState().rooms[0]!.board?.items.find((i) => i.id === 'bg_grok')).toMatchObject({ status: 'background', sessionId: 'sess-g' })
     expect(called).toEqual(['bot_dot'])
     // The go-ahead continues the same goal and task instead of becoming the goal.
     expect(useRooms.getState().rooms[0]!.board?.brief).toBe('@Dot plan the release')

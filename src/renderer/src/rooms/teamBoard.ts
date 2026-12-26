@@ -382,9 +382,16 @@ export function upsertBoardItem(
   }
 ): RoomBoard {
   const now = patch.updatedAt ?? Date.now()
+  // Without an item id, prefer the owner's latest foreground item so a reply never overwrites a
+  // background item that is still waiting for its own correlated completion.
+  const ownerForegroundIdx = patch.itemId
+    ? -1
+    : board.items.findLastIndex((item) => item.ownerBotId === patch.ownerBotId && item.status !== 'background')
   const existingIdx = patch.itemId
     ? board.items.findIndex((item) => item.id === patch.itemId)
-    : board.items.findIndex((item) => item.ownerBotId === patch.ownerBotId)
+    : ownerForegroundIdx >= 0
+      ? ownerForegroundIdx
+      : board.items.findIndex((item) => item.ownerBotId === patch.ownerBotId)
   const existing = existingIdx >= 0 ? board.items[existingIdx] : undefined
   const ids = correlationFields(board, existing, patch)
   const nextItem: RoomBoardItem =

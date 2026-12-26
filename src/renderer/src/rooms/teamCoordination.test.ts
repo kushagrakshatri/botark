@@ -8,8 +8,11 @@ import {
   claimKey,
   classifyTeamBrief,
   extractClaims,
-  pickRoutedResponder
+  capabilityEvidence,
+  pickRoutedResponder,
+  requiredCapability
 } from './teamCoordination'
+import { upsertBoardItem } from './teamBoard'
 
 const member = (botId: string, name: string): RoomMember => ({ botId, name } as RoomMember)
 const hark = member('bot_hark', 'Hark')
@@ -152,5 +155,51 @@ describe('late reply session correlation', () => {
 
   it('keeps the session through a reload', () => {
     expect(normalizeRoomBoard(JSON.parse(JSON.stringify(parked)))?.items[0]?.sessionId).toBe('sess_room')
+  })
+})
+
+describe('capability-aware routing', () => {
+  const msg = (authorBotId: string | undefined, text: string): RoomMessage => ({ id: text, author: authorBotId ?? 'Kush', ...(authorBotId ? { authorBotId } : {}), text, createdAt: 1 } as RoomMessage)
+
+  it('needs github only for repo actions', () => {
+    expect(requiredCapability('Want me to merge PR #4?')).toBe('github')
+    expect(requiredCapability('Want me to push the branch?')).toBe('github')
+    expect(requiredCapability('Want me to book the table?')).toBeUndefined()
+  })
+
+  it('counts only produced GitHub work as evidence, not words', () => {
+    const ev = capabilityEvidence(
+      board({ items: [{ id: 'i1', ownerBotId: 'bot_grok', ownerName: 'Grok Bot', summary: 'x', status: 'done', updatedAt: 1, artifactUrl: 'https://github.com/a/b/pull/3' }] }),
+      [
+        { createdByBotId: 'bot_hark', kind: 'pr', uri: 'https://github.com/a/b/pull/4' },
+        { createdByBotId: 'bot_dot', kind: 'summary' }
+      ]
+    )
+    expect([...ev.keys()].sort()).toEqual(['bot_grok', 'bot_hark'])
+  })
+
+  it('sends a repo go-ahead to a member with GitHub evidence, and falls back to recency without any', () => {
+    const prior = board({ leadBotId: 'bot_dot' })
+    const messages = [msg('bot_dot', 'Ready. Want me to merge PR #4?')]
+    const evidence = new Map([['bot_hark', new Set(['github' as const])]])
+    expect(pickRoutedResponder('continue', [hark, dot, grok], prior, messages, evidence)?.botId).toBe('bot_hark')
+    expect(pickRoutedResponder('continue', [hark, dot, grok], prior, messages, new Map())?.botId).toBe('bot_dot')
+    // Lead with evidence keeps it; non-repo go-aheads ignore evidence.
+    expect(pickRoutedResponder('continue', [hark, dot, grok], prior, messages, new Map([['bot_dot', new Set(['github' as const])]]))?.botId).toBe('bot_dot')
+    expect(pickRoutedResponder('continue', [hark, dot, grok], prior, [msg('bot_dot', 'Want me to book it?')], evidence)?.botId).toBe('bot_dot')
+  })
+})
+
+describe('upsertBoardItem with background work', () => {
+  it('updates the owner\'s foreground item and leaves a pending background item alone', () => {
+    const b = board({
+      items: [
+        { id: 'bg', ownerBotId: 'bot_hark', ownerName: 'Hark', summary: 'long build', status: 'background', updatedAt: 1, sessionId: 's1' } as never,
+        { id: 'fg', ownerBotId: 'bot_hark', ownerName: 'Hark', summary: 'go-ahead', status: 'running', updatedAt: 2 }
+      ]
+    })
+    const next = upsertBoardItem(b, { ownerBotId: 'bot_hark', ownerName: 'Hark', summary: 'done', status: 'done', updatedAt: 3 })
+    expect(next.items.find((i) => i.id === 'bg')?.status).toBe('background')
+    expect(next.items.find((i) => i.id === 'fg')?.status).toBe('done')
   })
 })

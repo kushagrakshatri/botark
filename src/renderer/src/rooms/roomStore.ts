@@ -62,8 +62,17 @@ import {
 import { createShardedRoomStorage } from './roomStorage'
 import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
 import { requestedTool } from './toolRequests'
-import { carryOverClaims, classifyTeamBrief, pickRoutedResponder } from './teamCoordination'
-import { recordReplyArtifacts } from './roomArtifactRuntime'
+import { capabilityEvidence, carryOverClaims, classifyTeamBrief, pickRoutedResponder } from './teamCoordination'
+import { recordReplyArtifacts, roomArtifactStore } from './roomArtifactRuntime'
+
+
+function safeListRoomArtifacts(roomId: string): ReturnType<ReturnType<typeof roomArtifactStore>['listByRoom']> {
+  try {
+    return roomArtifactStore().listByRoom(roomId)
+  } catch {
+    return []
+  }
+}
 
 export interface RoomTurnProgress {
   turn: number
@@ -2442,7 +2451,13 @@ async function runTeamModeBrief(
   const briefKind = mentioned.length === 0 ? classifyTeamBrief(text, Boolean(priorBoard)) : 'full'
   const routed = briefKind === 'full'
     ? undefined
-    : pickRoutedResponder(briefKind, healthyMembers, priorBoard, room.messages.filter((m) => m.id !== message.id))
+    : pickRoutedResponder(
+        briefKind,
+        healthyMembers,
+        priorBoard,
+        room.messages.filter((m) => m.id !== message.id),
+        capabilityEvidence(priorBoard, safeListRoomArtifacts(room.id))
+      )
 
   // Case A: User explicitly @mentions exactly one healthy member, or a routed follow-up -> one Lead.
   const directLead = mentioned.length === 1 && mentionedHealthy.length === 1 ? mentionedHealthy[0] : routed
@@ -2451,8 +2466,12 @@ async function runTeamModeBrief(
     // A routed follow-up continues the same goal: keep its task id (so its artifacts stay in scope),
     // its brief, decisions and open questions, instead of turning "yup go ahead" into the new goal.
     if (routed && priorBoard) {
+      // Keep the task's items, including background work still waiting for its correlated reply;
+      // refresh only the offline/skipped markers.
+      const keptItems = priorBoard.items.filter((item) => item.status !== 'skipped')
       initialBoard = {
         ...initialBoard,
+        items: [...keptItems, ...initialBoard.items.filter((item) => !keptItems.some((k) => k.ownerBotId === item.ownerBotId && k.status === 'background'))],
         taskId: priorBoard.taskId,
         brief: priorBoard.brief,
         decisions: priorBoard.decisions,

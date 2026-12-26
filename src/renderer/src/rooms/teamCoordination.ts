@@ -46,7 +46,52 @@ export function classifyTeamBrief(text: string, hasPriorBoard: boolean): TeamBri
  * continue: the previous lead, else whoever spoke last (they most likely asked the question).
  * quick: whoever most recently finished work on the board, else the previous lead, else the last speaker.
  */
+export type TeamCapability = 'github'
+
+/** The capability a follow-up needs, read from the proposal it answers. Only kinds BotArk can verify. */
+export function requiredCapability(proposal: string): TeamCapability | undefined {
+  return /\b(?:merge|push|pull request|PR\s*#?\d+|branch|commit|github)\b/i.test(proposal) ? 'github' : undefined
+}
+
+/**
+ * Evidence of reach, from what each member actually produced: a GitHub PR/commit/branch link on a board
+ * item or a stored artifact. Claims in chat are not evidence.
+ */
+export function capabilityEvidence(
+  board: RoomBoard | undefined,
+  artifacts: ReadonlyArray<{ createdByBotId: string; kind: string; uri?: string }>
+): Map<string, Set<TeamCapability>> {
+  const out = new Map<string, Set<TeamCapability>>()
+  const add = (botId: string) => {
+    const set = out.get(botId) ?? new Set<TeamCapability>()
+    set.add('github')
+    out.set(botId, set)
+  }
+  const isGithubWork = (uri: string | undefined) => Boolean(uri && /github\.com\/[^/]+\/[^/]+\/(?:pull|commit|tree)\//i.test(uri))
+  for (const item of board?.items ?? []) if (isGithubWork(item.artifactUrl)) add(item.ownerBotId)
+  for (const a of artifacts) if ((a.kind === 'pr' || a.kind === 'git_ref') && isGithubWork(a.uri)) add(a.createdByBotId)
+  return out
+}
+
 export function pickRoutedResponder(
+  kind: Exclude<TeamBriefKind, 'full'>,
+  healthy: ReadonlyArray<RoomMember>,
+  priorBoard: RoomBoard | undefined,
+  messages: ReadonlyArray<RoomMessage>,
+  evidence?: ReadonlyMap<string, ReadonlySet<TeamCapability>>
+): RoomMember | undefined {
+  const picked = pickByRecency(kind, healthy, priorBoard, messages)
+  if (kind !== 'continue' || !evidence || !picked) return picked
+  // A go-ahead that needs a verifiable reach goes to someone with evidence of it; with no evidence
+  // anywhere, keep the recency pick.
+  const lastProposal = [...messages].reverse().find((m) => m.authorBotId)?.text ?? ''
+  const need = requiredCapability(`${lastProposal}\n${priorBoard?.brief ?? ''}`)
+  if (!need || evidence.get(picked.botId)?.has(need)) return picked
+  const capable = healthy.find((m) => evidence.get(m.botId)?.has(need))
+  return capable ?? picked
+}
+
+function pickByRecency(
   kind: Exclude<TeamBriefKind, 'full'>,
   healthy: ReadonlyArray<RoomMember>,
   priorBoard: RoomBoard | undefined,
