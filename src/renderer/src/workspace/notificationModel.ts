@@ -1,6 +1,7 @@
 import { redactNotificationText, type DesktopNotificationPayload } from '@shared/notifications'
 import type { ScheduleRunStatus, ScheduleSkipReason, ScheduleTarget } from '@shared/schedules'
 import type { TFn } from '@/lib/i18n'
+import type { CanvasLens } from '@/components/canvas/canvasView'
 import { stripMarkdownForPreview } from './canvasModel'
 
 export const NOTIFICATION_PREVIEW_MAX = 160
@@ -27,7 +28,7 @@ export interface NotificationSuppressionContext {
   /** ChatArea unmounts the transcript/approvals when the embedded web session is open. */
   webSessionOpen?: boolean
   /** WorkspaceCanvas only mounts the Decision Inbox on the overview lens. */
-  canvasLens?: 'overview' | 'artifacts'
+  canvasLens?: CanvasLens
 }
 
 export type NotificationSuppressionTarget =

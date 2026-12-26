@@ -69,6 +69,12 @@ describe('shouldSuppressNotification', () => {
     expect(
       shouldSuppressNotification({ ...context, canvasOpen: true, canvasLens: 'artifacts' }, { kind: 'approval' })
     ).toBe(false)
+    expect(
+      shouldSuppressNotification({ ...context, canvasOpen: true, canvasLens: 'schedules' }, { kind: 'approval' })
+    ).toBe(false)
+    expect(
+      shouldSuppressNotification({ ...context, canvasOpen: true, canvasLens: 'memory' }, { kind: 'approval' })
+    ).toBe(false)
     expect(shouldSuppressNotification({ ...context, canvasOpen: true, hasFocusedWindow: false }, { kind: 'approval' })).toBe(
       false
     )

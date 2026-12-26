@@ -13,7 +13,19 @@ import type { DisplayLocale } from '@shared/displayLocale'
 
 export { stripMarkdownForPreview }
 
-export type CanvasLens = 'overview' | 'artifacts'
+export type CanvasLens = 'overview' | 'schedules' | 'artifacts' | 'memory'
+
+export interface ConnectedAgentSurface {
+  botId: string
+  botName: string
+  accountId: string
+  online: boolean
+}
+
+export interface ConnectedAgentSurfaces {
+  hark: ConnectedAgentSurface[]
+  muse: ConnectedAgentSurface[]
+}
 
 export type BriefTarget =
   | { kind: 'bot'; key: string; id: string; label: string; platformId: PlatformId }
@@ -230,6 +242,44 @@ export function formatRelativeTime(at: number, now: number, locale: DisplayLocal
   if (locale === 'es') return `${date.getDate()} ${month}`
   if (locale === 'ko') return `${month} ${date.getDate()}일`
   return `${month} ${date.getDate()}`
+}
+
+export function selectConnectedAgentSurfaces(
+  bots: readonly Bot[],
+  accounts: Readonly<Record<string, BotAccount>>
+): ConnectedAgentSurfaces {
+  const isOnline = (status: BotAccount['status']): boolean =>
+    status === 'online' || status === 'busy' || status === 'attention'
+
+  const collect = (platformId: 'hark' | 'meta-muse'): ConnectedAgentSurface[] => {
+    const seen = new Set<string>()
+    const list: ConnectedAgentSurface[] = []
+    for (const bot of bots) {
+      if (bot.platformId !== platformId) continue
+      const accountId = bot.activeAccountId
+      if (!accountId || seen.has(accountId)) continue
+      const account = accounts[accountId]
+      if (!account) continue
+      seen.add(accountId)
+      list.push({
+        botId: bot.id,
+        botName: bot.name,
+        accountId,
+        online: isOnline(account.status)
+      })
+    }
+    return list.sort(
+      (a, b) =>
+        Number(b.online) - Number(a.online) ||
+        a.botName.localeCompare(b.botName) ||
+        a.accountId.localeCompare(b.accountId)
+    )
+  }
+
+  return {
+    hark: collect('hark'),
+    muse: collect('meta-muse')
+  }
 }
 
 export function selectApprovalCapableAccounts(

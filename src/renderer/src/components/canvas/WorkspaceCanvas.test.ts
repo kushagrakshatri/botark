@@ -36,6 +36,7 @@ import {
   resolveBriefTarget,
   resolveNeedsYouSourceName,
   selectApprovalCapableAccounts,
+  selectConnectedAgentSurfaces,
   stripMarkdownForPreview,
   upsertAccountApprovals
 } from './canvasView'
@@ -621,5 +622,45 @@ describe('overview summary, formatting, and memoized selectors with live store u
     expect(second.working.find((item) => item.targetId === 'beta')).toBe(first.working.find((item) => item.targetId === 'beta'))
     expect(second.artifacts.find((item) => item.botId === 'beta')).toBe(first.artifacts.find((item) => item.botId === 'beta'))
     expect(second.summary).toBe(first.summary)
+  })
+})
+
+describe('selectConnectedAgentSurfaces', () => {
+  it('selects Hark and Meta Muse bots, deduplicates by accountId, sorts online first then by name, and excludes missing accounts', () => {
+    const accounts: Record<string, BotAccount> = {
+      'acct-hark-off': makeAccount('acct-hark-off', { platformId: 'hark', status: 'offline' }),
+      'acct-hark-busy': makeAccount('acct-hark-busy', { platformId: 'hark', status: 'busy' }),
+      'acct-hark-on': makeAccount('acct-hark-on', { platformId: 'hark', status: 'online' }),
+      'acct-muse-err': makeAccount('acct-muse-err', { platformId: 'meta-muse', status: 'error' }),
+      'acct-muse-attn': makeAccount('acct-muse-attn', { platformId: 'meta-muse', status: 'attention' }),
+      'acct-muse-on': makeAccount('acct-muse-on', { platformId: 'meta-muse', status: 'online' }),
+      'acct-grok': makeAccount('acct-grok', { platformId: 'grok', status: 'online' })
+    }
+    const bots: Bot[] = [
+      makeBot('hark-off', { name: 'Alpha Hark', platformId: 'hark', activeAccountId: 'acct-hark-off', accountIds: ['acct-hark-off'] }),
+      makeBot('hark-busy', { name: 'Zeta Hark', platformId: 'hark', activeAccountId: 'acct-hark-busy', accountIds: ['acct-hark-busy'] }),
+      makeBot('hark-on', { name: 'Beta Hark', platformId: 'hark', activeAccountId: 'acct-hark-on', accountIds: ['acct-hark-on'] }),
+      makeBot('hark-dup', { name: 'Aardvark Dup', platformId: 'hark', activeAccountId: 'acct-hark-on', accountIds: ['acct-hark-on'] }),
+      makeBot('hark-no-acct', { name: 'Ghost Hark', platformId: 'hark', activeAccountId: 'acct-missing', accountIds: ['acct-missing'] }),
+      makeBot('hark-empty-acct', { name: 'Unbound Hark', platformId: 'hark', activeAccountId: '', accountIds: [] }),
+      makeBot('muse-err', { name: 'Alpha Muse', platformId: 'meta-muse', activeAccountId: 'acct-muse-err', accountIds: ['acct-muse-err'] }),
+      makeBot('muse-attn', { name: 'Zeta Muse', platformId: 'meta-muse', activeAccountId: 'acct-muse-attn', accountIds: ['acct-muse-attn'] }),
+      makeBot('muse-on', { name: 'Beta Muse', platformId: 'meta-muse', activeAccountId: 'acct-muse-on', accountIds: ['acct-muse-on'] }),
+      makeBot('muse-dup', { name: 'Dup Muse', platformId: 'meta-muse', activeAccountId: 'acct-muse-on', accountIds: ['acct-muse-on'] }),
+      makeBot('grok-bot', { name: 'Grok', platformId: 'grok', activeAccountId: 'acct-grok', accountIds: ['acct-grok'] })
+    ]
+
+    expect(selectConnectedAgentSurfaces(bots, accounts)).toEqual({
+      hark: [
+        { botId: 'hark-on', botName: 'Beta Hark', accountId: 'acct-hark-on', online: true },
+        { botId: 'hark-busy', botName: 'Zeta Hark', accountId: 'acct-hark-busy', online: true },
+        { botId: 'hark-off', botName: 'Alpha Hark', accountId: 'acct-hark-off', online: false }
+      ],
+      muse: [
+        { botId: 'muse-on', botName: 'Beta Muse', accountId: 'acct-muse-on', online: true },
+        { botId: 'muse-attn', botName: 'Zeta Muse', accountId: 'acct-muse-attn', online: true },
+        { botId: 'muse-err', botName: 'Alpha Muse', accountId: 'acct-muse-err', online: false }
+      ]
+    })
   })
 })

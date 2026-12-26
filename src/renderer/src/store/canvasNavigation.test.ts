@@ -39,12 +39,15 @@ describe('workspace canvas navigation', () => {
   })
 
   it('reopens the canvas on the overview lens so approval clicks show the Decision Inbox', () => {
-    useBotStore.setState({ canvasOpen: true, canvasLens: 'artifacts' })
-    useBotStore.getState().closeCanvas()
-    useBotStore.getState().openCanvas()
+    for (const lens of ['schedules', 'artifacts', 'memory'] as const) {
+      useBotStore.getState().setCanvasLens(lens)
+      expect(useBotStore.getState().canvasLens).toBe(lens)
+      useBotStore.getState().closeCanvas()
+      useBotStore.getState().openCanvas()
+      expect(useBotStore.getState().canvasLens).toBe('overview')
+    }
+    useBotStore.getState().setCanvasLens('overview')
     expect(useBotStore.getState().canvasLens).toBe('overview')
-    useBotStore.getState().setCanvasLens('artifacts')
-    expect(useBotStore.getState().canvasLens).toBe('artifacts')
   })
 
   it('keeps canvas and settings mutually exclusive', () => {
