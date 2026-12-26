@@ -52,6 +52,8 @@ export function resetRoomArtifactStoreForTests(): void {
 
 function kindForUri(uri: string): RoomArtifactKind {
   if (/github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(uri)) return 'pr'
+  // A CI run or check page is test evidence; a PR or commit link is not.
+  if (/github\.com\/[^/]+\/[^/]+\/(?:actions\/runs|runs|commit\/[0-9a-f]{7,40}\/checks)\b/i.test(uri)) return 'test_result'
   if (/github\.com\/[^/]+\/[^/]+\/(?:commit|tree)\//i.test(uri)) return 'git_ref'
   if (/^https?:\/\//i.test(uri)) return 'other'
   return 'file'

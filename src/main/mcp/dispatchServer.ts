@@ -43,7 +43,7 @@ import {
   toPublicRoomView
 } from './dispatchRooms'
 import { sharedMcpJsonSchemaValidator } from './mcpValidator'
-import { canonicalLeaseKey, isLeaseKind, MAX_APPROVAL_ACTION_CHARS, normalizeAction, ResourceLeaseRegistry, toPublicLease } from './resourceLeases'
+import { normalizeLeaseScope, canonicalLeaseKey, isLeaseKind, MAX_APPROVAL_ACTION_CHARS, normalizeAction, ResourceLeaseRegistry, toPublicLease } from './resourceLeases'
 
 const LOOPBACK_HOST = '127.0.0.1'
 const MAX_REQUEST_BODY_BYTES = 256 * 1024
@@ -203,10 +203,10 @@ const DISPATCH_TOOLS: Tool[] = [
         kind: { type: 'string', enum: ['git_branch', 'pull_request', 'app_bundle', 'deploy', 'file', 'other'] },
         target: { type: 'string', description: 'What you will act on, e.g. "kushagrakshatri/botark@feat/x", "botark#4", "/Applications/BotArk.app".' },
         reason: { type: 'string', description: 'One line: what you are about to do.' },
-        scope: { type: 'string', description: 'The work scope from your room prompt ("room:<id>/task:<id>"), so BotArk ties this lock to that goal.' },
+        scope: { type: 'string', description: 'Required. The work scope from your room prompt ("room:<id>/task:<id>"), so BotArk ties this lock to that goal.' },
         ttl_ms: { type: 'number', description: 'Lease length in ms (30s to 2h, default 15 min).' }
       },
-      required: ['kind', 'target'],
+      required: ['kind', 'target', 'scope'],
       additionalProperties: false
     }
   },
@@ -1542,6 +1542,10 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         emitAudit({ ...auditBase, target: canonicalLeaseKey(kind, target)!, decision: 'allow', outcome: released ? 'ok' : 'error', ...(released ? {} : { errorCategory: 'not_found' }) })
         return jsonResult({ released })
       }
+      if (!normalizeLeaseScope(args['scope'])) {
+        emitAudit({ ...auditBase, decision: 'allow', outcome: 'error', errorCategory: 'invalid_request' })
+        return jsonResult({ error: 'scope_required', message: 'Pass scope: the "room:<id>/task:<id>" from your room prompt. Unscoped locks are not granted.' }, true)
+      }
       const result = leases.acquire({
         kind,
         target,
@@ -1556,6 +1560,10 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       }
       deps.onActivity?.()
       if (!result.granted) {
+        if (result.reason === 'scope_mismatch') {
+          emitAudit({ ...auditBase, target: result.heldBy.key, summary: 'Lease renewal refused: different scope', decision: 'denied', outcome: 'error', errorCategory: 'invalid_request' })
+          return jsonResult({ granted: false, reason: 'scope_mismatch', held_by: toPublicLease(result.heldBy) })
+        }
         emitAudit({ ...auditBase, target: result.heldBy.key, summary: `Lease held by ${result.heldBy.holder.label}`, decision: 'allow', outcome: 'ok' })
         return jsonResult({ granted: false, held_by: toPublicLease(result.heldBy) })
       }

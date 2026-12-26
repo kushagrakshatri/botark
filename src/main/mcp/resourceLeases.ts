@@ -41,7 +41,7 @@ export interface ResourceLease {
 
 export type AcquireResult =
   | { granted: true; lease: ResourceLease; renewed: boolean }
-  | { granted: false; heldBy: Pick<ResourceLease, 'key' | 'holder' | 'reason' | 'expiresAt'> }
+  | { granted: false; heldBy: Pick<ResourceLease, 'key' | 'holder' | 'reason' | 'expiresAt'>; reason?: 'scope_mismatch' }
 
 export function isLeaseKind(raw: unknown): raw is LeaseKind {
   return typeof raw === 'string' && (LEASE_KINDS as readonly string[]).includes(raw)
@@ -154,6 +154,10 @@ export class ResourceLeaseRegistry {
     for (const a of Array.isArray(snapshot?.approvals) ? snapshot!.approvals : []) {
       if (a && typeof a.id === 'string' && typeof a.key === 'string' && typeof a.holderId === 'string' &&
         typeof a.fencingToken === 'number' && typeof a.action === 'string' && typeof a.expiresAt === 'number' && a.expiresAt > t) {
+        // Legacy approvals on an unscoped (or missing) lock are dropped: they would be ungoverned by any
+        // room's gate. The holder must scope its lock and ask again.
+        const lease = this.leases.get(a.key)
+        if (!lease?.scope || lease.fencingToken !== a.fencingToken) continue
         this.approvals.set(a.id, a)
       }
     }
@@ -218,6 +222,14 @@ export class ResourceLeaseRegistry {
       }
     }
     if (held) {
+      // A renewal can't move a lock to another room or task; a legacy unscoped lock may adopt one scope.
+      if (held.scope && scope && held.scope !== scope) {
+        return {
+          granted: false,
+          reason: 'scope_mismatch',
+          heldBy: { key, holder: held.holder, ...(held.reason ? { reason: held.reason } : {}), expiresAt: held.expiresAt }
+        }
+      }
       const renewed: ResourceLease = { ...held, expiresAt: t + ttl, ...(reason ? { reason } : {}), ...(scope ? { scope } : {}) }
       this.leases.set(key, renewed)
       this.persist()
@@ -288,6 +300,8 @@ export class ResourceLeaseRegistry {
    */
   grantApproval(input: { kind: LeaseKind; target: string; holderId: string; fencingToken: number; action: string; id: string; ttlMs?: number }): ActionApproval | undefined {
     if (!this.isCurrent(input.kind, input.target, input.holderId, input.fencingToken)) return undefined
+    // Approvals are only granted under a scoped lock, so every approval belongs to exactly one goal.
+    if (!this.current(input.kind, input.target)?.scope) return undefined
     const action = normalizeAction(input.action)
     if (!action) return undefined
     const t = this.now()

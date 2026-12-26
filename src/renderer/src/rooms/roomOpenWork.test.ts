@@ -14,7 +14,7 @@ afterEach(() => {
 const scope = { roomId: 'room_team', taskId: 'msg_1', memberNames: ['Hark', 'Dot'] }
 
 describe('fetchOpenDispatchWork', () => {
-  it('keeps only this goal\'s open work: matching scope, or unscoped work by a room member', async () => {
+  it('keeps only this goal\'s open work: matching scope only, never unscoped work even by a room member', async () => {
     const future = Date.now() + 60_000
     const ours = roomWorkScope('room_team', 'msg_1')
     request.mockResolvedValue({
@@ -35,7 +35,7 @@ describe('fetchOpenDispatchWork', () => {
     expect(await fetchOpenDispatchWork(scope)).toEqual({
       available: true,
       waitingOnUser: ['Hark wants to: swap app'],
-      inFlight: ['Approved, not yet done: swap app', 'Hark holds the lock on pull_request:botark#4 (merge)']
+      inFlight: ['Hark holds the lock on pull_request:botark#4 (merge)']
     })
     expect(request).toHaveBeenCalledWith({ op: 'listOpenWork' })
   })
@@ -71,3 +71,43 @@ describe('hasRecordedTaskEvidence', () => {
     expect(hasRecordedTaskEvidence('r1', board, 'Pushed abc1234.')).toBe(false)
   })
 })
+
+describe('fail closed without a bridge (PR #4 blocker 1)', () => {
+  it('reports unavailable when the dispatch bridge is missing, and the gate holds the final', async () => {
+    vi.resetModules()
+    vi.doMock('@/lib/bridge', () => ({ getBridge: () => ({}) }))
+    const mod = await import('./roomOpenWork')
+    const open = await mod.fetchOpenDispatchWork(scope)
+    expect(open).toEqual({ available: false, waitingOnUser: [], inFlight: [] })
+    const { evaluateFinalGate } = await import('./teamBoard')
+    const board = { items: [], openQuestions: [] } as never
+    const gate = evaluateFinalGate(board, 'lead', 'Done.', { connectorUnavailable: !open.available })
+    expect(gate.ok).toBe(false)
+    expect(gate.reasons).toContain("Couldn't check BotArk approvals and locks")
+    vi.doUnmock('@/lib/bridge')
+    vi.resetModules()
+  })
+})
+
+describe('evidence must match the claim (PR #4 blocker 3)', () => {
+  const board = { taskId: 't3', brief: '', phase: 'executing' as const, wave: 1, items: [], decisions: [], openQuestions: [], updatedAt: 1 }
+  it('needs test evidence for a tests-pass claim, a PR for a merge claim, and the exact recorded commit', () => {
+    recordReplyArtifacts({ roomId: 'r3', taskId: 't3', botId: 'b', botName: 'B', text: 'https://github.com/a/b/pull/4 https://github.com/a/b/commit/36b7caf9' })
+    expect(hasRecordedTaskEvidence('r3', board, 'Merged PR #4.')).toBe(true)
+    // A PR link doesn't prove tests passed.
+    expect(hasRecordedTaskEvidence('r3', board, 'All 3,310 tests pass.')).toBe(false)
+    expect(hasRecordedTaskEvidence('r3', board, 'Merged PR #4, tests pass.')).toBe(false)
+    // A longer, different hash that merely starts with the recorded prefix is not covered.
+    expect(hasRecordedTaskEvidence('r3', board, 'Pushed 36b7caf9ee12.')).toBe(false)
+    expect(hasRecordedTaskEvidence('r3', board, 'Pushed 36b7caf.')).toBe(true)
+    recordReplyArtifacts({ roomId: 'r3', taskId: 't3', botId: 'b', botName: 'B', text: 'CI: https://github.com/a/b/actions/runs/123456' })
+    expect(hasRecordedTaskEvidence('r3', board, 'Merged PR #4, all 3,310 tests pass.')).toBe(true)
+  })
+
+  it('a merge claim is not covered by a commit link alone', () => {
+    recordReplyArtifacts({ roomId: 'r4', taskId: 't3', botId: 'b', botName: 'B', text: 'https://github.com/a/b/commit/d4423410' })
+    expect(hasRecordedTaskEvidence('r4', board, 'Merged.')).toBe(false)
+    expect(hasRecordedTaskEvidence('r4', board, 'Pushed d442341.')).toBe(true)
+  })
+})
+

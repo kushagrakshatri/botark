@@ -990,7 +990,7 @@ describe('dispatch MCP HTTP server', () => {
       const json = await res.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }
       return JSON.parse(json.result.content[0]!.text) as Record<string, unknown>
     }
-    const swap = { kind: 'app_bundle', target: '/Applications/BotArk.app', reason: 'swap in new build' }
+    const swap = { kind: 'app_bundle', target: '/Applications/BotArk.app', reason: 'swap in new build', scope: 'room:r/task:t' }
     const [a, b] = await Promise.all([call(tokens.dot, 'claim_resource', swap), call(tokens.hark, 'claim_resource', { ...swap, target: ' /applications/botark.app/ ' })])
     const winners = [a, b].filter((r) => r['granted'] === true)
     const losers = [a, b].filter((r) => r['granted'] === false)
@@ -1037,7 +1037,7 @@ describe('dispatch MCP HTTP server', () => {
       const json = await res.json() as { result: { content: Array<{ text: string }> } }
       return JSON.parse(json.result.content[0]!.text) as Record<string, unknown>
     }
-    const res = { kind: 'app_bundle', target: '/Applications/BotArk.app' }
+    const res = { kind: 'app_bundle', target: '/Applications/BotArk.app', scope: 'room:r/task:t' }
     const action = 'swap in build 9841bd0, keep backup'
     // No lease, no approval card.
     expect(await call(tokens.hark, 'request_action_approval', { ...res, fencing_token: 1, action })).toEqual({ approved: false, reason: 'no_current_lease' })

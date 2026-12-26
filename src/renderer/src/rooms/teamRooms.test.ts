@@ -157,6 +157,7 @@ function setupTeamRoom(opts: TeamHarnessOptions) {
   // Stub window.electron so Hark createConversation and Muse startSession work cleanly without hanging.
   vi.stubGlobal('window', {
     electron: {
+      dispatchMcp: { request: async () => ({ openWork: { pendingApprovals: [], approvedActions: [], leases: [] } }) },
       hark: {
         rpc: async () => ({ ok: true, data: { conversationId: 'hark_conv_1' } })
       },
