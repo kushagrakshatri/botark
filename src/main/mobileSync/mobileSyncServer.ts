@@ -17,6 +17,7 @@ import { WebSocketServer, WebSocket } from 'ws'
 import {
   applyMobileSnapshotPatch,
   buildPairingUri,
+  isMobileSurfaceSection,
   MOBILE_LIVE_RUNS_MAX_ENTRIES,
   MOBILE_ROOM_CONCLUSION_MESSAGE_ID_MAX_CHARS,
   MOBILE_SYNC_DECISIONS_CAPABILITY,
@@ -43,11 +44,14 @@ import {
   stripSecretInputFromMobileSnapshotPatch,
   stripUnsupportedPlatformsFromMobileSnapshot,
   validateMobileDecisionDecideInput,
+  validateMobileExecuteIdeaCardInput,
   validateMobileRoomCreateInput,
   type DirectHermesCredential,
   type MobileBridgeLiveEvent,
   type MobileDecisionDecideCommand,
   type MobileDecisionDecideResult,
+  type MobileExecuteIdeaCardCommand,
+  type MobileExecuteIdeaCardResult,
   type MobileLiveRunStopResult,
   type MobilePlatformId,
   type MobilePromptTemplate,
@@ -59,6 +63,8 @@ import {
   type MobileRoomSendConclusionResult,
   type MobileSendCommand,
   type MobileSendResult,
+  type MobileSurfacesCommand,
+  type MobileSurfacesResult,
   type MobileSyncedDecision,
   type MobileSyncedLiveRun,
   type MobileSyncedRoom,
@@ -94,6 +100,7 @@ const MAX_BODY_BYTES = 16 * 1024 * 1024
 const DEVICE_SEEN_UPDATE_MS = 60_000
 export const SEND_RETRY_TTL_MS = 2 * 60 * 1000
 const SEND_ACK_TIMEOUT_MS = 5_000
+const SURFACES_TIMEOUT_MS = 12_000
 const MAX_SEND_RECORDS = 512
 const MAX_ROOM_CREATE_RECORDS = 256
 const MAX_CONCLUSION_RECORDS = 256
@@ -236,7 +243,12 @@ export interface MobileSyncServerOptions {
   listPromptTemplates?: () => readonly MobilePromptTemplate[]
   /** Render a whitelisted transcript export (`GET /bots/:id/export`, `GET /rooms/:id/export`). */
   onExportTranscript?: (command: MobileTranscriptExportCommand) => Promise<MobileTranscriptExportResult>
+  /** Fetch normalized Workspace agent surfaces (`GET /api/mobile/v1/surfaces`). */
+  onGetSurfaces?: (command: MobileSurfacesCommand) => Promise<MobileSurfacesResult>
+  /** Execute a Muse Idea Card (`POST /api/mobile/v1/surfaces/idea-cards/execute`). */
+  onExecuteIdeaCard?: (command: MobileExecuteIdeaCardCommand) => Promise<MobileExecuteIdeaCardResult>
   sendAckTimeoutMs?: number
+  surfacesTimeoutMs?: number
   heartbeatIntervalMs?: number
   refreshSnapshot?: () => Promise<void>
   onStateChange?: (state: MobileSyncStateView) => void
@@ -274,6 +286,20 @@ export const MOBILE_TRANSCRIPT_EXPORT_UNCONFIRMED = {
   status: 503,
   code: 'unavailable',
   message: 'Desktop did not confirm the transcript export'
+} as const
+
+export const MOBILE_SURFACES_UNCONFIRMED = {
+  ok: false,
+  status: 503,
+  code: 'unavailable',
+  message: 'Desktop did not confirm the surfaces request'
+} as const
+
+export const MOBILE_EXECUTE_IDEA_CARD_UNCONFIRMED = {
+  ok: false,
+  status: 503,
+  code: 'unavailable',
+  message: 'Desktop did not confirm executing the idea card'
 } as const
 
 /**
@@ -1782,6 +1808,60 @@ export class MobileSyncServer {
         return
       }
 
+      if (method === 'GET' && pathname === '/api/mobile/v1/surfaces') {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        const rawSection = searchParams.get('section')
+        const section = rawSection === null || rawSection === '' ? 'all' : rawSection
+        if (!isMobileSurfaceSection(section)) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'invalid_request',
+            message: 'section must be "all", "home", "schedules", "files", or "memory"'
+          })
+          return
+        }
+        const result = await this.getSurfaces({ section })
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else {
+          sendJson(res, 200, result)
+        }
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/mobile/v1/surfaces/idea-cards/execute') {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        let body: Record<string, unknown>
+        try {
+          body = await readJsonBody(req)
+        } catch (error) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'invalid_request',
+            message: error instanceof Error ? error.message : 'Invalid JSON body'
+          })
+          return
+        }
+        const parsed = validateMobileExecuteIdeaCardInput(body)
+        if (!parsed.ok) {
+          sendJson(res, 400, { ok: false, code: parsed.code, message: parsed.message })
+          return
+        }
+        const result = await this.executeIdeaCard(parsed.command)
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else {
+          sendJson(res, 200, { ok: true, ...(result.message ? { message: result.message } : {}) })
+        }
+        return
+      }
+
       const liveRunStopMatch = /^\/api\/mobile\/v1\/live-runs\/([^/]+)\/stop$/.exec(pathname)
       if (method === 'POST' && liveRunStopMatch) {
         if (!this.devices.has(device.deviceId) || !this.server) {
@@ -1990,6 +2070,38 @@ export class MobileSyncServer {
           return
         }
         this.options.onCommand?.({ kind: 'stopRoom', roomId })
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
+      const roomGoalDoneMatch = /^\/api\/mobile\/v1\/rooms\/([^/]+)\/goal-done$/.exec(pathname)
+      if (method === 'POST' && roomGoalDoneMatch) {
+        const roomId = safeDecodePathSegment(roomGoalDoneMatch[1]!)
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        if (!roomId) {
+          sendJson(res, 400, { ok: false, message: 'Invalid room ID' })
+          return
+        }
+        this.options.onCommand?.({ kind: 'markRoomGoalDone', roomId })
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
+      const roomGoalContinueMatch = /^\/api\/mobile\/v1\/rooms\/([^/]+)\/goal-continue$/.exec(pathname)
+      if (method === 'POST' && roomGoalContinueMatch) {
+        const roomId = safeDecodePathSegment(roomGoalContinueMatch[1]!)
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        if (!roomId) {
+          sendJson(res, 400, { ok: false, message: 'Invalid room ID' })
+          return
+        }
+        this.options.onCommand?.({ kind: 'continueRoomGoal', roomId })
         sendJson(res, 200, { ok: true })
         return
       }
@@ -2208,6 +2320,93 @@ export class MobileSyncServer {
       mimeType: transcriptExportMimeType(format),
       content: clamped.content,
       truncated: clamped.truncated || raw.truncated === true
+    }
+  }
+
+  private async getSurfaces(command: MobileSurfacesCommand): Promise<MobileSurfacesResult> {
+    const dispatch = this.options.onGetSurfaces
+    if (!dispatch) return { ok: false, status: 503, code: 'unavailable', message: 'Desktop is unavailable' }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<MobileSurfacesResult>((resolve) => {
+      timer = setTimeout(
+        () => resolve(MOBILE_SURFACES_UNCONFIRMED),
+        this.options.surfacesTimeoutMs ?? SURFACES_TIMEOUT_MS
+      )
+      timer.unref?.()
+    })
+    let raw: MobileSurfacesResult
+    try {
+      raw = await Promise.race([
+        Promise.resolve()
+          .then(() => dispatch(command))
+          .catch((): MobileSurfacesResult => MOBILE_SURFACES_UNCONFIRMED),
+        timeout
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    if (!raw || typeof raw !== 'object') return MOBILE_SURFACES_UNCONFIRMED
+    if (!raw.ok) {
+      const status = raw.status === 400 || raw.status === 500 ? raw.status : 503
+      const code = status === 400 ? 'invalid_request' : status === 500 ? 'failed' : 'unavailable'
+      return { ok: false, status, code, message: typeof raw.message === 'string' ? raw.message : 'Failed to load surfaces' }
+    }
+    return {
+      ok: true,
+      fetchedAtMs: typeof raw.fetchedAtMs === 'number' && Number.isFinite(raw.fetchedAtMs) ? raw.fetchedAtMs : Date.now(),
+      home: Array.isArray(raw.home) ? raw.home : [],
+      schedules: Array.isArray(raw.schedules) ? raw.schedules : [],
+      files: Array.isArray(raw.files) ? raw.files : [],
+      memory: Array.isArray(raw.memory) ? raw.memory : []
+    }
+  }
+
+  private async executeIdeaCard(command: MobileExecuteIdeaCardCommand): Promise<MobileExecuteIdeaCardResult> {
+    const dispatch = this.options.onExecuteIdeaCard
+    if (!dispatch) return { ok: false, status: 503, code: 'unavailable', message: 'Desktop is unavailable' }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<MobileExecuteIdeaCardResult>((resolve) => {
+      timer = setTimeout(
+        () => resolve(MOBILE_EXECUTE_IDEA_CARD_UNCONFIRMED),
+        this.options.surfacesTimeoutMs ?? SURFACES_TIMEOUT_MS
+      )
+      timer.unref?.()
+    })
+    let raw: MobileExecuteIdeaCardResult
+    try {
+      raw = await Promise.race([
+        Promise.resolve()
+          .then(() => dispatch(command))
+          .catch((): MobileExecuteIdeaCardResult => MOBILE_EXECUTE_IDEA_CARD_UNCONFIRMED),
+        timeout
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    if (!raw || typeof raw !== 'object') return MOBILE_EXECUTE_IDEA_CARD_UNCONFIRMED
+    if (!raw.ok) {
+      const status =
+        raw.status === 400 || raw.status === 404 || raw.status === 500 || raw.status === 502
+          ? raw.status
+          : 503
+      const code =
+        status === 400
+          ? 'invalid_request'
+          : status === 404
+            ? 'not_found'
+            : status === 500 || status === 502
+              ? 'failed'
+              : 'unavailable'
+      return {
+        ok: false,
+        status,
+        code,
+        message: typeof raw.message === 'string' ? raw.message : 'Failed to execute idea card'
+      }
+    }
+    return {
+      ok: true,
+      ...(typeof raw.message === 'string' && raw.message.trim() ? { message: raw.message.trim() } : {})
     }
   }
 

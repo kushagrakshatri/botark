@@ -649,6 +649,40 @@ const bridge: BotHubBridge = {
       }
       ipcRenderer.on(MOBILE_SYNC_CHANNELS.exportTranscriptCommand, handler)
       return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.exportTranscriptCommand, handler)
+    },
+    onSurfacesCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileSurfacesCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileSurfacesResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not load agent surfaces'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.surfacesCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.surfacesCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.surfacesCommand, handler)
+    },
+    onExecuteIdeaCardCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileExecuteIdeaCardCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileExecuteIdeaCardResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not execute the idea card'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.executeIdeaCardCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.executeIdeaCardCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.executeIdeaCardCommand, handler)
     }
   },
   vault: {

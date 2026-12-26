@@ -57,7 +57,16 @@ import {
   transcriptMarkdownLabels
 } from '@/lib/conversationExport'
 import { isHumanRoomMessage, supportsCollabRooms, type CollabRoom } from '@/rooms/model'
-import { addRoom, sendBranchConclusionToParent, stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
+import {
+  addRoom,
+  continueRoomGoal,
+  markRoomGoalDone,
+  sendBranchConclusionToParent,
+  stopRoom,
+  submitBrief,
+  useRooms
+} from '@/rooms/roomStore'
+import { executeMobileIdeaCard, fetchMobileSurfaces } from './mobileSurfaces'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import {
@@ -740,6 +749,12 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
   const unsubscribeExportTranscript = mobileSync.onExportTranscriptCommand?.((command) =>
     buildMobileTranscriptExport(command)
   )
+  const unsubscribeSurfaces = mobileSync.onSurfacesCommand?.((command) =>
+    fetchMobileSurfaces(command.section)
+  )
+  const unsubscribeExecuteIdeaCard = mobileSync.onExecuteIdeaCardCommand?.((command) =>
+    executeMobileIdeaCard(command)
+  )
 
   // Execute the remaining commands sent from paired devices.
   const unsubCommands = mobileSync.onCommand((cmd) => {
@@ -748,6 +763,12 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
       void store.cancelGeneration(cmd.botId)
     } else if (cmd.kind === 'stopRoom') {
       stopRoom(cmd.roomId)
+      scheduleSnapshotPush()
+    } else if (cmd.kind === 'markRoomGoalDone') {
+      markRoomGoalDone(cmd.roomId)
+      scheduleSnapshotPush()
+    } else if (cmd.kind === 'continueRoomGoal') {
+      void continueRoomGoal(cmd.roomId)
       scheduleSnapshotPush()
     } else if (cmd.kind === 'newSession') {
       const bot = store.bots.find((b) => b.id === cmd.botId)
@@ -864,6 +885,8 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     unsubscribeRoomCreate?.()
     unsubscribeDecisionDecide?.()
     unsubscribeExportTranscript?.()
+    unsubscribeSurfaces?.()
+    unsubscribeExecuteIdeaCard?.()
     unsubCommands()
     unsubState()
     unsubDispatchDecisions?.()

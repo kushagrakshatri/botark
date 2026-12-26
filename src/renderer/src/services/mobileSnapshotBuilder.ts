@@ -14,6 +14,7 @@ import {
   type MobileSyncedMessage,
   type MobileSyncedRoom,
   type MobileSyncedRoomBoard,
+  type MobileSyncedRoomBoardCheckpoint,
   type MobileSyncedRoomBoardItem,
   type MobileSyncedRoomBoardItemStatus,
   type MobileSyncedRoomBoardPhase,
@@ -40,6 +41,9 @@ const MAX_BOARD_ENTRIES_PER_ROOM = 24
 const MAX_BOARD_BRIEF_CHARS = 2_000
 const MAX_BOARD_ENTRY_CHARS = 300
 const MAX_BOARD_ARTIFACT_URL_CHARS = 1_000
+const MAX_BOARD_CHECKPOINT_REASONS = 10
+const MAX_BOARD_VERIFICATION_NOTES = 10
+const MAX_BOARD_NOTE_CHARS = 240
 const MAX_MEDIA_CACHE_ENTRIES = 512
 const MAX_MOBILE_IMAGE_BYTES = 6 * 1024 * 1024
 const MAX_MOBILE_VIDEO_BYTES = 8 * 1024 * 1024
@@ -296,17 +300,41 @@ export function mapRoomBoardForMobile(
     })
     if (items.length >= MAX_BOARD_ITEMS_PER_ROOM) break
   }
-  const mapEntries = (entries: readonly string[] | undefined): string[] => {
+  const mapEntries = (
+    entries: readonly string[] | undefined,
+    maxItems = MAX_BOARD_ENTRIES_PER_ROOM,
+    maxChars = MAX_BOARD_ENTRY_CHARS
+  ): string[] => {
     const out: string[] = []
     for (const entry of entries ?? []) {
-      const cleaned = clampBoardText(entry, MAX_BOARD_ENTRY_CHARS)
+      const cleaned = clampBoardText(entry, maxChars)
       if (!cleaned) continue
       out.push(cleaned)
-      if (out.length >= MAX_BOARD_ENTRIES_PER_ROOM) break
+      if (out.length >= maxItems) break
     }
     return out
   }
   const leadBotId = clampBoardText(board.leadBotId, 128)
+  let checkpoint: MobileSyncedRoomBoardCheckpoint | undefined
+  if (
+    board.checkpoint &&
+    typeof board.checkpoint === 'object' &&
+    (board.checkpoint.kind === 'checkpoint' || board.checkpoint.kind === 'needs_user')
+  ) {
+    checkpoint = {
+      kind: board.checkpoint.kind,
+      at:
+        typeof board.checkpoint.at === 'number' && Number.isFinite(board.checkpoint.at)
+          ? board.checkpoint.at
+          : 0,
+      reasons: mapEntries(board.checkpoint.reasons, MAX_BOARD_CHECKPOINT_REASONS, MAX_BOARD_NOTE_CHARS)
+    }
+  }
+  const verificationNotes = mapEntries(
+    board.verificationNotes,
+    MAX_BOARD_VERIFICATION_NOTES,
+    MAX_BOARD_NOTE_CHARS
+  )
   return {
     taskId: clampBoardText(board.taskId, 128),
     brief: clampBoardText(board.brief, MAX_BOARD_BRIEF_CHARS),
@@ -316,6 +344,8 @@ export function mapRoomBoardForMobile(
     items,
     decisions: mapEntries(board.decisions),
     openQuestions: mapEntries(board.openQuestions),
+    ...(checkpoint ? { checkpoint } : {}),
+    ...(verificationNotes.length > 0 ? { verificationNotes } : {}),
     updatedAt: typeof board.updatedAt === 'number' && Number.isFinite(board.updatedAt) ? board.updatedAt : 0
   }
 }

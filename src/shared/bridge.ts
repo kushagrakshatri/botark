@@ -108,6 +108,8 @@ import type {
 } from './ipc'
 import type {
   MobileBridgeLiveEvent,
+  MobileExecuteIdeaCardCommand,
+  MobileExecuteIdeaCardResult,
   MobileRelayCommand,
   MobileRoomCreateCommand,
   MobileRoomCreateResult,
@@ -116,6 +118,8 @@ import type {
   MobileRoomSendConclusionResult,
   MobileSendCommand,
   MobileSendResult,
+  MobileSurfacesCommand,
+  MobileSurfacesResult,
   MobileSyncStateView,
   MobileTranscriptExportCommand,
   MobileTranscriptExportResult,
@@ -380,6 +384,16 @@ export interface MobileSyncBridge {
     listener: (
       command: MobileTranscriptExportCommand
     ) => Promise<MobileTranscriptExportResult> | MobileTranscriptExportResult
+  ): () => void
+  onSurfacesCommand?(
+    listener: (
+      command: MobileSurfacesCommand
+    ) => Promise<MobileSurfacesResult> | MobileSurfacesResult
+  ): () => void
+  onExecuteIdeaCardCommand?(
+    listener: (
+      command: MobileExecuteIdeaCardCommand
+    ) => Promise<MobileExecuteIdeaCardResult> | MobileExecuteIdeaCardResult
   ): () => void
 }
 

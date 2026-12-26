@@ -723,4 +723,104 @@ describe('createMobileSnapshotBuilder', () => {
     const patchStop = diffMobileSnapshots(wave3, stopped, 'epoch', 2, 3)
     expect(applyMobileSnapshotPatch(wave3, patchStop!)).toEqual(stopped)
   })
+
+  it('serializes board.checkpoint and board.verificationNotes with clamping and omits them when absent', () => {
+    const longReason = 'r'.repeat(300)
+    const manyReasons = Array.from({ length: 14 }, (_, i) => (i === 0 ? longReason : `Reason ${i}`))
+    const manyNotes = Array.from({ length: 12 }, (_, i) => (i === 0 ? 'n'.repeat(280) : `Note ${i}`))
+
+    const mapped = mapRoomBoardForMobile({
+      taskId: 'task_cp',
+      brief: 'Verify release',
+      leadBotId: 'bot_1',
+      phase: 'executing',
+      wave: 2,
+      items: [],
+      decisions: [],
+      openQuestions: [],
+      checkpoint: { kind: 'needs_user', at: 12345, reasons: ['', '  ', ...manyReasons] },
+      verificationNotes: ['   ', ...manyNotes],
+      updatedAt: 12346
+    })
+
+    expect(mapped?.checkpoint).toEqual({
+      kind: 'needs_user',
+      at: 12345,
+      reasons: ['r'.repeat(240), 'Reason 1', 'Reason 2', 'Reason 3', 'Reason 4', 'Reason 5', 'Reason 6', 'Reason 7', 'Reason 8', 'Reason 9']
+    })
+    expect(mapped?.verificationNotes).toEqual([
+      'n'.repeat(240),
+      'Note 1',
+      'Note 2',
+      'Note 3',
+      'Note 4',
+      'Note 5',
+      'Note 6',
+      'Note 7',
+      'Note 8',
+      'Note 9'
+    ])
+
+    // Omitted cleanly when absent or empty.
+    const withoutExtras = mapRoomBoardForMobile({
+      taskId: 'task_plain',
+      brief: 'Done',
+      phase: 'done',
+      wave: 1,
+      items: [],
+      decisions: [],
+      openQuestions: [],
+      verificationNotes: ['   '],
+      updatedAt: 12347
+    })
+    expect(withoutExtras).toBeDefined()
+    expect('checkpoint' in withoutExtras!).toBe(false)
+    expect('verificationNotes' in withoutExtras!).toBe(false)
+
+    // Snapshot builder propagates checkpoint & verificationNotes and clears them cleanly on patch.
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.id === 'room_0'
+          ? {
+              ...r,
+              mode: 'team',
+              board: {
+                taskId: 'task_cp_2',
+                brief: 'Ship',
+                leadBotId: 'bot_1',
+                phase: 'executing',
+                wave: 1,
+                items: [],
+                decisions: [],
+                openQuestions: [],
+                checkpoint: { kind: 'checkpoint', at: 999, reasons: ['Waiting on CI'] },
+                verificationNotes: ['Unverified claim in draft'],
+                updatedAt: 1000
+              }
+            }
+          : r
+      )
+    }))
+    const build = createMobileSnapshotBuilder()
+    const snapWithCp = build(undefined, {})
+    expect(snapWithCp.rooms?.[0]?.board?.checkpoint).toEqual({
+      kind: 'checkpoint',
+      at: 999,
+      reasons: ['Waiting on CI']
+    })
+    expect(snapWithCp.rooms?.[0]?.board?.verificationNotes).toEqual(['Unverified claim in draft'])
+
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.id === 'room_0' && r.board
+          ? { ...r, board: { ...r.board, checkpoint: undefined, verificationNotes: undefined, phase: 'done', updatedAt: 1001 } }
+          : r
+      )
+    }))
+    const snapDone = build(undefined, {})
+    expect(snapDone.rooms?.[0]?.board?.checkpoint).toBeUndefined()
+    expect(snapDone.rooms?.[0]?.board?.verificationNotes).toBeUndefined()
+    const patch = diffMobileSnapshots(snapWithCp, snapDone, 'epoch', 1, 2)
+    expect(applyMobileSnapshotPatch(snapWithCp, patch!)).toEqual(snapDone)
+  })
 })

@@ -93,7 +93,11 @@ export const MOBILE_SYNC_CHANNELS = {
   sendConclusionCommand: 'bothub:mobile-sync:send-conclusion-command',
   sendConclusionCommandResult: 'bothub:mobile-sync:send-conclusion-command-result',
   exportTranscriptCommand: 'bothub:mobile-sync:export-transcript-command',
-  exportTranscriptCommandResult: 'bothub:mobile-sync:export-transcript-command-result'
+  exportTranscriptCommandResult: 'bothub:mobile-sync:export-transcript-command-result',
+  surfacesCommand: 'bothub:mobile-sync:surfaces-command',
+  surfacesCommandResult: 'bothub:mobile-sync:surfaces-command-result',
+  executeIdeaCardCommand: 'bothub:mobile-sync:execute-idea-card-command',
+  executeIdeaCardCommandResult: 'bothub:mobile-sync:execute-idea-card-command-result'
 } as const
 
 export interface MobileSyncedAccount {
@@ -245,6 +249,12 @@ export interface MobileSyncedRoomBoardItem {
   updatedAt: number
 }
 
+export interface MobileSyncedRoomBoardCheckpoint {
+  kind: 'checkpoint' | 'needs_user'
+  at: number
+  reasons: string[]
+}
+
 export interface MobileSyncedRoomBoard {
   taskId: string
   brief: string
@@ -254,6 +264,8 @@ export interface MobileSyncedRoomBoard {
   items: MobileSyncedRoomBoardItem[]
   decisions: string[]
   openQuestions: string[]
+  checkpoint?: MobileSyncedRoomBoardCheckpoint
+  verificationNotes?: string[]
   updatedAt: number
 }
 
@@ -1535,6 +1547,14 @@ export type MobileRelayCommand =
       roomId: string
     }
   | {
+      kind: 'markRoomGoalDone'
+      roomId: string
+    }
+  | {
+      kind: 'continueRoomGoal'
+      roomId: string
+    }
+  | {
       kind: 'decideApproval'
       accountId: string
       platformId: MobilePlatformId
@@ -1543,6 +1563,113 @@ export type MobileRelayCommand =
       scope?: string
       opensUrl?: string
     }
+
+/* -------------------------------------------------------------------------- */
+/* Unified Agent Surfaces (Home, Schedules, Files, Memory/Skills/Connectors)  */
+/* -------------------------------------------------------------------------- */
+
+export const MOBILE_SURFACE_SECTIONS = ['all', 'home', 'schedules', 'files', 'memory'] as const
+export type MobileSurfaceSection = (typeof MOBILE_SURFACE_SECTIONS)[number]
+
+export function isMobileSurfaceSection(value: unknown): value is MobileSurfaceSection {
+  return typeof value === 'string' && (MOBILE_SURFACE_SECTIONS as readonly string[]).includes(value)
+}
+
+export type MobileSurfaceProvider = 'hark' | 'muse' | 'botark'
+export type MobileSurfaceActionKind = 'execute_idea_card' | 'open_bot' | 'open_url'
+export type MobileSurfaceGroupStatus = 'ok' | 'error' | 'not_connected'
+
+export interface MobileSurfaceItem {
+  id: string
+  title: string
+  subtitle?: string
+  body?: string
+  status?: string
+  badge?: string
+  provider: MobileSurfaceProvider
+  accountId?: string
+  botId?: string
+  url?: string
+  updatedAt?: number
+  actionKind?: MobileSurfaceActionKind
+}
+
+export interface MobileSurfaceGroup {
+  key: string
+  title: string
+  provider: MobileSurfaceProvider
+  accountId?: string
+  botId?: string
+  botName?: string
+  status: MobileSurfaceGroupStatus
+  error?: string
+  items: MobileSurfaceItem[]
+}
+
+export interface MobileSurfacesResponse {
+  ok: true
+  fetchedAtMs: number
+  home: MobileSurfaceGroup[]
+  schedules: MobileSurfaceGroup[]
+  files: MobileSurfaceGroup[]
+  memory: MobileSurfaceGroup[]
+}
+
+export interface MobileSurfacesCommand {
+  section: MobileSurfaceSection
+}
+
+export type MobileSurfacesErrorCode = 'invalid_request' | 'unavailable' | 'failed'
+
+export type MobileSurfacesResult =
+  | MobileSurfacesResponse
+  | {
+      ok: false
+      status: 400 | 500 | 503
+      code: MobileSurfacesErrorCode
+      message: string
+    }
+
+export interface MobileExecuteIdeaCardCommand {
+  accountId: string
+  ideaCardId: string
+}
+
+export type MobileExecuteIdeaCardErrorCode = 'invalid_request' | 'not_found' | 'unavailable' | 'failed'
+
+export type MobileExecuteIdeaCardResult =
+  | {
+      ok: true
+      message?: string
+    }
+  | {
+      ok: false
+      status: 400 | 404 | 500 | 502 | 503
+      code: MobileExecuteIdeaCardErrorCode
+      message: string
+    }
+
+export function validateMobileExecuteIdeaCardInput(
+  raw: unknown
+):
+  | { ok: true; command: MobileExecuteIdeaCardCommand }
+  | { ok: false; code: 'invalid_request'; message: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'invalid_request', message: 'JSON object expected' }
+  }
+  const body = raw as Record<string, unknown>
+  const rawAccountId = body['accountId']
+  const accountId = typeof rawAccountId === 'string' ? rawAccountId.trim() : ''
+  if (!accountId || accountId.length > 128 || accountId !== rawAccountId) {
+    return { ok: false, code: 'invalid_request', message: 'accountId must be a non-empty string' }
+  }
+  const rawIdeaCardId = body['ideaCardId']
+  const ideaCardId = typeof rawIdeaCardId === 'string' ? rawIdeaCardId.trim() : ''
+  if (!ideaCardId || ideaCardId.length > 256 || ideaCardId !== rawIdeaCardId) {
+    return { ok: false, code: 'invalid_request', message: 'ideaCardId must be a non-empty string' }
+  }
+  return { ok: true, command: { accountId, ideaCardId } }
+}
 
 export interface PairingUriParts {
   version: number

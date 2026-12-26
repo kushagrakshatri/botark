@@ -372,3 +372,74 @@ it('dispatches mobile commands to the primary desktop renderer window instead of
     fromWcSpy.mockRestore()
   }
 })
+
+it('relays surfaces and idea-card execute requests to the renderer window and ignores wrong senders', async () => {
+  const state = await fixture.handle.get(MOBILE_SYNC_CHANNELS.start)!() as MobileSyncStateView
+  const base = `http://127.0.0.1:${state.port}/api/mobile/v1`
+  const paired = await fetch(`${base}/pair`, {
+    method: 'POST',
+    body: JSON.stringify({ pairToken: parsePairingUri(state.pairUri!)?.token })
+  }).then((res) => res.json() as Promise<{ deviceId: string; deviceToken: string }>)
+
+  // Without a renderer window, both endpoints return 503 unavailable.
+  expect((await fetch(`${base}/surfaces`, { headers: { Authorization: `Bearer ${paired.deviceToken}` } })).status).toBe(503)
+  expect(
+    (
+      await fetch(`${base}/surfaces/idea-cards/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${paired.deviceToken}` },
+        body: JSON.stringify({ accountId: 'acc_muse', ideaCardId: 'idea_1' })
+      })
+    ).status
+  ).toBe(503)
+
+  const renderer = new Renderer()
+  fixture.windows = [{ isDestroyed: () => false, webContents: renderer }]
+
+  renderer.on(MOBILE_SYNC_CHANNELS.surfacesCommand, (requestId: string, command: unknown) => {
+    expect(command).toEqual({ section: 'memory' })
+    fixture.on.get(MOBILE_SYNC_CHANNELS.surfacesCommandResult)!({ sender: new Renderer() }, requestId, {
+      ok: false, status: 500, code: 'failed', message: 'wrong sender'
+    })
+    fixture.on.get(MOBILE_SYNC_CHANNELS.surfacesCommandResult)!({ sender: renderer }, requestId, {
+      ok: true,
+      fetchedAtMs: 123,
+      home: [],
+      schedules: [],
+      files: [],
+      memory: [{ key: 'muse_skills', title: 'Muse Skills', provider: 'muse', status: 'ok', items: [] }]
+    })
+  })
+
+  renderer.on(MOBILE_SYNC_CHANNELS.executeIdeaCardCommand, (requestId: string, command: unknown) => {
+    expect(command).toEqual({ accountId: 'acc_muse', ideaCardId: 'idea_1' })
+    fixture.on.get(MOBILE_SYNC_CHANNELS.executeIdeaCardCommandResult)!({ sender: new Renderer() }, requestId, {
+      ok: false, status: 500, code: 'failed', message: 'wrong sender'
+    })
+    fixture.on.get(MOBILE_SYNC_CHANNELS.executeIdeaCardCommandResult)!({ sender: renderer }, requestId, {
+      ok: true,
+      message: 'Suggestion started'
+    })
+  })
+
+  const surfacesRes = await fetch(`${base}/surfaces?section=memory`, {
+    headers: { Authorization: `Bearer ${paired.deviceToken}` }
+  })
+  expect(surfacesRes.status).toBe(200)
+  expect(await surfacesRes.json()).toEqual({
+    ok: true,
+    fetchedAtMs: 123,
+    home: [],
+    schedules: [],
+    files: [],
+    memory: [{ key: 'muse_skills', title: 'Muse Skills', provider: 'muse', status: 'ok', items: [] }]
+  })
+
+  const execRes = await fetch(`${base}/surfaces/idea-cards/execute`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${paired.deviceToken}` },
+    body: JSON.stringify({ accountId: 'acc_muse', ideaCardId: 'idea_1' })
+  })
+  expect(execRes.status).toBe(200)
+  expect(await execRes.json()).toEqual({ ok: true, message: 'Suggestion started' })
+})

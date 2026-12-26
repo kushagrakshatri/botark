@@ -9,6 +9,8 @@ import {
   type MobileBridgeLiveEvent,
   type MobileDecisionDecideCommand,
   type MobileDecisionDecideResult,
+  type MobileExecuteIdeaCardCommand,
+  type MobileExecuteIdeaCardResult,
   type MobileRelayCommand,
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
@@ -17,6 +19,10 @@ import {
   type MobileRoomSendConclusionResult,
   type MobileSendCommand,
   type MobileSendResult,
+  type MobileSurfaceGroup,
+  type MobileSurfaceItem,
+  type MobileSurfacesCommand,
+  type MobileSurfacesResult,
   type MobileSyncStateView,
   type MobileTranscriptExportCommand,
   type MobileTranscriptExportResult,
@@ -31,8 +37,10 @@ import { toMobilePromptTemplates } from './mobilePromptTemplates'
 import {
   defaultMobileSyncDevicesPath,
   MOBILE_DECISION_DECIDE_UNCONFIRMED,
+  MOBILE_EXECUTE_IDEA_CARD_UNCONFIRMED,
   MOBILE_ROOM_CREATE_UNCONFIRMED,
   MOBILE_SEND_UNCONFIRMED,
+  MOBILE_SURFACES_UNCONFIRMED,
   MOBILE_TRANSCRIPT_EXPORT_UNCONFIRMED,
   MobileSyncServer,
   SEND_RETRY_TTL_MS
@@ -51,6 +59,14 @@ const pendingDecisionDecides = new Map<
 const pendingTranscriptExports = new Map<
   string,
   { contents: WebContents; format: TranscriptExportFormat; finish: (result: MobileTranscriptExportResult) => void }
+>()
+const pendingSurfaces = new Map<
+  string,
+  { contents: WebContents; finish: (result: MobileSurfacesResult) => void }
+>()
+const pendingExecuteIdeaCards = new Map<
+  string,
+  { contents: WebContents; finish: (result: MobileExecuteIdeaCardResult) => void }
 >()
 
 const ALLOWED_DECISION_ERROR_STATUSES = new Set([400, 401, 404, 409, 410, 503])
@@ -155,6 +171,158 @@ export function validateTranscriptExportCommandResult(
     ok: false,
     status: status as 400 | 404 | 503,
     code: code as Extract<MobileTranscriptExportResult, { ok: false }>['code'],
+    message
+  }
+}
+
+const ALLOWED_SURFACE_PROVIDERS = new Set(['hark', 'muse', 'botark'])
+const ALLOWED_SURFACE_GROUP_STATUSES = new Set(['ok', 'error', 'not_connected'])
+const ALLOWED_SURFACE_ACTION_KINDS = new Set(['execute_idea_card', 'open_bot', 'open_url'])
+const ALLOWED_SURFACES_ERROR_STATUSES = new Set([400, 500, 503])
+const ALLOWED_SURFACES_ERROR_CODES = new Set(['invalid_request', 'unavailable', 'failed'])
+const ALLOWED_EXECUTE_IDEA_ERROR_STATUSES = new Set([400, 404, 500, 502, 503])
+const ALLOWED_EXECUTE_IDEA_ERROR_CODES = new Set(['invalid_request', 'not_found', 'unavailable', 'failed'])
+
+function validateSurfaceItem(raw: unknown): MobileSurfaceItem | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  if (
+    typeof r['id'] !== 'string' ||
+    typeof r['title'] !== 'string' ||
+    typeof r['provider'] !== 'string' ||
+    !ALLOWED_SURFACE_PROVIDERS.has(r['provider'])
+  ) {
+    return null
+  }
+  const out: MobileSurfaceItem = {
+    id: r['id'],
+    title: r['title'],
+    provider: r['provider'] as MobileSurfaceItem['provider']
+  }
+  if (typeof r['subtitle'] === 'string') out.subtitle = r['subtitle']
+  if (typeof r['body'] === 'string') out.body = r['body']
+  if (typeof r['status'] === 'string') out.status = r['status']
+  if (typeof r['badge'] === 'string') out.badge = r['badge']
+  if (typeof r['accountId'] === 'string') out.accountId = r['accountId']
+  if (typeof r['botId'] === 'string') out.botId = r['botId']
+  if (typeof r['url'] === 'string') out.url = r['url']
+  if (typeof r['updatedAt'] === 'number' && Number.isFinite(r['updatedAt'])) out.updatedAt = r['updatedAt']
+  if (typeof r['actionKind'] === 'string' && ALLOWED_SURFACE_ACTION_KINDS.has(r['actionKind'])) {
+    out.actionKind = r['actionKind'] as MobileSurfaceItem['actionKind']
+  }
+  return out
+}
+
+function validateSurfaceGroupList(raw: unknown): MobileSurfaceGroup[] | null {
+  if (!Array.isArray(raw)) return null
+  const out: MobileSurfaceGroup[] = []
+  for (const row of raw) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+    const r = row as Record<string, unknown>
+    if (
+      typeof r['key'] !== 'string' ||
+      typeof r['title'] !== 'string' ||
+      typeof r['provider'] !== 'string' ||
+      !ALLOWED_SURFACE_PROVIDERS.has(r['provider']) ||
+      typeof r['status'] !== 'string' ||
+      !ALLOWED_SURFACE_GROUP_STATUSES.has(r['status']) ||
+      !Array.isArray(r['items'])
+    ) {
+      return null
+    }
+    const items: MobileSurfaceItem[] = []
+    for (const item of r['items']) {
+      const validItem = validateSurfaceItem(item)
+      if (!validItem) return null
+      items.push(validItem)
+    }
+    const group: MobileSurfaceGroup = {
+      key: r['key'],
+      title: r['title'],
+      provider: r['provider'] as MobileSurfaceGroup['provider'],
+      status: r['status'] as MobileSurfaceGroup['status'],
+      items
+    }
+    if (typeof r['accountId'] === 'string') group.accountId = r['accountId']
+    if (typeof r['botId'] === 'string') group.botId = r['botId']
+    if (typeof r['botName'] === 'string') group.botName = r['botName']
+    if (typeof r['error'] === 'string') group.error = r['error']
+    out.push(group)
+  }
+  return out
+}
+
+/** Strict validator for untrusted renderer replies to a surfaces request. */
+export function validateSurfacesCommandResult(raw: unknown): MobileSurfacesResult | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  if (typeof rec['ok'] !== 'boolean') return null
+  if (rec['ok'] === true) {
+    const fetchedAtMs = rec['fetchedAtMs']
+    const home = validateSurfaceGroupList(rec['home'])
+    const schedules = validateSurfaceGroupList(rec['schedules'])
+    const files = validateSurfaceGroupList(rec['files'])
+    const memory = validateSurfaceGroupList(rec['memory'])
+    if (
+      typeof fetchedAtMs !== 'number' ||
+      !Number.isFinite(fetchedAtMs) ||
+      !home ||
+      !schedules ||
+      !files ||
+      !memory
+    ) {
+      return null
+    }
+    return { ok: true, fetchedAtMs, home, schedules, files, memory }
+  }
+  const status = rec['status']
+  const code = rec['code']
+  const message = rec['message']
+  if (
+    typeof status !== 'number' ||
+    !ALLOWED_SURFACES_ERROR_STATUSES.has(status) ||
+    typeof code !== 'string' ||
+    !ALLOWED_SURFACES_ERROR_CODES.has(code) ||
+    typeof message !== 'string'
+  ) {
+    return null
+  }
+  return {
+    ok: false,
+    status: status as 400 | 500 | 503,
+    code: code as Extract<MobileSurfacesResult, { ok: false }>['code'],
+    message
+  }
+}
+
+/** Strict validator for untrusted renderer replies to an idea-card execute request. */
+export function validateExecuteIdeaCardCommandResult(raw: unknown): MobileExecuteIdeaCardResult | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  if (typeof rec['ok'] !== 'boolean') return null
+  if (rec['ok'] === true) {
+    if (rec['message'] !== undefined && typeof rec['message'] !== 'string') return null
+    return {
+      ok: true,
+      ...(typeof rec['message'] === 'string' ? { message: rec['message'] } : {})
+    }
+  }
+  const status = rec['status']
+  const code = rec['code']
+  const message = rec['message']
+  if (
+    typeof status !== 'number' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_STATUSES.has(status) ||
+    typeof code !== 'string' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_CODES.has(code) ||
+    typeof message !== 'string'
+  ) {
+    return null
+  }
+  return {
+    ok: false,
+    status: status as 400 | 404 | 500 | 502 | 503,
+    code: code as Extract<MobileExecuteIdeaCardResult, { ok: false }>['code'],
     message
   }
 }
@@ -386,6 +554,68 @@ function dispatchExportTranscriptToRenderer(
   })
 }
 
+function dispatchSurfacesToRenderer(command: MobileSurfacesCommand): Promise<MobileSurfacesResult> {
+  const win = getPrimaryRendererWindow()
+  const unavailable: MobileSurfacesResult = {
+    ok: false,
+    status: 503,
+    code: 'unavailable',
+    message: 'Desktop renderer is unavailable'
+  }
+  if (!win) return Promise.resolve(unavailable)
+  const contents = win.webContents
+  const id = randomUUID()
+  return new Promise((resolve) => {
+    const onDestroyed = () => finish(MOBILE_SURFACES_UNCONFIRMED)
+    const timer = setTimeout(onDestroyed, SEND_RETRY_TTL_MS).unref()
+    const finish = (result: MobileSurfacesResult) => {
+      clearTimeout(timer)
+      pendingSurfaces.delete(id)
+      contents.removeListener('destroyed', onDestroyed)
+      resolve(result)
+    }
+    pendingSurfaces.set(id, { contents, finish })
+    contents.once('destroyed', onDestroyed)
+    try {
+      contents.send(MOBILE_SYNC_CHANNELS.surfacesCommand, id, command)
+    } catch {
+      finish(unavailable)
+    }
+  })
+}
+
+function dispatchExecuteIdeaCardToRenderer(
+  command: MobileExecuteIdeaCardCommand
+): Promise<MobileExecuteIdeaCardResult> {
+  const win = getPrimaryRendererWindow()
+  const unavailable: MobileExecuteIdeaCardResult = {
+    ok: false,
+    status: 503,
+    code: 'unavailable',
+    message: 'Desktop renderer is unavailable'
+  }
+  if (!win) return Promise.resolve(unavailable)
+  const contents = win.webContents
+  const id = randomUUID()
+  return new Promise((resolve) => {
+    const onDestroyed = () => finish(MOBILE_EXECUTE_IDEA_CARD_UNCONFIRMED)
+    const timer = setTimeout(onDestroyed, SEND_RETRY_TTL_MS).unref()
+    const finish = (result: MobileExecuteIdeaCardResult) => {
+      clearTimeout(timer)
+      pendingExecuteIdeaCards.delete(id)
+      contents.removeListener('destroyed', onDestroyed)
+      resolve(result)
+    }
+    pendingExecuteIdeaCards.set(id, { contents, finish })
+    contents.once('destroyed', onDestroyed)
+    try {
+      contents.send(MOBILE_SYNC_CHANNELS.executeIdeaCardCommand, id, command)
+    } catch {
+      finish(unavailable)
+    }
+  })
+}
+
 function listPromptTemplatesForMobile() {
   const store = getPromptTemplateStoreForMobile()
   return store ? toMobilePromptTemplates(store.templates) : []
@@ -457,6 +687,8 @@ function ensureServer(): MobileSyncServer {
       onStopLiveRun: (runId) => stopMobileLiveRun(runId),
       listPromptTemplates: listPromptTemplatesForMobile,
       onExportTranscript: dispatchExportTranscriptToRenderer,
+      onGetSurfaces: dispatchSurfacesToRenderer,
+      onExecuteIdeaCard: dispatchExecuteIdeaCardToRenderer,
       refreshSnapshot: requestRendererSnapshot,
       onStateChange: broadcastState
     })
@@ -539,6 +771,22 @@ export function registerMobileSyncIpc(): void {
     if (pending?.contents !== event.sender) return
     const validated = validateTranscriptExportCommandResult(result, pending.format)
     pending.finish(validated ?? MOBILE_TRANSCRIPT_EXPORT_UNCONFIRMED)
+  })
+
+  ipcMain.on(MOBILE_SYNC_CHANNELS.surfacesCommandResult, (event, requestId: string, result: unknown) => {
+    if (typeof requestId !== 'string') return
+    const pending = pendingSurfaces.get(requestId)
+    if (pending?.contents !== event.sender) return
+    const validated = validateSurfacesCommandResult(result)
+    pending.finish(validated ?? MOBILE_SURFACES_UNCONFIRMED)
+  })
+
+  ipcMain.on(MOBILE_SYNC_CHANNELS.executeIdeaCardCommandResult, (event, requestId: string, result: unknown) => {
+    if (typeof requestId !== 'string') return
+    const pending = pendingExecuteIdeaCards.get(requestId)
+    if (pending?.contents !== event.sender) return
+    const validated = validateExecuteIdeaCardCommandResult(result)
+    pending.finish(validated ?? MOBILE_EXECUTE_IDEA_CARD_UNCONFIRMED)
   })
 
   ipcMain.handle(MOBILE_SYNC_CHANNELS.getState, (event) => {
