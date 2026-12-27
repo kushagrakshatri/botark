@@ -33,6 +33,36 @@ const DEFAULT_API_BASE = 'https://api.today.ai'
 const DEFAULT_AUTH_BASE = 'https://auth.today.ai'
 const VAULT_PREFIX = 'internal.today.'
 const REQUEST_TIMEOUT_MS = 30_000
+const TODAY_BUSY_POLL_TTL_MS = 15_000
+
+interface ActiveTodayTurn {
+  threadId: string
+  messageId: string
+  clientMessageId: string
+  sentAtMs: number
+  lastPollAt: number
+}
+
+const activeTodayTurns = new Map<string, ActiveTodayTurn>()
+
+export function isTodayMemberBusy(accountId: string, sessionId?: string): boolean {
+  const turn = activeTodayTurns.get(accountId)
+  if (!turn) return false
+  if (Date.now() - turn.lastPollAt > TODAY_BUSY_POLL_TTL_MS) {
+    activeTodayTurns.delete(accountId)
+    return false
+  }
+  if (sessionId && turn.threadId && turn.threadId !== sessionId) return false
+  return true
+}
+
+export function clearTodayMemberBusy(accountId?: string): void {
+  if (!accountId || accountId === '*') {
+    activeTodayTurns.clear()
+    return
+  }
+  activeTodayTurns.delete(accountId)
+}
 
 interface StoredTodayAccount {
   accountId: string
@@ -238,6 +268,7 @@ export async function todayImportCredentials(accountId: string): Promise<TodayAu
 }
 
 export async function todayClearAuth(accountId: string): Promise<TodayAuthStatus> {
+  clearTodayMemberBusy(accountId)
   if (accountId === '*') {
     for (const key of listVaultKeys(VAULT_PREFIX)) await deleteVaultSecret(key)
     return { accountId: '*', signedIn: false }
@@ -443,10 +474,19 @@ export async function todaySendMessage(
     if (!nextThreadId) return { ok: false, status, message: 'Today response did not include a threadId' }
     const fresh = (await readAccount(accountId)) ?? account
     await writeAccount({ ...fresh, threadId: nextThreadId, updatedAt: Date.now() })
+    const messageId = data?.messageId ?? clientMessageId
+    const now = Date.now()
+    activeTodayTurns.set(accountId, {
+      threadId: nextThreadId,
+      messageId,
+      clientMessageId,
+      sentAtMs: now,
+      lastPollAt: now
+    })
     return {
       ok: true,
       threadId: nextThreadId,
-      messageId: data?.messageId ?? clientMessageId,
+      messageId,
       clientMessageId
     }
   } catch (error) {
@@ -482,6 +522,27 @@ export async function todayListMessages(
         createdAt: typeof item.createdAt === 'string' ? item.createdAt : undefined
       }))
       .filter((m) => m.id)
+    const activeTurn = activeTodayTurns.get(accountId)
+    if (activeTurn && activeTurn.threadId === threadId) {
+      activeTurn.lastPollAt = Date.now()
+      const sorted = [...messages].sort(
+        (a, b) => (Date.parse(a.createdAt ?? '') || 0) - (Date.parse(b.createdAt ?? '') || 0)
+      )
+      const userIdx = sorted.findIndex(
+        (m) =>
+          m.role === 'user' &&
+          ((m.clientMessageId && m.clientMessageId === activeTurn.clientMessageId) ||
+            m.id === activeTurn.messageId)
+      )
+      const hasFinalReply =
+        userIdx >= 0 &&
+        sorted
+          .slice(userIdx + 1)
+          .some((m) => /^(assistant|bot)$/i.test(m.role) && m.isFinal && Boolean(m.content.trim()))
+      if (hasFinalReply) {
+        activeTodayTurns.delete(accountId)
+      }
+    }
     return { ok: true, messages }
   } catch (error) {
     return { ok: false, status: 0, message: error instanceof Error ? error.message : String(error) }

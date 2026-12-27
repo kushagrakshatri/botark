@@ -1,7 +1,8 @@
 import { isSupersededTurnError, statusAfterSendFailure } from '../sendFailure'
 import { createId } from '@shared/id'
 import type { MuseMainEvent } from '@shared/ipc'
-import { hasInFlightTools } from '@shared/teamEngine'
+import { hasInFlightTools, runningToolActivityLabel } from '@shared/teamEngine'
+import { ADAPTER_COMPLETION_RULES, AdapterTurnStateTracker } from '../turnLifecycle'
 import {
   KNOWN_APPROVAL_DECISIONS,
   MuseApprovalSnapshots,
@@ -16,6 +17,7 @@ import {
   AdapterError,
   type AdapterEvent,
   type AdapterListener,
+  type AdapterTurnState,
   type ApprovalDecision,
   type ConnectionStatus,
   type IncomingMessage,
@@ -128,10 +130,12 @@ interface ApprovalPollState {
 export class MuseAdapter implements PlatformAdapter {
   readonly id = 'meta-muse' as const
   readonly name = 'Meta Muse'
+  readonly completionRule = ADAPTER_COMPLETION_RULES['meta-muse']
 
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly listeners = new Set<AdapterListener>()
+  private readonly turnStates = new AdapterTurnStateTracker((event) => this.emit(event))
   private readonly pendingApprovals = new Map<string, MuseApproval[]>()
   private readonly approvalStates = new Map<string, ApprovalState>()
   private readonly sends = new Map<string, PendingSend>()
@@ -219,6 +223,13 @@ export class MuseAdapter implements PlatformAdapter {
         const media = event.media as import('../types').MuseMediaPart[] | undefined
         const richWidgets = (event as { richWidgets?: import('../types').MuseRichWidget[] }).richWidgets
         if (!event.done || hasInFlightTools(tools)) {
+          this.turnStates.set({
+            accountId: event.accountId,
+            sessionId: event.sessionId ?? send?.sessionId,
+            conversationId: event.conversationId ?? event.accountId,
+            state: 'working',
+            activity: runningToolActivityLabel(tools)
+          })
           this.emit({
             type: 'typing',
             conversationId: event.conversationId ?? event.accountId,
@@ -243,6 +254,12 @@ export class MuseAdapter implements PlatformAdapter {
           this.setStatus(event.accountId, 'busy')
         } else {
           const conversationId = event.conversationId ?? event.accountId
+          this.turnStates.set({
+            accountId: event.accountId,
+            sessionId: event.sessionId ?? send?.sessionId,
+            conversationId,
+            state: 'done'
+          })
           this.emit({
             type: 'typing',
             conversationId,
@@ -296,11 +313,30 @@ export class MuseAdapter implements PlatformAdapter {
           /approval|confirm|permission/i.test(activity.code) ||
           /approval|批准|审批/i.test(activity.text ?? '')
         if (needsApproval) {
+          this.turnStates.set({
+            accountId: event.accountId,
+            sessionId: event.sessionId,
+            state: 'working',
+            activity: activity.text ?? 'waiting for approval'
+          })
           void this.listApprovals(event.accountId).catch(() => {})
           this.setStatus(event.accountId, 'attention')
         } else if (event.busy) {
+          this.turnStates.set({
+            accountId: event.accountId,
+            sessionId: event.sessionId,
+            state: 'working',
+            activity: activity.text ?? activity.code
+          })
           this.setStatus(event.accountId, 'busy')
         } else {
+          if (!this.activeSends.has(event.accountId) && !this.activeOptionTurns.has(event.accountId)) {
+            this.turnStates.set({
+              accountId: event.accountId,
+              sessionId: event.sessionId,
+              state: 'done'
+            })
+          }
           const pending = this.pendingApprovals.get(event.accountId) ?? []
           this.setStatus(event.accountId, pending.length ? 'attention' : 'online')
         }
@@ -425,6 +461,12 @@ export class MuseAdapter implements PlatformAdapter {
     const send: PendingSend = { id, message, accepted: false, delivered: false, sessionId: message.sessionId }
     this.sends.set(id, send)
     this.activeSends.set(accountId, send)
+    this.turnStates.set({
+      accountId,
+      sessionId: message.sessionId,
+      conversationId,
+      state: 'working'
+    })
     this.setStatus(accountId, 'busy')
     const stopPoll = this.pollApprovals(accountId)
     const typing = (isTyping: boolean) => this.emit({ type: 'typing', conversationId, accountId, sessionId: send.sessionId, isTyping })
@@ -473,10 +515,24 @@ export class MuseAdapter implements PlatformAdapter {
           }
         })
       }
-      if (isCurrent()) this.setStatus(accountId, this.pendingApprovals.get(accountId)?.length ? 'attention' : 'online')
+      if (isCurrent()) {
+        this.turnStates.set({
+          accountId,
+          sessionId: receipt.sessionId,
+          conversationId,
+          state: 'done'
+        })
+        this.setStatus(accountId, this.pendingApprovals.get(accountId)?.length ? 'attention' : 'online')
+      }
       return receipt
     } catch (error) {
       if (isCurrent()) {
+        this.turnStates.set({
+          accountId,
+          sessionId: send.sessionId,
+          conversationId,
+          state: 'failed'
+        })
         const pending = this.pendingApprovals.get(accountId) ?? []
         const next = pending.length ? 'attention' : statusAfterSendFailure(error)
         this.setStatus(accountId, next, next === 'error' ? (error instanceof Error ? error.message : String(error)) : undefined)
@@ -723,6 +779,10 @@ export class MuseAdapter implements PlatformAdapter {
 
   getStatus(accountId: string): ConnectionStatus {
     return this.statuses.get(accountId) ?? 'offline'
+  }
+
+  getTurnState(accountId: string, sessionId?: string): AdapterTurnState | undefined {
+    return this.turnStates.get(accountId, sessionId)
   }
 
   private setStatus(accountId: string, status: ConnectionStatus, detail?: string): void {

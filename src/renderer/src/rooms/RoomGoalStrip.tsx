@@ -567,8 +567,10 @@ function TeamBoardStrip({ room }: { room: CollabRoom }) {
                       <span className={`rounded-full px-1.5 py-0.2 text-[10.5px] font-medium ${chip.className}`}>
                         {chip.label}
                       </span>
-                      {item.summary && (
-                        <span className="max-w-[200px] truncate text-ink-muted">{item.summary}</span>
+                      {(item.activity || item.summary) && (
+                        <span className="max-w-[200px] truncate text-ink-muted">
+                          {item.activity || item.summary}
+                        </span>
                       )}
                       {item.status === 'failed' && (
                         <>

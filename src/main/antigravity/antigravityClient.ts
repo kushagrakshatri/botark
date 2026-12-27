@@ -687,7 +687,7 @@ export async function deleteAntigravityConversation(
 }
 
 const STREAM_IDLE_TIMEOUT_MS = 15_000
-const TURN_TIMEOUT_MS = 180_000
+const TURN_IDLE_TIMEOUT_MS = 150_000
 
 class AntigravityStreamStatusError extends AntigravityRpcError {
   constructor(code: number, message: string) {
@@ -819,8 +819,25 @@ async function streamCascadeUntilDone(opts: {
   let finished = false
   let waiting = false
   let idleWithoutTurn = 0
-  let deadline = AbortSignal.timeout(TURN_TIMEOUT_MS)
   let resumeToken: string | undefined
+  const idleDeadline = new AbortController()
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  const resetIdleDeadline = () => {
+    if (idleTimer) clearTimeout(idleTimer)
+    if (idleDeadline.signal.aborted || signal.aborted) return
+    idleTimer = setTimeout(() => {
+      idleDeadline.abort(new DOMException('Antigravity turn idle timeout', 'TimeoutError'))
+    }, TURN_IDLE_TIMEOUT_MS)
+    idleTimer.unref?.()
+  }
+  const clearIdleDeadline = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
+  }
+  resetIdleDeadline()
+  const deadline = idleDeadline.signal
 
   const emitActivity = (code: string, activityText: string, busy = true) => {
     const signature = `${code}:${activityText}`
@@ -851,12 +868,14 @@ async function streamCascadeUntilDone(opts: {
     const { userStepIndex, nextUserStepIndex } = turn
     if (update.steps.length || !progress) {
       progress = extractTurnProgress(steps, userStepIndex, nextUserStepIndex)
+      resetIdleDeadline()
     }
     const hasApproval = update.waitingStepIndices.some((index) => index > userStepIndex && index < nextUserStepIndex)
     if (hasApproval) {
       const enteringApproval = !waiting
       finished = false
       waiting = true
+      clearIdleDeadline()
       if (enteringApproval) {
         emitActivity('needs_approval', 'Waiting for confirmation in Antigravity Web', false)
         onEvent({
@@ -869,13 +888,16 @@ async function streamCascadeUntilDone(opts: {
     }
     if (waiting) {
       waiting = false
-      deadline = AbortSignal.timeout(TURN_TIMEOUT_MS)
+      resetIdleDeadline()
     }
     const hasRunningTools = progress.tools.some((tool) => tool.status === 'running')
     finished =
       nextUserStepIndex < Infinity ||
       (!hasRunningTools && (update.fullyIdle || update.runStatus === CASCADE_RUN_STATUS.IDLE))
     if (!finished) {
+      if (hasRunningTools || update.runStatus !== CASCADE_RUN_STATUS.IDLE) {
+        resetIdleDeadline()
+      }
       emitActivity(
         progress.tools.some((tool) => tool.status === 'running') ? 'tool' : 'thinking',
         progress.activityText || (progress.text ? 'Responding…' : 'Thinking…')
@@ -947,44 +969,48 @@ async function streamCascadeUntilDone(opts: {
   }
 
   try {
-    await readStream(AbortSignal.any([signal, deadline]))
-  } catch (error) {
-    if (error instanceof AntigravityStreamStatusError ||
-        (error instanceof AntigravityRpcError && (error.grpcCode || error.status === 401 || error.status === 403))) {
-      if (error instanceof AntigravityRpcError && !signal.aborted) {
-        const outcome = error.status === 401 ? 'unauthorized' : error.status === 403 ? 'forbidden' : 'error'
-        await logRpcDiagnostic(accountId, 'stream', 'StreamAgentStateUpdates', outcome, error).catch(() => undefined)
-      }
-      throw error
-    }
-    // Verify completion with GetConversation if the streaming transport ended early.
-    finished = false
-  }
-
-  let pollFailures = 0
-  while (!finished) {
-    signal.throwIfAborted()
-    const pollSignal = waiting
-      ? AbortSignal.any([signal, AbortSignal.timeout(35_000)])
-      : AbortSignal.any([signal, deadline])
-    pollSignal.throwIfAborted()
-    await sleep(waiting ? 5_000 : 1_200, undefined, { signal: pollSignal })
     try {
-      const snapshot = await withAntigravityDeadline(
-        callAntigravityRpc(accountId, 'GetConversation', buildGetConversationReq(cascadeId, 2), pollSignal),
-        pollSignal
-      )
-      applyUpdate(parseGetConversationResponse(snapshot))
-      pollFailures = 0
+      await readStream(AbortSignal.any([signal, deadline]))
     } catch (error) {
-      if (signal.aborted || (error instanceof AntigravityRpcError &&
-          (error.grpcCode || error.status === 401 || error.status === 403))) throw error
-      if (!waiting && (++pollFailures >= 5 || deadline.aborted)) throw deadline.reason ?? error
+      if (error instanceof AntigravityStreamStatusError ||
+          (error instanceof AntigravityRpcError && (error.grpcCode || error.status === 401 || error.status === 403))) {
+        if (error instanceof AntigravityRpcError && !signal.aborted) {
+          const outcome = error.status === 401 ? 'unauthorized' : error.status === 403 ? 'forbidden' : 'error'
+          await logRpcDiagnostic(accountId, 'stream', 'StreamAgentStateUpdates', outcome, error).catch(() => undefined)
+        }
+        throw error
+      }
+      // Verify completion with GetConversation if the streaming transport ended early.
+      finished = false
     }
-    if (idleWithoutTurn >= 4) {
-      throw new AntigravityRpcError(502, 'Antigravity did not return the submitted user step')
+
+    let pollFailures = 0
+    while (!finished) {
+      signal.throwIfAborted()
+      const pollSignal = waiting
+        ? AbortSignal.any([signal, AbortSignal.timeout(35_000)])
+        : AbortSignal.any([signal, deadline])
+      pollSignal.throwIfAborted()
+      await sleep(waiting ? 5_000 : 1_200, undefined, { signal: pollSignal })
+      try {
+        const snapshot = await withAntigravityDeadline(
+          callAntigravityRpc(accountId, 'GetConversation', buildGetConversationReq(cascadeId, 2), pollSignal),
+          pollSignal
+        )
+        applyUpdate(parseGetConversationResponse(snapshot))
+        pollFailures = 0
+      } catch (error) {
+        if (signal.aborted || (error instanceof AntigravityRpcError &&
+            (error.grpcCode || error.status === 401 || error.status === 403))) throw error
+        if (!waiting && (++pollFailures >= 5 || deadline.aborted)) throw deadline.reason ?? error
+      }
+      if (idleWithoutTurn >= 4) {
+        throw new AntigravityRpcError(502, 'Antigravity did not return the submitted user step')
+      }
     }
+    signal.throwIfAborted()
+    onEvent({ ...streamEvent, text: progress?.text ?? '', tools: progress?.tools, done: true })
+  } finally {
+    clearIdleDeadline()
   }
-  signal.throwIfAborted()
-  onEvent({ ...streamEvent, text: progress?.text ?? '', tools: progress?.tools, done: true })
 }

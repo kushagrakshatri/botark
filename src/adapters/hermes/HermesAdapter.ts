@@ -1,13 +1,15 @@
 import { createId } from '@shared/id'
 import type { HermesRpcRequest, HermesRpcResponse } from '@shared/ipc'
-import { hasInFlightTools } from '@shared/teamEngine'
+import { hasInFlightTools, runningToolActivityLabel } from '@shared/teamEngine'
 import type { HermesTurnEvent } from './events'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
 import { statusAfterSendFailure } from '../sendFailure'
+import { ADAPTER_COMPLETION_RULES, AdapterTurnStateTracker } from '../turnLifecycle'
 import {
   AdapterError,
   type AdapterEvent,
   type AdapterListener,
+  type AdapterTurnState,
   type ApprovalDecision,
   type ConnectionStatus,
   type IncomingMessage,
@@ -47,11 +49,13 @@ async function invokeHermesRpc(request: HermesRpcRequest & { requestId?: string 
 export class HermesAdapter implements PlatformAdapter {
   readonly id = 'hermes' as const
   readonly name = 'Hermes'
+  readonly completionRule = ADAPTER_COMPLETION_RULES.hermes
   private readonly activeSends = new Map<string, { conversationId: string; requestId: string; sessionId?: string }>()
 
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly listeners = new Set<AdapterListener>()
+  private readonly turnStates = new AdapterTurnStateTracker((event) => this.emit(event))
   private bridgeUnsub: Unsubscribe | null = null
   private readonly pendingAcceptances = new Map<string, () => void>()
   private readonly approvalFirstSeenAt = new Map<string, number>()
@@ -92,6 +96,15 @@ export class HermesAdapter implements PlatformAdapter {
       return
     }
     if (event.type === 'activity') {
+      if (event.busy) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: send?.sessionId ?? event.sessionId,
+          conversationId: send?.conversationId,
+          state: 'working',
+          activity: event.activityText ?? event.activityCode
+        })
+      }
       this.emit({
         type: 'activity',
         accountId: event.accountId,
@@ -136,6 +149,13 @@ export class HermesAdapter implements PlatformAdapter {
       const tools = event.tools as MuseToolCall[] | undefined
       const media = event.media as MuseMediaPart[] | undefined
       if (!event.done || hasInFlightTools(tools)) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId,
+          conversationId: convId,
+          state: 'working',
+          activity: runningToolActivityLabel(tools)
+        })
         this.emit({
           type: 'typing',
           conversationId: convId,
@@ -156,6 +176,12 @@ export class HermesAdapter implements PlatformAdapter {
           })
         }
       } else {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId,
+          conversationId: convId,
+          state: 'done'
+        })
         this.emit({
           type: 'typing',
           conversationId: convId,
@@ -289,6 +315,12 @@ export class HermesAdapter implements PlatformAdapter {
       this.emit({ type: 'typing', accountId, isTyping: false, conversationId, sessionId })
       return true
     }
+    this.turnStates.set({
+      accountId: message.accountId,
+      sessionId,
+      conversationId: message.conversationId,
+      state: 'working'
+    })
     this.setStatus(message.accountId, 'busy')
     this.emit({
       type: 'typing',
@@ -334,10 +366,19 @@ export class HermesAdapter implements PlatformAdapter {
         media?: MuseMediaPart[]
       }
 
-      if (finishTyping()) this.setStatus(message.accountId, 'online')
+      const toolsRunning = hasInFlightTools(res?.tools)
+      if (!toolsRunning && finishTyping()) {
+        this.turnStates.set({
+          accountId: message.accountId,
+          sessionId: res?.sessionId || sessionId,
+          conversationId: message.conversationId,
+          state: 'done'
+        })
+        this.setStatus(message.accountId, 'online')
+      }
 
       markAccepted()
-      const hasPayload = Boolean(res?.text?.trim() || res?.tools?.length || res?.media?.length)
+      const hasPayload = !toolsRunning && Boolean(res?.text?.trim() || res?.tools?.length || res?.media?.length)
       return {
         messageId: createId('msg'),
         acceptedAt: Date.now(),
@@ -347,6 +388,12 @@ export class HermesAdapter implements PlatformAdapter {
     } catch (error) {
       const current = finishTyping()
       if (current) {
+        this.turnStates.set({
+          accountId: message.accountId,
+          sessionId,
+          conversationId: message.conversationId,
+          state: 'failed'
+        })
         this.emit({
           type: 'activity',
           accountId: message.accountId,
@@ -401,6 +448,10 @@ export class HermesAdapter implements PlatformAdapter {
 
   getStatus(accountId: string): ConnectionStatus {
     return this.statuses.get(accountId) ?? 'offline'
+  }
+
+  getTurnState(accountId: string, sessionId?: string): AdapterTurnState | undefined {
+    return this.turnStates.get(accountId, sessionId)
   }
 }
 

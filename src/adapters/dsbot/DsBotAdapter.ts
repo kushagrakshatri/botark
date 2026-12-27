@@ -6,12 +6,15 @@ import type {
   DsBotRpcResponse,
   DsBotTargetInfo
 } from '@shared/ipc'
+import { hasInFlightTools, runningToolActivityLabel } from '@shared/teamEngine'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
 import { statusAfterSendFailure } from '../sendFailure'
+import { ADAPTER_COMPLETION_RULES, AdapterTurnStateTracker } from '../turnLifecycle'
 import {
   AdapterError,
   type AdapterEvent,
   type AdapterListener,
+  type AdapterTurnState,
   type ApprovalDecision,
   type ConnectionStatus,
   type IncomingMessage,
@@ -95,6 +98,7 @@ function toMuseApproval(entry: DsBotApprovalView): MuseApproval {
 export class DsBotAdapter implements PlatformAdapter {
   readonly id = 'ds-bot' as const
   readonly name = 'DS Bot'
+  readonly completionRule = ADAPTER_COMPLETION_RULES['ds-bot']
 
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
@@ -107,6 +111,7 @@ export class DsBotAdapter implements PlatformAdapter {
   >()
   private readonly pendingAcceptances = new Map<string, () => void>()
   private readonly listeners = new Set<AdapterListener>()
+  private readonly turnStates = new AdapterTurnStateTracker((event) => this.emit(event))
   private bridgeUnsub: Unsubscribe | null = null
 
   constructor() {
@@ -158,6 +163,13 @@ export class DsBotAdapter implements PlatformAdapter {
       return
     }
     if (event.type === 'activity') {
+      if (event.busy) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          state: 'working',
+          activity: event.activityText ?? event.activityCode
+        })
+      }
       this.emit({
         type: 'activity',
         accountId: event.accountId,
@@ -178,7 +190,14 @@ export class DsBotAdapter implements PlatformAdapter {
       if (!convId) return
       const tools = event.tools as MuseToolCall[] | undefined
       const media = event.media as MuseMediaPart[] | undefined
-      if (!event.done) {
+      const toolsRunning = hasInFlightTools(tools)
+      if (!event.done || toolsRunning) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          conversationId: convId,
+          state: 'working',
+          activity: runningToolActivityLabel(tools)
+        })
         this.emit({
           type: 'typing',
           conversationId: convId,
@@ -197,6 +216,11 @@ export class DsBotAdapter implements PlatformAdapter {
           })
         }
       } else {
+        this.turnStates.set({
+          accountId: event.accountId,
+          conversationId: convId,
+          state: 'done'
+        })
         this.emit({
           type: 'typing',
           conversationId: convId,
@@ -214,6 +238,7 @@ export class DsBotAdapter implements PlatformAdapter {
               accountId: event.accountId,
               text: event.text,
               createdAt: Date.now(),
+              turnLifecycle: 'completed',
               ...(spontaneous ? { spontaneous: true } : {}),
               ...(tools?.length ? { tools } : {}),
               ...(media?.length ? { media } : {})
@@ -315,6 +340,10 @@ export class DsBotAdapter implements PlatformAdapter {
     return this.statuses.get(accountId) ?? 'offline'
   }
 
+  getTurnState(accountId: string, sessionId?: string): AdapterTurnState | undefined {
+    return this.turnStates.get(accountId, sessionId)
+  }
+
   listCachedAgents(accountId: string): DsBotAgentEntry[] {
     return this.cachedAgents.get(accountId) ?? []
   }
@@ -395,6 +424,11 @@ export class DsBotAdapter implements PlatformAdapter {
     }
     signal?.addEventListener('abort', onAbort, { once: true })
 
+    this.turnStates.set({
+      accountId,
+      conversationId,
+      state: 'working'
+    })
     this.setStatus(accountId, 'busy')
     this.emit({ type: 'typing', conversationId, accountId, isTyping: true })
 
@@ -420,6 +454,11 @@ export class DsBotAdapter implements PlatformAdapter {
       }
 
       markAccepted()
+      this.turnStates.set({
+        accountId,
+        conversationId,
+        state: 'done'
+      })
       this.setStatus(accountId, 'online')
       this.emit({ type: 'typing', conversationId, accountId, isTyping: false })
 
@@ -429,6 +468,11 @@ export class DsBotAdapter implements PlatformAdapter {
         ...(res?.noReply ? { noReply: true } : {})
       }
     } catch (error) {
+      this.turnStates.set({
+        accountId,
+        conversationId,
+        state: 'failed'
+      })
       const nextStatus = statusAfterSendFailure(error)
       this.setStatus(accountId, nextStatus, error instanceof Error ? error.message : undefined)
       this.emit({ type: 'typing', conversationId, accountId, isTyping: false })

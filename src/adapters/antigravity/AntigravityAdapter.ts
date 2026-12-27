@@ -1,12 +1,14 @@
 import { createId } from '@shared/id'
-import { hasInFlightTools } from '@shared/teamEngine'
+import { hasInFlightTools, runningToolActivityLabel } from '@shared/teamEngine'
 import type { AntigravityTurnEvent } from '../../main/antigravity/antigravityProtocol'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
 import { statusAfterSendFailure } from '../sendFailure'
+import { ADAPTER_COMPLETION_RULES, AdapterTurnStateTracker } from '../turnLifecycle'
 import {
   AdapterError,
   type AdapterEvent,
   type AdapterListener,
+  type AdapterTurnState,
   type ConnectionStatus,
   type IncomingMessage,
   type OutgoingMessage,
@@ -42,11 +44,13 @@ interface PendingTurn {
 export class AntigravityAdapter implements PlatformAdapter {
   readonly id = 'antigravity' as const
   readonly name = 'Antigravity'
+  readonly completionRule = ADAPTER_COMPLETION_RULES.antigravity
 
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly listeners = new Set<AdapterListener>()
   private readonly pendingTurns = new Map<string, PendingTurn>()
+  private readonly turnStates = new AdapterTurnStateTracker((event) => this.emit(event))
   private bridgeUnsub: Unsubscribe | null = null
 
   constructor() {
@@ -78,9 +82,21 @@ export class AntigravityAdapter implements PlatformAdapter {
         })
         if (event.activityCode === 'needs_approval') {
           turn.waiting = true
+          this.turnStates.set({
+            accountId: event.accountId,
+            conversationId: turn.conversationId,
+            state: 'working',
+            activity: event.activityText ?? 'waiting for approval'
+          })
           this.setStatus(event.accountId, 'attention', event.activityText ?? undefined)
         } else if (event.busy) {
           turn.waiting = false
+          this.turnStates.set({
+            accountId: event.accountId,
+            conversationId: turn.conversationId,
+            state: 'working',
+            activity: event.activityText ?? event.activityCode
+          })
           if (this.getStatus(event.accountId) !== 'busy') this.setStatus(event.accountId, 'busy')
         }
         return
@@ -89,6 +105,12 @@ export class AntigravityAdapter implements PlatformAdapter {
       this.acceptTurn(turn)
       if (event.error) {
         const failure = this.sendError(event.error.status, event.error.message)
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.sessionId,
+          conversationId: turn.conversationId,
+          state: 'failed'
+        })
         this.rejectPendingTurn(event.accountId, failure)
         this.emitIdle(event.accountId)
         this.setStatus(event.accountId, statusAfterSendFailure(failure), failure.message)
@@ -108,6 +130,13 @@ export class AntigravityAdapter implements PlatformAdapter {
         isTyping: !effectiveDone && !turn.waiting
       })
       if (!effectiveDone && !turn.waiting && hasReply) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.sessionId,
+          conversationId: turn.conversationId,
+          state: 'working',
+          activity: runningToolActivityLabel(event.tools)
+        })
         this.emit({
           type: 'message_delta',
           sessionId: event.sessionId,
@@ -119,14 +148,35 @@ export class AntigravityAdapter implements PlatformAdapter {
         })
       }
       if (event.waitingForApproval) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.sessionId,
+          conversationId: turn.conversationId,
+          state: 'working',
+          activity: 'waiting for approval'
+        })
         this.setStatus(event.accountId, 'attention')
         // Turn is paused waiting for user approval, not completed.
         turn.resolve({ hasReply: false, sessionId: event.sessionId })
       } else if (effectiveDone) {
         this.clearTurn(event.accountId, turn)
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.sessionId,
+          conversationId: turn.conversationId,
+          state: 'done'
+        })
         this.emitIdle(event.accountId)
         this.setStatus(event.accountId, 'online')
         turn.resolve({ hasReply, sessionId: event.sessionId })
+      } else if (toolsRunning) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.sessionId,
+          conversationId: turn.conversationId,
+          state: 'working',
+          activity: runningToolActivityLabel(event.tools)
+        })
       }
       if ((effectiveDone || turn.waiting) && hasReply) {
         this.emit({
@@ -227,6 +277,10 @@ export class AntigravityAdapter implements PlatformAdapter {
 
   getStatus(accountId: string): ConnectionStatus {
     return this.statuses.get(accountId) ?? 'offline'
+  }
+
+  getTurnState(accountId: string, sessionId?: string): AdapterTurnState | undefined {
+    return this.turnStates.get(accountId, sessionId)
   }
 
   async connect(accountId: string): Promise<ConnectionStatus> {
@@ -345,6 +399,12 @@ export class AntigravityAdapter implements PlatformAdapter {
     }
 
     try {
+      this.turnStates.set({
+        accountId,
+        sessionId: message.sessionId,
+        conversationId: message.conversationId,
+        state: 'working'
+      })
       this.setStatus(accountId, 'busy')
       signal?.throwIfAborted()
       const response = await Promise.race([
@@ -372,6 +432,12 @@ export class AntigravityAdapter implements PlatformAdapter {
       const detail = error instanceof Error ? error.message : String(error)
       const failure = error instanceof AdapterError ? error : new AdapterError('network', detail)
       if (this.pendingTurns.get(accountId) === turn) {
+        this.turnStates.set({
+          accountId,
+          sessionId: message.sessionId,
+          conversationId: message.conversationId,
+          state: 'failed'
+        })
         this.rejectPendingTurn(accountId, failure)
         this.emitIdle(accountId)
         this.setStatus(accountId, statusAfterSendFailure(failure), failure.message)

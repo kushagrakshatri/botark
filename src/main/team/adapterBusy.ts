@@ -13,6 +13,7 @@ import * as hermesClient from '../hermes/hermesClient'
 import * as museIpc from '../muse/museIpc'
 import * as orcaIpc from '../orca/orcaIpc'
 import * as qwenClient from '../qwen/qwenClient'
+import * as todayClient from '../today/todayClient'
 
 export interface AdapterBusyProbes {
   grok: (accountId: string, agentId?: string, sessionId?: string) => boolean
@@ -28,6 +29,7 @@ export interface AdapterBusyProbes {
   qwen: (accountId: string, sessionId?: string) => boolean
   doubao: (accountId: string, sessionId?: string) => boolean
   orca: (accountId: string) => boolean
+  today?: (accountId: string, sessionId?: string) => boolean
 }
 
 const DEFAULT_ADAPTER_BUSY_PROBES: AdapterBusyProbes = {
@@ -83,15 +85,16 @@ const DEFAULT_ADAPTER_BUSY_PROBES: AdapterBusyProbes = {
   orca: (accountId) =>
     typeof orcaIpc.isOrcaAccountBusy === 'function'
       ? orcaIpc.isOrcaAccountBusy(accountId)
+      : false,
+  today: (accountId, sessionId) =>
+    typeof todayClient.isTodayMemberBusy === 'function'
+      ? todayClient.isTodayMemberBusy(accountId, sessionId)
       : false
 }
 
 /**
  * Builds a synchronous, zero-I/O checker of whether a team member's main-process
  * adapter currently has an active turn/run/stream in its structured lifecycle state.
- *
- * Adapters without reliable main-process lifecycle state (`today`, which is
- * stateless HTTP 202 + renderer polling) return `false`.
  */
 export function createProductionMemberBusyChecker(
   overrides?: Partial<AdapterBusyProbes>
@@ -133,9 +136,7 @@ export function createProductionMemberBusyChecker(
       case 'orca':
         return probes.orca(accountId)
       case 'today':
-        // Today's main-process client is stateless HTTP 202 + renderer polling;
-        // no reliable main-process turn lifecycle exists.
-        return false
+        return probes.today ? probes.today(accountId, member.sessionId) : false
       default:
         return false
     }

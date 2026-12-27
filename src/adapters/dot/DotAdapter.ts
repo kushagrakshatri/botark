@@ -2,12 +2,14 @@ import { statusAfterSendFailure } from '../sendFailure'
 import { createId } from '@shared/id'
 import type { DotRpcResponse } from '@shared/ipc'
 import type { DotTurnEvent, DotTurnRequest } from '@shared/dotTarget'
-import { hasInFlightTools } from '@shared/teamEngine'
+import { hasInFlightTools, runningToolActivityLabel } from '@shared/teamEngine'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
+import { ADAPTER_COMPLETION_RULES, AdapterTurnStateTracker } from '../turnLifecycle'
 import {
   AdapterError,
   type AdapterEvent,
   type AdapterListener,
+  type AdapterTurnState,
   type ConnectionStatus,
   type IncomingMessage,
   type OutgoingMessage,
@@ -41,10 +43,12 @@ async function invokeDotRpc(request: DotTurnRequest): Promise<unknown> {
 export class DotAdapter implements PlatformAdapter {
   readonly id = 'dot' as const
   readonly name = 'Dot'
+  readonly completionRule = ADAPTER_COMPLETION_RULES.dot
 
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly listeners = new Set<AdapterListener>()
+  private readonly turnStates = new AdapterTurnStateTracker((event) => this.emit(event))
   private readonly disconnected = new Set<string>()
   private readonly signInGenerations = new Map<string, number>()
   private readonly connectionChecks = new Map<string, symbol>()
@@ -96,6 +100,11 @@ export class DotAdapter implements PlatformAdapter {
         }
       })
       if (!event.busy) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.roomId,
+          state: 'done'
+        })
         this.emit({
           type: 'typing',
           sessionId: event.roomId,
@@ -104,8 +113,16 @@ export class DotAdapter implements PlatformAdapter {
           isTyping: false
         })
         this.setStatus(event.accountId, 'online')
-      } else if (this.getStatus(event.accountId) === 'offline') {
-        this.setStatus(event.accountId, 'busy')
+      } else {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.roomId,
+          state: 'working',
+          activity: event.activityText ?? event.activityCode
+        })
+        if (this.getStatus(event.accountId) === 'offline') {
+          this.setStatus(event.accountId, 'busy')
+        }
       }
       return
     }
@@ -113,6 +130,13 @@ export class DotAdapter implements PlatformAdapter {
     if (event.type === 'stream') {
       const convId = event.conversationId ?? event.accountId
       if (!event.done) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.roomId,
+          conversationId: convId,
+          state: 'working',
+          activity: runningToolActivityLabel(event.tools)
+        })
         if (this.getStatus(event.accountId) === 'offline') {
           this.setStatus(event.accountId, 'busy')
         }
@@ -140,6 +164,12 @@ export class DotAdapter implements PlatformAdapter {
       } else {
         const keepBusy = Boolean(event.stillBusy) || hasInFlightTools(event.tools)
         if (!keepBusy) {
+          this.turnStates.set({
+            accountId: event.accountId,
+            sessionId: event.roomId,
+            conversationId: convId,
+            state: 'done'
+          })
           this.emit({
             type: 'typing',
             sessionId: event.roomId,
@@ -161,8 +191,17 @@ export class DotAdapter implements PlatformAdapter {
             }
           })
           this.setStatus(event.accountId, 'online')
-        } else if (this.getStatus(event.accountId) === 'offline') {
-          this.setStatus(event.accountId, 'busy')
+        } else {
+          this.turnStates.set({
+            accountId: event.accountId,
+            sessionId: event.roomId,
+            conversationId: convId,
+            state: 'working',
+            activity: runningToolActivityLabel(event.tools)
+          })
+          if (this.getStatus(event.accountId) === 'offline') {
+            this.setStatus(event.accountId, 'busy')
+          }
         }
         if (
           event.text ||
@@ -352,6 +391,12 @@ export class DotAdapter implements PlatformAdapter {
       emittedReplies: new Set<string>()
     }
     this.pendingTurns.set(message.accountId, turn)
+    this.turnStates.set({
+      accountId: message.accountId,
+      sessionId: message.sessionId,
+      conversationId: message.conversationId,
+      state: 'working'
+    })
     this.setStatus(message.accountId, 'busy')
     try {
       return await this.sendTracked(message, turn)
@@ -501,12 +546,22 @@ export class DotAdapter implements PlatformAdapter {
         }
       }
 
-      this.setStatus(message.accountId, 'online')
+      const replyStillWorking = hasInFlightTools(res?.reply?.tools)
+      if (!replyStillWorking) {
+        this.turnStates.set({
+          accountId: message.accountId,
+          sessionId: res?.roomId || res?.threadId || message.sessionId,
+          conversationId: message.conversationId,
+          state: 'done'
+        })
+        this.setStatus(message.accountId, 'online')
+      }
       const gotReply =
-        turn.hasReply ||
-        (Array.isArray(res?.replies) &&
-          res.replies.some((r) => (r.text ?? r.content ?? '').trim() || r.media?.length)) ||
-        Boolean((res?.reply?.text ?? res?.reply?.content ?? '').trim() || res?.reply?.tools?.length || res?.reply?.media?.length)
+        !replyStillWorking &&
+        (turn.hasReply ||
+          (Array.isArray(res?.replies) &&
+            res.replies.some((r) => (r.text ?? r.content ?? '').trim() || r.media?.length)) ||
+          Boolean((res?.reply?.text ?? res?.reply?.content ?? '').trim() || res?.reply?.tools?.length || res?.reply?.media?.length))
       return {
         messageId: createId('msg'),
         acceptedAt: Date.now(),
@@ -518,6 +573,12 @@ export class DotAdapter implements PlatformAdapter {
       }
     } catch (error) {
       if (!ownsTurn()) throw error
+      this.turnStates.set({
+        accountId: message.accountId,
+        sessionId: message.sessionId,
+        conversationId: message.conversationId,
+        state: 'failed'
+      })
       this.emit({
         type: 'typing',
         conversationId: message.conversationId,
@@ -566,6 +627,10 @@ export class DotAdapter implements PlatformAdapter {
 
   getStatus(accountId: string): ConnectionStatus {
     return this.statuses.get(accountId) ?? 'offline'
+  }
+
+  getTurnState(accountId: string, sessionId?: string): AdapterTurnState | undefined {
+    return this.turnStates.get(accountId, sessionId)
   }
 }
 

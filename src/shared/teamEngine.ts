@@ -101,6 +101,8 @@ export interface TeamTaskItem {
   ownerName: string
   ask?: string
   summary: string
+  /** Latest structured activity label while working (e.g. "using browser", "searching", "Running browser"). */
+  activity?: string
   status: TeamItemStatus
   lifecycle: TeamItemLifecycle
   claimKey?: string
@@ -608,4 +610,21 @@ export function runningToolActivityLabel(tools?: readonly unknown[]): string | u
     }
   }
   return undefined
+}
+
+/**
+ * Formats structured active-bot working status for room headers/strips
+ * (e.g. "Hark · using browser" or "Hark · using browser, Grok · searching").
+ * Driven strictly by structured activity labels, never message prose.
+ */
+export function formatRoomWorkingActivity(
+  entries: readonly { name: string; activity?: string }[]
+): string | undefined {
+  const parts: string[] = []
+  for (const entry of entries) {
+    const activity = entry.activity?.trim()
+    if (!activity) continue
+    parts.push(`${entry.name} · ${activity}`)
+  }
+  return parts.length > 0 ? parts.join(', ') : undefined
 }

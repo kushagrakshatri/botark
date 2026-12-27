@@ -2,10 +2,12 @@ import { createId } from '@shared/id'
 import type { OrcaBotInfo, OrcaMainEvent, OrcaRpcRequest, OrcaRpcResponse } from '@shared/ipc'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
 import { statusAfterSendFailure } from '../sendFailure'
+import { ADAPTER_COMPLETION_RULES, AdapterTurnStateTracker } from '../turnLifecycle'
 import {
   AdapterError,
   type AdapterEvent,
   type AdapterListener,
+  type AdapterTurnState,
   type ConnectionStatus,
   type IncomingMessage,
   type OutgoingMessage,
@@ -49,6 +51,7 @@ async function invokeOrcaRpc(request: OrcaRpcRequest): Promise<unknown> {
 export class OrcaAdapter implements PlatformAdapter {
   readonly id = 'orca' as const
   readonly name = 'Orca'
+  readonly completionRule = ADAPTER_COMPLETION_RULES.orca
 
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
@@ -58,6 +61,7 @@ export class OrcaAdapter implements PlatformAdapter {
   private readonly activeSends = new Map<string, { accountId: string; conversationId: string }>()
   private readonly pendingAcceptances = new Map<string, () => void>()
   private readonly listeners = new Set<AdapterListener>()
+  private readonly turnStates = new AdapterTurnStateTracker((event) => this.emit(event))
   private bridgeUnsub: Unsubscribe | null = null
 
   constructor() {
@@ -94,6 +98,13 @@ export class OrcaAdapter implements PlatformAdapter {
       return
     }
     if (event.type === 'activity') {
+      if (event.busy) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          state: 'working',
+          activity: event.activityText ?? event.activityCode
+        })
+      }
       this.emit({
         type: 'activity',
         accountId: event.accountId,
@@ -121,6 +132,12 @@ export class OrcaAdapter implements PlatformAdapter {
         isTyping: !event.done
       })
       if (event.done && event.text) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.sessionId,
+          conversationId,
+          state: 'done'
+        })
         this.setStatus(event.accountId, 'online')
         this.emit({
           type: 'message',
@@ -130,7 +147,8 @@ export class OrcaAdapter implements PlatformAdapter {
             accountId: event.accountId,
             sessionId: event.sessionId,
             text: event.text,
-            createdAt: Date.now()
+            createdAt: Date.now(),
+            turnLifecycle: 'completed'
           }
         })
       }
@@ -238,6 +256,10 @@ export class OrcaAdapter implements PlatformAdapter {
     return this.statuses.get(accountId) ?? 'offline'
   }
 
+  getTurnState(accountId: string, sessionId?: string): AdapterTurnState | undefined {
+    return this.turnStates.get(accountId, sessionId)
+  }
+
   listCachedBots(accountId: string): OrcaBotInfo[] {
     return this.cachedBots.get(accountId) ?? []
   }
@@ -271,6 +293,12 @@ export class OrcaAdapter implements PlatformAdapter {
     }
     signal?.addEventListener('abort', onAbort, { once: true })
 
+    this.turnStates.set({
+      accountId,
+      sessionId: message.sessionId,
+      conversationId,
+      state: 'working'
+    })
     this.setStatus(accountId, 'busy')
     this.emit({ type: 'typing', conversationId, accountId, isTyping: true })
     try {
@@ -284,6 +312,12 @@ export class OrcaAdapter implements PlatformAdapter {
       })) as { messageId?: string; sessionId?: string; replyText?: string; noReply?: boolean }
       markAccepted()
       if (res?.sessionId) this.rememberSession(accountId, conversationId, res.sessionId)
+      this.turnStates.set({
+        accountId,
+        sessionId: res?.sessionId ?? message.sessionId,
+        conversationId,
+        state: 'done'
+      })
       this.setStatus(accountId, 'online')
       this.emit({ type: 'typing', conversationId, accountId, isTyping: false })
       return {
@@ -293,6 +327,12 @@ export class OrcaAdapter implements PlatformAdapter {
         ...(res?.noReply ? { noReply: true } : {})
       }
     } catch (error) {
+      this.turnStates.set({
+        accountId,
+        sessionId: message.sessionId,
+        conversationId,
+        state: 'failed'
+      })
       // Once `agent send` accepted the message, a wait/read failure must
       // surface as no-reply so callers never re-send it.
       const surfaced =

@@ -3,12 +3,15 @@ import { createId } from '@shared/id'
 import type { HarkMainEvent } from '@shared/ipc'
 import { harkProjectId } from '@shared/harkProjects'
 import { hasRunningHarkTools, isHarkToolRunning, mapHarkToolCalls, type HarkRawToolCall } from '@shared/harkTools'
+import { runningToolActivityLabel } from '@shared/teamEngine'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
+import { ADAPTER_COMPLETION_RULES, AdapterTurnStateTracker } from '../turnLifecycle'
 import { harkRpc, type HarkRequest } from './harkRequests'
 import {
   AdapterError,
   type AdapterEvent,
   type AdapterListener,
+  type AdapterTurnState,
   type ConnectionStatus,
   type IncomingMessage,
   type OutgoingMessage,
@@ -51,11 +54,13 @@ async function invokeHarkRpc(request: HarkRequest, signal?: AbortSignal): Promis
 export class HarkAdapter implements PlatformAdapter {
   readonly id = 'hark' as const
   readonly name = 'Hark'
+  readonly completionRule = ADAPTER_COMPLETION_RULES.hark
 
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly listeners = new Set<AdapterListener>()
   private readonly publishedReplies = new Set<string>()
+  private readonly turnStates = new AdapterTurnStateTracker((event) => this.emit(event))
   private bridgeUnsub: Unsubscribe | null = null
 
   constructor() {
@@ -70,6 +75,14 @@ export class HarkAdapter implements PlatformAdapter {
 
   private handleMainEvent(event: HarkMainEvent): void {
     if (event.type === 'activity') {
+      if (event.busy) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.sessionId,
+          state: 'working',
+          activity: event.activityText ?? event.activityCode
+        })
+      }
       this.emit({
         type: 'activity',
         sessionId: event.sessionId,
@@ -89,6 +102,13 @@ export class HarkAdapter implements PlatformAdapter {
       const convId = event.conversationId ?? event.accountId
       const toolsRunning = hasRunningHarkTools(event.tools)
       if (!event.done || toolsRunning) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.sessionId,
+          conversationId: convId,
+          state: 'working',
+          activity: runningToolActivityLabel(event.tools)
+        })
         this.emit({
           type: 'typing',
           conversationId: convId,
@@ -173,6 +193,12 @@ export class HarkAdapter implements PlatformAdapter {
     const { accountId, conversationId, sessionId, id } = message
     const key = JSON.stringify([accountId, sessionId, id])
     if (this.publishedReplies.has(key)) return
+    this.turnStates.set({
+      accountId,
+      sessionId,
+      conversationId,
+      state: 'done'
+    })
     this.clearReplyActivity(accountId, conversationId, sessionId)
     if (message.text || message.tools?.length || message.media?.length || message.richWidgets?.length) {
       this.publishedReplies.add(key)
@@ -272,6 +298,12 @@ export class HarkAdapter implements PlatformAdapter {
       throw new AdapterError('network', 'No matching Hark conversation ID')
     }
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+    this.turnStates.set({
+      accountId: message.accountId,
+      sessionId: conversationId,
+      conversationId: message.conversationId,
+      state: 'working'
+    })
     this.setStatus(message.accountId, 'busy')
     this.emit({
       type: 'typing',
@@ -427,6 +459,12 @@ export class HarkAdapter implements PlatformAdapter {
           ? {} : { noReply: true })
       }
     } catch (error) {
+      this.turnStates.set({
+        accountId: message.accountId,
+        sessionId: conversationId,
+        conversationId: message.conversationId,
+        state: 'failed'
+      })
       const detail = error instanceof Error ? error.message : String(error)
       if (error instanceof AdapterError && error.code === 'no-reply') {
         this.setStatus(message.accountId, 'online')
@@ -467,6 +505,10 @@ export class HarkAdapter implements PlatformAdapter {
 
   getStatus(accountId: string): ConnectionStatus {
     return this.statuses.get(accountId) ?? 'offline'
+  }
+
+  getTurnState(accountId: string, sessionId?: string): AdapterTurnState | undefined {
+    return this.turnStates.get(accountId, sessionId)
   }
 }
 

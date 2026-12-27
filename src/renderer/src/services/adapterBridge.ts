@@ -1,7 +1,7 @@
 import { getEventBot } from './sessionEvents'
 import { adapterRegistry } from "@adapters/registry"
 import type { AdapterEvent, IncomingMessage, PlatformId } from "@adapters/types"
-import { hasInFlightTools } from "@shared/teamEngine"
+import { hasInFlightTools, runningToolActivityLabel } from "@shared/teamEngine"
 import { useBotStore } from "@/store/botStore"
 import { useDsBotSecretsStore } from "@/store/dsBotSecretsStore"
 import { usePeerSelection } from "@/services/peerSelection"
@@ -121,7 +121,7 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
       break
     case "message_delta": {
       touchBackgroundBoardItem(accountId, event.sessionId)
-      forwardTeamHeartbeat(accountId, event.sessionId)
+      forwardTeamHeartbeat(accountId, event.sessionId, runningToolActivityLabel(event.tools))
       const bot = getEventBot(store.bots, accountId, event.conversationId, event.sessionId)
       if (!bot) return
       watchdog.touch(bot.id)
@@ -153,6 +153,13 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
     case "login":
       store.setAccountStatus(event.accountId, event.signedIn ? "online" : "offline")
       break
+    case "turn_state": {
+      if (event.state === "working") {
+        touchBackgroundBoardItem(accountId, event.sessionId)
+        forwardTeamHeartbeat(accountId, event.sessionId, event.activity)
+      }
+      break
+    }
     case "activity": {
       if (event.activity.busy) {
         touchBackgroundBoardItem(accountId, event.sessionId)
@@ -293,7 +300,7 @@ export function startAdapterBridge(): () => void {
         if (event.type === "stream") {
           if (!event.done) {
             touchBackgroundBoardItem(event.accountId, event.sessionId)
-            forwardTeamHeartbeat(event.accountId, event.sessionId)
+            forwardTeamHeartbeat(event.accountId, event.sessionId, runningToolActivityLabel(event.tools))
           }
           const roomPayload =
             event.media?.length || event.widgets?.length || event.richWidgets?.length

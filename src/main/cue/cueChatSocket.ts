@@ -836,9 +836,9 @@ async function sendCueTurn(
 ): Promise<CueNativeReplyResult> {
   const { accountId, sessionId, agentId, conversationId, requestId, text } = opts
   if (!isCurrent()) throw new Error('Cue 账号或连接已更改')
-  const inactivityTimeoutMs = opts.timeoutMs ?? 180_000
-  const maxTurnMs = Math.max(inactivityTimeoutMs, opts.maxTurnMs ?? 10 * 60_000)
-  const settleIdleMs = opts.settleIdleMs ?? 6_000
+  const inactivityTimeoutMs = opts.timeoutMs ?? 150_000
+  const maxTurnMs = opts.maxTurnMs !== undefined ? Math.max(inactivityTimeoutMs, opts.maxTurnMs) : undefined
+  const settleIdleMs = opts.settleIdleMs ?? 8_000
 
   let uploadedAttachments: CueUploadedAttachment[] = []
   if (opts.attachments?.length) {
@@ -1245,10 +1245,12 @@ async function sendCueTurn(
 
     managed.listeners.add(onPacket)
     managed.closeListeners.add(onSocketClosed)
-    hardCapTimer = setTimeout(() => {
-      if (messages.size) settleOk()
-      else settleErr(new Error('等待 Cue 回复超时'))
-    }, maxTurnMs)
+    if (maxTurnMs !== undefined) {
+      hardCapTimer = setTimeout(() => {
+        if (messages.size) settleOk()
+        else settleErr(new Error('等待 Cue 回复超时'))
+      }, maxTurnMs)
+    }
 
     try {
       const coldJoin = !managed.joinedSessions.has(sessionId) && managed.ws.readyState === WebSocket.OPEN

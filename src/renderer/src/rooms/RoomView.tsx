@@ -86,6 +86,7 @@ import { RoomAvatarCluster } from './RoomAvatarCluster'
 import { BranchSourceBadge, RoomBranchBanner, SendConclusionDialog } from './RoomBranchControls'
 import { canBranchRoom } from './roomBranch'
 import { RoomGoalStrip } from './RoomGoalStrip'
+import { formatCollabRoomWorkingActivity } from './teamEngineView'
 import { exportRoomMarkdownFile, NEW_ROOM_ID } from './roomExport'
 import {
   addRoom,
@@ -1114,6 +1115,7 @@ export function RoomView({ id }: { id: string }) {
     }
   }
 
+  const accountActivities = useBotStore((s) => s.activity)
   const parallelSpeakers = activeSpeakers && activeSpeakers.length >= 2 ? activeSpeakers : undefined
   const speakingMember = !parallelSpeakers && speaker ? room.members.find((m) => m.name === speaker) : undefined
   const speakerReplyVisible = Boolean(!parallelSpeakers && speaker && liveReply && liveReply.author === speaker)
@@ -1123,13 +1125,20 @@ export function RoomView({ id }: { id: string }) {
   const hermesAccount = room.members.find((m) => m.platform === 'hermes')?.accountId
   const slackDestination = roomSlackDestination(room)
   const slackLabel = (slackDestination?.channel ?? room.slackChannel ?? audience?.replace(/^Slack\s+/, ''))?.trim()
-  const roomStatusLine = parallelSpeakers
-    ? desktopCopy("并行协作中：{0}", "Working in parallel: {0}", [parallelSpeakers.join(', ')])
-    : speaker
-      ? `@${speaker} ${desktopCopy("正在回复…", "Replying…")}`
-      : room.finalId
-        ? desktopCopy("已定稿", "Finalized")
-        : desktopCopy("{0} 位成员", "{0} Members", [room.members.length])
+  const structuredWorkingActivity = formatCollabRoomWorkingActivity(
+    room,
+    activeSpeakers ?? (speaker ? [speaker] : undefined),
+    accountActivities
+  )
+  const roomStatusLine = structuredWorkingActivity
+    ? structuredWorkingActivity
+    : parallelSpeakers
+      ? desktopCopy("并行协作中：{0}", "Working in parallel: {0}", [parallelSpeakers.join(', ')])
+      : speaker
+        ? `@${speaker} ${desktopCopy("正在回复…", "Replying…")}`
+        : room.finalId
+          ? desktopCopy("已定稿", "Finalized")
+          : desktopCopy("{0} 位成员", "{0} Members", [room.members.length])
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
@@ -1142,9 +1151,11 @@ export function RoomView({ id }: { id: string }) {
               className="hidden min-w-0 truncate text-[12px] shimmer-text sm:inline"
             >
               {progress ? `${progress.turn}/${progress.limit} · ` : ''}
-              {parallelSpeakers
-                ? desktopCopy("并行协作中：{0}", "Working in parallel: {0}", [parallelSpeakers.join(', ')])
-                : `@${speaker}${desktopCopy(" 思考中…", " Thinking…")}`}
+              {structuredWorkingActivity
+                ? structuredWorkingActivity
+                : parallelSpeakers
+                  ? desktopCopy("并行协作中：{0}", "Working in parallel: {0}", [parallelSpeakers.join(', ')])
+                  : `@${speaker}${desktopCopy(" 思考中…", " Thinking…")}`}
             </span>
           ) : slackLabel ? (
             <span

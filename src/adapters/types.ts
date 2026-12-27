@@ -27,6 +27,30 @@ export type PlatformId =
   | 'orca'
   | 'today'
 
+/** Structured turn lifecycle state exposed by every platform adapter. */
+export type AdapterTurnState = 'working' | 'done' | 'failed'
+
+/** Default quiet settle window for platforms without an explicit terminal signal. */
+export const DEFAULT_ADAPTER_SETTLE_WINDOW_MS = 8_000
+
+/**
+ * How a platform adapter determines that a turn has finished.
+ * Driven strictly by platform protocol signals, never by reading message text.
+ */
+export type AdapterCompletionRule =
+  | {
+      kind: 'terminal_signal'
+      /** Structured platform signals required for completion (plus no running/pending tools). */
+      signal: string
+    }
+  | {
+      kind: 'settle_window'
+      /** Quiet window (ms) after stream close / generation indicator off before settling. */
+      settleWindowMs: number
+      /** Structured platform signals that indicate generation is active or closed. */
+      signal: string
+    }
+
 /** Connection state of a single platform account. */
 export type ConnectionStatus = 'online' | 'busy' | 'attention' | 'offline' | 'error'
 
@@ -299,6 +323,14 @@ export type AdapterEvent =
   | { type: 'typing'; sessionId?: string; conversationId: string; accountId: string; isTyping: boolean }
   | { type: 'status'; accountId: string; status: ConnectionStatus; detail?: string }
   | { type: 'activity'; sessionId?: string; accountId: string; activity: AgentActivity }
+  | {
+      type: 'turn_state'
+      accountId: string
+      sessionId?: string
+      conversationId?: string
+      state: AdapterTurnState
+      activity?: string
+    }
   | { type: 'approvals'; accountId: string; pending: MuseApproval[] }
   | {
       type: 'login'
@@ -316,6 +348,8 @@ export type Unsubscribe = () => void
 export interface PlatformAdapter {
   readonly id: PlatformId
   readonly name: string
+  /** Structured completion rule used by this adapter (`terminal_signal` or `settle_window`). */
+  readonly completionRule?: AdapterCompletionRule
 
   /** Accounts/sessions this platform currently knows about. */
   listAccounts(): Promise<PlatformAccount[]>
@@ -334,6 +368,12 @@ export interface PlatformAdapter {
 
   /** Last known status for an account (synchronous, cached). */
   getStatus(accountId: string): ConnectionStatus
+
+  /**
+   * Last known structured turn state for an account (or specific session).
+   * Driven solely by platform protocol signals, never message prose.
+   */
+  getTurnState?(accountId: string, sessionId?: string): AdapterTurnState | undefined
 
   /** Muse / Sentinel: refresh and return pending confirmation cards. */
   listApprovals?(accountId: string): Promise<MuseApproval[]>

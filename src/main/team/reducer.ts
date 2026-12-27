@@ -90,6 +90,9 @@ function appendUnique(existing: readonly string[], incoming: readonly string[] |
 }
 
 function pushStaleNote(state: TeamRoomState, note: TeamRoomMessage): TeamRoomMessage[] {
+  if (state.staleNotes.some((existing) => existing.id === note.id)) {
+    return state.staleNotes
+  }
   const next = [...state.staleNotes, note]
   return next.length > MAX_STALE_NOTES ? next.slice(-MAX_STALE_NOTES) : next
 }
@@ -407,11 +410,18 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         }
       }
 
+      const leases = state.leases.map((lease) =>
+        lease.attemptId === event.attemptId
+          ? { ...lease, expiresAt: Math.max(lease.expiresAt, event.at + 150_000) }
+          : lease
+      )
+
       return {
         ...state,
         seq: baseSeq,
         updatedAt: baseUpdatedAt,
         items,
+        leases,
         members,
         messages
       }
@@ -428,14 +438,22 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
           ...item,
           lastHeartbeatAt: event.at,
           updatedAt: event.at,
-          ...(event.activityLabel ? { summary: event.activityLabel } : {})
+          ...(event.activityLabel
+            ? { summary: event.activityLabel, activity: event.activityLabel }
+            : {})
         }
       })
+      const leases = state.leases.map((lease) =>
+        lease.attemptId === event.attemptId
+          ? { ...lease, expiresAt: Math.max(lease.expiresAt, event.at + 150_000) }
+          : lease
+      )
       return {
         ...state,
         seq: baseSeq,
         updatedAt: baseUpdatedAt,
-        items
+        items,
+        leases
       }
     }
 
@@ -489,6 +507,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
             ...item,
             status: 'no_output' as const,
             lifecycle: event.lifecycle,
+            activity: undefined,
             noOutput: true,
             summary: 'Finished without a result',
             error: 'Finished without a result',
@@ -500,6 +519,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
           ...item,
           status: 'done' as const,
           lifecycle: event.lifecycle,
+          activity: undefined,
           noOutput: false,
           timedOut: false,
           error: undefined,
@@ -581,6 +601,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         return {
           ...item,
           status,
+          activity: undefined,
           noOutput: event.reason === 'no_output',
           error: event.error,
           summary: event.reason === 'no_output' ? 'Finished without a result' : event.error || 'Failed',
@@ -617,6 +638,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         return {
           ...item,
           status: 'stuck' as const,
+          activity: undefined,
           timedOut: true,
           error: event.reason,
           summary: event.reason || 'Stuck / timed out',
@@ -662,6 +684,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         return {
           ...item,
           status: 'skipped' as const,
+          activity: undefined,
           timedOut: false,
           noOutput: false,
           error: undefined,

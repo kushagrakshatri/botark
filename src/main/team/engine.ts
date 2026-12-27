@@ -42,9 +42,9 @@ export interface TeamAdapterTransport {
 }
 
 export interface TeamEngineConfig {
-  /** Max wall time (ms) an in-flight item can live before reaping to `stuck`. Default: 15 min. */
+  /** Optional hard max wall time (ms) for an in-flight item. 0 (default) disables total-duration timeout so long active work keeps going. */
   itemTtlMs: number
-  /** Max time (ms) without a heartbeat before an in-flight item is reaped to `stuck`. Default: 5 min. */
+  /** Max idle time (ms) without a heartbeat/activity before an in-flight item is fenced as `stuck`. Default: 150s. */
   heartbeatTimeoutMs: number
   /** Minimum interval (ms) between persisted PeerHeartbeat events per attempt. Default: 10s. */
   heartbeatPersistIntervalMs: number
@@ -59,8 +59,8 @@ export interface TeamEngineConfig {
 }
 
 export const DEFAULT_TEAM_ENGINE_CONFIG: TeamEngineConfig = {
-  itemTtlMs: 15 * 60_000,
-  heartbeatTimeoutMs: 5 * 60_000,
+  itemTtlMs: 0,
+  heartbeatTimeoutMs: 150_000,
   heartbeatPersistIntervalMs: 10_000,
   reapIntervalMs: 15_000,
   hardRules: DEFAULT_HARD_RULE_CONFIG,
@@ -306,8 +306,10 @@ export class TeamEngine {
     const memberById = new Map(state.members.map((m) => [m.botId, m]))
     const reapedEvents: TeamEvent[] = []
 
+    const hasHardTtl = this.config.itemTtlMs > 0
     for (const item of inFlight) {
-      const ttlExpired = now >= item.expiresAt || now - item.startedAt > this.config.itemTtlMs
+      const ttlExpired =
+        hasHardTtl && (now >= item.expiresAt || now - item.startedAt > this.config.itemTtlMs)
       const heartbeatStale = now - item.lastHeartbeatAt > this.config.heartbeatTimeoutMs
       const member = memberById.get(item.ownerBotId)
       const adapterStillBusy = Boolean(member && this.transport.isMemberBusy?.(member))
@@ -326,6 +328,7 @@ export class TeamEngine {
         reason = `Turn TTL exceeded (${Math.round((now - item.startedAt) / 1000)}s)`
       }
 
+      // Fence the timed-out attempt (late result kept as stale note); never kill the running bot.
       this.liveAttempts.delete(item.attemptId)
       this.lastPersistedHeartbeatAt.delete(item.attemptId)
       const { event } = this.appendAndReduce(roomId, (base) => ({
@@ -490,7 +493,12 @@ export class TeamEngine {
         ownerBotId: params.ownerBotId,
         ownerName,
         ...(params.attemptId ? { attemptId: params.attemptId } : {}),
-        expiresAt: base.at + (params.ttlMs ?? this.config.itemTtlMs)
+        expiresAt:
+          base.at +
+          (params.ttlMs ??
+            (this.config.itemTtlMs > 0
+              ? this.config.itemTtlMs
+              : Math.max(this.config.heartbeatTimeoutMs, 15 * 60_000)))
       }))
       return structuredClone(state)
     })
@@ -854,12 +862,20 @@ export class TeamEngine {
           ...item,
           lastHeartbeatAt: now,
           updatedAt: now,
-          ...(params.activityLabel ? { summary: params.activityLabel } : {})
+          ...(params.activityLabel
+            ? { summary: params.activityLabel, activity: params.activityLabel }
+            : {})
         }
       })
+      const nextLeases = current.leases.map((lease) =>
+        lease.attemptId === params.attemptId
+          ? { ...lease, expiresAt: Math.max(lease.expiresAt, now + this.config.heartbeatTimeoutMs) }
+          : lease
+      )
       const nextState: TeamRoomState = {
         ...current,
         items: nextItems,
+        leases: nextLeases,
         updatedAt: Math.max(current.updatedAt, now)
       }
       this.states.set(params.roomId, nextState)
@@ -1321,7 +1337,11 @@ export class TeamEngine {
           ...(member.sessionId ? { sessionId: member.sessionId } : {}),
           itemId: this.config.createId('item'),
           attemptId,
-          expiresAt: now + this.config.itemTtlMs
+          expiresAt:
+            now +
+            (this.config.itemTtlMs > 0
+              ? this.config.itemTtlMs
+              : Math.max(this.config.heartbeatTimeoutMs, 15 * 60_000))
         })
       }
 

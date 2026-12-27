@@ -1,13 +1,16 @@
 import { createId } from '@shared/id'
+import { runningToolActivityLabel } from '@shared/teamEngine'
 import { validateGeminiWebAttachments } from '../../main/gemini-web/geminiWebAttachments'
 import type { GeminiWebTurnEvent } from '../../main/gemini-web/geminiWebProtocol'
 import { thoughtTools } from '../gemini/adapter'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
 import { statusAfterSendFailure } from '../sendFailure'
+import { ADAPTER_COMPLETION_RULES, AdapterTurnStateTracker } from '../turnLifecycle'
 import {
   AdapterError,
   type AdapterEvent,
   type AdapterListener,
+  type AdapterTurnState,
   type ConnectionStatus,
   type IncomingMessage,
   type MuseToolCall,
@@ -51,11 +54,13 @@ function mergeThoughtTools(id: string, thought?: string, tools?: MuseToolCall[],
 export class GeminiWebAdapter implements PlatformAdapter {
   readonly id = 'gemini-web' as const
   readonly name = 'Gemini Web'
+  readonly completionRule = ADAPTER_COMPLETION_RULES['gemini-web']
 
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly listeners = new Set<AdapterListener>()
   private readonly pendingTurns = new Map<string, PendingTurn>()
+  private readonly turnStates = new AdapterTurnStateTracker((event) => this.emit(event))
   private bridgeUnsub: Unsubscribe | null = null
 
   constructor() {
@@ -100,6 +105,14 @@ export class GeminiWebAdapter implements PlatformAdapter {
     const turn = this.pendingTurns.get(event.accountId)
     if (event.type === 'activity') {
       if (event.messageId && (!turn || event.messageId !== turn.id)) return
+      if (event.busy) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          conversationId: turn?.conversationId,
+          state: 'working',
+          activity: event.activityText ?? event.activityCode
+        })
+      }
       this.emit({
         type: 'activity',
         accountId: event.accountId,
@@ -129,6 +142,12 @@ export class GeminiWebAdapter implements PlatformAdapter {
       const wasAccepted = turn.acceptedAt !== undefined
       const failure = this.sendError(event.error.status, event.error.message, wasAccepted)
       this.clearTurn(event.accountId, turn)
+      this.turnStates.set({
+        accountId: event.accountId,
+        sessionId: event.sessionId,
+        conversationId: turn.conversationId,
+        state: 'failed'
+      })
       this.emit({ type: 'typing', conversationId: turn.conversationId, accountId: event.accountId, isTyping: false })
       this.emitIdle(event.accountId)
       turn.reject(failure)
@@ -151,6 +170,13 @@ export class GeminiWebAdapter implements PlatformAdapter {
     })
 
     if (!event.done && hasContent) {
+      this.turnStates.set({
+        accountId: event.accountId,
+        sessionId: event.sessionId,
+        conversationId: turn.conversationId,
+        state: 'working',
+        activity: runningToolActivityLabel(tools)
+      })
       this.emit({
         type: 'message_delta',
         sessionId: event.sessionId,
@@ -183,6 +209,12 @@ export class GeminiWebAdapter implements PlatformAdapter {
           }
         })
       }
+      this.turnStates.set({
+        accountId: event.accountId,
+        sessionId: event.sessionId,
+        conversationId: turn.conversationId,
+        state: 'done'
+      })
       this.setStatus(event.accountId, 'online')
       turn.resolve({ hasReply: turn.hasReply, sessionId: event.sessionId })
     }
@@ -273,6 +305,10 @@ export class GeminiWebAdapter implements PlatformAdapter {
 
   getStatus(accountId: string): ConnectionStatus {
     return this.statuses.get(accountId) ?? 'offline'
+  }
+
+  getTurnState(accountId: string, sessionId?: string): AdapterTurnState | undefined {
+    return this.turnStates.get(accountId, sessionId)
   }
 
   async connect(accountId: string): Promise<ConnectionStatus> {
@@ -391,6 +427,12 @@ export class GeminiWebAdapter implements PlatformAdapter {
     }
 
     try {
+      this.turnStates.set({
+        accountId,
+        sessionId: message.sessionId,
+        conversationId: message.conversationId,
+        state: 'working'
+      })
       this.setStatus(accountId, 'busy')
       this.emit({ type: 'typing', accountId, conversationId: message.conversationId, sessionId: message.sessionId, isTyping: true })
       if (signal?.aborted) throw new AdapterError('network', 'Aborted')
@@ -438,6 +480,12 @@ export class GeminiWebAdapter implements PlatformAdapter {
         throw aborted
       }
       if (this.pendingTurns.get(accountId) === turn) {
+        this.turnStates.set({
+          accountId,
+          sessionId: message.sessionId,
+          conversationId: message.conversationId,
+          state: 'failed'
+        })
         this.rejectPendingTurn(accountId, failure)
         this.emitIdle(accountId)
         this.setStatus(accountId, statusAfterSendFailure(failure), failure.message)

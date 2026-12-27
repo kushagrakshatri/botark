@@ -14,13 +14,16 @@ import type {
   CueRpcResponse,
   CueToolCallPayload
 } from '@shared/ipc'
+import { hasInFlightTools, runningToolActivityLabel } from '@shared/teamEngine'
 import type { CueTurnEvent } from './events'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
 import { statusAfterSendFailure } from '../sendFailure'
+import { ADAPTER_COMPLETION_RULES, AdapterTurnStateTracker } from '../turnLifecycle'
 import {
   AdapterError,
   type AdapterEvent,
   type AdapterListener,
+  type AdapterTurnState,
   type ApprovalDecision,
   type ConnectionStatus,
   type IncomingMessage,
@@ -71,6 +74,7 @@ function extractCueAgents(payload: unknown): CueAgentItem[] {
 export class CueAdapter implements PlatformAdapter {
   readonly id = 'cue' as const
   readonly name = 'Cue'
+  readonly completionRule = ADAPTER_COMPLETION_RULES.cue
 
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
@@ -86,6 +90,7 @@ export class CueAdapter implements PlatformAdapter {
   private readonly credentialGenerations = new Map<string, number>()
   private readonly accountSlots = new Map<string, string>()
   private readonly listeners = new Set<AdapterListener>()
+  private readonly turnStates = new AdapterTurnStateTracker((event) => this.emit(event))
   private bridgeUnsub: Unsubscribe | null = null
 
   constructor() {
@@ -171,8 +176,19 @@ export class CueAdapter implements PlatformAdapter {
     if (event.type === 'activity') {
       if (event.busy) {
         pending?.touchProgress()
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.sessionId,
+          state: 'working',
+          activity: event.activityText ?? event.activityCode
+        })
         this.setStatus(event.accountId, 'busy')
       } else if (!this.sendingByAccount.has(event.accountId) && this.getStatus(event.accountId) !== 'attention') {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.sessionId,
+          state: 'done'
+        })
         this.setStatus(event.accountId, 'online')
       }
       this.emit({
@@ -197,7 +213,15 @@ export class CueAdapter implements PlatformAdapter {
       const tools = event.tools?.length ? (event.tools as MuseToolCall[]) : undefined
       const media = event.media?.length ? (event.media as MuseMediaPart[]) : undefined
       const hasContent = Boolean(event.text || tools?.length || media?.length)
-      if (!event.done) {
+      const toolsRunning = hasInFlightTools(tools)
+      if (!event.done || toolsRunning) {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.sessionId,
+          conversationId: convId,
+          state: 'working',
+          activity: runningToolActivityLabel(tools)
+        })
         this.setStatus(event.accountId, 'busy')
         this.emit({
           type: 'typing',
@@ -219,6 +243,12 @@ export class CueAdapter implements PlatformAdapter {
           })
         }
       } else {
+        this.turnStates.set({
+          accountId: event.accountId,
+          sessionId: event.sessionId,
+          conversationId: convId,
+          state: 'done'
+        })
         this.emit({
           type: 'typing',
           conversationId: convId,
@@ -238,6 +268,7 @@ export class CueAdapter implements PlatformAdapter {
               accountId: event.accountId,
               text: event.text || '',
               createdAt: Date.now(),
+              turnLifecycle: 'completed',
               ...(spontaneous ? { spontaneous: true } : {}),
               ...(tools ? { tools } : {}),
               ...(media ? { media } : {})
@@ -322,6 +353,10 @@ export class CueAdapter implements PlatformAdapter {
 
   getStatus(accountId: string): ConnectionStatus {
     return this.statuses.get(accountId) ?? 'offline'
+  }
+
+  getTurnState(accountId: string, sessionId?: string): AdapterTurnState | undefined {
+    return this.turnStates.get(accountId, sessionId)
   }
 
   async connect(accountId: string): Promise<ConnectionStatus> {
@@ -428,6 +463,12 @@ export class CueAdapter implements PlatformAdapter {
     }
 
     this.sendingByAccount.set(message.accountId, (this.sendingByAccount.get(message.accountId) ?? 0) + 1)
+    this.turnStates.set({
+      accountId: message.accountId,
+      sessionId: message.sessionId,
+      conversationId: message.conversationId,
+      state: 'working'
+    })
     this.setStatus(message.accountId, 'busy')
     this.emit({
       type: 'typing',
@@ -563,11 +604,9 @@ export class CueAdapter implements PlatformAdapter {
           ? (data['reply'] as Record<string, unknown>)
           : undefined
       if (data.awaitReply === true && sessionId) {
-        const startedAt = Date.now()
-        const maxPollMs = 10 * 60_000
-        const idlePollMs = 180_000
+        const idlePollMs = 150_000
         let pollFailures = 0
-        while (Date.now() - startedAt < maxPollMs && Date.now() - lastProgressAt < idlePollMs) {
+        while (Date.now() - lastProgressAt < idlePollMs) {
           message.signal?.throwIfAborted()
           assertCredentials()
           const polled = await raceWithAbort(
@@ -649,15 +688,6 @@ export class CueAdapter implements PlatformAdapter {
             ? data['messageId']
             : createId('cue_msg')
 
-      this.emit({
-        type: 'typing',
-        conversationId: message.conversationId,
-        sessionId,
-        accountId: message.accountId,
-        isTyping: false
-      })
-      if (this.sendingByAccount.get(message.accountId) === 1) this.setStatus(message.accountId, 'online')
-
       const replies = Array.isArray(data.replies)
         ? (data.replies as Array<{
             id: string
@@ -675,7 +705,25 @@ export class CueAdapter implements PlatformAdapter {
               }
             ]
           : []
+      const anyRunningTools = replies.some((reply) => hasInFlightTools(reply.tools))
+      if (!anyRunningTools) {
+        this.turnStates.set({
+          accountId: message.accountId,
+          sessionId,
+          conversationId: message.conversationId,
+          state: 'done'
+        })
+        this.emit({
+          type: 'typing',
+          conversationId: message.conversationId,
+          sessionId,
+          accountId: message.accountId,
+          isTyping: false
+        })
+        if (this.sendingByAccount.get(message.accountId) === 1) this.setStatus(message.accountId, 'online')
+      }
       for (const reply of replies) {
+        const replyRunning = hasInFlightTools(reply.tools)
         const incoming = {
           id: reply.id,
           conversationId: message.conversationId,
@@ -684,6 +732,7 @@ export class CueAdapter implements PlatformAdapter {
           text: reply.text,
           createdAt: Date.now(),
           authoritative: true,
+          turnLifecycle: replyRunning ? ('interim' as const) : ('completed' as const),
           ...(reply.tools?.length ? { tools: reply.tools as MuseToolCall[] } : {}),
           ...(reply.media?.length ? { media: reply.media as MuseMediaPart[] } : {})
         }
@@ -697,9 +746,15 @@ export class CueAdapter implements PlatformAdapter {
         messageId: typeof data['messageId'] === 'string' ? data['messageId'] : replyId,
         acceptedAt: Date.now(),
         sessionId,
-        ...(replies.some((reply) => reply.text || reply.media?.length) ? {} : { noReply: true })
+        ...(!anyRunningTools && replies.some((reply) => reply.text || reply.media?.length) ? {} : { noReply: true })
       }
     } catch (error) {
+      this.turnStates.set({
+        accountId: message.accountId,
+        sessionId: activeSessionId,
+        conversationId: message.conversationId,
+        state: 'failed'
+      })
       this.emit({
         type: 'typing',
         conversationId: message.conversationId,

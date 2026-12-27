@@ -423,6 +423,11 @@ describe('production isMemberBusy wiring', () => {
     expect(probes.orca).toHaveBeenCalledWith('a_orca')
 
     expect(check(TODAY_MEMBER)).toBe(false)
+    const checkWithToday = createProductionMemberBusyChecker({
+      ...probes,
+      today: vi.fn(() => true)
+    })
+    expect(checkWithToday({ ...TODAY_MEMBER, sessionId: 'thread_1' })).toBe(true)
     expect(check({ botId: 'b_empty', accountId: '', platform: 'grok', name: 'Empty' })).toBe(false)
     expect(check({ botId: 'b_unk', accountId: 'a_unk', platform: 'nonexistent', name: 'Unk' })).toBe(false)
   })

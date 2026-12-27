@@ -2,8 +2,9 @@ import type { QwenMessage } from '@shared/qwen'
 import { createId } from '@shared/id'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
 import { statusAfterSendFailure } from '../sendFailure'
+import { ADAPTER_COMPLETION_RULES, AdapterTurnStateTracker } from '../turnLifecycle'
 import {
-  AdapterError, type AdapterEvent, type AdapterListener, type ConnectionStatus, type IncomingMessage,
+  AdapterError, type AdapterEvent, type AdapterListener, type AdapterTurnState, type ConnectionStatus, type IncomingMessage,
   type OutgoingMessage, type PlatformAccount, type PlatformAdapter, type SendReceipt
 } from '../types'
 
@@ -16,9 +17,11 @@ function bridge() {
 export class QwenAdapter implements PlatformAdapter {
   readonly id = 'qwen'
   readonly name = 'Qwen'
+  readonly completionRule = ADAPTER_COMPLETION_RULES.qwen
   private readonly listeners = new Set<AdapterListener>()
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly runs = new Map<string, string>()
+  private readonly turnStates = new AdapterTurnStateTracker((event) => this.emit(event))
 
   subscribe(listener: AdapterListener) {
     this.listeners.add(listener)
@@ -36,6 +39,9 @@ export class QwenAdapter implements PlatformAdapter {
     return status
   }
   getStatus(id: string) { return this.statuses.get(id) ?? 'offline' }
+  getTurnState(accountId: string, sessionId?: string): AdapterTurnState | undefined {
+    return this.turnStates.get(accountId, sessionId)
+  }
   async listAccounts(): Promise<PlatformAccount[]> {
     return (await bridge().listAccounts()).map((id) => ({ id, platformId: this.id, displayName: this.name, handle: id }))
   }
@@ -84,6 +90,7 @@ export class QwenAdapter implements PlatformAdapter {
     const abort = () => { void api.cancelChat(accountId, { requestId }).catch(() => undefined) }
     signal?.addEventListener('abort', abort, { once: true })
     this.runs.set(requestId, accountId)
+    this.turnStates.set({ accountId, sessionId, conversationId, state: 'working' })
     this.status(accountId, 'busy')
     this.emit({ type: 'typing', accountId, sessionId, conversationId, isTyping: true })
     let settled: ConnectionStatus = 'online'
@@ -97,11 +104,14 @@ export class QwenAdapter implements PlatformAdapter {
       sessionId = result.sessionId
       accept()
       const message = result.message
+      this.turnStates.set({ accountId, sessionId, conversationId, state: 'done' })
       this.emit({ type: 'message', message: {
-        accountId, sessionId, conversationId, id: message.id, text: message.text, createdAt: message.createdAt
+        accountId, sessionId, conversationId, id: message.id, text: message.text, createdAt: message.createdAt,
+        turnLifecycle: 'completed'
       } })
       return { messageId: requestId, sessionId, acceptedAt }
     } catch (error) {
+      this.turnStates.set({ accountId, sessionId, conversationId, state: 'failed' })
       if (signal?.aborted) {
         if (!accepted) signal.throwIfAborted()
         const cancelled = new AdapterError('no-reply', 'Qwen 回复已取消')

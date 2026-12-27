@@ -132,6 +132,8 @@ export interface RoomBoardItem {
   ownerBotId: string
   ownerName: string
   summary: string
+  /** Latest structured activity label while working (e.g. "using browser", "searching"). */
+  activity?: string
   status: RoomBoardItemStatus
   artifactUrl?: string
   updatedAt: number

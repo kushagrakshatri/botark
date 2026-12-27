@@ -1,8 +1,10 @@
 import { getBotHubBridge } from '../meta-muse/electronBridge'
+import { ADAPTER_COMPLETION_RULES, AdapterTurnStateTracker } from '../turnLifecycle'
 import {
   AdapterError,
   type AdapterEvent,
   type AdapterListener,
+  type AdapterTurnState,
   type ConnectionStatus,
   type IncomingMessage,
   type OutgoingMessage,
@@ -14,7 +16,7 @@ import {
 import type { TodayBridge } from '@shared/bridge'
 
 const POLL_INTERVAL_MS = 1500
-const REPLY_TIMEOUT_MS = 120_000
+const IDLE_REPLY_TIMEOUT_MS = 150_000
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -45,6 +47,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 export class TodayAdapter implements PlatformAdapter {
   readonly id = 'today' as const
   readonly name = 'Today'
+  readonly completionRule = ADAPTER_COMPLETION_RULES.today
 
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
@@ -53,6 +56,7 @@ export class TodayAdapter implements PlatformAdapter {
   private readonly seenMessageIds = new Map<string, Set<string>>()
   private readonly baselineMessageIds = new Map<string, Set<string>>()
   private readonly pollTimers = new Map<string, ReturnType<typeof setInterval>>()
+  private readonly turnStates = new AdapterTurnStateTracker((event) => this.emit(event))
 
   private bridge(): TodayBridge {
     const bridge = getBotHubBridge()?.today
@@ -182,6 +186,12 @@ export class TodayAdapter implements PlatformAdapter {
     this.threadByAccount.set(message.accountId, sent.threadId)
     this.startPolling(message.accountId)
     message.onAccepted?.()
+    this.turnStates.set({
+      accountId: message.accountId,
+      sessionId: sent.threadId,
+      conversationId: message.conversationId,
+      state: 'working'
+    })
     this.setStatus(message.accountId, 'busy')
     this.emit({
       type: 'typing',
@@ -191,10 +201,12 @@ export class TodayAdapter implements PlatformAdapter {
       isTyping: true
     })
 
-    const deadline = Date.now() + REPLY_TIMEOUT_MS
+    let lastActivityAt = Date.now()
+    let lastPartialSig = ''
+    let failed = false
     try {
       let replied = false
-      while (Date.now() < deadline) {
+      while (Date.now() - lastActivityAt < IDLE_REPLY_TIMEOUT_MS) {
         message.signal?.throwIfAborted()
         const res = await bridge.messages({ accountId: message.accountId, threadId: sent.threadId })
         if (!res.ok && res.status === 401) {
@@ -227,16 +239,46 @@ export class TodayAdapter implements PlatformAdapter {
           }
           // 202-accepted sends can be polled before the user turn is visible. Never
           // fall back to "any fresh assistant message" — that could surface an old reply.
-          const reply =
-            userIndex >= 0
-              ? fresh
-                  .slice(userIndex + 1)
-                  .filter((m) => /^(assistant|bot)$/i.test(m.role) && m.isFinal && m.content.trim())
-                  .at(-1)
-              : undefined
+          const afterUser = userIndex >= 0 ? fresh.slice(userIndex + 1) : []
+          const nonFinalAssistant = afterUser.filter(
+            (m) => /^(assistant|bot)$/i.test(m.role) && m.isFinal === false
+          )
+          if (nonFinalAssistant.length > 0) {
+            const sig = nonFinalAssistant.map((m) => `${m.id}:${m.content.length}`).join('|')
+            if (sig !== lastPartialSig) {
+              lastPartialSig = sig
+              lastActivityAt = Date.now()
+              const latestPartial = nonFinalAssistant.at(-1)!
+              this.turnStates.set({
+                accountId: message.accountId,
+                sessionId: sent.threadId,
+                conversationId: message.conversationId,
+                state: 'working'
+              })
+              if (latestPartial.content.trim()) {
+                this.emit({
+                  type: 'message_delta',
+                  messageId: `today_${latestPartial.id}`,
+                  conversationId: message.conversationId,
+                  sessionId: sent.threadId,
+                  accountId: message.accountId,
+                  text: latestPartial.content
+                })
+              }
+            }
+          }
+          const reply = afterUser
+            .filter((m) => /^(assistant|bot)$/i.test(m.role) && m.isFinal && m.content.trim())
+            .at(-1)
           if (reply) {
             replied = true
             this.publishReply(message, sent.threadId, reply.id, reply.content.trim())
+            this.turnStates.set({
+              accountId: message.accountId,
+              sessionId: sent.threadId,
+              conversationId: message.conversationId,
+              state: 'done'
+            })
             return { messageId: sent.messageId, acceptedAt, sessionId: sent.threadId }
           }
         }
@@ -250,11 +292,34 @@ export class TodayAdapter implements PlatformAdapter {
           accountId: message.accountId,
           isTyping: false
         })
+        this.turnStates.set({
+          accountId: message.accountId,
+          sessionId: sent.threadId,
+          conversationId: message.conversationId,
+          state: 'failed'
+        })
         this.setStatus(message.accountId, 'online')
         return { messageId: sent.messageId, acceptedAt, sessionId: sent.threadId, noReply: true }
       }
       return { messageId: sent.messageId, acceptedAt, sessionId: sent.threadId }
+    } catch (error) {
+      failed = true
+      this.turnStates.set({
+        accountId: message.accountId,
+        sessionId: sent.threadId,
+        conversationId: message.conversationId,
+        state: 'failed'
+      })
+      throw error
     } finally {
+      if (!failed && this.turnStates.get(message.accountId, sent.threadId) === 'working') {
+        this.turnStates.set({
+          accountId: message.accountId,
+          sessionId: sent.threadId,
+          conversationId: message.conversationId,
+          state: 'done'
+        })
+      }
       this.emit({
         type: 'typing',
         conversationId: message.conversationId,
@@ -365,6 +430,10 @@ export class TodayAdapter implements PlatformAdapter {
 
   getStatus(accountId: string): ConnectionStatus {
     return this.statuses.get(accountId) ?? 'offline'
+  }
+
+  getTurnState(accountId: string, sessionId?: string): AdapterTurnState | undefined {
+    return this.turnStates.get(accountId, sessionId)
   }
 
   subscribe(listener: AdapterListener): Unsubscribe {

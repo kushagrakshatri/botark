@@ -1,6 +1,7 @@
 import { statusAfterSendFailure } from '../sendFailure'
 import { createId } from '@shared/id'
-import { hasInFlightTools } from '@shared/teamEngine'
+import { hasInFlightTools, runningToolActivityLabel } from '@shared/teamEngine'
+import { ADAPTER_COMPLETION_RULES, AdapterTurnStateTracker } from '../turnLifecycle'
 import { decodeTranscriptBody, parseGrokTranscriptEntry } from '../../main/grok/grokTranscriptDecoder'
 import { grokRpc, type GrokRequest } from './grokRequests'
 import { GrokConnectError } from './connectClient'
@@ -11,6 +12,7 @@ import {
   AdapterError,
   type AdapterEvent,
   type AdapterListener,
+  type AdapterTurnState,
   type ApprovalDecision,
   type ConnectionStatus,
   type IncomingMessage,
@@ -211,10 +213,12 @@ async function invokeGrokRpc(request: GrokRequest, signal?: AbortSignal): Promis
 export class GrokBotAdapter implements PlatformAdapter {
   readonly id = 'grok' as const
   readonly name = 'Grok Bot'
+  readonly completionRule = ADAPTER_COMPLETION_RULES.grok
 
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly listeners = new Set<AdapterListener>()
+  private readonly turnStates = new AdapterTurnStateTracker((event) => this.emit(event))
   private readonly agentsByAccount = new Map<string, GrokAgentSummary[]>()
   private readonly rosterRequests = new Map<string, Promise<GrokAgentSummary[]>>()
   private readonly pendingApprovals = new Map<string, MuseApproval[]>()
@@ -277,18 +281,58 @@ export class GrokBotAdapter implements PlatformAdapter {
           })
         }
       } else if (ev.type === 'stream') {
-        if (ev.done && !hasInFlightTools(ev.tools)) {
+        const toolsRunning = hasInFlightTools(ev.tools)
+        if (ev.done && !toolsRunning) {
+          this.turnStates.set({
+            accountId: ev.accountId,
+            sessionId: ev.sessionId,
+            conversationId: ev.conversationId,
+            state: 'done'
+          })
           if (this.getStatus(ev.accountId) !== 'online') {
             this.setStatus(ev.accountId, 'online')
           }
-        } else if (this.getStatus(ev.accountId) === 'offline') {
-          this.setStatus(ev.accountId, 'busy')
+        } else {
+          this.turnStates.set({
+            accountId: ev.accountId,
+            sessionId: ev.sessionId,
+            conversationId: ev.conversationId,
+            state: 'working',
+            activity: runningToolActivityLabel(ev.tools)
+          })
+          if (this.getStatus(ev.accountId) === 'offline') {
+            this.setStatus(ev.accountId, 'busy')
+          }
         }
       } else if (ev.type === 'activity') {
-        if (!ev.busy && this.getStatus(ev.accountId) !== 'online') {
+        if (!ev.busy && !ev.hasRunningSubagents) {
+          this.turnStates.set({
+            accountId: ev.accountId,
+            sessionId: ev.sessionId,
+            state: 'done'
+          })
+          if (this.getStatus(ev.accountId) !== 'online') {
+            this.setStatus(ev.accountId, 'online')
+          }
+        } else {
+          this.turnStates.set({
+            accountId: ev.accountId,
+            sessionId: ev.sessionId,
+            state: 'working',
+            activity: ev.activityText ?? ev.activityCode
+          })
+          if (this.getStatus(ev.accountId) === 'offline') {
+            this.setStatus(ev.accountId, 'busy')
+          }
+        }
+      } else if (ev.type === 'turn_failed') {
+        this.turnStates.set({
+          accountId: ev.accountId,
+          sessionId: ev.sessionId,
+          state: 'failed'
+        })
+        if (this.getStatus(ev.accountId) === 'busy') {
           this.setStatus(ev.accountId, 'online')
-        } else if (ev.busy && this.getStatus(ev.accountId) === 'offline') {
-          this.setStatus(ev.accountId, 'busy')
         }
       } else if (ev.type === 'approvals') {
         const list = (Array.isArray(ev.pending) ? ev.pending : [])
@@ -591,6 +635,12 @@ export class GrokBotAdapter implements PlatformAdapter {
     const sessionId = message.sessionId ?? ''
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
 
+    this.turnStates.set({
+      accountId: message.accountId,
+      sessionId: sessionId || undefined,
+      conversationId: message.conversationId,
+      state: 'working'
+    })
     this.setStatus(message.accountId, 'busy')
     this.emit({
       type: 'typing',
@@ -680,6 +730,7 @@ export class GrokBotAdapter implements PlatformAdapter {
       }
 
       signal.throwIfAborted()
+      const anyRunningTools = bubbles.some((bubble) => hasInFlightTools(bubble.tools))
       for (const { messageId: replyId, ...bubble } of bubbles) {
         this.emit({
           type: 'message',
@@ -692,9 +743,31 @@ export class GrokBotAdapter implements PlatformAdapter {
           }
         })
       }
-      this.setStatus(message.accountId, 'online')
-      return { messageId, acceptedAt, ...(bubbles.length ? {} : { noReply: true }) }
+      if (anyRunningTools) {
+        this.turnStates.set({
+          accountId: message.accountId,
+          sessionId: sessionId || undefined,
+          conversationId: message.conversationId,
+          state: 'working',
+          activity: runningToolActivityLabel(bubbles.flatMap((b) => b.tools ?? []))
+        })
+      } else {
+        this.turnStates.set({
+          accountId: message.accountId,
+          sessionId: sessionId || undefined,
+          conversationId: message.conversationId,
+          state: 'done'
+        })
+        this.setStatus(message.accountId, 'online')
+      }
+      return { messageId, acceptedAt, ...(bubbles.length && !anyRunningTools ? {} : { noReply: true }) }
     } catch (error) {
+      this.turnStates.set({
+        accountId: message.accountId,
+        sessionId: sessionId || undefined,
+        conversationId: message.conversationId,
+        state: 'failed'
+      })
       if (message.signal?.aborted) {
         if (getGrokAuth(message.accountId)?.signedIn) this.setStatus(message.accountId, 'online')
         throw error
@@ -768,6 +841,10 @@ export class GrokBotAdapter implements PlatformAdapter {
 
   getStatus(accountId: string): ConnectionStatus {
     return this.statuses.get(accountId) ?? 'offline'
+  }
+
+  getTurnState(accountId: string, sessionId?: string): AdapterTurnState | undefined {
+    return this.turnStates.get(accountId, sessionId)
   }
 
   async listApprovals(accountId: string): Promise<MuseApproval[]> {

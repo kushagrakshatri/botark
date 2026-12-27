@@ -1,7 +1,9 @@
 import { adapterRegistry } from '@adapters/registry'
+import { StructuredSettleGate } from '@adapters/turnLifecycle'
 import type { IncomingMessage, PlatformId } from '@adapters/types'
 import { createId } from '@shared/id'
 import {
+  formatRoomWorkingActivity,
   hasInFlightTools,
   runningToolActivityLabel,
   type TeamAdapterCallbackEvent,
@@ -54,8 +56,15 @@ export function isTeamMemberAvailableInRenderer(member: Pick<RoomMember, 'accoun
   const state = useBotStore.getState()
   const account = state.accounts[member.accountId]
   if (account?.pending) return false
-  const adapterStatus = adapterRegistry.get(member.platform)?.getStatus(member.accountId)
-  if (adapterStatus === 'busy' || account?.status === 'busy') return false
+  const adapter = adapterRegistry.get(member.platform)
+  const adapterStatus = adapter?.getStatus(member.accountId)
+  if (
+    adapterStatus === 'busy' ||
+    account?.status === 'busy' ||
+    adapter?.getTurnState?.(member.accountId) === 'working'
+  ) {
+    return false
+  }
   const adapterOffline = !adapterStatus || adapterStatus === 'offline' || adapterStatus === 'error'
   const storeOffline = !account || account.status === 'offline' || account.status === 'error'
   return !(adapterOffline && storeOffline)
@@ -65,11 +74,13 @@ export function collectUnavailableMemberKeys(): string[] {
   const keys = new Set<string>(activeRoomAccounts)
   const state = useBotStore.getState()
   for (const [accountId, account] of Object.entries(state.accounts)) {
-    const adapterStatus = adapterRegistry.get(account.platformId)?.getStatus(accountId)
+    const adapter = adapterRegistry.get(account.platformId)
+    const adapterStatus = adapter?.getStatus(accountId)
     const busy =
       account.pending ||
       account.status === 'busy' ||
       adapterStatus === 'busy' ||
+      adapter?.getTurnState?.(accountId) === 'working' ||
       isAccountBusyInStore(accountId)
     const offline =
       (account.status === 'offline' || account.status === 'error') &&
@@ -126,6 +137,7 @@ export function projectTeamStateToRoomBoard(state: TeamRoomState): RoomBoard | u
     ownerBotId: item.ownerBotId,
     ownerName: item.ownerName,
     summary: item.summary,
+    ...(item.activity ? { activity: item.activity } : {}),
     status: mapEngineStatusToBoardStatus(item.status),
     ...(item.artifactUrls[0] ? { artifactUrl: item.artifactUrls[0] } : {}),
     updatedAt: item.updatedAt,
@@ -296,6 +308,73 @@ export function activeSpeakersFromTeamState(state: TeamRoomState): string[] {
     )
     .map((item) => item.ownerName)
   return [...new Set(names)]
+}
+
+/**
+ * Extracts structured activity entries for currently working team members
+ * (e.g. [{ name: 'Hark', activity: 'using browser' }]).
+ */
+export function activeSpeakerActivitiesFromTeamState(
+  state: TeamRoomState
+): Array<{ botId: string; name: string; activity?: string }> {
+  if (state.frozen) return []
+  const byBot = new Map<string, { botId: string; name: string; activity?: string }>()
+  for (const item of state.items) {
+    if (item.epoch !== state.epoch) continue
+    if (item.status !== 'running' && item.status !== 'background') continue
+    const prev = byBot.get(item.ownerBotId)
+    const activity = item.activity?.trim() || prev?.activity
+    byBot.set(item.ownerBotId, {
+      botId: item.ownerBotId,
+      name: item.ownerName,
+      ...(activity ? { activity } : {})
+    })
+  }
+  return [...byBot.values()]
+}
+
+/**
+ * Formats what currently working room members are doing from structured activity
+ * (board item `activity` or bot store `activity`), e.g. "Hark · using browser, Grok · searching".
+ * Never reads message text.
+ */
+export function formatCollabRoomWorkingActivity(
+  room: Pick<CollabRoom, 'board' | 'members'>,
+  activeSpeakerNames?: readonly string[],
+  accountActivities?: Readonly<Record<string, { busy?: boolean; text?: string | null; code?: string } | null | undefined>>
+): string | undefined {
+  const entries: Array<{ name: string; activity?: string }> = []
+  const seenNames = new Set<string>()
+  const memberByBotId = new Map(room.members.map((m) => [m.botId, m]))
+  const memberByName = new Map(room.members.map((m) => [m.name, m]))
+
+  const lookupStoreActivity = (accountId?: string): string | undefined => {
+    if (!accountId || !accountActivities) return undefined
+    const act = accountActivities[accountId]
+    if (!act?.busy) return undefined
+    const label = act.text?.trim() || (act.code && act.code !== 'idle' ? act.code.trim() : '')
+    return label || undefined
+  }
+
+  for (const item of room.board?.items ?? []) {
+    if (item.status !== 'running' && item.status !== 'background') continue
+    const member = memberByBotId.get(item.ownerBotId)
+    const activity = item.activity?.trim() || lookupStoreActivity(member?.accountId)
+    if (!activity || seenNames.has(item.ownerName)) continue
+    seenNames.add(item.ownerName)
+    entries.push({ name: item.ownerName, activity })
+  }
+
+  for (const name of activeSpeakerNames ?? []) {
+    if (seenNames.has(name)) continue
+    const member = memberByName.get(name)
+    const activity = lookupStoreActivity(member?.accountId)
+    if (!activity) continue
+    seenNames.add(name)
+    entries.push({ name, activity })
+  }
+
+  return formatRoomWorkingActivity(entries)
 }
 
 interface ActiveTurnEntry {
@@ -807,6 +886,14 @@ export async function executeRendererTeamTurn(
   let sawCompletedSignal = false
   let sawInterimSignal = false
   let lastMessageId: string | undefined
+  let isTypingActive = false
+  let isActivityBusy = false
+  let isTurnStateWorking = false
+  let settleGate: StructuredSettleGate | undefined
+
+  const syncSettleGenerating = () => {
+    settleGate?.setGenerating(isTypingActive || isActivityBusy || isTurnStateWorking)
+  }
 
   const publishLivePreview = () => {
     if (!onLiveReply) return
@@ -830,9 +917,53 @@ export async function executeRendererTeamTurn(
 
   const unsubAdapter = adapter.subscribe((event) => {
     if (signal.aborted) return
+    if (event.type === 'typing' && event.accountId === cmd.member.accountId) {
+      const matches =
+        event.conversationId === conversationId ||
+        Boolean(sessionId && event.sessionId && event.sessionId === sessionId)
+      if (!matches) return
+      isTypingActive = event.isTyping
+      syncSettleGenerating()
+      if (event.isTyping) {
+        settleGate?.noteActivity()
+      }
+      return
+    }
+    if (event.type === 'turn_state' && event.accountId === cmd.member.accountId) {
+      const matches =
+        !event.conversationId ||
+        event.conversationId === conversationId ||
+        Boolean(sessionId && event.sessionId && event.sessionId === sessionId)
+      if (!matches) return
+      if (event.sessionId && !sessionId) syncSessionId(event.sessionId)
+      if (event.state === 'working') {
+        isTurnStateWorking = true
+        syncSettleGenerating()
+        settleGate?.noteActivity()
+        reportEvent({
+          type: 'heartbeat',
+          roomId: cmd.roomId,
+          taskId: cmd.taskId,
+          epoch: cmd.epoch,
+          attemptId: cmd.attemptId,
+          botId: cmd.member.botId,
+          ...(event.activity ? { activityLabel: event.activity } : {})
+        })
+      } else if (event.state === 'failed') {
+        isTurnStateWorking = false
+        settleGate?.fail()
+      } else {
+        isTurnStateWorking = false
+        syncSettleGenerating()
+      }
+      return
+    }
     if (event.type === 'activity' && event.accountId === cmd.member.accountId) {
       if (event.sessionId && !sessionId) syncSessionId(event.sessionId)
+      isActivityBusy = event.activity.busy
+      syncSettleGenerating()
       if (event.activity.busy) {
+        settleGate?.noteActivity()
         reportEvent({
           type: 'heartbeat',
           roomId: cmd.roomId,
@@ -852,13 +983,17 @@ export async function executeRendererTeamTurn(
       if (!matches) return
       if (event.sessionId && !sessionId) syncSessionId(event.sessionId)
       lastMessageId = event.messageId
+      settleGate?.setToolsRunning(hasInFlightTools(event.tools))
+      settleGate?.noteActivity()
+      const deltaActivity = runningToolActivityLabel(event.tools)
       reportEvent({
         type: 'heartbeat',
         roomId: cmd.roomId,
         taskId: cmd.taskId,
         epoch: cmd.epoch,
         attemptId: cmd.attemptId,
-        botId: cmd.member.botId
+        botId: cmd.member.botId,
+        ...(deltaActivity ? { activityLabel: deltaActivity } : {})
       })
       const deltaText = stripFinalPrefix(event.text || '')
       if (deltaText.trim() || event.media?.length || event.richWidgets?.length || event.widgets?.length || event.tools?.length) {
@@ -887,6 +1022,8 @@ export async function executeRendererTeamTurn(
 
       if (hasInFlightTools(msg.tools)) {
         sawInterimSignal = true
+        settleGate?.setToolsRunning(true)
+        settleGate?.noteActivity()
         const activityLabel = runningToolActivityLabel(msg.tools)
         reportEvent({
           type: 'heartbeat',
@@ -915,6 +1052,7 @@ export async function executeRendererTeamTurn(
         }
       } else if (msg.turnLifecycle === 'interim') {
         sawInterimSignal = true
+        settleGate?.noteActivity()
         reportEvent({
           type: 'interim',
           roomId: cmd.roomId,
@@ -929,6 +1067,8 @@ export async function executeRendererTeamTurn(
           ...(sessionId ? { sessionId } : {})
         })
       } else {
+        settleGate?.setToolsRunning(false)
+        settleGate?.noteActivity()
         if (msg.turnLifecycle === 'completed') {
           sawCompletedSignal = true
         }
@@ -968,13 +1108,15 @@ export async function executeRendererTeamTurn(
             if (cmd.member.agentId && event.agentId !== cmd.member.agentId) return
             if (event.sessionId && !sessionId) syncSessionId(event.sessionId)
             lastMessageId = event.messageId
+            const grokStreamActivity = runningToolActivityLabel(event.tools)
             reportEvent({
               type: 'heartbeat',
               roomId: cmd.roomId,
               taskId: cmd.taskId,
               epoch: cmd.epoch,
               attemptId: cmd.attemptId,
-              botId: cmd.member.botId
+              botId: cmd.member.botId,
+              ...(grokStreamActivity ? { activityLabel: grokStreamActivity } : {})
             })
             const text = stripFinalPrefix(event.text || '')
             if (text.trim() || event.media?.length || event.richWidgets?.length || event.widgets?.length) {
@@ -1002,13 +1144,15 @@ export async function executeRendererTeamTurn(
             if (!matchesConv && !matchesSess) return
             if (eventSessionId && !sessionId) syncSessionId(eventSessionId)
             lastMessageId = event.messageId
+            const museStreamActivity = runningToolActivityLabel(event.tools)
             reportEvent({
               type: 'heartbeat',
               roomId: cmd.roomId,
               taskId: cmd.taskId,
               epoch: cmd.epoch,
               attemptId: cmd.attemptId,
-              botId: cmd.member.botId
+              botId: cmd.member.botId,
+              ...(museStreamActivity ? { activityLabel: museStreamActivity } : {})
             })
             const text = stripFinalPrefix(event.text || '')
             if (text.trim() || event.media?.length || event.richWidgets?.length || event.widgets?.length) {
@@ -1150,7 +1294,7 @@ export async function executeRendererTeamTurn(
 
     onLiveReply?.(cmd.roomId, undefined)
 
-    const merged = mergeTurnBubbles(replies.values())
+    let merged = mergeTurnBubbles(replies.values())
     if (hasInFlightTools(merged.tools)) {
       awaitingLateTurns.set(cmd.attemptId, { cmd, conversationId, sessionId })
       const activityLabel = runningToolActivityLabel(merged.tools)
@@ -1165,13 +1309,91 @@ export async function executeRendererTeamTurn(
       })
       return
     }
-    const hasOutput = Boolean(
+    let hasOutput = Boolean(
       merged.text ||
         merged.media.length ||
         merged.richWidgets.length ||
         merged.widgets.length ||
         merged.tools.length
     )
+
+    // Structured settle rule for adapters whose platform gives no explicit terminal signal
+    // (e.g. web chat bots like Gemini Web and Today): wait for stream close / generation
+    // indicator off + settleWindowMs (default 8 s) with zero new output or activity.
+    const completionRule = adapter.completionRule
+    if (
+      completionRule?.kind === 'settle_window' &&
+      !sawCompletedSignal &&
+      hasOutput &&
+      !receipt?.noReply
+    ) {
+      settleGate = new StructuredSettleGate(completionRule.settleWindowMs, signal)
+      settleGate.start({
+        generating:
+          isTypingActive ||
+          isActivityBusy ||
+          isTurnStateWorking ||
+          adapter.getTurnState?.(cmd.member.accountId, sessionId) === 'working',
+        toolsRunning: hasInFlightTools(merged.tools)
+      })
+      const settleOutcome = await settleGate.done
+      settleGate = undefined
+      if (signal.aborted || settleOutcome === 'aborted') return
+      if (settleOutcome === 'failed') {
+        reportEvent({
+          type: 'failed',
+          roomId: cmd.roomId,
+          taskId: cmd.taskId,
+          epoch: cmd.epoch,
+          attemptId: cmd.attemptId,
+          botId: cmd.member.botId,
+          botName: cmd.member.name,
+          error: `${cmd.member.name} turn failed before settling`,
+          reason: 'error'
+        })
+        return
+      }
+      merged = mergeTurnBubbles(replies.values())
+      if (hasInFlightTools(merged.tools)) {
+        awaitingLateTurns.set(cmd.attemptId, { cmd, conversationId, sessionId })
+        const activityLabel = runningToolActivityLabel(merged.tools)
+        reportEvent({
+          type: 'heartbeat',
+          roomId: cmd.roomId,
+          taskId: cmd.taskId,
+          epoch: cmd.epoch,
+          attemptId: cmd.attemptId,
+          botId: cmd.member.botId,
+          ...(activityLabel ? { activityLabel } : {})
+        })
+        return
+      }
+      hasOutput = Boolean(
+        merged.text ||
+          merged.media.length ||
+          merged.richWidgets.length ||
+          merged.widgets.length ||
+          merged.tools.length
+      )
+      reportEvent({
+        type: 'completed',
+        roomId: cmd.roomId,
+        taskId: cmd.taskId,
+        epoch: cmd.epoch,
+        attemptId: cmd.attemptId,
+        botId: cmd.member.botId,
+        botName: cmd.member.name,
+        messageId: lastMessageId || createId('msg'),
+        text: merged.text,
+        lifecycle: 'completed',
+        ...(sessionId ? { sessionId } : {}),
+        ...(merged.media.length ? { media: merged.media } : {}),
+        ...(merged.widgets.length ? { widgets: merged.widgets } : {}),
+        ...(merged.richWidgets.length ? { richWidgets: merged.richWidgets } : {}),
+        ...(merged.tools.length ? { tools: merged.tools } : {})
+      })
+      return
+    }
 
     if (sawCompletedSignal && hasOutput) {
       reportEvent({
@@ -1276,6 +1498,7 @@ export async function executeRendererTeamTurn(
       reason: 'crash'
     })
   } finally {
+    settleGate?.dispose()
     unsubAdapter()
     unsubPlatform?.()
     activeRoomAccounts.delete(lockKey)

@@ -21,7 +21,7 @@ afterEach(() => {
   }
 })
 
-describe('Team v3 fault-injection simulator (53 scripted scenarios)', () => {
+describe('Team v3 fault-injection simulator (55 scripted scenarios)', () => {
   it('01_handoff_buried_mid_message: ignores buried [HANDOFF] prose and routes strictly by conductor', async () => {
     const w = await spawn({
       decisions: [
@@ -1888,6 +1888,191 @@ describe('Team v3 fault-injection simulator (53 scripted scenarios)', () => {
     expect(afterTimeout.lastDecision?.overriddenAction).toBe('ask_user')
     expect(afterTimeout.lastDecision?.skippedTargets).toEqual([
       expect.objectContaining({ botId: 'hark', code: 'adapter_busy' })
+    ])
+  })
+
+  it('54_long_running_tool_8min_heartbeats_single_completion: bot heartbeats every 30s for 8 minutes with a running tool then completes once without re-dispatch, timeout, or early completion', async () => {
+    const w = await spawn({
+      decisions: [
+        {
+          action: 'dispatch',
+          to: ['hark'],
+          asks: { hark: 'Run 8-minute browser workflow' },
+          flag: 'Dispatch Hark'
+        },
+        // If user pings mid-work and conductor tries to re-dispatch Hark, hard rules MUST block it
+        {
+          action: 'dispatch',
+          to: ['hark'],
+          asks: { hark: 'Check status again' },
+          flag: 'Attempt re-dispatch while working'
+        },
+        {
+          action: 'finish',
+          to: [],
+          asks: {},
+          flag: 'Hark completed 8-minute task'
+        }
+      ]
+    })
+
+    await w.engine.handleIntent({
+      type: 'user_message',
+      roomId: w.roomId,
+      text: 'Complete the full browser verification'
+    })
+    await flushMicrotasks()
+
+    const harkCmd = w.transport.latestFor('hark')
+    w.transport.busyBotIds.add('hark')
+    expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'hark')).toHaveLength(1)
+
+    // Heartbeat every 30 s for 8 full minutes (16 * 30s = 480s) with a running tool
+    for (let step = 1; step <= 16; step++) {
+      w.clock.advance(30_000)
+      if (step % 4 === 0) {
+        // Premature completion while tool is still running/pending must act as a heartbeat, NEVER complete early
+        await w.transport.emitCompleted(harkCmd, step === 8 ? 'Still navigating page…' : '', {
+          lifecycle: 'completed',
+          messageId: `hark_premature_${step}`,
+          tools: [{ id: 'tool_browser', name: 'browser', status: step === 8 ? 'pending' : 'running' }]
+        })
+      } else {
+        await w.transport.emitHeartbeat(harkCmd, 'using browser')
+      }
+
+      const checked = await w.engine.checkTimeouts(w.roomId)
+      await flushMicrotasks()
+      const item = checked.items.find((i) => i.attemptId === harkCmd.attemptId)
+      expect(item?.status).toBe('running')
+      expect(item?.timedOut).toBeFalsy()
+      expect(item?.activity).toBeTruthy()
+      expect(w.engine.getEvents(w.roomId).filter((e) => e.type === 'PeerTimedOut')).toHaveLength(0)
+      expect(w.engine.getEvents(w.roomId).filter((e) => e.type === 'PeerCompleted')).toHaveLength(0)
+      expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'hark')).toHaveLength(1)
+
+      // Mid-work user message at 4 minutes must NOT re-dispatch the busy bot
+      if (step === 8) {
+        const afterUserPing = await w.engine.handleIntent({
+          type: 'user_message',
+          roomId: w.roomId,
+          text: 'Any update?'
+        })
+        await flushMicrotasks()
+        expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'hark')).toHaveLength(1)
+        expect(afterUserPing.lastDecision?.skippedTargets).toEqual([
+          expect.objectContaining({ botId: 'hark', code: 'busy_in_flight' })
+        ])
+      }
+    }
+
+    // At 8 minutes: tool finishes and bot emits terminal completion
+    w.transport.busyBotIds.delete('hark')
+    const afterFinal = await w.transport.emitCompleted(
+      harkCmd,
+      'Completed 8-minute browser workflow and captured confirmation #88412.',
+      {
+        lifecycle: 'completed',
+        messageId: 'hark_8min_final',
+        tools: [{ id: 'tool_browser', name: 'browser', status: 'completed' }]
+      }
+    )
+    await flushMicrotasks()
+
+    // Duplicate late completion must be ignored so exactly one completion is accepted
+    await w.transport.emitCompleted(
+      harkCmd,
+      'Completed 8-minute browser workflow and captured confirmation #88412.',
+      {
+        lifecycle: 'completed',
+        messageId: 'hark_8min_final_dup',
+        tools: [{ id: 'tool_browser', name: 'browser', status: 'completed' }]
+      }
+    )
+    await flushMicrotasks()
+
+    const acceptedCompletions = w.engine
+      .getEvents(w.roomId)
+      .filter((e) => e.type === 'PeerCompleted' && e.attemptId === harkCmd.attemptId)
+    expect(acceptedCompletions).toHaveLength(1)
+    expect(w.engine.getEvents(w.roomId).filter((e) => e.type === 'PeerTimedOut')).toHaveLength(0)
+    expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'hark')).toHaveLength(1)
+    expect(afterFinal.items.find((i) => i.attemptId === harkCmd.attemptId)?.status).toBe('done')
+    expect(afterFinal.phase).toBe('done')
+  })
+
+  it('55_ten_minute_active_work_and_idle_timeout_fencing: active work survives 10+ minutes under default 150s idle timeout, then silent idle timeout fences (not kills) and marks late result stale', async () => {
+    const w = await spawn({
+      decisions: [
+        {
+          action: 'dispatch',
+          to: ['grok'],
+          asks: { grok: 'Run deep 10-minute research' },
+          flag: 'Dispatch Grok'
+        },
+        {
+          action: 'ask_user',
+          to: [],
+          asks: {},
+          flag: 'Grok went silent for 150s'
+        }
+      ]
+    })
+
+    await w.engine.handleIntent({
+      type: 'user_message',
+      roomId: w.roomId,
+      text: 'Deep research across all docs'
+    })
+    await flushMicrotasks()
+
+    const grokCmd = w.transport.latestFor('grok')
+    w.transport.busyBotIds.add('grok')
+
+    // Actively heartbeat every 60 s for 10 full minutes (600 s total) -> never times out
+    for (let minute = 1; minute <= 10; minute++) {
+      w.clock.advance(60_000)
+      await w.transport.emitHeartbeat(grokCmd, 'searching')
+      const checked = await w.engine.checkTimeouts(w.roomId)
+      const item = checked.items.find((i) => i.attemptId === grokCmd.attemptId)
+      expect(item?.status).toBe('running')
+      expect(item?.activity).toBe('searching')
+    }
+
+    // 149 s of silence is still within default 150 s idle window
+    w.clock.advance(149_000)
+    const beforeThreshold = await w.engine.checkTimeouts(w.roomId)
+    expect(beforeThreshold.items.find((i) => i.attemptId === grokCmd.attemptId)?.status).toBe('running')
+
+    // Crossing 150 s idle (151 s total silence) fences the turn as stuck WITHOUT killing it
+    w.clock.advance(2_000)
+    const afterIdleTimeout = await w.engine.checkTimeouts(w.roomId)
+    await flushMicrotasks()
+
+    expect(afterIdleTimeout.items.find((i) => i.attemptId === grokCmd.attemptId)).toMatchObject({
+      status: 'stuck',
+      timedOut: true
+    })
+    // Turn is fenced, NOT killed
+    expect(w.transport.cancellations).toHaveLength(0)
+
+    // Late result arriving after idle timeout is kept and marked stale, never waking conductor
+    const conductorCallsBeforeLate = w.conductor.calls.length
+    w.transport.busyBotIds.delete('grok')
+    const afterLateResult = await w.transport.emitCompleted(
+      grokCmd,
+      'Late research report completed after idle fence.',
+      { messageId: 'grok_late_after_idle_fence' }
+    )
+    await flushMicrotasks()
+
+    expect(w.conductor.calls.length).toBe(conductorCallsBeforeLate)
+    expect(afterLateResult.staleNotes).toEqual([
+      expect.objectContaining({
+        id: 'grok_late_after_idle_fence',
+        staleNote: true,
+        text: 'Late research report completed after idle fence.'
+      })
     ])
   })
 })

@@ -24,8 +24,10 @@ import { activeRoomAccounts, roomTurnLockKey } from './roomLocks'
 import {
   clearTeamViewRuntimeForTests,
   executeRendererTeamTurn,
+  formatCollabRoomWorkingActivity,
   forwardLateTeamAdapterMessage,
   forwardTeamHeartbeat,
+  projectTeamStateToRoomBoard,
   registerKnownTeamSessions,
   setTeamBridgeOverrideForTests
 } from './teamEngineView'
@@ -45,6 +47,7 @@ import {
 class TestAdapter implements PlatformAdapter {
   readonly id: PlatformId
   readonly name: string
+  completionRule?: PlatformAdapter['completionRule']
   private readonly listeners = new Set<AdapterListener>()
   status: ConnectionStatus = 'online'
   connectCalls = 0
@@ -773,5 +776,149 @@ describe('Items 13, 14 & prose guards: post-reload late replies, roster/clear/de
         text: 'Browser work finished cleanly.'
       })
     ])
+  })
+
+  it('enforces the 8s structured settle window for web-chat adapters with no explicit terminal signal', async () => {
+    vi.useFakeTimers()
+    try {
+      const reported: TeamAdapterCallbackEvent[] = []
+      let emitEvent!: (ev: AdapterEvent) => void
+      const webAdapter = new TestAdapter('gemini-web', async (msg, emit) => {
+        emitEvent = emit
+        emit({
+          type: 'message',
+          message: {
+            id: 'gw_m1',
+            conversationId: msg.conversationId,
+            accountId: msg.accountId,
+            sessionId: 'gw_sess_1',
+            text: 'First part of answer.',
+            createdAt: Date.now()
+          }
+        })
+        return { messageId: 'r_gw', acceptedAt: Date.now(), sessionId: 'gw_sess_1' }
+      })
+      webAdapter.completionRule = {
+        kind: 'settle_window',
+        settleWindowMs: 8_000,
+        signal: 'Stream closed + 8s quiet window'
+      }
+      installAdapter(webAdapter)
+
+      const turnPromise = executeRendererTeamTurn(
+        makeCmd({
+          roomId: 'room_settle',
+          attemptId: 'att_gw_settle',
+          member: {
+            botId: 'bot_gw',
+            accountId: 'acc_gw',
+            platform: 'gemini-web',
+            name: 'Gemini Web'
+          }
+        }),
+        (ev) => reported.push(ev)
+      )
+
+      // Wait for sendMessage microtasks
+      await vi.advanceTimersByTimeAsync(100)
+      expect(reported.filter((e) => e.type === 'completed')).toHaveLength(0)
+
+      // Still working at 5s; new output arrives and resets the 8s settle window
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(reported.filter((e) => e.type === 'completed')).toHaveLength(0)
+      emitEvent({
+        type: 'message',
+        message: {
+          id: 'gw_m2',
+          conversationId: 'team-turn-att_gw_settle',
+          accountId: 'acc_gw',
+          sessionId: 'gw_sess_1',
+          text: 'Second part after follow-up chunk.',
+          createdAt: Date.now()
+        }
+      })
+
+      // 7.9s after second message -> still settling, not completed
+      await vi.advanceTimersByTimeAsync(7_900)
+      expect(reported.filter((e) => e.type === 'completed')).toHaveLength(0)
+
+      // Crosses 8s quiet window -> emits exactly one merged completion
+      await vi.advanceTimersByTimeAsync(200)
+      await turnPromise
+
+      expect(reported.filter((e) => e.type === 'completed')).toEqual([
+        expect.objectContaining({
+          type: 'completed',
+          attemptId: 'att_gw_settle',
+          lifecycle: 'completed',
+          text: 'First part of answer.\n\nSecond part after follow-up chunk.'
+        })
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('projects structured activity labels into RoomBoardItem and formats room working status without reading prose', () => {
+    const state = createInitialTeamRoomState('room_activity')
+    state.taskId = 'task_1'
+    state.epoch = 1
+    state.wave = 1
+    state.phase = 'executing'
+    state.members = [
+      { botId: 'bot_hark', accountId: 'acc_hark', platform: 'hark', name: 'Hark' },
+      { botId: 'bot_grok', accountId: 'acc_grok', platform: 'grok', name: 'Grok' }
+    ]
+    state.items = [
+      {
+        id: 'item_1',
+        taskId: 'task_1',
+        epoch: 1,
+        wave: 1,
+        attemptId: 'att_1',
+        ownerBotId: 'bot_hark',
+        ownerName: 'Hark',
+        summary: 'using browser',
+        activity: 'using browser',
+        status: 'running',
+        lifecycle: 'interim',
+        artifactUrls: [],
+        startedAt: 1000,
+        lastHeartbeatAt: 2000,
+        expiresAt: 100_000,
+        updatedAt: 2000
+      },
+      {
+        id: 'item_2',
+        taskId: 'task_1',
+        epoch: 1,
+        wave: 1,
+        attemptId: 'att_2',
+        ownerBotId: 'bot_grok',
+        ownerName: 'Grok',
+        summary: 'searching',
+        activity: 'searching',
+        status: 'running',
+        lifecycle: 'interim',
+        artifactUrls: [],
+        startedAt: 1000,
+        lastHeartbeatAt: 2000,
+        expiresAt: 100_000,
+        updatedAt: 2000
+      }
+    ]
+
+    const board = projectTeamStateToRoomBoard(state)
+    expect(board?.items[0]?.activity).toBe('using browser')
+    expect(board?.items[1]?.activity).toBe('searching')
+
+    const statusLine = formatCollabRoomWorkingActivity({
+      board,
+      members: [
+        { botId: 'bot_hark', accountId: 'acc_hark', platform: 'hark', name: 'Hark', cursor: 0 },
+        { botId: 'bot_grok', accountId: 'acc_grok', platform: 'grok', name: 'Grok', cursor: 0 }
+      ]
+    })
+    expect(statusLine).toBe('Hark · using browser, Grok · searching')
   })
 })
