@@ -589,9 +589,13 @@ private fun ModeTogglePill(
 @Composable
 private fun ArtifactProviderPill(provider: String) {
     val palette = ArkColors.current
+    val isDark = palette.canvas.luminance() < 0.5f
     val (label, color, platform) = when (provider.lowercase()) {
         "hark" -> Triple("Hark", PlatformId.HARK.brandColor(), PlatformId.HARK)
         "muse" -> Triple("Muse", PlatformId.META_MUSE.brandColor(), PlatformId.META_MUSE)
+        "grok" -> Triple("Grok", if (isDark) Color(0xFF9AA3B8) else PlatformId.GROK.brandColor(), PlatformId.GROK)
+        "dot" -> Triple("Dot", PlatformId.DOT.brandColor(), PlatformId.DOT)
+        "antigravity" -> Triple("Antigravity", PlatformId.ANTIGRAVITY.brandColor(), PlatformId.ANTIGRAVITY)
         else -> Triple("BotArk", palette.accent, null)
     }
     Row(

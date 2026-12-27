@@ -696,10 +696,29 @@ data class SyncedSurfaceAction(
 data class SyncedSurfaceFileRef(
     val path: String? = null,
     val artifactId: String? = null,
+    val agentId: String? = null,
     val mimeType: String? = null,
     val name: String? = null,
     val inlineText: String? = null,
     val inlineHtml: String? = null
+)
+
+/** Muse Feed metadata attached to a `feed_unit` surface item. */
+@Serializable
+data class SyncedFeedMeta(
+    val unitId: String = "",
+    val source: String? = null,
+    val mediaHandle: String? = null,
+    val reaction: String? = null,
+    val prompt: String? = null
+)
+
+/** Grok schedule/routine metadata attached to a Grok `schedule` surface item. */
+@Serializable
+data class SyncedScheduleMeta(
+    val agentId: String? = null,
+    val automationId: String? = null,
+    val isRoutine: Boolean = false
 )
 
 /** Stylesheet reference bundled with a Hark interactive panel card. */
@@ -761,7 +780,9 @@ data class SyncedSurfaceItem(
     val weather: SyncedHarkWeather? = null,
     val refreshable: Boolean = false,
     val actions: List<SyncedSurfaceAction> = emptyList(),
-    val fileRef: SyncedSurfaceFileRef? = null
+    val fileRef: SyncedSurfaceFileRef? = null,
+    val feedMeta: SyncedFeedMeta? = null,
+    val scheduleMeta: SyncedScheduleMeta? = null
 )
 
 /** Result of invoking an interactive Hark panel app (`POST /api/mobile/v1/surfaces/hark-panel-app`). */
@@ -825,6 +846,7 @@ data class SyncedSurfacesResponse(
     val ok: Boolean = false,
     val fetchedAtMs: Long = 0L,
     val home: List<SyncedSurfaceGroup> = emptyList(),
+    val feed: List<SyncedSurfaceGroup> = emptyList(),
     val schedules: List<SyncedSurfaceGroup> = emptyList(),
     val files: List<SyncedSurfaceGroup> = emptyList(),
     val memory: List<SyncedSurfaceGroup> = emptyList(),
@@ -836,6 +858,33 @@ data class SyncedSurfacesResponse(
 @Serializable
 data class ExecuteIdeaCardResponse(
     val ok: Boolean = false,
+    val code: String? = null,
+    val message: String? = null
+)
+
+/** Result of running a Muse Feed or Ideas action (`POST /api/mobile/v1/surfaces/muse-feed-action`). */
+@Serializable
+data class MuseFeedActionResponse(
+    val ok: Boolean = false,
+    val prompt: String? = null,
+    val code: String? = null,
+    val message: String? = null
+)
+
+/** Result of toggling a Grok automation or routine (`POST /api/mobile/v1/surfaces/grok-schedule-toggle`). */
+@Serializable
+data class GrokScheduleToggleResponse(
+    val ok: Boolean = false,
+    val isEnabled: Boolean = false,
+    val code: String? = null,
+    val message: String? = null
+)
+
+/** Result of updating or clearing Dot's Long-Term Goal (`POST /api/mobile/v1/surfaces/dot-goal`). */
+@Serializable
+data class DotGoalResponse(
+    val ok: Boolean = false,
+    val goal: String? = null,
     val code: String? = null,
     val message: String? = null
 )

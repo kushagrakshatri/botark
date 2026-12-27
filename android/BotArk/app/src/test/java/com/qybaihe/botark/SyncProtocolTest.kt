@@ -1945,7 +1945,7 @@ class SyncProtocolTest {
             SyncedBot("b6", PlatformId.CUE, "Cue", activeAccountId = "a6"),
             SyncedBot("b7", PlatformId.QWEN, "Qwen", activeAccountId = "a7"),
             SyncedBot("b_off1", PlatformId.DOUBAO, "Offline1", activeAccountId = "a_off1"),
-            SyncedBot("b_off2", PlatformId.HERMES, "Offline2", activeAccountId = "a_off2"),
+            SyncedBot("b_off2", PlatformId.GEMINI, "Offline2", activeAccountId = "a_off2"),
             SyncedBot("b_orca", PlatformId.ORCA, "Orca", activeAccountId = "a_orca"),
             SyncedBot("b_local", PlatformId.GROK, "Web", activeAccountId = "a_local", standaloneUrl = "https://grok.com")
         )
@@ -1958,7 +1958,7 @@ class SyncProtocolTest {
             "a6" to SyncedAccount("a6", PlatformId.CUE, status = ConnectionStatus.ONLINE),
             "a7" to SyncedAccount("a7", PlatformId.QWEN, status = ConnectionStatus.ONLINE),
             "a_off1" to SyncedAccount("a_off1", PlatformId.DOUBAO, status = ConnectionStatus.OFFLINE),
-            "a_off2" to SyncedAccount("a_off2", PlatformId.HERMES, status = ConnectionStatus.ERROR),
+            "a_off2" to SyncedAccount("a_off2", PlatformId.GEMINI, status = ConnectionStatus.ERROR),
             "a_orca" to SyncedAccount("a_orca", PlatformId.ORCA, status = ConnectionStatus.ONLINE),
             "a_local" to SyncedAccount("a_local", PlatformId.GROK, status = ConnectionStatus.ONLINE)
         )
@@ -2058,6 +2058,326 @@ class SyncProtocolTest {
                 rooms = emptyList()
             )
         )
+    }
+
+    @Test
+    fun resolveDefaultSquadAndEligibleRoomBotsExcludeHermesEvenWhenOnlineOrSaved() {
+        val bots = listOf(
+            SyncedBot("b_hermes", PlatformId.HERMES, "Hermes", activeAccountId = "a_hermes"),
+            SyncedBot("b_hark", PlatformId.HARK, "Hark", activeAccountId = "a_hark"),
+            SyncedBot("b_muse", PlatformId.META_MUSE, "Muse", activeAccountId = "a_muse"),
+            SyncedBot("b_grok", PlatformId.GROK, "Grok", activeAccountId = "a_grok"),
+            SyncedBot("b_dot", PlatformId.DOT, "Dot", activeAccountId = "a_dot"),
+            SyncedBot("b_ag", PlatformId.ANTIGRAVITY, "Antigravity", activeAccountId = "a_ag")
+        )
+        val accounts = mapOf(
+            "a_hermes" to SyncedAccount("a_hermes", PlatformId.HERMES, status = ConnectionStatus.ONLINE),
+            "a_hark" to SyncedAccount("a_hark", PlatformId.HARK, status = ConnectionStatus.ONLINE),
+            "a_muse" to SyncedAccount("a_muse", PlatformId.META_MUSE, status = ConnectionStatus.ONLINE),
+            "a_grok" to SyncedAccount("a_grok", PlatformId.GROK, status = ConnectionStatus.ONLINE),
+            "a_dot" to SyncedAccount("a_dot", PlatformId.DOT, status = ConnectionStatus.ONLINE),
+            "a_ag" to SyncedAccount("a_ag", PlatformId.ANTIGRAVITY, status = ConnectionStatus.ONLINE)
+        )
+        val recentTeamRoom = SyncedRoom(
+            id = "r_team",
+            title = "Old Squad",
+            mode = CreateRoomRequest.MODE_TEAM,
+            updatedAtMs = 500.0,
+            members = listOf(
+                SyncedRoomMember("b_hermes", "Hermes"),
+                SyncedRoomMember("b_muse", "Muse"),
+                SyncedRoomMember("b_dot", "Dot")
+            )
+        )
+
+        // Saved squad drops Hermes even when online and previously saved.
+        assertEquals(
+            listOf("b_hark", "b_grok"),
+            resolveDefaultSquad(
+                savedIds = listOf("b_hermes", "b_hark", "b_grok"),
+                bots = bots,
+                rooms = listOf(recentTeamRoom),
+                accounts = accounts
+            )
+        )
+
+        // Team-room fallback drops Hermes.
+        assertEquals(
+            listOf("b_muse", "b_dot"),
+            resolveDefaultSquad(
+                savedIds = listOf("b_hermes"),
+                bots = bots,
+                rooms = listOf(recentTeamRoom),
+                accounts = accounts
+            )
+        )
+
+        // Online fallback excludes Hermes, focusing on the 5 cloud personal agents.
+        assertEquals(
+            listOf("b_hark", "b_muse", "b_grok", "b_dot", "b_ag"),
+            resolveDefaultSquad(
+                savedIds = emptyList(),
+                bots = bots,
+                rooms = emptyList(),
+                accounts = accounts
+            )
+        )
+
+        // CreateRoomSheet candidate list (eligibleRoomBots) also excludes Hermes.
+        val uiState = BotArkUiState(
+            snapshot = WorkspaceSnapshot(bots = bots, accounts = accounts),
+            connectionState = BridgeConnectionState.Connected("Mac", "127.0.0.1"),
+            desktopCapabilities = setOf(MOBILE_CAP_ROOM_CREATE)
+        )
+        assertEquals(
+            listOf("b_hark", "b_muse", "b_grok", "b_dot", "b_ag"),
+            uiState.eligibleRoomBots.map { it.id }
+        )
+        assertFalse(uiState.eligibleRoomBots.any { it.platformId == PlatformId.HERMES })
+    }
+
+    @Test
+    fun decodesFeedUnitsSpacesPagesGrokDotSurfacesAndActionResponses() {
+        val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+        val surfaces = json.decodeFromString<SyncedSurfacesResponse>(
+            """
+            {
+              "ok": true,
+              "fetchedAtMs": 1735300000000,
+              "home": [
+                {
+                  "key": "dot_goal",
+                  "title": "Dot Goal",
+                  "provider": "dot",
+                  "accountId": "acc_dot",
+                  "botId": "bot_dot",
+                  "status": "ok",
+                  "items": [
+                    {
+                      "id": "dot_goal",
+                      "title": "Ship BotArk Mobile v1",
+                      "body": "Ship BotArk Mobile v1 by end of month",
+                      "status": "active",
+                      "badge": "Goal",
+                      "cardKind": "goal",
+                      "provider": "dot",
+                      "accountId": "acc_dot",
+                      "botId": "bot_dot",
+                      "actionKind": "open_bot"
+                    }
+                  ]
+                }
+              ],
+              "feed": [
+                {
+                  "key": "muse_feed",
+                  "title": "Muse Feed",
+                  "provider": "muse",
+                  "accountId": "acc_muse",
+                  "botId": "bot_muse",
+                  "status": "ok",
+                  "items": [
+                    {
+                      "id": "unit_42",
+                      "title": "AI Agents in 2026",
+                      "subtitle": "TechCrunch",
+                      "body": "**Key insight**: Multi-agent orchestration goes mobile.",
+                      "status": "like",
+                      "badge": "TechCrunch",
+                      "url": "https://techcrunch.com/agents-2026",
+                      "cardKind": "feed_unit",
+                      "provider": "muse",
+                      "accountId": "acc_muse",
+                      "botId": "bot_muse",
+                      "actionKind": "open_url",
+                      "feedMeta": {
+                        "unitId": "unit_42",
+                        "source": "TechCrunch",
+                        "mediaHandle": "mh_99",
+                        "reaction": "like",
+                        "prompt": "Focus on AI systems and mobile UX"
+                      }
+                    }
+                  ]
+                }
+              ],
+              "schedules": [
+                {
+                  "key": "grok_schedules",
+                  "title": "Grok Scheduled Tasks",
+                  "provider": "grok",
+                  "accountId": "acc_grok",
+                  "botId": "bot_grok",
+                  "status": "ok",
+                  "items": [
+                    {
+                      "id": "auto_7",
+                      "title": "Morning Market Brief",
+                      "subtitle": "Daily at 08:00",
+                      "status": "active",
+                      "badge": "routine",
+                      "cardKind": "schedule",
+                      "provider": "grok",
+                      "accountId": "acc_grok",
+                      "botId": "bot_grok",
+                      "scheduleMeta": {
+                        "agentId": "agent_grok_1",
+                        "automationId": "auto_7",
+                        "isRoutine": true
+                      }
+                    }
+                  ]
+                }
+              ],
+              "files": [
+                {
+                  "key": "muse_spaces",
+                  "title": "Muse Spaces",
+                  "provider": "muse",
+                  "accountId": "acc_muse",
+                  "status": "ok",
+                  "items": [
+                    {
+                      "id": "trip-planner",
+                      "title": "Tokyo Trip Planner",
+                      "badge": "space",
+                      "cardKind": "space",
+                      "provider": "muse",
+                      "accountId": "acc_muse",
+                      "actionKind": "preview_file",
+                      "fileRef": {
+                        "path": "muse-space://trip-planner",
+                        "name": "Tokyo Trip Planner.html",
+                        "mimeType": "text/html"
+                      }
+                    }
+                  ]
+                },
+                {
+                  "key": "grok_files",
+                  "title": "Grok Documents & Files",
+                  "provider": "grok",
+                  "accountId": "acc_grok",
+                  "status": "ok",
+                  "items": [
+                    {
+                      "id": "doc:s1:notes.md",
+                      "title": "Launch Notes",
+                      "badge": "doc",
+                      "cardKind": "artifact",
+                      "provider": "grok",
+                      "accountId": "acc_grok",
+                      "actionKind": "preview_file",
+                      "fileRef": {
+                        "path": "grokstore://s1/notes.md",
+                        "agentId": "agent_grok_1",
+                        "name": "Launch Notes",
+                        "mimeType": "text/markdown"
+                      }
+                    }
+                  ]
+                },
+                {
+                  "key": "dot_files",
+                  "title": "Dot Pages & Library",
+                  "provider": "dot",
+                  "accountId": "acc_dot",
+                  "status": "ok",
+                  "items": [
+                    {
+                      "id": "page_9",
+                      "title": "Q2 Goals",
+                      "badge": "page",
+                      "cardKind": "page",
+                      "provider": "dot",
+                      "accountId": "acc_dot",
+                      "actionKind": "preview_file",
+                      "fileRef": {
+                        "path": "page_9",
+                        "artifactId": "page_9",
+                        "name": "Q2 Goals"
+                      }
+                    }
+                  ]
+                }
+              ],
+              "memory": [
+                {
+                  "key": "grok_memory",
+                  "title": "Grok Memory",
+                  "provider": "grok",
+                  "accountId": "acc_grok",
+                  "status": "ok",
+                  "items": [
+                    {"id": "fact_1", "title": "Prefers concise summaries", "cardKind": "memory", "provider": "grok"}
+                  ]
+                },
+                {
+                  "key": "dot_memory",
+                  "title": "Dot Memory",
+                  "provider": "dot",
+                  "accountId": "acc_dot",
+                  "status": "ok",
+                  "items": [
+                    {"id": "dm_1", "title": "Works on BotArk", "cardKind": "memory", "provider": "dot"}
+                  ]
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        assertTrue(surfaces.ok)
+        assertEquals(1, surfaces.feed.size)
+        val feedItem = surfaces.feed.single().items.single()
+        assertEquals("feed_unit", feedItem.cardKind)
+        assertEquals("muse", feedItem.provider)
+        assertEquals("unit_42", feedItem.feedMeta?.unitId)
+        assertEquals("TechCrunch", feedItem.feedMeta?.source)
+        assertEquals("mh_99", feedItem.feedMeta?.mediaHandle)
+        assertEquals("like", feedItem.feedMeta?.reaction)
+        assertEquals("Focus on AI systems and mobile UX", feedItem.feedMeta?.prompt)
+
+        val grokSched = surfaces.schedules.single().items.single()
+        assertEquals("grok", grokSched.provider)
+        assertEquals("agent_grok_1", grokSched.scheduleMeta?.agentId)
+        assertEquals("auto_7", grokSched.scheduleMeta?.automationId)
+        assertEquals(true, grokSched.scheduleMeta?.isRoutine)
+
+        val spaceItem = surfaces.files[0].items.single()
+        assertEquals("space", spaceItem.cardKind)
+        assertEquals("muse-space://trip-planner", spaceItem.fileRef?.path)
+
+        val grokFile = surfaces.files[1].items.single()
+        assertEquals("grok", grokFile.provider)
+        assertEquals("agent_grok_1", grokFile.fileRef?.agentId)
+
+        val dotPage = surfaces.files[2].items.single()
+        assertEquals("dot", dotPage.provider)
+        assertEquals("page", dotPage.cardKind)
+
+        val dotGoal = surfaces.home.single().items.single()
+        assertEquals("dot", dotGoal.provider)
+        assertEquals("goal", dotGoal.cardKind)
+
+        assertEquals(listOf("grok", "dot"), surfaces.memory.map { it.provider })
+
+        val feedResp = json.decodeFromString<com.qybaihe.botark.model.MuseFeedActionResponse>(
+            """{"ok":true,"prompt":"AI + robotics","message":"Feed prompt updated"}"""
+        )
+        assertTrue(feedResp.ok)
+        assertEquals("AI + robotics", feedResp.prompt)
+
+        val toggleResp = json.decodeFromString<com.qybaihe.botark.model.GrokScheduleToggleResponse>(
+            """{"ok":true,"isEnabled":false,"message":"Schedule paused"}"""
+        )
+        assertTrue(toggleResp.ok)
+        assertFalse(toggleResp.isEnabled)
+
+        val goalResp = json.decodeFromString<com.qybaihe.botark.model.DotGoalResponse>(
+            """{"ok":true,"goal":"Ship v1","message":"Goal updated"}"""
+        )
+        assertTrue(goalResp.ok)
+        assertEquals("Ship v1", goalResp.goal)
     }
 
     private fun jsonError(code: String): DecideDecisionApiResponse =

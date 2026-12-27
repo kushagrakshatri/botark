@@ -418,6 +418,37 @@ private fun BotArkRoot(
                     },
                     onPreviewArtifact = { item, fallbackAccountId ->
                         viewModel.openArtifactPreview(item, fallbackAccountId)
+                    },
+                    onMuseFeedAction = { accountId, kind, unitId, reaction, prompt, ideaId, feedback, onSuccess ->
+                        viewModel.runMuseFeedAction(
+                            accountId = accountId,
+                            kind = kind,
+                            unitId = unitId,
+                            reaction = reaction,
+                            prompt = prompt,
+                            ideaId = ideaId,
+                            feedback = feedback,
+                            onSuccess = onSuccess
+                        )
+                    },
+                    onDiscussFeedItem = { title, summary, url ->
+                        viewModel.discussFeedItemWithTeam(title = title, summary = summary, url = url) { newRoomId ->
+                            activeBotId = null
+                            currentTab = MainTab.ROOMS
+                            activeRoomId = newRoomId
+                        }
+                    },
+                    onToggleGrokSchedule = { accountId, agentId, automationId, isEnabled, isRoutine ->
+                        viewModel.toggleGrokSchedule(
+                            accountId = accountId,
+                            agentId = agentId,
+                            automationId = automationId,
+                            isEnabled = isEnabled,
+                            isRoutine = isRoutine
+                        )
+                    },
+                    onUpdateDotGoal = { accountId, goal, onSaved ->
+                        viewModel.updateDotGoal(accountId = accountId, goal = goal, onSaved = onSaved)
                     }
                 )
                 MainTab.CHATS -> BotListScreen(

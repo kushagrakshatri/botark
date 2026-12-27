@@ -8,13 +8,16 @@ import com.qybaihe.botark.model.CreateRoomRequest
 import com.qybaihe.botark.model.DecideDecisionApiResponse
 import com.qybaihe.botark.model.DecideDecisionRequest
 import com.qybaihe.botark.model.DirectHermesCredential
+import com.qybaihe.botark.model.DotGoalResponse
 import com.qybaihe.botark.model.ExecuteIdeaCardResponse
+import com.qybaihe.botark.model.GrokScheduleToggleResponse
 import com.qybaihe.botark.model.HarkCardActionResponse
 import com.qybaihe.botark.model.HarkPanelAppResponse
 import com.qybaihe.botark.model.HarkStyleSheetResponse
 import com.qybaihe.botark.model.MOBILE_CLIENT_CAPABILITIES
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.MobileWsEnvelope
+import com.qybaihe.botark.model.MuseFeedActionResponse
 import com.qybaihe.botark.model.PairApiResponse
 import com.qybaihe.botark.model.PairedDesktopInfo
 import com.qybaihe.botark.model.PairingPayload
@@ -118,6 +121,32 @@ private data class HarkPanelAppBody(
     val cardId: String,
     val action: String? = null,
     val input: JsonElement? = null
+)
+
+@Serializable
+private data class MuseFeedActionBody(
+    val accountId: String,
+    val kind: String,
+    val unitId: String? = null,
+    val reaction: String? = null,
+    val prompt: String? = null,
+    val ideaId: String? = null,
+    val feedback: String? = null
+)
+
+@Serializable
+private data class GrokScheduleToggleBody(
+    val accountId: String,
+    val agentId: String,
+    val automationId: String,
+    val isEnabled: Boolean,
+    val isRoutine: Boolean? = null
+)
+
+@Serializable
+private data class DotGoalBody(
+    val accountId: String,
+    val goal: String
 )
 
 @Serializable
@@ -394,7 +423,8 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         path: String? = null,
         artifactId: String? = null,
         name: String? = null,
-        mimeType: String? = null
+        mimeType: String? = null,
+        agentId: String? = null
     ): String =
         HttpUrl.Builder()
             .scheme("http")
@@ -404,6 +434,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .addQueryParameter("provider", provider)
             .apply {
                 accountId?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("accountId", it) }
+                agentId?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("agentId", it) }
                 path?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("path", it) }
                 artifactId?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("artifactId", it) }
                 name?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("name", it) }
@@ -437,6 +468,33 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .port(desktop.port)
             .addPathSegments("api/mobile/v1/surfaces/hark-stylesheet")
             .addQueryParameter("url", url.trim())
+            .build()
+            .toString()
+
+    internal fun museFeedActionUrl(desktop: PairedDesktopInfo): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/muse-feed-action")
+            .build()
+            .toString()
+
+    internal fun grokScheduleToggleUrl(desktop: PairedDesktopInfo): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/grok-schedule-toggle")
+            .build()
+            .toString()
+
+    internal fun dotGoalUrl(desktop: PairedDesktopInfo): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/dot-goal")
             .build()
             .toString()
 
@@ -752,7 +810,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         }
     }
 
-    /** Fetches a Muse / Hark / BotArk file or artifact preview (`GET /api/mobile/v1/surfaces/file-preview`). */
+    /** Fetches a Muse / Grok / Dot / Hark / BotArk file or artifact preview (`GET /api/mobile/v1/surfaces/file-preview`). */
     suspend fun fetchFilePreview(
         desktop: PairedDesktopInfo,
         provider: String,
@@ -760,10 +818,11 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         path: String? = null,
         artifactId: String? = null,
         name: String? = null,
-        mimeType: String? = null
+        mimeType: String? = null,
+        agentId: String? = null
     ): SyncedFilePreviewResponse = withContext(Dispatchers.IO) {
         val req = Request.Builder()
-            .url(filePreviewUrl(desktop, provider, accountId, path, artifactId, name, mimeType))
+            .url(filePreviewUrl(desktop, provider, accountId, path, artifactId, name, mimeType, agentId))
             .header("Authorization", "Bearer ${desktop.deviceToken}")
             .get()
             .build()
@@ -874,6 +933,118 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             if (!resp.isSuccessful || payload == null || !payload.ok) {
                 throw DesktopBridgeException(
                     payload?.message?.let { tr(it) } ?: tr("加载面板样式失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Runs a Muse Feed or Ideas feedback action (`POST /api/mobile/v1/surfaces/muse-feed-action`). */
+    suspend fun runMuseFeedAction(
+        desktop: PairedDesktopInfo,
+        accountId: String,
+        kind: String,
+        unitId: String? = null,
+        reaction: String? = null,
+        prompt: String? = null,
+        ideaId: String? = null,
+        feedback: String? = null
+    ): MuseFeedActionResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            MuseFeedActionBody(
+                accountId = accountId.trim(),
+                kind = kind.trim(),
+                unitId = unitId?.trim()?.takeIf { it.isNotEmpty() },
+                reaction = reaction?.trim()?.takeIf { it.isNotEmpty() },
+                prompt = prompt?.trim()?.takeIf { it.isNotEmpty() },
+                ideaId = ideaId?.trim()?.takeIf { it.isNotEmpty() },
+                feedback = feedback?.trim()?.takeIf { it.isNotEmpty() }
+            )
+        ).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(museFeedActionUrl(desktop))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<MuseFeedActionResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("执行信息流操作失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Toggles a Grok scheduled automation or routine (`POST /api/mobile/v1/surfaces/grok-schedule-toggle`). */
+    suspend fun toggleGrokSchedule(
+        desktop: PairedDesktopInfo,
+        accountId: String,
+        agentId: String,
+        automationId: String,
+        isEnabled: Boolean,
+        isRoutine: Boolean? = null
+    ): GrokScheduleToggleResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            GrokScheduleToggleBody(
+                accountId = accountId.trim(),
+                agentId = agentId.trim(),
+                automationId = automationId.trim(),
+                isEnabled = isEnabled,
+                isRoutine = isRoutine
+            )
+        ).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(grokScheduleToggleUrl(desktop))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<GrokScheduleToggleResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("切换定时任务失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Updates or clears Dot's Long-Term Goal (`POST /api/mobile/v1/surfaces/dot-goal`). */
+    suspend fun updateDotGoal(
+        desktop: PairedDesktopInfo,
+        accountId: String,
+        goal: String
+    ): DotGoalResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            DotGoalBody(
+                accountId = accountId.trim(),
+                goal = goal.trim()
+            )
+        ).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(dotGoalUrl(desktop))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<DotGoalResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("更新 Dot 目标失败（HTTP ${resp.code}）"),
                     code = payload?.code
                 )
             }

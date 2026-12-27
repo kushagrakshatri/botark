@@ -29,23 +29,31 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.Slideshow
+import androidx.compose.material.icons.rounded.ThumbDown
+import androidx.compose.material.icons.rounded.ThumbUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,6 +66,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
@@ -72,6 +81,7 @@ import com.qybaihe.botark.model.isSafeExternalUrl
 import com.qybaihe.botark.tr
 import com.qybaihe.botark.ui.components.HarkInteractivePanelCard
 import com.qybaihe.botark.ui.components.HarkNativeWeatherCard
+import com.qybaihe.botark.ui.components.MarkdownMessageBody
 import com.qybaihe.botark.ui.components.PlatformIcon
 import com.qybaihe.botark.ui.theme.ArkColors
 import com.qybaihe.botark.ui.theme.ArkMonoFamily
@@ -89,6 +99,7 @@ import java.util.Locale
 
 private enum class HomeSurfaceSection(val apiSection: String, val labelZh: String) {
     HOME("home", "首页"),
+    FEED("feed", "信息流"),
     SCHEDULES("schedules", "定时"),
     FILES("files", "文件"),
     MEMORY("memory", "记忆")
@@ -122,7 +133,26 @@ fun HomeScreen(
         JsonObject(mapOf("ok" to JsonPrimitive(false), "reason" to JsonPrimitive("unreachable")))
     },
     onFetchHarkStyleSheet: suspend (url: String) -> String? = { null },
-    onPreviewArtifact: (item: SyncedSurfaceItem, fallbackAccountId: String?) -> Unit = { _, _ -> }
+    onPreviewArtifact: (item: SyncedSurfaceItem, fallbackAccountId: String?) -> Unit = { _, _ -> },
+    onMuseFeedAction: (
+        accountId: String,
+        kind: String,
+        unitId: String?,
+        reaction: String?,
+        prompt: String?,
+        ideaId: String?,
+        feedback: String?,
+        onSuccess: () -> Unit
+    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onDiscussFeedItem: (title: String, summary: String?, url: String?) -> Unit = { _, _, _ -> },
+    onToggleGrokSchedule: (
+        accountId: String,
+        agentId: String,
+        automationId: String,
+        isEnabled: Boolean,
+        isRoutine: Boolean?
+    ) -> Unit = { _, _, _, _, _ -> },
+    onUpdateDotGoal: (accountId: String, goal: String, onSaved: () -> Unit) -> Unit = { _, _, _ -> }
 ) {
     val palette = ArkColors.current
     val uriHandler = LocalUriHandler.current
@@ -136,6 +166,10 @@ fun HomeScreen(
     }
     var selectedSection by remember { mutableStateOf(HomeSurfaceSection.HOME) }
     var expandGoalsProjects by remember { mutableStateOf(false) }
+    var selectedFileProvider by remember { mutableStateOf("all") }
+    var editFeedPromptTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var editDotGoalTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var ideaFeedbackChoice by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
 
     LaunchedEffect(state.pairedDesktop?.deviceId, state.connectionState) {
         if (state.pairedDesktop != null && state.connectionState.isDesktopReachable) {
@@ -145,6 +179,7 @@ fun HomeScreen(
 
     val surfaces = state.surfaces
     val homeGroups = surfaces?.home.orEmpty()
+    val feedGroups = surfaces?.feed.orEmpty()
     val scheduleGroups = surfaces?.schedules.orEmpty()
     val fileGroups = surfaces?.files.orEmpty()
     val memoryGroups = surfaces?.memory.orEmpty()
@@ -153,6 +188,9 @@ fun HomeScreen(
         homeGroups
             .filter { it.status == "ok" && it.items.isNotEmpty() }
             .flatMap { group -> group.items.map { item -> ResolvedSurfaceEntry(item, group) } }
+    }
+    val connectedDotGoalGroup = remember(homeGroups) {
+        homeGroups.firstOrNull { it.key.startsWith("dot_goal") && it.status == "ok" && !it.accountId.isNullOrBlank() }
     }
     val weatherEntries = remember(visibleHomeEntries) {
         visibleHomeEntries.filter { it.item.cardKind == "weather" && it.item.weather != null }
@@ -179,10 +217,43 @@ fun HomeScreen(
         }
         visibleHomeEntries.filterNot { it in categorized }
     }
+    val feedUnitEntries = remember(feedGroups) {
+        feedGroups
+            .filter { it.status == "ok" && it.key.startsWith("muse_feed") }
+            .flatMap { group ->
+                group.items
+                    .filterNot { it.id == "feed_prompt" }
+                    .map { item -> ResolvedSurfaceEntry(item, group) }
+            }
+    }
+    val feedIdeaEntries = remember(feedGroups) {
+        feedGroups
+            .filter { it.status == "ok" && (it.key.startsWith("muse_ideas") || it.items.any { item -> item.actionKind == "execute_idea_card" }) }
+            .flatMap { group -> group.items.map { item -> ResolvedSurfaceEntry(item, group) } }
+    }
+    val museFeedAccountId = remember(feedGroups) {
+        feedGroups.firstOrNull { it.status == "ok" && it.provider == "muse" && !it.accountId.isNullOrBlank() }?.accountId
+    }
+    val currentFeedPrompt = remember(feedGroups) {
+        feedGroups
+            .filter { it.key.startsWith("muse_feed") }
+            .flatMap { it.items }
+            .firstNotNullOfOrNull { item ->
+                item.feedMeta?.prompt?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: if (item.id == "feed_prompt") item.body?.trim()?.takeIf { it.isNotEmpty() } else null
+            }
+    }
     val fileEntries = remember(fileGroups) {
         fileGroups
             .filter { it.status == "ok" && it.items.isNotEmpty() }
             .flatMap { group -> group.items.map { item -> ResolvedSurfaceEntry(item, group) } }
+    }
+    val filteredFileEntries = remember(fileEntries, selectedFileProvider) {
+        if (selectedFileProvider == "all") {
+            fileEntries
+        } else {
+            fileEntries.filter { it.item.provider.equals(selectedFileProvider, ignoreCase = true) }
+        }
     }
     val visibleScheduleGroups = remember(scheduleGroups) {
         val populated = scheduleGroups.filter { it.status == "ok" && it.items.isNotEmpty() }
@@ -269,7 +340,7 @@ fun HomeScreen(
                     onOpenSync = onOpenSync
                 )
             } else {
-                // 4-tab pill bar
+                // 5-tab pill bar (Home / Feed / Schedules / Files / Memory)
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                     modifier = Modifier
@@ -281,6 +352,7 @@ fun HomeScreen(
                         val active = section == selectedSection
                         val count = when (section) {
                             HomeSurfaceSection.HOME -> visibleHomeEntries.size
+                            HomeSurfaceSection.FEED -> feedUnitEntries.size + feedIdeaEntries.size
                             HomeSurfaceSection.SCHEDULES -> scheduleGroups.sumOf { it.items.size }
                             HomeSurfaceSection.FILES -> fileEntries.size
                             HomeSurfaceSection.MEMORY -> memoryGroups.sumOf { it.items.size }
@@ -381,7 +453,7 @@ fun HomeScreen(
                 } else {
                     when (selectedSection) {
                         HomeSurfaceSection.HOME -> {
-                            val hasHomeContent = hasActionStrip || visibleHomeEntries.isNotEmpty()
+                            val hasHomeContent = hasActionStrip || visibleHomeEntries.isNotEmpty() || connectedDotGoalGroup != null
                             if (!hasHomeContent) {
                                 HomeEmptySectionState(
                                     section = HomeSurfaceSection.HOME,
@@ -490,13 +562,18 @@ fun HomeScreen(
                                         }
                                     }
 
-                                    // 4. Active Goals & Projects (Muse Goals + Clean Hark Projects, capped at 5 with Show All toggle)
-                                    if (goalsAndProjects.isNotEmpty()) {
+                                    // 4. Active Goals & Projects (Dot Long-Term Goal + Muse Goals + Clean Hark Projects)
+                                    if (goalsAndProjects.isNotEmpty() || connectedDotGoalGroup != null) {
                                         item(key = "sec_goals_projects") {
                                             GoalsAndProjectsSection(
                                                 entries = goalsAndProjects,
+                                                connectedDotGoalGroup = connectedDotGoalGroup,
+                                                updatingDotGoal = state.updatingDotGoal,
                                                 expanded = expandGoalsProjects,
                                                 onToggleExpand = { expandGoalsProjects = !expandGoalsProjects },
+                                                onEditDotGoal = { accountId, currentGoal ->
+                                                    editDotGoalTarget = accountId to currentGoal
+                                                },
                                                 onOpenBot = onOpenBot,
                                                 onOpenUrl = openExternalUrl
                                             )
@@ -518,11 +595,12 @@ fun HomeScreen(
                             }
                         }
 
-                        HomeSurfaceSection.FILES -> {
-                            if (fileEntries.isEmpty()) {
+                        HomeSurfaceSection.FEED -> {
+                            val hasFeedContent = feedUnitEntries.isNotEmpty() || feedIdeaEntries.isNotEmpty() || museFeedAccountId != null
+                            if (!hasFeedContent) {
                                 HomeEmptySectionState(
-                                    section = HomeSurfaceSection.FILES,
-                                    onRefresh = { onRefreshSurfaces("files") }
+                                    section = HomeSurfaceSection.FEED,
+                                    onRefresh = { onRefreshSurfaces("feed") }
                                 )
                             } else {
                                 LazyColumn(
@@ -532,17 +610,222 @@ fun HomeScreen(
                                         top = 4.dp,
                                         bottom = 96.dp
                                     ),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
                                     modifier = Modifier.fillMaxSize()
                                 ) {
-                                    items(
-                                        items = fileEntries,
-                                        key = { "file:${it.group.key}:${it.item.id}" }
-                                    ) { entry ->
-                                        ArtifactFileCard(
-                                            entry = entry,
-                                            onClick = { onPreviewArtifact(entry.item, entry.accountId) }
+                                    if (museFeedAccountId != null) {
+                                        item(key = "feed_controls") {
+                                            MuseFeedTopControls(
+                                                currentPrompt = currentFeedPrompt,
+                                                regenerating = state.busyFeedActionKey == "regenerate",
+                                                anyBusy = state.busyFeedActionKey != null,
+                                                onRegenerate = {
+                                                    onMuseFeedAction(
+                                                        museFeedAccountId,
+                                                        "regenerate",
+                                                        null,
+                                                        null,
+                                                        null,
+                                                        null,
+                                                        null,
+                                                        {}
+                                                    )
+                                                },
+                                                onEditPrompt = {
+                                                    editFeedPromptTarget = museFeedAccountId to (currentFeedPrompt ?: "")
+                                                }
+                                            )
+                                        }
+                                    }
+
+                                    if (feedUnitEntries.isNotEmpty()) {
+                                        item(key = "sec_muse_feed_hdr") {
+                                            HomeSectionHeading(
+                                                title = tr("Muse 信息流"),
+                                                count = feedUnitEntries.size
+                                            )
+                                        }
+                                        items(
+                                            items = feedUnitEntries,
+                                            key = { "feed:${it.accountId.orEmpty()}:${it.item.id}" }
+                                        ) { entry ->
+                                            val unitId = entry.item.feedMeta?.unitId?.takeIf { it.isNotBlank() } ?: entry.item.id
+                                            MuseFeedUnitCard(
+                                                entry = entry,
+                                                busy = state.busyFeedActionKey == "react:$unitId",
+                                                anyBusy = state.busyFeedActionKey != null,
+                                                canDiscussWithTeam = state.canCreateRooms && !state.creatingRoom,
+                                                onReact = { reaction ->
+                                                    val accId = entry.accountId ?: return@MuseFeedUnitCard
+                                                    onMuseFeedAction(
+                                                        accId,
+                                                        "react",
+                                                        unitId,
+                                                        reaction,
+                                                        null,
+                                                        null,
+                                                        null,
+                                                        {}
+                                                    )
+                                                },
+                                                onOpenUrl = openExternalUrl,
+                                                onDiscussWithTeam = {
+                                                    onDiscussFeedItem(
+                                                        entry.item.title.ifBlank { entry.item.id },
+                                                        entry.item.body ?: entry.item.subtitle,
+                                                        entry.item.url
+                                                    )
+                                                }
+                                            )
+                                        }
+                                    } else if (museFeedAccountId != null && feedIdeaEntries.isEmpty()) {
+                                        item(key = "feed_empty_notice") {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(16.dp))
+                                                    .background(palette.surface)
+                                                    .border(0.8.dp, palette.hairline, RoundedCornerShape(16.dp))
+                                                    .padding(14.dp)
+                                            ) {
+                                                Text(
+                                                    text = tr("当前暂无 Muse 信息流卡片，点击上方「重新生成」刷新。"),
+                                                    fontSize = 12.5.sp,
+                                                    lineHeight = 18.sp,
+                                                    fontFamily = ArkSansFamily,
+                                                    color = palette.textSecondary
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (feedIdeaEntries.isNotEmpty()) {
+                                        item(key = "sec_muse_ideas_hdr") {
+                                            HomeSectionHeading(
+                                                title = tr("Muse 灵感卡片"),
+                                                count = feedIdeaEntries.size
+                                            )
+                                        }
+                                        items(
+                                            items = feedIdeaEntries,
+                                            key = { "feed_idea:${it.accountId.orEmpty()}:${it.item.id}" }
+                                        ) { entry ->
+                                            MuseIdeaFeedCard(
+                                                entry = entry,
+                                                executingIdeaCardId = state.executingIdeaCardId,
+                                                busyFeedback = state.busyFeedActionKey == "idea:${entry.item.id}",
+                                                anyFeedBusy = state.busyFeedActionKey != null,
+                                                selectedFeedback = ideaFeedbackChoice[entry.item.id],
+                                                onFeedback = { fb ->
+                                                    val accId = entry.accountId ?: return@MuseIdeaFeedCard
+                                                    onMuseFeedAction(
+                                                        accId,
+                                                        "idea_feedback",
+                                                        null,
+                                                        null,
+                                                        null,
+                                                        entry.item.id,
+                                                        fb
+                                                    ) {
+                                                        ideaFeedbackChoice = ideaFeedbackChoice + (entry.item.id to fb)
+                                                    }
+                                                },
+                                                onExecuteIdeaCard = onExecuteIdeaCard
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HomeSurfaceSection.FILES -> {
+                            if (fileEntries.isEmpty()) {
+                                HomeEmptySectionState(
+                                    section = HomeSurfaceSection.FILES,
+                                    onRefresh = { onRefreshSurfaces("files") }
+                                )
+                            } else {
+                                val hasBotArkFiles = fileEntries.any { it.item.provider.equals("botark", ignoreCase = true) }
+                                val providerChips = buildList {
+                                    add("all" to tr("全部"))
+                                    add("muse" to "Muse")
+                                    add("grok" to "Grok")
+                                    add("dot" to "Dot")
+                                    add("hark" to "Hark")
+                                    if (hasBotArkFiles) add("botark" to "BotArk")
+                                }
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState())
+                                            .padding(horizontal = 18.dp, vertical = 4.dp)
+                                    ) {
+                                        providerChips.forEach { (key, label) ->
+                                            val active = selectedFileProvider == key
+                                            val chipCount = if (key == "all") {
+                                                fileEntries.size
+                                            } else {
+                                                fileEntries.count { it.item.provider.equals(key, ignoreCase = true) }
+                                            }
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(if (active) palette.accent else palette.surface)
+                                                    .border(0.8.dp, if (active) Color.Transparent else palette.hairline, CircleShape)
+                                                    .clickable { selectedFileProvider = key }
+                                                    .padding(horizontal = 11.dp, vertical = 5.5.dp)
+                                            ) {
+                                                Text(
+                                                    text = label,
+                                                    fontSize = 11.5.sp,
+                                                    fontFamily = ArkSansFamily,
+                                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                                    color = if (active) Color.White else palette.textPrimary
+                                                )
+                                                if (chipCount > 0) {
+                                                    Text(
+                                                        text = chipCount.toString(),
+                                                        fontSize = 9.5.sp,
+                                                        fontFamily = ArkMonoFamily,
+                                                        color = if (active) Color.White.copy(alpha = 0.78f) else palette.textTertiary
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (filteredFileEntries.isEmpty()) {
+                                        HomeEmptySectionState(
+                                            section = HomeSurfaceSection.FILES,
+                                            onRefresh = { onRefreshSurfaces("files") }
                                         )
+                                    } else {
+                                        LazyColumn(
+                                            contentPadding = PaddingValues(
+                                                start = 18.dp,
+                                                end = 18.dp,
+                                                top = 6.dp,
+                                                bottom = 96.dp
+                                            ),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                            modifier = Modifier.fillMaxSize()
+                                        ) {
+                                            items(
+                                                items = filteredFileEntries,
+                                                key = { "file:${it.group.key}:${it.item.id}" }
+                                            ) { entry ->
+                                                ArtifactFileCard(
+                                                    entry = entry,
+                                                    onClick = { onPreviewArtifact(entry.item, entry.accountId) }
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -572,7 +855,9 @@ fun HomeScreen(
                                         SurfaceGroupCard(
                                             group = group,
                                             executingIdeaCardId = state.executingIdeaCardId,
+                                            busyScheduleId = state.busyScheduleId,
                                             onExecuteIdeaCard = onExecuteIdeaCard,
+                                            onToggleGrokSchedule = onToggleGrokSchedule,
                                             onOpenBot = onOpenBot,
                                             onOpenUrl = openExternalUrl,
                                             onPreviewArtifact = onPreviewArtifact
@@ -606,7 +891,9 @@ fun HomeScreen(
                                         SurfaceGroupCard(
                                             group = group,
                                             executingIdeaCardId = state.executingIdeaCardId,
+                                            busyScheduleId = state.busyScheduleId,
                                             onExecuteIdeaCard = onExecuteIdeaCard,
+                                            onToggleGrokSchedule = onToggleGrokSchedule,
                                             onOpenBot = onOpenBot,
                                             onOpenUrl = openExternalUrl,
                                             onPreviewArtifact = onPreviewArtifact
@@ -619,6 +906,40 @@ fun HomeScreen(
                 }
             }
         }
+    }
+
+    editFeedPromptTarget?.let { (accountId, initialPrompt) ->
+        EditFeedPromptDialog(
+            initialPrompt = initialPrompt,
+            saving = state.busyFeedActionKey == "update_prompt",
+            onDismiss = { if (state.busyFeedActionKey != "update_prompt") editFeedPromptTarget = null },
+            onSave = { nextPrompt ->
+                onMuseFeedAction(
+                    accountId,
+                    "update_prompt",
+                    null,
+                    null,
+                    nextPrompt,
+                    null,
+                    null
+                ) {
+                    editFeedPromptTarget = null
+                }
+            }
+        )
+    }
+
+    editDotGoalTarget?.let { (accountId, initialGoal) ->
+        EditDotGoalDialog(
+            initialGoal = initialGoal,
+            saving = state.updatingDotGoal,
+            onDismiss = { if (!state.updatingDotGoal) editDotGoalTarget = null },
+            onSave = { nextGoal ->
+                onUpdateDotGoal(accountId, nextGoal) {
+                    editDotGoalTarget = null
+                }
+            }
+        )
     }
 }
 
@@ -976,19 +1297,500 @@ private fun RunActionButton(
 }
 
 @Composable
+private fun MuseFeedTopControls(
+    currentPrompt: String?,
+    regenerating: Boolean,
+    anyBusy: Boolean,
+    onRegenerate: () -> Unit,
+    onEditPrompt: () -> Unit
+) {
+    val palette = ArkColors.current
+    val shape = RoundedCornerShape(16.dp)
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(palette.surface)
+            .border(0.8.dp, palette.hairline, shape)
+            .padding(12.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (regenerating) palette.subtleFill else palette.ink)
+                    .clickable(enabled = !anyBusy, onClick = onRegenerate)
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+            ) {
+                if (regenerating) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.8.dp,
+                        color = palette.accent
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        tint = palette.onInk,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+                Text(
+                    text = tr("重新生成"),
+                    fontSize = 11.5.sp,
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (regenerating) palette.textSecondary else palette.onInk
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(palette.subtleFill)
+                    .clickable(enabled = !anyBusy, onClick = onEditPrompt)
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Edit,
+                    contentDescription = null,
+                    tint = palette.textPrimary,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = tr("编辑提示词"),
+                    fontSize = 11.5.sp,
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.textPrimary
+                )
+            }
+        }
+        currentPrompt?.takeIf { it.isNotBlank() }?.let { prompt ->
+            Text(
+                text = prompt,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                fontFamily = ArkSansFamily,
+                color = palette.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun MuseFeedUnitCard(
+    entry: ResolvedSurfaceEntry,
+    busy: Boolean,
+    anyBusy: Boolean,
+    canDiscussWithTeam: Boolean,
+    onReact: (String) -> Unit,
+    onOpenUrl: (String) -> Unit,
+    onDiscussWithTeam: () -> Unit
+) {
+    val palette = ArkColors.current
+    val item = entry.item
+    val shape = RoundedCornerShape(18.dp)
+    val source = item.feedMeta?.source?.trim()?.takeIf { it.isNotEmpty() }
+        ?: item.badge?.trim()?.takeIf { it.isNotEmpty() }
+        ?: item.subtitle?.trim()?.takeIf { it.isNotEmpty() }
+    val activeReaction = (item.feedMeta?.reaction ?: item.status)?.trim()?.lowercase().orEmpty()
+    val safeUrl = item.url?.trim()?.takeIf { isSafeExternalUrl(it) }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(4.dp, shape, ambientColor = Color.Black.copy(alpha = 0.04f))
+            .clip(shape)
+            .background(palette.surface)
+            .border(0.8.dp, palette.hairline, shape)
+            .padding(14.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            SurfaceProviderBadge(provider = item.provider)
+            if (source != null) {
+                Text(
+                    text = source,
+                    fontSize = 10.sp,
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .clip(CircleShape)
+                        .background(palette.subtleFill)
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            val updatedAt = item.updatedAt
+            if (updatedAt != null && updatedAt > 0L) {
+                Text(
+                    text = formatSurfaceTimestamp(updatedAt),
+                    fontSize = 10.sp,
+                    fontFamily = ArkMonoFamily,
+                    color = palette.textTertiary
+                )
+            }
+        }
+
+        Text(
+            text = item.title.ifBlank { item.id },
+            fontSize = 14.5.sp,
+            lineHeight = 20.sp,
+            fontFamily = ArkSansFamily,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.textPrimary
+        )
+
+        item.body?.trim()?.takeIf { it.isNotEmpty() }?.let { body ->
+            MarkdownMessageBody(
+                raw = body,
+                textColor = palette.textSecondary,
+                onOpenUrl = onOpenUrl
+            )
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+        ) {
+            val liked = activeReaction == "like"
+            val disliked = activeReaction == "dislike"
+            ReactionPill(
+                icon = Icons.Rounded.ThumbUp,
+                contentDescription = tr("赞"),
+                active = liked,
+                busy = busy && liked,
+                enabled = !anyBusy && entry.accountId != null,
+                onClick = { onReact(if (liked) "none" else "like") }
+            )
+            ReactionPill(
+                icon = Icons.Rounded.ThumbDown,
+                contentDescription = tr("减少此类推荐"),
+                active = disliked,
+                busy = busy && disliked,
+                enabled = !anyBusy && entry.accountId != null,
+                onClick = { onReact(if (disliked) "none" else "dislike") }
+            )
+            if (safeUrl != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(palette.subtleFill)
+                        .clickable { onOpenUrl(safeUrl) }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = tr("打开链接"),
+                        fontSize = 11.sp,
+                        fontFamily = ArkSansFamily,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.textPrimary
+                    )
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                        contentDescription = null,
+                        tint = palette.textSecondary,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+            }
+            if (canDiscussWithTeam) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(palette.ink)
+                        .clickable(onClick = onDiscussWithTeam)
+                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Groups,
+                        contentDescription = null,
+                        tint = palette.onInk,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = tr("团队讨论"),
+                        fontSize = 11.sp,
+                        fontFamily = ArkSansFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.onInk
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MuseIdeaFeedCard(
+    entry: ResolvedSurfaceEntry,
+    executingIdeaCardId: String?,
+    busyFeedback: Boolean,
+    anyFeedBusy: Boolean,
+    selectedFeedback: String?,
+    onFeedback: (String) -> Unit,
+    onExecuteIdeaCard: (accountId: String, ideaCardId: String) -> Unit
+) {
+    val palette = ArkColors.current
+    val item = entry.item
+    val accountId = entry.accountId
+    val shape = RoundedCornerShape(18.dp)
+    val isRunning = executingIdeaCardId == item.id
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(4.dp, shape, ambientColor = Color.Black.copy(alpha = 0.04f))
+            .clip(shape)
+            .background(palette.surface)
+            .border(0.8.dp, palette.hairline, shape)
+            .padding(14.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            SurfaceProviderBadge(provider = item.provider)
+            Text(
+                text = tr("灵感卡片"),
+                fontSize = 10.sp,
+                fontFamily = ArkSansFamily,
+                color = palette.textSecondary
+            )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                text = item.title.ifBlank { item.id },
+                fontSize = 14.sp,
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            val sub = item.subtitle?.trim()?.takeIf { it.isNotEmpty() }
+                ?: item.body?.trim()?.takeIf { it.isNotEmpty() }
+            if (sub != null) {
+                Text(
+                    text = sub,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    fontFamily = ArkSansFamily,
+                    color = palette.textSecondary,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (accountId != null && item.id.isNotBlank()) {
+                RunActionButton(
+                    label = tr("执行"),
+                    busy = isRunning,
+                    enabled = executingIdeaCardId == null,
+                    onClick = { onExecuteIdeaCard(accountId, item.id) }
+                )
+                ReactionPill(
+                    icon = Icons.Rounded.ThumbUp,
+                    contentDescription = tr("赞"),
+                    active = selectedFeedback == "like",
+                    busy = busyFeedback && selectedFeedback == "like",
+                    enabled = !anyFeedBusy,
+                    onClick = { onFeedback("like") }
+                )
+                ReactionPill(
+                    icon = Icons.Rounded.ThumbDown,
+                    contentDescription = tr("减少此类推荐"),
+                    active = selectedFeedback == "dislike",
+                    busy = busyFeedback && selectedFeedback == "dislike",
+                    enabled = !anyFeedBusy,
+                    onClick = { onFeedback("dislike") }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReactionPill(
+    icon: ImageVector,
+    contentDescription: String,
+    active: Boolean,
+    busy: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val palette = ArkColors.current
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(if (active) palette.accent.copy(alpha = 0.16f) else palette.subtleFill)
+            .border(
+                0.8.dp,
+                if (active) palette.accent.copy(alpha = 0.45f) else Color.Transparent,
+                CircleShape
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    ) {
+        if (busy) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(13.dp),
+                strokeWidth = 1.6.dp,
+                color = palette.accent
+            )
+        } else {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = if (active) palette.accent else palette.textSecondary,
+                modifier = Modifier.size(14.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun EditFeedPromptDialog(
+    initialPrompt: String,
+    saving: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var draft by remember(initialPrompt) { mutableStateOf(initialPrompt) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = tr("编辑信息流提示词"),
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        text = {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                placeholder = { Text(tr("描述你希望 Muse 信息流关注的主题…"), fontFamily = ArkSansFamily) },
+                minLines = 3,
+                maxLines = 6,
+                enabled = !saving,
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !saving && draft.trim().isNotEmpty(),
+                onClick = { onSave(draft.trim()) }
+            ) {
+                Text(if (saving) tr("保存中…") else tr("保存"))
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !saving, onClick = onDismiss) {
+                Text(tr("取消"))
+            }
+        }
+    )
+}
+
+@Composable
+private fun EditDotGoalDialog(
+    initialGoal: String,
+    saving: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var draft by remember(initialGoal) { mutableStateOf(initialGoal) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = tr("编辑 Dot 长期目标"),
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        text = {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                placeholder = { Text(tr("输入长期目标（留空可清除）…"), fontFamily = ArkSansFamily) },
+                minLines = 3,
+                maxLines = 6,
+                enabled = !saving,
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !saving,
+                onClick = { onSave(draft.trim()) }
+            ) {
+                Text(if (saving) tr("保存中…") else tr("保存"))
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !saving, onClick = onDismiss) {
+                Text(tr("取消"))
+            }
+        }
+    )
+}
+
+@Composable
 private fun GoalsAndProjectsSection(
     entries: List<ResolvedSurfaceEntry>,
+    connectedDotGoalGroup: SyncedSurfaceGroup?,
+    updatingDotGoal: Boolean,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
+    onEditDotGoal: (accountId: String, currentGoal: String) -> Unit,
     onOpenBot: (String) -> Unit,
     onOpenUrl: (String) -> Unit
 ) {
     val palette = ArkColors.current
     val shape = RoundedCornerShape(18.dp)
+    val hasDotGoalItem = entries.any { it.item.provider.equals("dot", ignoreCase = true) && it.item.cardKind == "goal" }
+    val showEmptyDotGoalRow = !hasDotGoalItem && connectedDotGoalGroup != null && !connectedDotGoalGroup.accountId.isNullOrBlank()
     val shown = if (expanded) entries else entries.take(DEFAULT_VISIBLE_GOALS_PROJECTS)
+    val totalCount = entries.size + if (showEmptyDotGoalRow) 1 else 0
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        HomeSectionHeading(title = tr("进行中的目标与项目"), count = entries.size)
+        HomeSectionHeading(title = tr("进行中的目标与项目"), count = totalCount)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -997,9 +1799,83 @@ private fun GoalsAndProjectsSection(
                 .background(palette.surface)
                 .border(0.8.dp, palette.hairline, shape)
         ) {
+            if (showEmptyDotGoalRow) {
+                val dotAccountId = connectedDotGoalGroup!!.accountId!!
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !updatingDotGoal) { onEditDotGoal(dotAccountId, "") }
+                        .padding(horizontal = 14.dp, vertical = 11.dp)
+                ) {
+                    val dotTint = PlatformId.DOT.brandColor()
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(dotTint.copy(alpha = 0.11f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Flag,
+                            contentDescription = null,
+                            tint = dotTint,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = tr("Dot 长期目标"),
+                            fontSize = 13.5.sp,
+                            fontFamily = ArkSansFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = tr("点击设置长期目标"),
+                            fontSize = 11.sp,
+                            fontFamily = ArkSansFamily,
+                            color = palette.textSecondary
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(palette.subtleFill)
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = tr("编辑"),
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = tr("编辑"),
+                            fontSize = 11.sp,
+                            fontFamily = ArkSansFamily,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textPrimary
+                        )
+                    }
+                }
+                if (shown.isNotEmpty()) {
+                    HorizontalDivider(
+                        thickness = 0.6.dp,
+                        color = palette.hairline,
+                        modifier = Modifier.padding(horizontal = 14.dp)
+                    )
+                }
+            }
+
             shown.forEachIndexed { idx, entry ->
                 val item = entry.item
                 val isGoal = item.cardKind == "goal"
+                val isDotGoal = isGoal && item.provider.equals("dot", ignoreCase = true)
+                val dotAccId = if (isDotGoal) entry.accountId else null
                 val safeUrl = item.url?.takeIf { isSafeExternalUrl(it) }
                 val onClick: (() -> Unit)? = when {
                     entry.botId != null -> ({ onOpenBot(entry.botId!!) })
@@ -1015,7 +1891,11 @@ private fun GoalsAndProjectsSection(
                         .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
                         .padding(horizontal = 14.dp, vertical = 11.dp)
                 ) {
-                    val iconTint = if (isGoal) PlatformId.META_MUSE.brandColor() else PlatformId.HARK.brandColor()
+                    val iconTint = when {
+                        isDotGoal -> PlatformId.DOT.brandColor()
+                        isGoal -> PlatformId.META_MUSE.brandColor()
+                        else -> PlatformId.HARK.brandColor()
+                    }
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -1037,11 +1917,15 @@ private fun GoalsAndProjectsSection(
                             fontFamily = ArkSansFamily,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary,
-                            maxLines = 1,
+                            maxLines = if (isDotGoal) 2 else 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val sub = item.subtitle?.trim()?.takeIf { it.isNotEmpty() }
-                            ?: entry.group.botName?.trim()?.takeIf { it.isNotEmpty() }
+                        val sub = if (isDotGoal) {
+                            tr("Dot 长期目标")
+                        } else {
+                            item.subtitle?.trim()?.takeIf { it.isNotEmpty() }
+                                ?: entry.group.botName?.trim()?.takeIf { it.isNotEmpty() }
+                        }
                         if (sub != null) {
                             Text(
                                 text = sub,
@@ -1053,14 +1937,50 @@ private fun GoalsAndProjectsSection(
                             )
                         }
                     }
-                    SurfaceStatusOrBadge(status = item.status, badge = item.badge)
-                    if (onClick != null) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = palette.textTertiary,
-                            modifier = Modifier.size(16.dp)
-                        )
+                    if (dotAccId != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(palette.subtleFill)
+                                .clickable(enabled = !updatingDotGoal) {
+                                    onEditDotGoal(dotAccId, item.body?.takeIf { it.isNotBlank() } ?: item.title)
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            if (updatingDotGoal) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(11.dp),
+                                    strokeWidth = 1.6.dp,
+                                    color = palette.accent
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = tr("编辑"),
+                                    tint = palette.textPrimary,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                            }
+                            Text(
+                                text = tr("编辑"),
+                                fontSize = 11.sp,
+                                fontFamily = ArkSansFamily,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary
+                            )
+                        }
+                    } else {
+                        SurfaceStatusOrBadge(status = item.status, badge = item.badge)
+                        if (onClick != null) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = palette.textTertiary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                 }
 
@@ -1244,9 +2164,18 @@ private fun classifyArtifactVisual(
 ): Triple<ImageVector, Color, String> {
     val mime = item.fileRef?.mimeType?.lowercase().orEmpty()
     val name = (item.fileRef?.name ?: item.title).lowercase()
+    val path = item.fileRef?.path?.lowercase().orEmpty()
     val badge = item.badge?.lowercase().orEmpty()
+    val cardKind = item.cardKind?.lowercase().orEmpty()
+    val isDark = palette.canvas.luminance() < 0.5f
 
     return when {
+        cardKind == "space" || path.startsWith("muse-space://") ->
+            Triple(Icons.Rounded.Language, PlatformId.META_MUSE.brandColor(), "Space · HTML")
+        cardKind == "page" ->
+            Triple(Icons.Rounded.Description, PlatformId.DOT.brandColor(), tr("页面"))
+        item.provider.equals("grok", ignoreCase = true) && (badge == "doc" || cardKind == "artifact") ->
+            Triple(Icons.Rounded.Description, if (isDark) Color(0xFF9AA3B8) else PlatformId.GROK.brandColor(), "DOC")
         !item.fileRef?.inlineHtml.isNullOrBlank() || mime.contains("html") || name.endsWith(".html") || name.endsWith(".htm") || badge == "html" ->
             Triple(Icons.Rounded.Language, palette.prismBlue, "HTML")
         name.contains("slide") || name.endsWith(".pptx") || name.endsWith(".key") || badge.contains("slide") ->
@@ -1483,9 +2412,10 @@ private fun HomeEmptySectionState(
         Text(
             text = when (section) {
                 HomeSurfaceSection.HOME -> tr("当前未检测到 Hark 或 Muse 首页卡片，连接账号后将自动显示。")
-                HomeSurfaceSection.SCHEDULES -> tr("当前暂无 BotArk、Hark 或 Muse 定时任务。")
-                HomeSurfaceSection.FILES -> tr("当前暂无产出物、Hark 资料库或 Muse 文件。")
-                HomeSurfaceSection.MEMORY -> tr("当前暂无 Muse 记忆、技能或连接器记录。")
+                HomeSurfaceSection.FEED -> tr("当前暂无 Muse 信息流或灵感卡片，连接 Muse 账号后将自动显示。")
+                HomeSurfaceSection.SCHEDULES -> tr("当前暂无 BotArk、Hark、Muse 或 Grok 定时任务。")
+                HomeSurfaceSection.FILES -> tr("当前暂无产出物、Muse 空间、Grok 文档、Dot 页面或 Hark 资料库文件。")
+                HomeSurfaceSection.MEMORY -> tr("当前暂无 Muse、Grok 或 Dot 记忆、技能或连接器记录。")
             },
             fontSize = 12.5.sp,
             lineHeight = 18.sp,
@@ -1524,7 +2454,15 @@ private fun HomeEmptySectionState(
 private fun SurfaceGroupCard(
     group: SyncedSurfaceGroup,
     executingIdeaCardId: String?,
+    busyScheduleId: String? = null,
     onExecuteIdeaCard: (accountId: String, ideaCardId: String) -> Unit,
+    onToggleGrokSchedule: (
+        accountId: String,
+        agentId: String,
+        automationId: String,
+        isEnabled: Boolean,
+        isRoutine: Boolean?
+    ) -> Unit = { _, _, _, _, _ -> },
     onOpenBot: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
     onPreviewArtifact: (item: SyncedSurfaceItem, fallbackAccountId: String?) -> Unit
@@ -1617,7 +2555,9 @@ private fun SurfaceGroupCard(
                     groupAccountId = group.accountId,
                     groupBotId = group.botId,
                     executingIdeaCardId = executingIdeaCardId,
+                    busyScheduleId = busyScheduleId,
                     onExecuteIdeaCard = onExecuteIdeaCard,
+                    onToggleGrokSchedule = onToggleGrokSchedule,
                     onOpenBot = onOpenBot,
                     onOpenUrl = onOpenUrl,
                     onPreviewArtifact = onPreviewArtifact
@@ -1637,9 +2577,13 @@ private fun SurfaceGroupCard(
 @Composable
 private fun SurfaceProviderBadge(provider: String) {
     val palette = ArkColors.current
+    val isDark = palette.canvas.luminance() < 0.5f
     val (label, color, platform) = when (provider.lowercase()) {
         "hark" -> Triple("Hark", PlatformId.HARK.brandColor(), PlatformId.HARK)
         "muse" -> Triple("Muse", PlatformId.META_MUSE.brandColor(), PlatformId.META_MUSE)
+        "grok" -> Triple("Grok", if (isDark) Color(0xFF9AA3B8) else PlatformId.GROK.brandColor(), PlatformId.GROK)
+        "dot" -> Triple("Dot", PlatformId.DOT.brandColor(), PlatformId.DOT)
+        "antigravity" -> Triple("Antigravity", PlatformId.ANTIGRAVITY.brandColor(), PlatformId.ANTIGRAVITY)
         else -> Triple("BotArk", palette.accent, null)
     }
     Row(
@@ -1669,7 +2613,15 @@ private fun SurfaceItemRow(
     groupAccountId: String?,
     groupBotId: String?,
     executingIdeaCardId: String?,
+    busyScheduleId: String? = null,
     onExecuteIdeaCard: (accountId: String, ideaCardId: String) -> Unit,
+    onToggleGrokSchedule: (
+        accountId: String,
+        agentId: String,
+        automationId: String,
+        isEnabled: Boolean,
+        isRoutine: Boolean?
+    ) -> Unit = { _, _, _, _, _ -> },
     onOpenBot: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
     onPreviewArtifact: (item: SyncedSurfaceItem, fallbackAccountId: String?) -> Unit
@@ -1678,6 +2630,17 @@ private fun SurfaceItemRow(
     val resolvedBotId = item.botId?.takeIf { it.isNotBlank() } ?: groupBotId?.takeIf { it.isNotBlank() }
     val resolvedAccountId = item.accountId?.takeIf { it.isNotBlank() } ?: groupAccountId?.takeIf { it.isNotBlank() }
     val resolvedUrl = item.url?.trim()?.takeIf { isSafeExternalUrl(it) }
+
+    val scheduleMeta = item.scheduleMeta
+    val grokAgentId = scheduleMeta?.agentId?.trim()?.takeIf { it.isNotEmpty() }
+    val grokAutomationId = scheduleMeta?.automationId?.trim()?.takeIf { it.isNotEmpty() } ?: item.id.takeIf { it.isNotBlank() }
+    val isGrokScheduleToggle = item.provider.equals("grok", ignoreCase = true) &&
+        item.cardKind == "schedule" &&
+        resolvedAccountId != null &&
+        grokAgentId != null &&
+        grokAutomationId != null
+    val isGrokEnabled = !item.status.equals("paused", ignoreCase = true)
+    val isTogglingThisSchedule = isGrokScheduleToggle && busyScheduleId == grokAutomationId
 
     val isPreviewAction = item.actionKind == "preview_file" || item.fileRef != null
     val isExecuteAction = item.actionKind == "execute_idea_card" && resolvedAccountId != null && item.id.isNotBlank()
@@ -1753,6 +2716,47 @@ private fun SurfaceItemRow(
         }
 
         when {
+            isGrokScheduleToggle -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (isGrokEnabled) palette.subtleFill else palette.ink)
+                        .clickable(enabled = busyScheduleId == null) {
+                            onToggleGrokSchedule(
+                                resolvedAccountId!!,
+                                grokAgentId!!,
+                                grokAutomationId!!,
+                                !isGrokEnabled,
+                                scheduleMeta?.isRoutine
+                            )
+                        }
+                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                ) {
+                    if (isTogglingThisSchedule) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.8.dp,
+                            color = palette.accent
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (isGrokEnabled) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            tint = if (isGrokEnabled) palette.textPrimary else palette.onInk,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = if (isGrokEnabled) tr("暂停") else tr("启用"),
+                            fontSize = 11.sp,
+                            fontFamily = ArkSansFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isGrokEnabled) palette.textPrimary else palette.onInk
+                        )
+                    }
+                }
+            }
             isExecuteAction -> {
                 RunActionButton(
                     label = tr("执行"),

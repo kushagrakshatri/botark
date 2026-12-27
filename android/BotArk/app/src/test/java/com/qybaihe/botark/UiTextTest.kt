@@ -467,4 +467,41 @@ class UiTextTest {
         assertEquals("パネルスタイルの読み込みに失敗（HTTP 400）", ja("加载面板样式失败（HTTP 400）"))
         assertEquals("패널 스타일을 불러오지 못했어요(HTTP 400)", ko("加载面板样式失败（HTTP 400）"))
     }
+
+    @Test
+    fun unifiedFeedSpacesAndGrokDotSurfaceStringsTranslateAcrossLocales() {
+        val plainSamples = listOf(
+            "信息流", "Muse 信息流", "Muse 灵感卡片", "灵感卡片", "重新生成",
+            "编辑提示词", "编辑信息流提示词", "赞", "减少此类推荐",
+            "团队讨论", "讨论信息流话题", "编辑", "Dot 长期目标", "编辑 Dot 长期目标",
+            "点击设置长期目标", "暂停", "启用", "页面", "已开始重新生成信息流",
+            "信息流提示词已更新", "已提交反馈", "执行信息流操作失败",
+            "已启用定时任务", "已暂停定时任务", "切换定时任务失败",
+            "Dot 目标已更新", "Dot 目标已清除", "更新 Dot 目标失败"
+        )
+        for (zh in plainSamples) {
+            val e = en(zh)
+            val j = ja(zh)
+            val k = ko(zh)
+            assertTrue("EN should translate $zh", e != zh)
+            assertTrue("JA should translate $zh", j != zh)
+            assertTrue("KO should translate $zh", k != zh)
+            assertTrue("KO should not equal JA for $zh", k != j)
+        }
+        assertEquals("Saving…", en("保存中…"))
+        assertEquals("保存中…", ja("保存中…"))
+        assertEquals("저장 중…", ko("保存中…"))
+        assertEquals("Feed", en("信息流"))
+        assertEquals("フィード", ja("信息流"))
+        assertEquals("피드", ko("信息流"))
+        assertEquals("Discuss with Team", en("团队讨论"))
+        assertEquals("Page", en("页面"))
+        assertEquals("Pause", en("暂停"))
+        assertEquals("Enable", en("启用"))
+        assertEquals("Couldn't run feed action (HTTP 502)", en("执行信息流操作失败（HTTP 502）"))
+        assertEquals("フィード操作の実行に失敗（HTTP 502）", ja("执行信息流操作失败（HTTP 502）"))
+        assertEquals("피드 작업을 실행하지 못했어요(HTTP 502)", ko("执行信息流操作失败（HTTP 502）"))
+        assertEquals("Couldn't toggle schedule (HTTP 500)", en("切换定时任务失败（HTTP 500）"))
+        assertEquals("Couldn't update Dot goal (HTTP 400)", en("更新 Dot 目标失败（HTTP 400）"))
+    }
 }

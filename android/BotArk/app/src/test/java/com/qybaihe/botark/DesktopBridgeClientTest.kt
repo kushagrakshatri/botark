@@ -862,6 +862,135 @@ class DesktopBridgeClientTest {
         assertTrue(unauthDeleteBot.unauthorized)
     }
 
+    @Test
+    fun buildsAndInvokesMuseFeedActionGrokScheduleToggleAndDotGoalRoutes() {
+        val urlBridge = bridgeResponding { 200 }
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces?section=feed",
+            urlBridge.surfacesUrl(desktop, "feed")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/muse-feed-action",
+            urlBridge.museFeedActionUrl(desktop)
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/grok-schedule-toggle",
+            urlBridge.grokScheduleToggleUrl(desktop)
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/dot-goal",
+            urlBridge.dotGoalUrl(desktop)
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/file-preview?provider=grok&accountId=acc_g&agentId=ag_1&path=grokstore%3A%2F%2Fs1%2Fnotes.md&name=notes.md",
+            urlBridge.filePreviewUrl(
+                desktop = desktop,
+                provider = "grok",
+                accountId = "acc_g",
+                path = "grokstore://s1/notes.md",
+                name = "notes.md",
+                agentId = "ag_1"
+            )
+        )
+
+        val feedBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/muse-feed-action") 200 else 404 },
+            responseBody = { """{"ok":true,"prompt":"AI systems","message":"Feed prompt updated"}""" }
+        )
+        val feedResp = runBlocking {
+            feedBridge.runMuseFeedAction(
+                desktop = desktop,
+                accountId = "acc_muse",
+                kind = "update_prompt",
+                prompt = "AI systems"
+            )
+        }
+        assertTrue(feedResp.ok)
+        assertEquals("AI systems", feedResp.prompt)
+        val feedReq = commands.last()
+        assertEquals("POST", feedReq.method)
+        assertEquals("Bearer test-token", feedReq.header("Authorization"))
+        assertEquals(
+            JsonObject(
+                mapOf(
+                    "accountId" to JsonPrimitive("acc_muse"),
+                    "kind" to JsonPrimitive("update_prompt"),
+                    "prompt" to JsonPrimitive("AI systems")
+                )
+            ),
+            Json.parseToJsonElement(bodyOf(feedReq))
+        )
+
+        val grokBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/grok-schedule-toggle") 200 else 404 },
+            responseBody = { """{"ok":true,"isEnabled":false,"message":"Schedule paused"}""" }
+        )
+        val grokResp = runBlocking {
+            grokBridge.toggleGrokSchedule(
+                desktop = desktop,
+                accountId = "acc_grok",
+                agentId = "ag_1",
+                automationId = "auto_7",
+                isEnabled = false,
+                isRoutine = true
+            )
+        }
+        assertTrue(grokResp.ok)
+        assertEquals(false, grokResp.isEnabled)
+        val grokReq = commands.last()
+        assertEquals("POST", grokReq.method)
+        assertEquals("Bearer test-token", grokReq.header("Authorization"))
+        assertEquals(
+            JsonObject(
+                mapOf(
+                    "accountId" to JsonPrimitive("acc_grok"),
+                    "agentId" to JsonPrimitive("ag_1"),
+                    "automationId" to JsonPrimitive("auto_7"),
+                    "isEnabled" to JsonPrimitive(false),
+                    "isRoutine" to JsonPrimitive(true)
+                )
+            ),
+            Json.parseToJsonElement(bodyOf(grokReq))
+        )
+
+        val dotBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/dot-goal") 200 else 404 },
+            responseBody = { """{"ok":true,"goal":"Ship v1","message":"Goal updated"}""" }
+        )
+        val dotResp = runBlocking {
+            dotBridge.updateDotGoal(desktop = desktop, accountId = "acc_dot", goal = "Ship v1")
+        }
+        assertTrue(dotResp.ok)
+        assertEquals("Ship v1", dotResp.goal)
+        val dotReq = commands.last()
+        assertEquals("POST", dotReq.method)
+        assertEquals("Bearer test-token", dotReq.header("Authorization"))
+        assertEquals(
+            JsonObject(
+                mapOf(
+                    "accountId" to JsonPrimitive("acc_dot"),
+                    "goal" to JsonPrimitive("Ship v1")
+                )
+            ),
+            Json.parseToJsonElement(bodyOf(dotReq))
+        )
+
+        val unauthFeed = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).runMuseFeedAction(desktop, "acc_muse", "regenerate") }
+        }
+        assertTrue(unauthFeed.unauthorized)
+
+        val unauthGrok = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).toggleGrokSchedule(desktop, "acc_grok", "ag_1", "auto_1", true) }
+        }
+        assertTrue(unauthGrok.unauthorized)
+
+        val unauthDot = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).updateDotGoal(desktop, "acc_dot", "Goal") }
+        }
+        assertTrue(unauthDot.unauthorized)
+    }
+
     private fun bridgeResponding(
         responseBody: (Request) -> String = { "" },
         status: (Request) -> Int
