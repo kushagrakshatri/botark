@@ -14,6 +14,7 @@ import {
   overlayTeamStateOnMobileRoom,
   overlayTeamStatesOnMobileRooms
 } from '../team/projection'
+import { KeyedThrottler } from '../team/throttle'
 import type { TeamRoomState } from '@shared/teamEngine'
 import { hostname, networkInterfaces } from 'node:os'
 import { join } from 'node:path'
@@ -482,6 +483,9 @@ export class MobileSyncServer {
   private wss: WebSocketServer | null = null
   private lifecycle = Promise.resolve<unknown>(undefined)
   private heartbeat: ReturnType<typeof setInterval> | null = null
+  private readonly teamBroadcastThrottler = new KeyedThrottler<void>(250, () => {
+    this.broadcastSnapshot()
+  })
   private port: number | null = null
   private hosts: string[] = []
   private pairToken: string | null = null
@@ -771,6 +775,7 @@ export class MobileSyncServer {
   private async stopListening(): Promise<MobileSyncStateView> {
     if (this.heartbeat) clearInterval(this.heartbeat)
     this.heartbeat = null
+    this.teamBroadcastThrottler.dispose()
     this.sockets.clear()
     if (this.wss) {
       for (const ws of this.wss.clients) ws.terminate()
@@ -938,7 +943,7 @@ export class MobileSyncServer {
     this.broadcastSnapshot(decisions !== undefined && cappedPatch.decisions ? { ...cappedPatch, decisions } : cappedPatch)
   }
 
-  /** Push a main-process TeamEngine room state update directly to connected mobile clients. */
+  /** Push a main-process TeamEngine room state update to connected mobile clients (throttled ~250ms). */
   syncTeamRoomState(engineState: TeamRoomState): void {
     const rooms = this.latestSnapshot.rooms
     if (!rooms || rooms.length === 0) return
@@ -954,7 +959,21 @@ export class MobileSyncServer {
       rooms: nextRooms,
       updatedAtMs: Date.now()
     }
-    this.broadcastSnapshot()
+    this.teamBroadcastThrottler.push('snapshot', undefined)
+  }
+
+  /** Remove a deleted team room from the latest mobile snapshot immediately. */
+  removeTeamRoom(roomId: string): void {
+    const rooms = this.latestSnapshot.rooms
+    if (!rooms || rooms.length === 0) return
+    const nextRooms = rooms.filter((r) => r.id !== roomId)
+    if (nextRooms.length === rooms.length) return
+    this.latestSnapshot = {
+      ...this.latestSnapshot,
+      rooms: nextRooms,
+      updatedAtMs: Date.now()
+    }
+    this.teamBroadcastThrottler.push('snapshot', undefined, { immediate: true })
   }
 
   private rememberKnownDecisions(): void {

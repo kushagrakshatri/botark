@@ -1,4 +1,9 @@
-import { getTeamEngine, setTeamEngineMobileObserver } from '../team/teamIpc'
+import {
+  getTeamEngine,
+  setTeamEngineMobileDeletedObserver,
+  setTeamEngineMobileObserver
+} from '../team/teamIpc'
+import type { TeamEngine } from '../team/engine'
 import { nativeDisplayCopy } from '../nativeDisplayCopy'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -1566,6 +1571,77 @@ function collectDirectHermesCredentials(): DirectHermesCredential[] {
   return out
 }
 
+/**
+ * Routes mobile relay room commands to TeamEngine ONCE when the room is owned by TeamEngine,
+ * without double-firing by also forwarding to the renderer.
+ */
+export function dispatchMobileCommand(
+  command: MobileRelayCommand,
+  team: Pick<TeamEngine, 'getState' | 'handleIntent' | 'isRoomDeleted'> | null,
+  forwardToRenderer: (cmd: MobileRelayCommand) => void
+): void {
+  if (team && 'roomId' in command && typeof command.roomId === 'string') {
+    if (team.isRoomDeleted(command.roomId)) {
+      return
+    }
+    const teamState = team.getState(command.roomId)
+    if (teamState) {
+      if (command.kind === 'stopRoom') {
+        void team.handleIntent({
+          type: 'freeze_room',
+          roomId: command.roomId,
+          reason: 'Stopped from mobile'
+        })
+        return
+      }
+      if (command.kind === 'markRoomGoalDone') {
+        void team.handleIntent({
+          type: 'mark_done',
+          roomId: command.roomId,
+          reason: 'Marked done from mobile'
+        })
+        return
+      }
+      if (command.kind === 'continueRoomGoal') {
+        void team.handleIntent({
+          type: 'continue_goal',
+          roomId: command.roomId
+        })
+        return
+      }
+    }
+  }
+  forwardToRenderer(command)
+}
+
+/**
+ * Routes mobile room messages directly to TeamEngine for active team rooms,
+ * rejects messages to deleted rooms with 404, and forwards non-team rooms to the renderer.
+ */
+export async function handleMobileSendRoomMessage(
+  command: MobileRoomSendCommand,
+  team: Pick<TeamEngine, 'getState' | 'handleIntent' | 'isRoomDeleted'> | null,
+  forwardToRenderer: (cmd: MobileRoomSendCommand) => Promise<MobileSendResult>
+): Promise<MobileSendResult> {
+  if (team?.isRoomDeleted(command.roomId)) {
+    return { ok: false, status: 404, message: 'Room has been deleted' }
+  }
+  const teamState = team?.getState(command.roomId)
+  if (team && teamState) {
+    const text = command.text.trim()
+    if (!text) return { ok: false, status: 400, message: 'Message text is required' }
+    void team.handleIntent({
+      type: 'user_message',
+      roomId: command.roomId,
+      messageId: command.clientMessageId,
+      author: 'User',
+      text
+    })
+    return { ok: true, messageId: command.clientMessageId }
+  }
+  return forwardToRenderer(command)
+}
+
 function ensureServer(): MobileSyncServer {
   if (!syncServer) {
     syncServer = new MobileSyncServer({
@@ -1574,39 +1650,13 @@ function ensureServer(): MobileSyncServer {
       getDirectCredentials: collectDirectHermesCredentials,
       getTeamRoomState: (roomId) => getTeamEngine()?.getState(roomId) ?? null,
       onCommand: (command) => {
-        const team = getTeamEngine()
-        if (team && 'roomId' in command && typeof command.roomId === 'string') {
-          const teamState = team.getState(command.roomId)
-          if (teamState) {
-            if (command.kind === 'stopRoom') {
-              void team.handleIntent({ type: 'freeze_room', roomId: command.roomId, reason: 'Stopped from mobile' })
-            } else if (command.kind === 'markRoomGoalDone') {
-              void team.handleIntent({ type: 'mark_done', roomId: command.roomId, reason: 'Marked done from mobile' })
-            } else if (command.kind === 'continueRoomGoal') {
-              void team.handleIntent({ type: 'continue_goal', roomId: command.roomId })
-            }
-          }
-        }
-        dispatchCommandToRenderer(command)
+        dispatchMobileCommand(command, getTeamEngine(), dispatchCommandToRenderer)
       },
       onSendMessage: (command) => dispatchSendToRenderer(MOBILE_SYNC_CHANNELS.sendCommand, command),
-      onSendRoomMessage: async (command) => {
-        const team = getTeamEngine()
-        const teamState = team?.getState(command.roomId)
-        if (team && teamState) {
-          const text = command.text.trim()
-          if (!text) return { ok: false, status: 400, message: 'Message text is required' }
-          void team.handleIntent({
-            type: 'user_message',
-            roomId: command.roomId,
-            messageId: command.clientMessageId,
-            author: 'User',
-            text
-          })
-          return { ok: true, messageId: command.clientMessageId }
-        }
-        return dispatchSendToRenderer(MOBILE_SYNC_CHANNELS.sendRoomCommand, command)
-      },
+      onSendRoomMessage: (command) =>
+        handleMobileSendRoomMessage(command, getTeamEngine(), (cmd) =>
+          dispatchSendToRenderer(MOBILE_SYNC_CHANNELS.sendRoomCommand, cmd)
+        ),
       onSendConclusion: dispatchSendConclusionToRenderer,
       onCreateRoom: dispatchCreateRoomToRenderer,
       onDecideDecision: dispatchDecideDecisionToRenderer,
@@ -1628,6 +1678,9 @@ function ensureServer(): MobileSyncServer {
     })
     setTeamEngineMobileObserver((state) => {
       syncServer?.syncTeamRoomState(state)
+    })
+    setTeamEngineMobileDeletedObserver((roomId) => {
+      syncServer?.removeTeamRoom(roomId)
     })
   }
   return syncServer
