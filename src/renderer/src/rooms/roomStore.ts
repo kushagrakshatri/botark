@@ -497,7 +497,7 @@ export function appendSpontaneousBotMessage(
 ): void {
   const body = text.trim()
   if (!body) return
-  const progressOnly = checkpointMarker(body) === 'checkpoint' || /^(?:progress|status):/i.test(body)
+  const progressOnly = checkpointMarker(body) === 'checkpoint' || /^\[TOOL\]|^(?:progress|status):/i.test(body)
   const state = useRooms.getState()
   const candidateRooms = state.rooms.filter((room) => {
     if (correlation?.roomId && room.id !== correlation.roomId) return false
@@ -559,7 +559,7 @@ export function appendSpontaneousBotMessage(
           text: body
         })
       }
-      return { ...next, board: completed }
+      return { ...next, board: completed !== next.board && completed.checkpoint?.resumeRound !== undefined ? { ...completed, checkpoint: { ...completed.checkpoint, resumeTriggerId: post.id } } : completed }
     })
     if (completionTarget?.roomId === room.id) void resumeSettledTeam(room.id)
   }
@@ -2146,7 +2146,6 @@ async function runRoomLoop(
       }))
     }
     run.finish()
-    void resumeSettledTeam(id)
   }
 }
 
@@ -2463,8 +2462,8 @@ async function resumeSettledTeam(id: string): Promise<void> {
   const board = room?.board
   const round = board?.checkpoint?.resumeRound
   const lead = room?.members.find((m) => m.botId === board?.leadBotId)
-  const trigger = room?.messages.at(-1)
-  if (!room || !board || !lead || !isMemberHealthyForTeamWave(lead) || !trigger || round === undefined || board.phase === 'done' ||
+  const trigger = room?.messages.find((message) => message.id === board?.checkpoint?.resumeTriggerId) ?? room?.messages.at(-1)
+  if (!room || room.mode !== 'team' || room.coordinatorId || !board || !lead || !isMemberHealthyForTeamWave(lead) || !trigger || round === undefined || board.phase === 'done' ||
       board.checkpoint?.kind !== 'checkpoint' || board.items.some((i) => i.taskId === board.taskId && i.status === 'background')) return
   update(id, (r) => r.board ? { ...r, board: { ...r.board, checkpoint: undefined } } : r)
   const run = createRoomRun(id, roomSlackDestination(room))

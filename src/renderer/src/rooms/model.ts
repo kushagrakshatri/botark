@@ -171,6 +171,7 @@ export interface RoomBoardCheckpoint {
   reasons: string[]
   /** Resume only after correlated background work settles; keeps the original round budget. */
   resumeRound?: number
+  resumeTriggerId?: string
 }
 
 export interface CollabRoom {
