@@ -250,6 +250,20 @@ const MAX_COMPILED_MENTION_ROSTERS = 32
 const compiledMentionMatchers = new Map<string, RegExp | undefined>()
 let lastMentionRoster: CompiledMentionRoster | undefined
 
+function shortMentionAliases(normalizedName: string): string[] {
+  const aliases = new Set<string>()
+  const dotIdx = normalizedName.indexOf('·')
+  const beforeDot = dotIdx > 0 ? normalizedName.slice(0, dotIdx).trim() : ''
+  if (beforeDot) aliases.add(beforeDot)
+  for (const base of [normalizedName, beforeDot]) {
+    if (!base) continue
+    const stripped = base.replace(/ bot$/u, '').trim()
+    if (stripped && stripped !== base) aliases.add(stripped)
+  }
+  aliases.delete(normalizedName)
+  return [...aliases]
+}
+
 function compileMentionRoster(members: ReadonlyArray<RoomMember>): CompiledMentionRoster {
   if (
     lastMentionRoster &&
@@ -260,12 +274,23 @@ function compileMentionRoster(members: ReadonlyArray<RoomMember>): CompiledMenti
   }
 
   const byName = new Map<string, RoomMember>()
+  const aliasCandidates = new Map<string, RoomMember | null>()
   let signature = ''
   for (let i = 0; i < members.length; i++) {
     const member = members[i]!
     const name = normalizeMentionName(member.name)
     if (name && !byName.has(name)) byName.set(name, member)
+    if (name) {
+      for (const alias of shortMentionAliases(name)) {
+        const existing = aliasCandidates.get(alias)
+        if (existing === undefined) aliasCandidates.set(alias, member)
+        else if (existing && existing.botId !== member.botId) aliasCandidates.set(alias, null)
+      }
+    }
     signature += `${member.botId.length}:${member.botId}${member.name.length}:${member.name};`
+  }
+  for (const [alias, member] of aliasCandidates) {
+    if (member && !byName.has(alias)) byName.set(alias, member)
   }
 
   let matcher: RegExp | undefined
@@ -405,6 +430,99 @@ function directHandoff(text: string, members: ReadonlyArray<RoomMember>): RoomMe
   }
 }
 
+const LEAD_ATTRIBUTION_BEFORE_RE =
+  /(?:^|[\s(,:;—–-])(?:per|by|from|via|thanks(?: to)?|thank you|cc|(?:verified|confirmed|flagged|noted|reported|found|checked|reviewed|drafted|handled|owned|claimed|sent|submitted|audited|caught|spotted|shared)\s+by|agreed\s+with|according\s+to)\s*$/iu
+const LEAD_HOLD_AFTER_RE =
+  /^[*_]*[\s,:;—–-]*(?:(?:please|can|should|will|to)\s+)?(?:hold\b|stand(?:ing)?\s+by\b|stay\s+off\b|wait\b|pause\b|don['’]t\s+(?:send|act|run|post|reply)\b|do\s+not\s+(?:send|act|run|post|reply)\b|no\s+action\s+needed\b)/iu
+const LEAD_DEFERRED_START_RE =
+  /^(?:(?:after|once|when)\b[^:\r\n]{0,80}:|(?:next(?:\s+step)?|later|upcoming|scheduled|pending|if\s+needed|on\s+(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?))\s*:)/iu
+const LEAD_ASK_USER_BEFORE_RE =
+  /(?:^|[\s,;—–-])(?:(?:do\s+you\s+)?want|would\s+you\s+(?:like|want)|should|shall|let\s+me\s+know\s+if\s+you\s+want)\s+$/iu
+const LEAD_SCHEDULED_AFTER_RE =
+  /\b(?:scheduled\s+for|standing\s+by|retries?\b[^.\r\n]{0,60}\b(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b)/iu
+
+function sentenceBounds(text: string, index: number): { start: number; end: number } {
+  const lineStart = text.lastIndexOf('\n', index - 1) + 1
+  const nextNl = text.indexOf('\n', index)
+  const lineEnd = nextNl >= 0 ? nextNl : text.length
+  const line = text.slice(lineStart, lineEnd)
+  const rel = index - lineStart
+  let startRel = 0
+  let endRel = line.length
+  const boundaryRe = /[.!?。！？](?=\s|$)/gu
+  for (const m of line.matchAll(boundaryRe)) {
+    const after = m.index + m[0].length
+    if (after <= rel) startRel = after
+    else {
+      endRel = after
+      break
+    }
+  }
+  return { start: lineStart + startRel, end: lineStart + endRel }
+}
+
+function stripLeadingListAndEmphasis(text: string): string {
+  return text
+    .replace(/^[\p{Zs}\t]*(?:[-*+•]|\d+[.)])[\p{Zs}\t]+/u, '')
+    .replace(/^[\p{Zs}\t]*[*_]+/u, '')
+    .trimStart()
+}
+
+function actionableTeamLeadMentionIds(text: string, roster: ReadonlyArray<RoomMember>): string[] {
+  const segments = splitMentionSegments(text, roster)
+  const seen = new Set<string>()
+  const result: string[] = []
+  let offset = 0
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!
+    const start = offset
+    const end = offset + seg.text.length
+    offset = end
+    if (!seg.member) continue
+    const { start: sentStart, end: sentEnd } = sentenceBounds(text, start)
+    const sentenceBefore = text.slice(sentStart, start)
+    const sentenceAfter = text.slice(end, sentEnd)
+    const cleanSentence = stripLeadingListAndEmphasis(text.slice(sentStart, sentEnd)).replace(/[*_]+/g, '')
+    const semiBeforeIdx = sentenceBefore.lastIndexOf(';')
+    const clauseBefore = semiBeforeIdx >= 0 ? sentenceBefore.slice(semiBeforeIdx + 1) : sentenceBefore
+    const nextSegStart = i + 1 < segments.length && segments[i + 1]!.member ? end : undefined
+    let clauseAfter = nextSegStart !== undefined ? '' : sentenceAfter
+    const semiAfterIdx = clauseAfter.indexOf(';')
+    if (semiAfterIdx >= 0) clauseAfter = clauseAfter.slice(0, semiAfterIdx)
+    // Trim clauseAfter at the start of the next mention in the same sentence so a hold on peer B
+    // never suppresses an actionable assignment to peer A.
+    let nextMentionOffset = end
+    for (let j = i + 1; j < segments.length; j++) {
+      if (segments[j]!.member) {
+        if (nextMentionOffset < sentEnd) {
+          clauseAfter = text.slice(end, Math.min(nextMentionOffset, end + clauseAfter.length))
+        }
+        break
+      }
+      nextMentionOffset += segments[j]!.text.length
+    }
+
+    const beforeNoEmphasis = clauseBefore.replace(/[*_]+$/u, '')
+    const isParenthetical = /\([*_]*[\p{Zs}\t]*$/u.test(clauseBefore) && /^[\p{Zs}\t]*[*_]*\)/u.test(sentenceAfter)
+    const isAttribution = LEAD_ATTRIBUTION_BEFORE_RE.test(beforeNoEmphasis)
+    const isHold = LEAD_HOLD_AFTER_RE.test(clauseAfter)
+    const isDeferredStart =
+      LEAD_DEFERRED_START_RE.test(cleanSentence) ||
+      LEAD_DEFERRED_START_RE.test(stripLeadingListAndEmphasis(clauseBefore).replace(/[*_]+/g, ''))
+    const isAskUser = LEAD_ASK_USER_BEFORE_RE.test(beforeNoEmphasis)
+    const isScheduled = LEAD_SCHEDULED_AFTER_RE.test(clauseAfter)
+
+    if (isParenthetical || isAttribution || isHold || isDeferredStart || isAskUser || isScheduled) {
+      continue
+    }
+    if (!seen.has(seg.member.botId)) {
+      seen.add(seg.member.botId)
+      result.push(seg.member.botId)
+    }
+  }
+  return result
+}
+
 type RoomReply =
   | { kind: 'tool'; text: string }
   | { kind: 'final'; text: string }
@@ -435,7 +553,9 @@ export function classifyRoomReply(reply: string, speakerId: string, roster: Room
   if (!canDelegate) return { kind: 'post', text, botIds: [] }
   const botIds = handoff
     ? handoff.botIds.filter((id) => roster.some((m) => m.botId === id))
-    : mentions(text, roster).map((m) => m.botId)
+    : isTeam && isTeamLead
+      ? actionableTeamLeadMentionIds(text, roster)
+      : mentions(text, roster).map((m) => m.botId)
   return { kind: 'post', text, botIds }
 }
 

@@ -41,7 +41,7 @@ describe('classifyTeamBrief', () => {
     ['the link is broken, fix the app', 'full'],
     ['where is the link?', 'quick'],
     ['working in background?', 'quick'],
-    ["so what's the decision here? i think I have credits I mean that's the reason I got the phone", 'quick'],
+    ["so what's the decision here? i think I have credits I mean that's the reason I got the phone", 'followup'],
     ['why did you get stuc', 'quick'],
     ["but that's exactly I want y'all to do : find a hack/strategize how to go about this", 'followup'],
     ['fix it, refer to the chats i have had so far and fix the gaps', 'followup'],
@@ -58,6 +58,94 @@ describe('classifyTeamBrief', () => {
   it('always runs a full kickoff for the first brief in a room', () => {
     expect(classifyTeamBrief('yup go ahead', false)).toBe('full')
     expect(classifyTeamBrief('done?', false)).toBe('full')
+  })
+
+  it('defaults open-goal conversational replies to followup while preserving continue, quick, and explicit fresh goals', () => {
+    const open = board({
+      brief: 'Unlock Harsh AT&T phone 669-340-9846 and settle SplitWise',
+      phase: 'executing',
+      leadBotId: 'bot_dot',
+      checkpoint: { kind: 'needs_user', at: 1, reasons: ['Which app should I check?'] }
+    })
+    const openFollowups = [
+      'Whatsapp',
+      'there. you go: 123456',
+      'try 1234 or 5678',
+      'got the SplitWise settled with him',
+      "just received the code, that code went to Panya's number",
+      "he's asking for wireless code now, what is that?",
+      "so what's the decision here? i think I have credits I mean that's the reason I got the phone",
+      'yes retry the unlock and draft a message for Harsh, check his recent Whatsapp',
+      "even his old number didn't work",
+      'still the same AT&T error',
+      'also my passcode is 4321',
+      "it's asking for a 6-digit PIN now",
+      "that's the wrong number",
+      'send it to Harsh',
+      'text him the draft',
+      'retry it now',
+      'check his recent Whatsapp messages'
+    ]
+    for (const msg of openFollowups) {
+      expect(classifyTeamBrief(msg, open), msg).toBe('followup')
+    }
+    expect(classifyTeamBrief('yup go ahead', open)).toBe('continue')
+    expect(classifyTeamBrief('done yet?', open)).toBe('quick')
+    expect(classifyTeamBrief("what's the decision?", open)).toBe('quick')
+    expect(classifyTeamBrief("so what's the next step?", open)).toBe('quick')
+    expect(classifyTeamBrief('why did you get stuc', open)).toBe('quick')
+    expect(classifyTeamBrief('[NEW TASK] plan a trip to Japan', open)).toBe('full')
+    expect(classifyTeamBrief('@all weigh in on this', open)).toBe('full')
+    expect(classifyTeamBrief('what should we improve next for collaboration?', open)).toBe('full')
+  })
+
+  it('routes post-done referential and topic-overlapping follow-ups while keeping unrelated questions as full kickoffs', () => {
+    const doneBoard = board({
+      brief: 'Unlock Harsh AT&T phone 669-340-9846 and settle SplitWise',
+      phase: 'done',
+      leadBotId: 'bot_dot',
+      items: [
+        { id: 'i1', ownerBotId: 'bot_grok', ownerName: 'Grok Bot', summary: 'Submitted AT&T unlock request and checked Panya code', status: 'done', updatedAt: 2 }
+      ]
+    })
+    const recentMessages: Array<Pick<RoomMessage, 'text' | 'authorBotId'>> = [
+      { authorBotId: 'bot_dot', text: 'Drafted the WhatsApp message for Harsh about SplitWise and the 6-digit wireless passcode.' },
+      { authorBotId: 'bot_grok', text: 'The verification code went to Panya number on AT&T.' }
+    ]
+
+    const postDoneFollowups = [
+      'got the SplitWise settled with him',
+      "just received the code, that code went to Panya's number",
+      "he's asking for wireless code now, what is that?",
+      'yes retry the unlock and draft a message for Harsh, check his recent Whatsapp',
+      "so what's the decision here? i think I have credits I mean that's the reason I got the phone",
+      "even his old number didn't work",
+      'still his account is locked',
+      'also the WhatsApp draft needs updating',
+      "it's asking for a PIN now",
+      "that's the wrong phone number",
+      "they're asking for a port-out PIN",
+      'send it to Harsh',
+      'forward that to him',
+      'unlock it with the 6-digit passcode',
+      'check his recent Whatsapp'
+    ]
+    for (const msg of postDoneFollowups) {
+      expect(classifyTeamBrief(msg, doneBoard, recentMessages), msg).toBe('followup')
+    }
+
+    const unrelatedAfterDone = [
+      'what should I have for lunch?',
+      'actually, what should we have for lunch?',
+      'what should we improve next for collaboration?',
+      'anything else to improve? specifically in terms of collaboration?',
+      'what do you all think about the platform?',
+      '[NEW TASK] unlock a different phone'
+    ]
+    for (const msg of unrelatedAfterDone) {
+      expect(classifyTeamBrief(msg, doneBoard, recentMessages), msg).toBe('full')
+    }
+    expect(classifyTeamBrief('the link is broken, fix the app', true)).toBe('full')
   })
 })
 
@@ -132,6 +220,52 @@ describe('claims', () => {
 
   it('leaves boards without claims unchanged on reload (older clients)', () => {
     expect(normalizeRoomBoard(board())).not.toHaveProperty('claims')
+  })
+
+  it('skips non-claims and completed-status echoes in extractClaims', () => {
+    const text = [
+      'Claim: none',
+      'Claim: none needed (read-only analysis)',
+      'Claim: n/a',
+      'Claim: N/A — just reviewing',
+      'Claim: swap the BotArk app, done',
+      'Claim: swap the BotArk app (done)',
+      '[CLAIM] audit auth — done',
+      'Claim: push branch feat/continuity'
+    ].join('\n')
+    expect(extractClaims(text)).toEqual({
+      claims: ['push branch feat/continuity'],
+      releases: []
+    })
+  })
+
+  it('does not let one peer record a claim explicitly attributed to another member', () => {
+    const museAttribution = applyClaims(
+      [],
+      'bot_muse',
+      'Muse · Muse',
+      [
+        '[CLAIM] WhatsApp send to Harsh — @Hark · Kush',
+        'Claim: AT&T unlock retry - @Grok Bot',
+        'Claim: review bill for @Dot'
+      ].join('\n'),
+      10
+    )
+    expect(museAttribution.claims).toEqual([])
+    expect(museAttribution.conflicts).toEqual([])
+
+    // Self-attribution (full or short name) still records under the speaker.
+    const harkSelf = applyClaims(
+      [],
+      'bot_hark',
+      'Hark · Kush',
+      [
+        '[CLAIM] WhatsApp send to Harsh — @Hark · Kush',
+        'Claim: follow up on SplitWise - @Hark'
+      ].join('\n'),
+      11
+    )
+    expect(harkSelf.claims.map((c) => c.ownerBotId)).toEqual(['bot_hark', 'bot_hark'])
   })
 })
 

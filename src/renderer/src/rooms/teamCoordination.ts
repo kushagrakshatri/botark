@@ -30,34 +30,53 @@ function wordCount(text: string): number {
  * Short go-aheads continue the previous task; short status questions get one answer.
  * Only applies when the room already has a task in progress or just finished.
  */
-const FRESH_GOAL_RE = /^(?:\[NEW TASK\]|\[NEW GOAL\]|(?:new|different|unrelated|separate) (?:task|goal|topic|question)|(?:switch|change) (?:topics?|subjects?)|(?:start|move on to) (?:a |another )?(?:new|different|unrelated) (?:task|goal|topic))/i
-const REFERENTIAL_RE = /\b(?:that(?:'s| is) (?:what|exactly|why)|(?:this|that|the same|previous|earlier|last) (?:task|goal|discussion|conversation|answer|proposal|plan|decision|approach|issue|problem|gap|step)|(?:fix|resolve|retry|finish|implement|continue|revisit|do|check|explain|clarify|verify|correct) (?:it|that|this|those|the same)|(?:as|like) (?:you|we) (?:said|discussed|agreed|planned)|(?:refer|look|go) (?:back|to) (?:the |our |my )?(?:earlier|previous|last|chats?|conversation)|(?:why|how) did (?:you|we) (?:get|stop|miss|forget))\b/i
+const FRESH_GOAL_RE =
+  /^(?:\[NEW TASK\]|\[NEW GOAL\]|(?:new|different|unrelated|separate) (?:task|goal|topic|question)|(?:switch|change) (?:topics?|subjects?)|(?:start|move on to) (?:a |another )?(?:new|different|unrelated) (?:task|goal|topic)|what should we (?:improve|build|work on|tackle|focus on|explore) next\b|anything else to (?:improve|build|work on|tackle)\b)/i
+const REFERENTIAL_RE =
+  /(?:^(?:yes|yeah|yep|yup|ok(?:ay)?)[,\s]+|^(?:even|still|also)\s+(?:his|her|their|its|the|my)\b|^(?:it['’]?s|that['’]?s|he['’]s|she['’]s|they['’]re)\s+|\b(?:send|post|forward|share|text|email|message|draft|unlock|retry|run|apply|try|use|ship|merge|push)\s+(?:it|that|this|them|him|her)\b|\bthat(?:'s| is) (?:what|exactly|why)\b|\b(?:this|that|the same|previous|earlier|last) (?:task|goal|discussion|conversation|answer|proposal|plan|decision|approach|issue|problem|gap|step)\b|\b(?:fix|resolve|retry|finish|implement|continue|revisit|do|check|explain|clarify|verify|correct) (?:it|that|this|those|the same)\b|\b(?:as|like) (?:you|we) (?:said|discussed|agreed|planned)\b|\b(?:refer|look|go) (?:back|to) (?:the |our |my )?(?:earlier|previous|last|chats?|conversation)\b|\b(?:why|how) did (?:you|we) (?:get|stop|miss|forget)\b)/i
 const STATUS_PREFIX_RE = /^(?:so[ ,]+)?what(?:'s| is) (?:the|our) (?:decision|conclusion|next step)\b|^why did (?:you|we|the team) get stu(?:ck|c)\b/i
-const TOPIC_STOP = new Set('about actually after also and any are been before but can could did does doing for from get got have here how into just less like make more much now only other our please should some than that the their them then there these they thing things this those through too use want was were what when where which who why will with would you your'.split(' '))
+const FOLLOWUP_PRONOUN_RE = /\b(?:he|him|his|she|her|hers|they|them|their|it|its|that|those|this|these)\b/i
+const TOPIC_STOP = new Set(
+  'about actually after again already also always and another any anything are around ask asked asking back because been before being both but can check checked checking come could did does doing done each else even everything explain find first for from get give going good got great had has have help her here him his how into its just keep know last less let like look looking made make may maybe mean might more most much must need needed needs never new next not nothing now off okay old one only other our out over own please put really right said same say saying says see send sent set she should since some something still such sure take tell than thank thanks that the their them then there these they thing things think this those through time told too try trying two until update use used using very wait waiting want was way were well went what when where which while who why will with work working would yeah yes you your'.split(' ')
+)
 function topicTerms(text: string): Set<string> {
-  return new Set((text.toLowerCase().match(/[a-z0-9][a-z0-9-]{2,}/g) ?? []).filter((term) => !TOPIC_STOP.has(term)))
+  return new Set((text.toLowerCase().match(/[a-z0-9][a-z0-9&-]{2,}/g) ?? []).filter((term) => !TOPIC_STOP.has(term)))
 }
-/** Route explicit continuations and context-dependent corrections, while keeping unrelated
- * requests and explicit fresh goals separate. Topic overlap is conservative: two
- * distinctive words or an exact quoted entity are needed, and only while the goal is open.
+/** Route explicit continuations and context-dependent replies to the active lead, while keeping
+ * unmistakably unrelated requests and explicit fresh goals separate.
  * This is deterministic routing, not action authorization. */
-export function classifyTeamBrief(text: string, prior: boolean | RoomBoard | undefined): TeamBriefKind {
+export function classifyTeamBrief(
+  text: string,
+  prior: boolean | RoomBoard | undefined,
+  recentMessages?: ReadonlyArray<Pick<RoomMessage, 'text' | 'authorBotId'>>
+): TeamBriefKind {
   if (!prior) return 'full'
   const trimmed = text.trim()
-  if (!trimmed || FRESH_GOAL_RE.test(trimmed)) return 'full'
+  if (!trimmed || FRESH_GOAL_RE.test(trimmed) || WHOLE_TEAM_RE.test(trimmed)) return 'full'
   const words = wordCount(trimmed)
-  const referential = REFERENTIAL_RE.test(trimmed)
-  const wholeTeam = WHOLE_TEAM_RE.test(trimmed)
-  if (!wholeTeam && (STATUS_PREFIX_RE.test(trimmed))) return 'quick'
-  if (!wholeTeam && words <= 8 && CONTINUE_RE.test(trimmed) && !trimmed.endsWith('?')) return 'continue'
+  if (words <= 8 && CONTINUE_RE.test(trimmed) && !trimmed.endsWith('?')) return 'continue'
+  const statusPrefix = STATUS_PREFIX_RE.test(trimmed)
+  if (words <= 10 && statusPrefix) return 'quick'
   const asksSomething = trimmed.endsWith('?') || /^(?:where|is|are|did|has|have|was|any)\b/i.test(trimmed)
-  if (!wholeTeam && words <= 10 && asksSomething && QUICK_STATUS_RE.test(trimmed)) return 'quick'
-  if (referential) return 'followup'
-  if (typeof prior === 'object' && prior.phase !== 'done') {
+  if (words <= 10 && asksSomething && QUICK_STATUS_RE.test(trimmed)) return 'quick'
+  if (typeof prior === 'object' && prior.phase !== 'done') return 'followup'
+  if (statusPrefix || REFERENTIAL_RE.test(trimmed)) return 'followup'
+  if (typeof prior === 'object') {
     const terms = topicTerms(trimmed)
-    const previousTerms = topicTerms(prior.brief)
-    const shared = [...terms].filter((term) => previousTerms.has(term))
-    if (shared.length >= 2) return 'followup'
+    if (terms.size > 0) {
+      const priorSources = [
+        prior.brief,
+        ...prior.items.slice(-8).map((item) => item.summary),
+        ...(recentMessages ?? []).slice(-8).map((m) => m.text)
+      ]
+      const priorTerms = new Set<string>()
+      for (const source of priorSources) {
+        for (const term of topicTerms(source)) priorTerms.add(term)
+      }
+      const shared = [...terms].filter((term) => priorTerms.has(term))
+      if (shared.length >= 2) return 'followup'
+      if (shared.length >= 1 && FOLLOWUP_PRONOUN_RE.test(trimmed)) return 'followup'
+    }
   }
   return 'full'
 }
@@ -137,7 +156,45 @@ function pickByRecency(
 
 const CLAIM_LINE_RE = /^[\p{Zs}\t]*(?:\[CLAIM\]|claim(?:ing)?\s*:)[\p{Zs}\t]*[:：-]?[\p{Zs}\t]*(.+)$/iu
 const RELEASE_LINE_RE = /^[\p{Zs}\t]*(?:\[RELEASE\]|release(?:d)?\s*:)[\p{Zs}\t]*[:：-]?[\p{Zs}\t]*(.+)$/iu
+const NON_CLAIM_RE = /^(?:none\b|n\/a\b|na\b|nothing\b|no (?:action|claim|claims)\b)/i
+const COMPLETED_CLAIM_RE =
+  /(?:[,;—–-]\s*(?:done|completed|finished|complete)\.?|\((?:done|completed|finished|complete)\)\.?|\[(?:done|completed|finished|complete)\]\.?)$/i
+const CLAIM_ATTRIBUTION_RE = /(?:(?:\s*[—–-]|\s+for)\s+)[@＠]([^\r\n,;()]+)/iu
 const STOP_WORDS = new Set(['the', 'a', 'an', 'to', 'of', 'and', 'on', 'in', 'for', 'my', 'your', 'i', 'will', 'now', 'it', 'this'])
+
+function normalizeClaimOwner(name: string): string {
+  return name.normalize('NFC').replace(/[\p{Zs}\t]+/gu, ' ').replace(/ *[·•・] */g, '·').trim().toLowerCase()
+}
+
+function claimOwnerNames(name: string): Set<string> {
+  const full = normalizeClaimOwner(name)
+  const names = new Set<string>()
+  if (!full) return names
+  names.add(full)
+  const dotIdx = full.indexOf('·')
+  const beforeDot = dotIdx > 0 ? full.slice(0, dotIdx).trim() : ''
+  if (beforeDot) names.add(beforeDot)
+  for (const base of [full, beforeDot]) {
+    if (!base) continue
+    const stripped = base.replace(/ bot$/u, '').trim()
+    if (stripped) names.add(stripped)
+  }
+  return names
+}
+
+function isAttributedToAnotherMember(label: string, ownerName: string): boolean {
+  const match = CLAIM_ATTRIBUTION_RE.exec(label)
+  if (!match) return false
+  const rawTarget = match[1]!.replace(/[.!?]+$/u, '').trim()
+  const normTarget = normalizeClaimOwner(rawTarget)
+  if (!normTarget) return false
+  const ownerForms = claimOwnerNames(ownerName)
+  if (ownerForms.has(normTarget)) return false
+  for (const form of ownerForms) {
+    if (normTarget.startsWith(`${form} `) || normTarget.startsWith(`${form}·`)) return false
+  }
+  return true
+}
 
 /** Normalizes a claim label so "Swap the app" and "swap app now" share one key. */
 export function claimKey(label: string): string {
@@ -171,7 +228,10 @@ export function extractClaims(text: string): ExtractedClaims {
     const claim = CLAIM_LINE_RE.exec(line)
     if (claim) {
       const label = claim[1]!.trim().slice(0, MAX_CLAIM_LABEL_CHARS)
-      if (claimKey(label)) claims.push(label)
+      const cleaned = label.replace(/^[*_`"'“”‘’]+|[*_`"'“”‘’]+$/g, '').trim()
+      if (cleaned && !NON_CLAIM_RE.test(cleaned) && !COMPLETED_CLAIM_RE.test(cleaned) && claimKey(label)) {
+        claims.push(label)
+      }
       continue
     }
     const release = RELEASE_LINE_RE.exec(line)
@@ -205,6 +265,7 @@ export function applyClaims(
     next = next.filter((c) => !(c.key === key && c.ownerBotId === ownerBotId))
   }
   for (const label of claims) {
+    if (isAttributedToAnotherMember(label, ownerName)) continue
     const key = claimKey(label)
     const held = next.find((c) => c.key === key)
     if (held && held.ownerBotId !== ownerBotId) {

@@ -1110,3 +1110,52 @@ it('excludes Hermes from default collaboration squads while prioritizing the 5 c
   expect(adminRoom.members.map((m) => m.botId)).toContain('dot-1')
   expect(adminRoom.members.map((m) => m.botId)).toContain('ag-1')
 })
+
+it('resolves unambiguous short-name @mention aliases while skipping ambiguous prefixes and preserving mention boundaries', () => {
+  const realTeamRoster: RoomMember[] = [
+    { botId: 'bot_dot', accountId: 'acc_dot', platform: 'dot', name: 'Dot · kushagrakshatri16@gmail.com', cursor: 0 },
+    { botId: 'bot_muse', accountId: 'acc_muse', platform: 'meta-muse', name: 'Muse · Muse', cursor: 0 },
+    { botId: 'bot_hark', accountId: 'acc_hark', platform: 'hark', name: 'Hark · Kush', cursor: 0 },
+    { botId: 'bot_grok', accountId: 'acc_grok', platform: 'grok', name: 'Grok Bot', cursor: 0 }
+  ]
+
+  expect(mentions('@Dot check the bill and ask @Muse, @Hark, and @Grok', realTeamRoster).map((m) => m.botId)).toEqual([
+    'bot_dot',
+    'bot_muse',
+    'bot_hark',
+    'bot_grok'
+  ])
+
+  // Longest-first still prefers exact full name over short alias.
+  const fullSegments = splitMentionSegments('@Grok Bot and @Dot · kushagrakshatri16@gmail.com', realTeamRoster)
+  expect(fullSegments.filter((s) => s.member).map((s) => ({ text: s.text, id: s.member!.botId }))).toEqual([
+    { text: '@Grok Bot', id: 'bot_grok' },
+    { text: '@Dot · kushagrakshatri16@gmail.com', id: 'bot_dot' }
+  ])
+
+  // Boundary protections remain intact for short aliases.
+  const ignoredText = [
+    '@Dot · unknown-agent @Muse · other',
+    'x@Dot.io @Dot.io @DotExtra @GrokExtra',
+    'https://example.com/@Dot `@Muse`',
+    '> @Hark',
+    '```',
+    '@Grok',
+    '```'
+  ].join('\n')
+  expect(mentions(ignoredText, realTeamRoster)).toEqual([])
+
+  // Ambiguous prefix (two members share `Muse · ...`) must NOT register `@Muse`.
+  expect(mentions('@Muse check this', issueRoster)).toEqual([])
+  expect(mentions('@Muse · Admin check this', issueRoster).map((m) => m.botId)).toEqual(['admin'])
+
+  // Exact full-name member wins over another member's derived short alias.
+  const exactVsSuffix: RoomMember[] = [
+    { botId: 'bot_grok_exact', accountId: 'a1', platform: 'grok', name: 'Grok', cursor: 0 },
+    { botId: 'bot_grok_bot', accountId: 'a2', platform: 'grok', name: 'Grok Bot', cursor: 0 }
+  ]
+  expect(mentions('@Grok and @Grok Bot', exactVsSuffix).map((m) => m.botId)).toEqual([
+    'bot_grok_exact',
+    'bot_grok_bot'
+  ])
+})

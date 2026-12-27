@@ -108,7 +108,7 @@ describe('E2E: Team mode handoff, artifact evidence, and dispatch lease final ga
     electronHarness.cleanup()
   })
 
-  it('attaches verificationNotes when same-goal lease is active or PR claim mismatches, and clears them once released with matching evidence', async () => {
+  it('holds [FINAL] as checkpoint when same-goal lease is active or PR claim mismatches, and closes once released with matching evidence', async () => {
     // 1. Start real local ephemeral loopback Dispatch MCP server with isolated temp store.
     const allowTarget = { accountId: 'acc_lead', agentId: makeBotArkDispatchAgentId('bot_lead') }
     await ipc({ op: 'setAllowlist', targets: [allowTarget] })
@@ -286,16 +286,17 @@ describe('E2E: Team mode handoff, artifact evidence, and dispatch lease final ga
       ])
     )
 
-    // Same-goal active lease closes Lead's [FINAL] cleanly as done while attaching non-blocking verificationNotes.
-    expect(afterBrief1.board?.phase).toBe('done')
-    expect(afterBrief1.board?.checkpoint).toBeUndefined()
-    expect(afterBrief1.board?.verificationNotes).toEqual([
+    // Same-goal active lease holds Lead's [FINAL] as a checkpoint instead of closing as done.
+    expect(afterBrief1.board?.phase).not.toBe('done')
+    expect(afterBrief1.board?.checkpoint?.kind).toBe('checkpoint')
+    expect(afterBrief1.board?.checkpoint?.reasons).toEqual([
       'Peer holds the lock on pull_request:org/repo#42 (merging PR #42)'
     ])
+    expect(afterBrief1.board?.verificationNotes).toBeUndefined()
+    expect(afterBrief1.finalId).toBeUndefined()
     const brief1Last = afterBrief1.messages.at(-1)!
-    expect(afterBrief1.finalId).toBe(brief1Last.id)
-    expect(brief1Last.text.startsWith('[CHECKPOINT]')).toBe(false)
-    expect(brief1Last.final).toBe(true)
+    expect(brief1Last.text.startsWith('[CHECKPOINT]')).toBe(true)
+    expect(brief1Last.final).toBeUndefined()
 
     // 4. Release the same-goal lease via real MCP release_resource; unrelated lease stays active.
     const released = parseToolResult(
@@ -315,7 +316,7 @@ describe('E2E: Team mode handoff, artifact evidence, and dispatch lease final ga
       { key: 'pull_request:org/repo#999', scope: unrelatedScope }
     ])
 
-    // 5. Same-task routed follow-up with a mismatched PR claim (#99 instead of recorded #42) closes as done with verificationNotes.
+    // 5. Same-task routed follow-up with a mismatched PR claim (#99 instead of recorded #42) is held as a checkpoint.
     calledBy.length = 0
     await submitBrief(room.id, 'go ahead')
 
@@ -323,15 +324,16 @@ describe('E2E: Team mode handoff, artifact evidence, and dispatch lease final ga
     expect(calledBy).toEqual(['bot_lead'])
     expect(afterMismatch.board?.taskId).toBe(taskId)
     expect(afterMismatch.board?.brief).toBe('@Lead coordinate PR #42')
-    expect(afterMismatch.board?.phase).toBe('done')
-    expect(afterMismatch.board?.checkpoint).toBeUndefined()
-    expect(afterMismatch.board?.verificationNotes).toEqual(['done claim without recorded evidence'])
+    expect(afterMismatch.board?.phase).not.toBe('done')
+    expect(afterMismatch.board?.checkpoint?.kind).toBe('checkpoint')
+    expect(afterMismatch.board?.checkpoint?.reasons).toEqual(['done claim without recorded evidence'])
+    expect(afterMismatch.board?.verificationNotes).toBeUndefined()
+    expect(afterMismatch.finalId).toBeUndefined()
     const mismatchLast = afterMismatch.messages.at(-1)!
-    expect(afterMismatch.finalId).toBe(mismatchLast.id)
-    expect(mismatchLast.text.startsWith('[CHECKPOINT]')).toBe(false)
-    expect(mismatchLast.final).toBe(true)
+    expect(mismatchLast.text.startsWith('[CHECKPOINT]')).toBe(true)
+    expect(mismatchLast.final).toBeUndefined()
 
-    // 6. Same-task routed follow-up with matching PR #42 evidence closes cleanly with verificationNotes cleared, ignoring the unrelated-scope lease.
+    // 6. Same-task routed follow-up with matching PR #42 evidence closes cleanly as done, ignoring the unrelated-scope lease.
     calledBy.length = 0
     await submitBrief(room.id, 'proceed')
 

@@ -34,6 +34,7 @@ import {
   appendSpontaneousBotMessage,
   continueRoomGoal,
   forwardCorrelatedRoomReply,
+  isTeamProgressOnly,
   markRoomGoalDone,
   flushRoomPersistence,
   setRoomTaskLead,
@@ -1182,5 +1183,333 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(peerPrompt).toContain(sentinelEnd)
     expect(peerPrompt).toContain(longBrief)
     expect(peerPrompt).not.toContain('[truncated')
+  })
+
+  it('routes substantive followup answers during needs_user to the owning lead while still blocking status pings and crash-recovery followups', async () => {
+    const called: Array<{ botId: string; text: string }> = []
+    let turn = 0
+    setupTeamRoom({
+      roster: makeRoster().slice(0, 3),
+      handler: async (member, msg) => {
+        called.push({ botId: member.botId, text: msg.text })
+        turn++
+        if (turn === 1) return '[NEEDS YOU]\nWhich app and code should I use?'
+        return '[FINAL]\nGot it, proceeding with your details.'
+      }
+    })
+
+    await submitBrief('room_team', '@Dot unlock Harsh phone')
+    const taskId = useRooms.getState().rooms[0]!.board!.taskId
+    expect(useRooms.getState().rooms[0]!.board?.checkpoint?.kind).toBe('needs_user')
+
+    // Status ping stays blocked.
+    called.length = 0
+    await submitBrief('room_team', 'done yet?')
+    expect(called).toEqual([])
+    expect(useRooms.getState().rooms[0]!.board?.checkpoint?.kind).toBe('needs_user')
+
+    // Substantive user answer routes directly to the owning lead and keeps the same taskId.
+    called.length = 0
+    await submitBrief('room_team', 'there. you go: 123456')
+    expect(called.map((c) => c.botId)).toEqual(['bot_dot'])
+    expect(useRooms.getState().rooms[0]!.board?.taskId).toBe(taskId)
+    expect(useRooms.getState().rooms[0]!.board?.phase).toBe('done')
+
+    // Re-enter needs_user with a longer status+context answer (> 10 words).
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.board
+          ? {
+              ...r,
+              board: {
+                ...r.board,
+                phase: 'executing',
+                checkpoint: { kind: 'needs_user', at: Date.now(), reasons: ['Confirm credits'] }
+              }
+            }
+          : r
+      )
+    }))
+    called.length = 0
+    await submitBrief(
+      'room_team',
+      "so what's the decision here? i think I have credits I mean that's the reason I got the phone"
+    )
+    expect(called.map((c) => c.botId)).toEqual(['bot_dot'])
+    expect(useRooms.getState().rooms[0]!.board?.taskId).toBe(taskId)
+
+    // Crash-recovery resumeDispatch still blocks followup answers.
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.board
+          ? {
+              ...r,
+              board: {
+                ...r.board,
+                phase: 'executing',
+                resumeDispatch: { taskId, triggerId: 't1', leadBotId: 'bot_dot', round: 1 },
+                checkpoint: { kind: 'needs_user', at: Date.now(), reasons: ['Interrupted continuation'] }
+              }
+            }
+          : r
+      )
+    }))
+    called.length = 0
+    await submitBrief('room_team', 'there. you go: 123456')
+    expect(called).toEqual([])
+  })
+
+  it('strips unambiguous short-alias @mention prefixes cleanly in directMentionPrefix', async () => {
+    const roster: RoomMember[] = [
+      { botId: 'bot_dot', accountId: 'acc_dot', platform: 'dot', name: 'Dot · kushagrakshatri16@gmail.com', cursor: 0 },
+      { botId: 'bot_muse', accountId: 'acc_muse', platform: 'meta-muse', name: 'Muse · Muse', cursor: 0 },
+      { botId: 'bot_hark', accountId: 'acc_hark', platform: 'hark', name: 'Hark · Kush', cursor: 0 }
+    ]
+    const called: string[] = []
+    let turn = 0
+    setupTeamRoom({
+      roster,
+      handler: async (member) => {
+        called.push(member.botId)
+        turn++
+        return turn === 1 ? '[NEEDS YOU]\nApprove AT&T check?' : '[FINAL]\nChecked the bill.'
+      }
+    })
+
+    // Short alias `@Dot` elects `Dot · kushagrakshatri16@gmail.com` directly without kickoff.
+    await submitBrief('room_team', '@Dot check the bill')
+    expect(called).toEqual(['bot_dot'])
+    const taskId = useRooms.getState().rooms[0]!.board!.taskId
+
+    // `@Dot done yet?` strips `@Dot` -> classified as `quick` -> blocked by needs_user!
+    called.length = 0
+    await submitBrief('room_team', '@Dot done yet?')
+    expect(called).toEqual([])
+
+    // `@Dot yes go ahead` strips `@Dot` -> classified as `continue` -> dispatches to Dot, preserving taskId!
+    called.length = 0
+    await submitBrief('room_team', '@Dot yes go ahead')
+    expect(called).toEqual(['bot_dot'])
+    expect(useRooms.getState().rooms[0]!.board?.taskId).toBe(taskId)
+  })
+
+  it('filters non-actionable attribution, hold, and deferred mentions for Team Lead prose while preserving real handoffs and explicit [HANDOFF]', () => {
+    const roster: RoomMember[] = [
+      { botId: 'bot_hark', accountId: 'acc_hark', platform: 'hark', name: 'Hark · Kush', cursor: 0 },
+      { botId: 'bot_muse', accountId: 'acc_muse', platform: 'meta-muse', name: 'Muse · Muse', cursor: 0 },
+      { botId: 'bot_dot', accountId: 'acc_dot', platform: 'dot', name: 'Dot · kushagrakshatri16@gmail.com', cursor: 0 },
+      { botId: 'bot_grok', accountId: 'acc_grok', platform: 'grok', name: 'Grok Bot', cursor: 0 }
+    ]
+    const teamRoom: CollabRoom = {
+      id: 'room_guard',
+      title: 'Guard',
+      brief: 'AT&T unlock',
+      members: roster,
+      mode: 'team',
+      limit: 8,
+      messages: [],
+      board: {
+        taskId: 't1',
+        brief: 'AT&T unlock',
+        leadBotId: 'bot_hark',
+        phase: 'executing',
+        wave: 1,
+        items: [],
+        decisions: [],
+        openQuestions: [],
+        updatedAt: 1
+      }
+    }
+
+    // Real imperative & direct-question handoffs preserved (including short aliases).
+    expect(
+      classifyRoomReply(
+        '@Muse, please run 36-month totals... @Dot, can an existing account get the new-line price? @Grok, the Dec 21 recap is still missing.',
+        'bot_hark',
+        roster,
+        teamRoom
+      )
+    ).toMatchObject({ kind: 'post', botIds: ['bot_muse', 'bot_dot', 'bot_grok'] })
+
+    expect(
+      classifyRoomReply('@Grok Bot, any September SplitPay or Zelle from him?', 'bot_hark', roster, teamRoom)
+    ).toMatchObject({ kind: 'post', botIds: ['bot_grok'] })
+
+    // Actionable handoff + hold directive: routes ONLY to Grok, not Muse.
+    expect(
+      classifyRoomReply(
+        '@Grok Bot, post any AT&T payoff or SplitPay emails you found. @Muse hold the draft until I report.',
+        'bot_hark',
+        roster,
+        teamRoom
+      )
+    ).toMatchObject({ kind: 'post', botIds: ['bot_grok'] })
+
+    // Deferred, scheduled, asking-user, hold, and attribution mentions route to [].
+    for (const nonActionable of [
+      'Next: @Grok Bot retries the unlock Mon Dec 28 at 5:30 PM PT.',
+      'After he ports: @Grok Bot does cleanup, @Muse reviews.',
+      'Once he confirms: @Muse sends the message.',
+      'Later: @Dot verifies the credit.',
+      'When the unlock clears: @Grok Bot closes the ticket.',
+      'Want @Muse to draft the WhatsApp?',
+      'Should @Grok Bot retry tomorrow?',
+      'Confirmed by @Dot, verified by @Grok Bot, agreed with @Muse, noted by @Dot, flagged by @Grok (@Muse).',
+      'Per @Dot and from @Grok Bot, the payoff is $0.',
+      '@Muse stand by. @Dot stay off. @Grok wait.',
+      '@Grok Bot is scheduled for Mon Dec 28. @Muse is standing by.'
+    ]) {
+      expect(classifyRoomReply(nonActionable, 'bot_hark', roster, teamRoom), nonActionable).toMatchObject({
+        kind: 'post',
+        botIds: []
+      })
+    }
+
+    // Explicit [HANDOFF] always bypasses the prose filter.
+    expect(
+      classifyRoomReply('[HANDOFF] ["bot_muse"]\nWant @Muse to draft the WhatsApp?', 'bot_hark', roster, teamRoom)
+    ).toMatchObject({ kind: 'post', botIds: ['bot_muse'] })
+
+    // Auto mode is never altered by the Team Lead filter.
+    const autoRoom: CollabRoom = { ...teamRoom, mode: 'auto', board: undefined }
+    expect(
+      classifyRoomReply('Next: @Grok Bot retries Mon Dec 28.', 'bot_hark', roster, autoRoom)
+    ).toMatchObject({ kind: 'post', botIds: ['bot_grok'] })
+  })
+
+  it('detects all real Grok progress acks in isTeamProgressOnly without false positives on short completed answers', () => {
+    const realAcks = [
+      "Submitting the unlock request for `669-340-9846` on the live AT&T page now (4-digit passcode first, 6-digit fallback only if rejected; stopping immediately if both fail). I'll report the confirmation number or exact AT&T response in a couple of minutes.",
+      'Setting up the Monday, Dec 28 AT&T unlock retry routine and pulling together the drafts for Harsh now.',
+      'Reviewing `fix/team-continuity` (`1ebd58e`) for state-machine and restart races now.',
+      "I'm auditing the auth flow now.",
+      "Let me trace the restart race.",
+      'One moment, comparing the two bills.'
+    ]
+    for (const ack of realAcks) {
+      expect(isTeamProgressOnly(ack), ack).toBe(true)
+    }
+
+    const notProgress = [
+      'Confirmed: routine is active for Mon, Dec 28.',
+      "Done. The PIN's made and good until Dec 30.",
+      'Yes, August is still open.',
+      '[NEEDS YOU]\nNeed your passcode.',
+      '[FINAL]\nAll checks passed.',
+      'I have the relevant details.',
+      'Checking complete — found 2 issues.',
+      'Reviewing https://github.com/org/repo/pull/10 now.',
+      'Line 1\nLine 2'
+    ]
+    for (const msg of notProgress) {
+      expect(isTeamProgressOnly(msg), msg).toBe(false)
+    }
+
+    // Any rich payload prevents progress-only classification even if the text looks like an ack.
+    expect(isTeamProgressOnly('Checking the screenshot now.', true)).toBe(false)
+  })
+
+  it('preserves media, widgets, and richWidgets on late correlated replies (including payload-only replies)', async () => {
+    const roster = makeRoster().slice(0, 3)
+    const media = [{ kind: 'image' as const, path: 'grokatt://unlock/receipt.png', name: 'receipt.png' }]
+    const widgets = [{ kind: 'option' as const, widgetId: 'w1', options: ['Mon 5:30 PM'], buttonStyle: 'dotted_lines' as const, baseVersion: 1 }]
+    const richWidgets = [{ kind: 'grok_form' as const, widgetId: 'rw1', formKind: 'secret-request' as const, entryId: 'e1', title: 'Passcode', fields: [] }]
+
+    let leadCalls = 0
+    setupTeamRoom({
+      roster,
+      handler: async (member) => {
+        if (member.botId === 'bot_dot') {
+          leadCalls++
+          return leadCalls === 1 ? '[HANDOFF] ["bot_hark"]\nSubmit unlock.' : '[FINAL]\nDone.'
+        }
+        throw new AdapterError('no-reply', 'Timed out waiting for Hark')
+      }
+    })
+
+    await submitBrief('room_team', '@Dot submit unlock')
+    const parked = useRooms.getState().rooms[0]!.board!.items.find((i) => i.ownerBotId === 'bot_hark')!
+    expect(parked.status).toBe('background')
+
+    // Even if text looks like a progress ack, carrying rich payload completes the item and preserves attachments!
+    expect(
+      forwardCorrelatedRoomReply(
+        'acc_hark',
+        parked.sessionId,
+        'Checking the receipt attached.',
+        'late_rich_1',
+        undefined,
+        { media, widgets, richWidgets }
+      )
+    ).toBe(true)
+
+    const roomAfter = useRooms.getState().rooms[0]!
+    const lateMsg = roomAfter.messages.find((m) => m.sourceMessageId === 'late_rich_1')
+    expect(lateMsg).toBeDefined()
+    expect(lateMsg?.media).toEqual(media)
+    expect(lateMsg?.widgets).toEqual(widgets)
+    expect(lateMsg?.richWidgets).toEqual(richWidgets)
+    expect(roomAfter.board?.items.find((i) => i.ownerBotId === 'bot_hark')?.status).toBe('done')
+    await vi.waitFor(() => expect(useRooms.getState().rooms[0]?.board?.phase).toBe('done'))
+
+    // Payload-only late reply (empty text) is also accepted and completes a background item.
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) => ({
+        ...r,
+        board: {
+          ...r.board!,
+          phase: 'executing',
+          items: [
+            {
+              id: 'bg_payload_only',
+              ownerBotId: 'bot_hark',
+              ownerName: 'Hark',
+              summary: 'Working in background',
+              status: 'background',
+              taskId: r.board!.taskId,
+              attemptId: 'att_payload_only',
+              sessionId: parked.sessionId,
+              updatedAt: Date.now()
+            }
+          ]
+        }
+      }))
+    }))
+    expect(
+      forwardCorrelatedRoomReply('acc_hark', parked.sessionId, '', 'late_payload_only', undefined, { media })
+    ).toBe(true)
+    const roomPayloadOnly = useRooms.getState().rooms[0]!
+    const payloadOnlyMsg = roomPayloadOnly.messages.find((m) => m.sourceMessageId === 'late_payload_only')
+    expect(payloadOnlyMsg?.media).toEqual(media)
+    expect(roomPayloadOnly.board?.items.find((i) => i.id === 'bg_payload_only')?.status).toBe('done')
+  })
+
+  it('preserves rich payloads when a correlated callback arrives before timeout parks its conversation', async () => {
+    const roster = makeRoster().slice(0, 3)
+    const richWidgets = [{ kind: 'grok_form' as const, widgetId: 'rw1', formKind: 'secret-request' as const, entryId: 'e1', title: 'Passcode', fields: [] }]
+    let leadCalls = 0
+    setupTeamRoom({
+      roster,
+      handler: async (member, message) => {
+        if (member.botId === 'bot_dot') {
+          return ++leadCalls === 1 ? '[HANDOFF] ["bot_hark"]\nSend card.' : '[FINAL]\nCard received.'
+        }
+        expect(
+          forwardCorrelatedRoomReply(
+            member.accountId,
+            message.sessionId,
+            'Checking form attached.',
+            'early_rich',
+            message.conversationId,
+            { richWidgets }
+          )
+        ).toBe(true)
+        throw new AdapterError('no-reply', 'Timed out waiting for provider')
+      }
+    })
+    await submitBrief('room_team', '@Dot send card')
+    const earlyMsg = useRooms.getState().rooms[0]!.messages.find((m) => m.sourceMessageId === 'early_rich')
+    expect(earlyMsg?.richWidgets).toEqual(richWidgets)
+    expect(useRooms.getState().rooms[0]!.board?.phase).toBe('done')
   })
 })

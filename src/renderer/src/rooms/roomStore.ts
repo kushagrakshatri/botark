@@ -31,6 +31,7 @@ import {
   roomFailureNotice,
   roomNoticeMember,
   roomRecipient,
+  splitMentionSegments,
   stripFinalPrefix,
   isDefaultCollabPlatform,
   supportsCollabRooms,
@@ -484,18 +485,42 @@ const roomById = (id: string) => useRooms.getState().rooms.find((r) => r.id === 
 
 const forwardedSpontaneousRefs = new Set<string>()
 
+const TEAM_PROGRESS_MAX_CHARS = 360
+const TEAM_PROGRESS_REJECT_RE =
+  /\[(?:FINAL|HANDOFF|TOOL|NEEDS[ _-]?YOU|DECISION|ARTIFACT|QUESTION)\]|(?:https?|grok(?:att|store|doc)):\/\/|\r?\n|\b(?:done|finished|confirmed|verified|sent|found|attached|here (?:is|are)|closed)\b/i
+const TEAM_PROGRESS_GERUND_VERBS =
+  '(?:working\\s+on|checking|looking(?:\\s+(?:into|at|up|for))?|searching|researching|submitting|setting\\s+up|reviewing|auditing|inspecting|tracing|verifying|investigating|pulling|gathering|analy[sz]ing|testing|building|packaging|staging|running|starting|preparing|drafting|retrying|fetching|opening|loading|reading|comparing|compiling|scheduling|creating|generating)'
+const TEAM_PROGRESS_BASE_VERBS =
+  '(?:work\\s+on|check|look(?:\\s+(?:into|at|up|for))?|search|research|submit|set\\s+up|review|audit|inspect|trace|verify|investigate|pull|gather|analy[sz]e|test|build|package|stage|run|start|prepare|draft|retry|fetch|open|load|read|compare|compile|schedule|create|generate)'
+const TEAM_PROGRESS_OPENING_RE = new RegExp(
+  `^(?:(?:ok(?:ay)?|sure|got it|copy that|roger|alright)[,.\\s—–-]+)?(?:${TEAM_PROGRESS_GERUND_VERBS}|on it|one moment|hang on|i(?:['’]m|\\s+am)\\s+(?:${TEAM_PROGRESS_GERUND_VERBS}|on it)|(?:let me|i(?:['’]ll|\\s+will))\\s+${TEAM_PROGRESS_BASE_VERBS})\\b`,
+  'i'
+)
+
 // A provider can finish an acknowledgement bubble while its actual work is ongoing.
-function isTeamProgressOnly(text: string, hasPayload = false): boolean {
+export function isTeamProgressOnly(text: string, hasPayload = false): boolean {
   const body = text.trim()
   if (!body || hasPayload) return false
   if (/^\[HANDOFF\]/im.test(body)) return false
   if (checkpointMarker(body) === 'checkpoint' || /^\[TOOL\]|^status:/i.test(body)) return true
   if (/^\[(?:FINAL|HANDOFF|NEEDS[ _-]?YOU|DECISION|ARTIFACT|QUESTION)\]/im.test(body)) return false
-  return /^progress:/i.test(body) || (body.length <= 240 && /^(?:working on it|checking|looking into|searching|researching|submitting|starting|preparing|drafting|running|retrying|fetching|i(?:'m| am) (?:working|checking|looking|searching|researching|submitting|starting|preparing|drafting|running|retrying|fetching)|i(?:'ll| will) (?:check|look|search|research|submit|start|prepare|draft|run|retry|fetch))\b/i.test(body))
+  if (/^progress:/i.test(body)) return true
+  if (body.length > TEAM_PROGRESS_MAX_CHARS || TEAM_PROGRESS_REJECT_RE.test(body)) return false
+  return TEAM_PROGRESS_OPENING_RE.test(body)
 }
 
 export interface SpontaneousRoomCorrelation extends BoardItemCorrelation {
   roomId?: string
+}
+
+export interface SpontaneousRoomPayload {
+  media?: RoomMessage['media']
+  widgets?: RoomMessage['widgets']
+  richWidgets?: RoomMessage['richWidgets']
+}
+
+function hasRoomPayload(payload?: SpontaneousRoomPayload): boolean {
+  return Boolean(payload?.media?.length || payload?.widgets?.length || payload?.richWidgets?.length)
 }
 
 /**
@@ -508,11 +533,13 @@ export function appendSpontaneousBotMessage(
   botId: string,
   text: string,
   refId?: string,
-  correlation?: SpontaneousRoomCorrelation
+  correlation?: SpontaneousRoomCorrelation,
+  payload?: SpontaneousRoomPayload
 ): void {
   const body = text.trim()
-  if (!body) return
-  const progressOnly = isTeamProgressOnly(body)
+  const hasPayload = hasRoomPayload(payload)
+  if (!body && !hasPayload) return
+  const progressOnly = isTeamProgressOnly(body, hasPayload)
   const state = useRooms.getState()
   const candidateRooms = state.rooms.filter((room) => {
     if (correlation?.roomId && room.id !== correlation.roomId) return false
@@ -546,9 +573,26 @@ export function appendSpontaneousBotMessage(
         forwardedSpontaneousRefs.delete(forwardedSpontaneousRefs.values().next().value!)
       }
     }
+    const media = payload?.media?.length ? payload.media : undefined
+    const widgets = payload?.widgets?.length ? payload.widgets : undefined
+    const richWidgets = payload?.richWidgets?.length ? payload.richWidgets : undefined
+    const mediaSource =
+      media || widgets || richWidgets || (member.platform === 'grok' && /grok(?:att|store|doc):\/\//i.test(body))
+        ? {
+            accountId: member.accountId,
+            platform: member.platform,
+            agentId: member.agentId,
+            sessionId: correlation?.sessionId ?? member.sessionId
+          }
+        : undefined
     // Append only — never submitBrief() (which would stop an active run and re-trigger room turns).
     const post: RoomMessage = {
       id: createId('post'), author: member.name, authorBotId: botId, text: body,
+      ...(hasPayload && !body ? { localOnly: true } : {}),
+      ...(media ? { media } : {}),
+      ...(mediaSource ? { mediaSource } : {}),
+      ...(widgets ? { widgets } : {}),
+      ...(richWidgets ? { richWidgets } : {}),
       ...(refId ? { sourceMessageId: refId } : {}), createdAt: Date.now()
     }
     update(room.id, (r) => {
@@ -583,14 +627,29 @@ export function appendSpontaneousBotMessage(
 /** Route late adapter events by the parked room session, not the active direct-chat bot.
  * If more than one room/attempt matches, do not forward to any.
  */
-const pendingLateRoomReplies = new Map<string, { roomId: string; botId: string; accountId: string; taskId: string; sessionId?: string; reply?: { sessionId: string; text: string; refId: string } }>()
-export function forwardCorrelatedRoomReply(accountId: string, sessionId: string | undefined, text: string, refId: string, conversationId?: string): boolean {
+const pendingLateRoomReplies = new Map<string, {
+  roomId: string
+  botId: string
+  accountId: string
+  taskId: string
+  sessionId?: string
+  reply?: { sessionId: string; text: string; refId: string; payload?: SpontaneousRoomPayload }
+}>()
+export function forwardCorrelatedRoomReply(
+  accountId: string,
+  sessionId: string | undefined,
+  text: string,
+  refId: string,
+  conversationId?: string,
+  payload?: SpontaneousRoomPayload
+): boolean {
+  const hasPayload = hasRoomPayload(payload)
   const active = conversationId ? pendingLateRoomReplies.get(conversationId) : undefined
   if (active && active.accountId === accountId && sessionId && (!active.sessionId || active.sessionId === sessionId)) {
-    active.reply = { sessionId, text, refId }
+    active.reply = { sessionId, text, refId, ...(hasPayload ? { payload } : {}) }
     return true
   }
-  if (!sessionId || !text.trim()) return false
+  if (!sessionId || (!text.trim() && !hasPayload)) return false
   const matches = useRooms.getState().rooms.flatMap((room) => room.board ? room.members
     .filter((member) => member.accountId === accountId)
     .flatMap((member) => findBackgroundBoardItems(room.board!, member.botId, { sessionId })
@@ -600,7 +659,7 @@ export function forwardCorrelatedRoomReply(accountId: string, sessionId: string 
   const match = matches[0]!
   appendSpontaneousBotMessage(match.botId, text, refId, {
     roomId: match.roomId, sessionId, itemId: match.item.id, taskId: match.item.taskId, attemptId: match.item.attemptId
-  })
+  }, payload)
   return true
 }
 
@@ -2316,9 +2375,9 @@ async function executeTeamMemberTurn(
         if (entry.roomId !== id || entry.botId !== member.botId) continue
         pendingLateRoomReplies.delete(key)
         if (entry.taskId !== roomById(id)?.board?.taskId || !entry.reply) continue
-        const { sessionId, text, refId } = entry.reply
-        if (isTeamProgressOnly(text)) continue
-        forwardCorrelatedRoomReply(entry.accountId, sessionId, text, refId)
+        const { sessionId, text, refId, payload } = entry.reply
+        if (isTeamProgressOnly(text, hasRoomPayload(payload))) continue
+        forwardCorrelatedRoomReply(entry.accountId, sessionId, text, refId, undefined, payload)
       }
       return { ok: false, member, kind: 'background', delivered: true }
     }
@@ -2675,7 +2734,7 @@ async function runTeamLeadLoop(
       }
       // A plain progress response or malformed dispatch is not a terminal outcome.
       // Prompt once for an actionable continuation, then stop visibly rather than spin.
-      if (!noHandoffRetry && !latest.board?.checkpoint?.reasons.includes('done claim without recorded evidence') && !latest.board?.checkpoint?.reasons.some((reason) => reason.includes('failed a required step'))) {
+      if (!noHandoffRetry && !latest.board?.checkpoint) {
         noHandoffRetry = true
         currentTrigger = { ...post, text: post.text + '\n\nContinue this goal now: dispatch required work, deliver verified [FINAL], or state [NEEDS YOU] if blocked on the user.' }
         continue
@@ -2821,10 +2880,16 @@ async function runTeamModeBrief(
   const mentionedHealthy = mentioned.filter((m) => healthyIds.has(m.botId))
 
   // Short go-aheads and status questions on an ongoing task go to one member, not a full kickoff.
-  const directMentionPrefix = mentionedHealthy.length === 1 && mentioned.length === 1 && text.trimStart().startsWith('@' + mentionedHealthy[0]!.name)
-    ? text.trimStart().slice(mentionedHealthy[0]!.name.length + 1).replace(/^[\s,:]+/, '')
-    : text
-  const briefKind = classifyTeamBrief(directMentionPrefix, priorBoard)
+  const trimmedText = text.trimStart()
+  const leadSegments = mentionedHealthy.length === 1 && mentioned.length === 1
+    ? splitMentionSegments(trimmedText, room.members)
+    : []
+  const directMentionPrefix =
+    leadSegments[0]?.member && leadSegments[0].member.botId === mentionedHealthy[0]?.botId
+      ? trimmedText.slice(leadSegments[0].text.length).replace(/^[\s,:，：]+/u, '')
+      : text
+  const recentMessages = room.messages.filter((m) => m.id !== message.id)
+  const briefKind = classifyTeamBrief(directMentionPrefix, priorBoard, recentMessages)
   // A status question is not consent to a pending operation. Keep the human
   // checkpoint intact rather than starting another turn that might replay it.
   if (priorBoard?.checkpoint?.kind === 'needs_user' && (briefKind === 'quick' || (priorBoard.resumeDispatch && briefKind === 'followup'))) {
@@ -2840,7 +2905,7 @@ async function runTeamModeBrief(
         briefKind,
         healthyMembers,
         priorBoard,
-        room.messages.filter((m) => m.id !== message.id),
+        recentMessages,
         capabilityEvidence(priorBoard, safeListRoomArtifacts(room.id)),
         text
       )

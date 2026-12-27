@@ -69,13 +69,21 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
   switch (event.type) {
     case "message": {
       const message = event.message
-      if (forwardCorrelatedRoomReply(accountId, message.sessionId, message.text, message.id, message.conversationId)) break
+      const roomPayload =
+        message.media?.length || message.widgets?.length || message.richWidgets?.length
+          ? {
+              ...(message.media?.length ? { media: message.media } : {}),
+              ...(message.widgets?.length ? { widgets: message.widgets } : {}),
+              ...(message.richWidgets?.length ? { richWidgets: message.richWidgets } : {})
+            }
+          : undefined
+      if (forwardCorrelatedRoomReply(accountId, message.sessionId, message.text, message.id, message.conversationId, roomPayload)) break
       const bot = getEventBot(store.bots, accountId, message.conversationId, message.sessionId)
       if (!bot) return
       watchdog.touch(bot.id)
       const forwardToRooms = shouldForwardSpontaneousMessage(store, bot, message)
       store.receiveMessage({ ...message, conversationId: bot.id })
-      if (forwardToRooms) appendSpontaneousBotMessage(bot.id, message.text, message.id, message.sessionId ? { sessionId: message.sessionId } : undefined)
+      if (forwardToRooms) appendSpontaneousBotMessage(bot.id, message.text, message.id, message.sessionId ? { sessionId: message.sessionId } : undefined, roomPayload)
       notifyBotReply(bot, message)
       break
     }
@@ -256,7 +264,21 @@ export function startAdapterBridge(): () => void {
           return
         }
         if (event.type === "stream") {
-          if (event.done && event.text && forwardCorrelatedRoomReply(event.accountId, event.sessionId, event.text, event.messageId, event.conversationId)) return
+          const roomPayload =
+            event.media?.length || event.widgets?.length || event.richWidgets?.length
+              ? {
+                  ...(event.media?.length ? { media: event.media } : {}),
+                  ...(event.widgets?.length ? { widgets: event.widgets } : {}),
+                  ...(event.richWidgets?.length ? { richWidgets: event.richWidgets } : {})
+                }
+              : undefined
+          if (
+            event.done &&
+            (event.text || roomPayload) &&
+            forwardCorrelatedRoomReply(event.accountId, event.sessionId, event.text || "", event.messageId, event.conversationId, roomPayload)
+          ) {
+            return
+          }
           // Route strictly to `(accountId, selectedAgentId)` or explicit `conversationId`
           const targets = event.conversationId
             ? store.bots.filter(
