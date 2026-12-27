@@ -48,10 +48,14 @@ import {
   activeSpeakersFromTeamState,
   applyTeamEngineStateToCollabRoom,
   cancelRendererTeamTurn,
+  clearKnownTeamSessionsForRoom,
+  collectUnavailableMemberKeys,
   executeRendererTeamTurn,
   getTeamBridge,
+  registerKnownTeamSessions,
   toTeamMemberInfo
 } from './teamEngineView'
+import { activeRoomAccounts as activeAccounts, roomTurnLockKey as turnLockKey } from './roomLocks'
 import type { TeamRoomState } from '@shared/teamEngine'
 import {
   buildBranchConclusionMessage,
@@ -237,8 +241,13 @@ registerLocalRoomsProvider(() => useRooms.getState().rooms)
 const isConnectedStatus = (status?: ConnectionStatus) =>
   status === 'online' || status === 'attention' || status === 'busy'
 
-function turnLockKey(member: Pick<RoomMember, 'accountId' | 'agentId'>): string {
-  return member.agentId ? `${member.accountId}::${member.agentId}` : member.accountId
+function syncTeamRoomRosterIfNeeded(room: CollabRoom | undefined): void {
+  if (!room || room.mode !== 'team' || room.coordinatorId) return
+  const bridge = getTeamBridge()
+  if (!bridge) return
+  void bridge
+    .syncRoster(room.id, toTeamMemberInfo(room.members), room.brief || undefined)
+    .catch(() => undefined)
 }
 
 function findBotForMember(member: RoomMember, bots: Bot[], occupiedIds: ReadonlySet<string>): Bot | undefined {
@@ -396,6 +405,11 @@ function reconcileRooms(targetRoomId?: string) {
   })
   if (anyChanged) {
     useRooms.setState({ rooms: nextRooms })
+    for (const room of nextRooms) {
+      if (!targetRoomId || room.id === targetRoomId) {
+        syncTeamRoomRosterIfNeeded(room)
+      }
+    }
   }
 }
 
@@ -456,7 +470,6 @@ export function isRoomRunning(id: string): boolean {
   const state = useRooms.getState()
   return runs.has(id) || Boolean(state.speakers[id]) || Boolean(state.activeSpeakers[id]?.length)
 }
-const activeAccounts = new Set<string>()
 
 export function getRoomBusyAccountKeys(): ReadonlySet<string> {
   return activeAccounts
@@ -506,6 +519,8 @@ export function touchBackgroundBoardItem(
   const rooms = useRooms.getState().rooms
   let anyChanged = false
   const nextRooms = rooms.map((room) => {
+    // Team rooms are owned exclusively by TeamEngine (heartbeats flow through forwardTeamHeartbeat).
+    if (room.mode === 'team' && !room.coordinatorId) return room
     const board = room.board
     if (!board) return room
     const matchingBotIds = new Set(
@@ -571,6 +586,8 @@ export function appendSpontaneousBotMessage(
   if (!body && !hasPayload) return
   const state = useRooms.getState()
   const candidateRooms = state.rooms.filter((room) => {
+    // Team rooms must never route or mutate board state from spontaneous prose paths.
+    if (room.mode === 'team' && !room.coordinatorId) return false
     if (correlation?.roomId && room.id !== correlation.roomId) return false
     return room.members.some((m) => m.botId === botId)
   })
@@ -677,11 +694,17 @@ export function forwardCorrelatedRoomReply(
     return true
   }
   if (!sessionId || (!text.trim() && !hasPayload)) return false
-  const matches = useRooms.getState().rooms.flatMap((room) => room.board ? room.members
-    .filter((member) => member.accountId === accountId)
-    .flatMap((member) => findBackgroundBoardItems(room.board!, member.botId, { sessionId })
-      .filter((item) => item.sessionId === sessionId)
-      .map((item) => ({ roomId: room.id, botId: member.botId, item }))) : [])
+  const matches = useRooms.getState().rooms.flatMap((room) =>
+    room.board && !(room.mode === 'team' && !room.coordinatorId)
+      ? room.members
+          .filter((member) => member.accountId === accountId)
+          .flatMap((member) =>
+            findBackgroundBoardItems(room.board!, member.botId, { sessionId })
+              .filter((item) => item.sessionId === sessionId)
+              .map((item) => ({ roomId: room.id, botId: member.botId, item }))
+          )
+      : []
+  )
   if (matches.length !== 1) return false
   const match = matches[0]!
   appendSpontaneousBotMessage(match.botId, text, refId, {
@@ -842,7 +865,11 @@ export function applyTeamEngineState(engineState: TeamRoomState): void {
   }
   if (engineState.seq > 0) {
     lastAppliedTeamSeq.set(engineState.roomId, engineState.seq)
+  } else if (engineState.seq === 0) {
+    // Room was cleared/reset to initial state
+    lastAppliedTeamSeq.set(engineState.roomId, 0)
   }
+  registerKnownTeamSessions(engineState)
   const speakers = activeSpeakersFromTeamState(engineState)
   useRooms.setState((s) => ({
     rooms: s.rooms.map((r) =>
@@ -870,10 +897,15 @@ export function startTeamEngineBridge(): () => void {
   const bridge = getTeamBridge()
   if (!bridge) return () => undefined
 
+  const pushAvailability = () => {
+    bridge.updateAvailability?.(collectUnavailableMemberKeys())
+  }
+
   const unsubs: Array<() => void> = []
   unsubs.push(bridge.onStateChanged((state) => applyTeamEngineState(state)))
   unsubs.push(
     bridge.onExecuteTurn((cmd) => {
+      const room = roomById(cmd.roomId)
       void executeRendererTeamTurn(
         cmd,
         (ev) => bridge.reportAdapterEvent(ev),
@@ -881,11 +913,35 @@ export function startTeamEngineBridge(): () => void {
           useRooms.setState((s) => ({
             liveReplies: { ...s.liveReplies, [roomId]: liveReply }
           }))
+        },
+        {
+          roomTitle: room?.title,
+          onSessionAllocated: (roomId, botId, sessionId) => {
+            update(roomId, (r) => ({
+              ...r,
+              members: r.members.map((m) => (m.botId === botId ? { ...m, sessionId } : m))
+            }))
+          }
         }
-      )
+      ).finally(pushAvailability)
+      pushAvailability()
     })
   )
   unsubs.push(bridge.onCancelTurn((cmd) => cancelRendererTeamTurn(cmd)))
+  unsubs.push(
+    useBotStore.subscribe((state, prev) => {
+      if (
+        state.accounts !== prev.accounts ||
+        state.typing !== prev.typing ||
+        state.activity !== prev.activity
+      ) {
+        pushAvailability()
+      }
+    })
+  )
+
+  bridge.notifyRendererReady?.(true)
+  pushAvailability()
 
   void bridge
     .listStates()
@@ -895,6 +951,7 @@ export function startTeamEngineBridge(): () => void {
     .catch(() => undefined)
 
   return () => {
+    bridge.notifyRendererReady?.(false)
     for (const unsub of unsubs) unsub()
   }
 }
@@ -1119,11 +1176,18 @@ export function updateRoomConfig(
     }
     return next
   })
+  syncTeamRoomRosterIfNeeded(roomById(id))
 }
 
 export function clearRoomTranscript(id: string) {
-  stopRoom(id)
+  const existing = roomById(id)
+  const isTeam = Boolean(existing && existing.mode === 'team' && !existing.coordinatorId)
+  if (!isTeam) {
+    stopRoom(id)
+  }
   setError(id, undefined)
+  lastAppliedTeamSeq.delete(id)
+  clearKnownTeamSessionsForRoom(id)
   update(id, (r) => ({
     ...r,
     messages: [],
@@ -1133,6 +1197,21 @@ export function clearRoomTranscript(id: string) {
     board: undefined,
     members: r.members.map((m) => ({ ...m, ...freshRoomSession(m.platform) }))
   }))
+  if (isTeam) {
+    const bridge = getTeamBridge()
+    const freshRoom = roomById(id)
+    if (bridge) {
+      void bridge
+        .sendIntent({ type: 'clear_room', roomId: id })
+        .then(() => {
+          if (freshRoom) {
+            return bridge.syncRoster(freshRoom.id, toTeamMemberInfo(freshRoom.members), '')
+          }
+          return undefined
+        })
+        .catch(() => undefined)
+    }
+  }
 }
 
 export function updateRoomMemoryNotes(id: string, notes: string) {
@@ -1148,14 +1227,22 @@ export function resetRoomMemory(id: string) {
 }
 
 export function deleteRoom(id: string) {
-  stopRoom(id)
-  const toRemove = new Set(
-    useRooms
-      .getState()
-      .rooms.filter((r) => r.id === id || r.slackParent === id)
-      .map((r) => r.id)
-  )
-  for (const rid of toRemove) stopRoom(rid)
+  const matchingRooms = useRooms
+    .getState()
+    .rooms.filter((r) => r.id === id || r.slackParent === id)
+  const toRemove = new Set(matchingRooms.map((r) => r.id))
+  const bridge = getTeamBridge()
+  for (const room of matchingRooms) {
+    if (room.mode === 'team' && !room.coordinatorId) {
+      lastAppliedTeamSeq.delete(room.id)
+      clearKnownTeamSessionsForRoom(room.id)
+      if (bridge) {
+        void bridge.sendIntent({ type: 'delete_room', roomId: room.id }).catch(() => undefined)
+      }
+    } else {
+      stopRoom(room.id)
+    }
+  }
   useRooms.setState((s) => ({
     rooms: s.rooms.filter((r) => !toRemove.has(r.id))
   }))
@@ -1232,6 +1319,7 @@ export function addRoom(
     createdAt: Date.now()
   }
   useRooms.setState((s) => ({ rooms: [...s.rooms, room] }))
+  syncTeamRoomRosterIfNeeded(room)
   return room
 }
 
@@ -1279,6 +1367,7 @@ export function createRoomFromSquad(
     createdAt: Date.now()
   }
   useRooms.setState((s) => ({ rooms: [...s.rooms, room] }))
+  syncTeamRoomRosterIfNeeded(room)
   return room
 }
 
@@ -1303,6 +1392,7 @@ export function branchRoom(
   const branched = createBranchedRoom(parent, messageId, { title })
   if (!branched) return undefined
   useRooms.setState((s) => ({ rooms: [...s.rooms, branched] }))
+  syncTeamRoomRosterIfNeeded(branched)
   return branched
 }
 
@@ -1352,6 +1442,7 @@ export function removeMember(roomId: string, botId: string): { ok: boolean; erro
     errors: { ...s.errors, [roomId]: undefined },
     roundLimitPauses: { ...s.roundLimitPauses, [roomId]: undefined }
   }))
+  syncTeamRoomRosterIfNeeded(roomById(roomId))
   return { ok: true }
 }
 
@@ -1408,6 +1499,7 @@ export function addMemberToRoom(roomId: string, botId: string): { ok: boolean; e
     errors: { ...s.errors, [roomId]: undefined },
     roundLimitPauses: { ...s.roundLimitPauses, [roomId]: undefined }
   }))
+  syncTeamRoomRosterIfNeeded(roomById(roomId))
   return { ok: true }
 }
 
@@ -1475,6 +1567,8 @@ export function moveMemberToRoom(
       [targetRoomId]: undefined
     }
   }))
+  syncTeamRoomRosterIfNeeded(roomById(sourceRoomId))
+  syncTeamRoomRosterIfNeeded(roomById(targetRoomId))
   return { ok: true }
 }
 

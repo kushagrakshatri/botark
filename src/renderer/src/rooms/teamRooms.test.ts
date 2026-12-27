@@ -180,6 +180,13 @@ async function flushAsync(ms = 30): Promise<void> {
 }
 
 beforeEach(() => {
+  vi.stubGlobal('window', {
+    electron: {
+      hark: {
+        rpc: vi.fn(async () => ({ ok: true, data: { conversationId: 'hark_room_conv_test' } }))
+      }
+    }
+  })
   usePrefsStore.setState({ locale: 'en' })
   useRooms.setState({
     rooms: [],
@@ -206,6 +213,7 @@ afterEach(() => {
   resetTeamEngineViewSeqForTests()
   adapterMocks.clear()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 function registerStub(adapter: StubAdapter) {

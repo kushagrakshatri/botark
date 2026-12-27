@@ -14,15 +14,20 @@ import { getBridge } from '@/lib/bridge'
 import { useBotStore } from '@/store/botStore'
 import { cancelPlatformTurn } from '@/store/platformCancel'
 import type { ChatMediaPart, ChatOptionWidget, ChatRichWidget, ChatToolCall } from '@/types'
-import type {
-  CollabRoom,
-  RoomBoard,
-  RoomBoardItem,
-  RoomBoardItemStatus,
-  RoomBoardPhase,
-  RoomMember,
-  RoomMessage
+import {
+  cleanRoomReplyText,
+  refusesRoomFrame,
+  stripFinalPrefix,
+  type CollabRoom,
+  type RoomBoard,
+  type RoomBoardItem,
+  type RoomBoardItemStatus,
+  type RoomBoardPhase,
+  type RoomMember,
+  type RoomMessage
 } from './model'
+import { activeRoomAccounts, roomTurnLockKey } from './roomLocks'
+import { requestedTool } from './toolRequests'
 
 let testBridgeOverride: TeamEngineBridge | null = null
 
@@ -35,14 +40,55 @@ export function getTeamBridge(): TeamEngineBridge | undefined {
   return getBridge()?.team
 }
 
+function isAccountBusyInStore(accountId: string): boolean {
+  const state = useBotStore.getState()
+  if (state.activity[accountId]?.busy) return true
+  return state.bots.some((b) => b.activeAccountId === accountId && state.typing[b.id])
+}
+
+export function isTeamMemberAvailableInRenderer(member: Pick<RoomMember, 'accountId' | 'agentId' | 'platform'>): boolean {
+  const lockKey = roomTurnLockKey(member)
+  if (activeRoomAccounts.has(lockKey) || isAccountBusyInStore(member.accountId)) return false
+  const state = useBotStore.getState()
+  const account = state.accounts[member.accountId]
+  if (account?.pending) return false
+  const adapterStatus = adapterRegistry.get(member.platform)?.getStatus(member.accountId)
+  if (adapterStatus === 'busy' || account?.status === 'busy') return false
+  const adapterOffline = !adapterStatus || adapterStatus === 'offline' || adapterStatus === 'error'
+  const storeOffline = !account || account.status === 'offline' || account.status === 'error'
+  return !(adapterOffline && storeOffline)
+}
+
+export function collectUnavailableMemberKeys(): string[] {
+  const keys = new Set<string>(activeRoomAccounts)
+  const state = useBotStore.getState()
+  for (const [accountId, account] of Object.entries(state.accounts)) {
+    const adapterStatus = adapterRegistry.get(account.platformId)?.getStatus(accountId)
+    const busy =
+      account.pending ||
+      account.status === 'busy' ||
+      adapterStatus === 'busy' ||
+      isAccountBusyInStore(accountId)
+    const offline =
+      (account.status === 'offline' || account.status === 'error') &&
+      (!adapterStatus || adapterStatus === 'offline' || adapterStatus === 'error')
+    if (busy || offline) {
+      keys.add(accountId)
+    }
+  }
+  return [...keys]
+}
+
 export function toTeamMemberInfo(members: readonly RoomMember[]): TeamMemberInfo[] {
   return members.map((m) => ({
     botId: m.botId,
     accountId: m.accountId,
     platform: m.platform,
     name: m.name,
+    available: isTeamMemberAvailableInRenderer(m),
     ...(m.agentId ? { agentId: m.agentId } : {}),
-    ...(m.sessionId ? { sessionId: m.sessionId } : {})
+    ...(m.sessionId ? { sessionId: m.sessionId } : {}),
+    ...(m.hermesSessionKey ? { hermesSessionKey: m.hermesSessionKey } : {})
   }))
 }
 
@@ -250,13 +296,83 @@ export function activeSpeakersFromTeamState(state: TeamRoomState): string[] {
   return [...new Set(names)]
 }
 
+interface ActiveTurnEntry {
+  cmd: TeamExecuteTurnCommand
+  conversationId: string
+  sessionId?: string
+}
+
+interface PersistedSessionEntry {
+  roomId: string
+  taskId: string
+  epoch: number
+  attemptId: string
+  botId: string
+  botName: string
+  accountId: string
+  sessionId: string
+}
+
 const activeControllers = new Map<string, AbortController>()
-const activeTurnMeta = new Map<string, TeamExecuteTurnCommand>()
+const activeTurnMeta = new Map<string, ActiveTurnEntry>()
 /** Tracks turns that returned interim/noReply and are awaiting a late adapter completion. */
-const awaitingLateTurns = new Map<
-  string,
-  { cmd: TeamExecuteTurnCommand; conversationId: string; sessionId?: string }
->()
+const awaitingLateTurns = new Map<string, ActiveTurnEntry>()
+/**
+ * Persisted team room sessions hydrated from main-process TeamRoomState.
+ * Allows late replies arriving AFTER a renderer reload/crash to be correlated back to their
+ * team room (as stale notes) and NEVER leak into the bot's 1-1 DM.
+ */
+const knownTeamSessions = new Map<string, PersistedSessionEntry>()
+
+function sessionLookupKey(accountId: string, sessionId: string): string {
+  return `${accountId}::${sessionId}`
+}
+
+/**
+ * Indexes all sessionIds owned by a TeamRoomState so late replies after reload can
+ * always be recognized as belonging to that team room (never routed into 1-1 DM).
+ */
+export function registerKnownTeamSessions(state: TeamRoomState): void {
+  const memberById = new Map(state.members.map((m) => [m.botId, m]))
+  // Index latest item per (accountId, sessionId) first
+  for (const item of state.items) {
+    const member = memberById.get(item.ownerBotId)
+    const sessionId = item.sessionId || member?.sessionId
+    if (!member || !sessionId) continue
+    knownTeamSessions.set(sessionLookupKey(member.accountId, sessionId), {
+      roomId: state.roomId,
+      taskId: item.taskId,
+      epoch: item.epoch,
+      attemptId: item.attemptId,
+      botId: item.ownerBotId,
+      botName: item.ownerName,
+      accountId: member.accountId,
+      sessionId
+    })
+  }
+  // Also index member sessionIds even when items were cleared on a new task
+  for (const member of state.members) {
+    if (!member.sessionId) continue
+    const key = sessionLookupKey(member.accountId, member.sessionId)
+    if (knownTeamSessions.has(key)) continue
+    knownTeamSessions.set(key, {
+      roomId: state.roomId,
+      taskId: state.taskId ?? `task_${state.roomId}`,
+      epoch: Math.max(0, state.epoch - 1),
+      attemptId: state.knownAttemptIds[state.knownAttemptIds.length - 1] ?? `session_${member.botId}`,
+      botId: member.botId,
+      botName: member.name,
+      accountId: member.accountId,
+      sessionId: member.sessionId
+    })
+  }
+}
+
+export function clearKnownTeamSessionsForRoom(roomId: string): void {
+  for (const [key, entry] of knownTeamSessions.entries()) {
+    if (entry.roomId === roomId) knownTeamSessions.delete(key)
+  }
+}
 
 export function cancelRendererTeamTurn(cmd: TeamCancelTurnCommand): void {
   const controller = activeControllers.get(cmd.attemptId)
@@ -275,12 +391,25 @@ export function cancelRendererTeamTurn(cmd: TeamCancelTurnCommand): void {
   }
 }
 
-export function forwardTeamHeartbeat(accountId: string, sessionId: string | undefined, activityLabel?: string): void {
+/**
+ * Forwards heartbeats for BOTH currently executing turns (`activeTurnMeta`) and
+ * turns awaiting late completions (`awaitingLateTurns`), so long healthy turns
+ * (e.g. Grok streaming/tool activity) are never reaped at 5 min.
+ */
+export function forwardTeamHeartbeat(
+  accountId: string,
+  sessionId: string | undefined,
+  activityLabel?: string
+): void {
   const bridge = getTeamBridge()
   if (!bridge || !accountId) return
-  for (const entry of awaitingLateTurns.values()) {
+  const seenAttempts = new Set<string>()
+  const candidates = [...activeTurnMeta.values(), ...awaitingLateTurns.values()]
+  for (const entry of candidates) {
+    if (seenAttempts.has(entry.cmd.attemptId)) continue
     if (entry.cmd.member.accountId !== accountId) continue
     if (sessionId && entry.sessionId && entry.sessionId !== sessionId) continue
+    seenAttempts.add(entry.cmd.attemptId)
     bridge.reportAdapterEvent({
       type: 'heartbeat',
       roomId: entry.cmd.roomId,
@@ -294,8 +423,9 @@ export function forwardTeamHeartbeat(accountId: string, sessionId: string | unde
 }
 
 /**
- * Forwards a late adapter message for an in-flight team turn using ONLY authoritative
- * `turnLifecycle` ('interim' | 'completed' | undefined -> 'unknown').
+ * Forwards a late adapter message for an in-flight team turn (or a persisted team session
+ * after renderer reload) using ONLY authoritative `turnLifecycle` ('interim' | 'completed' | undefined -> 'unknown').
+ * Returns `true` when the message belongs to a team room so `adapterBridge` never leaks it into 1-1 DM.
  */
 export function forwardLateTeamAdapterMessage(params: {
   accountId: string
@@ -310,7 +440,7 @@ export function forwardLateTeamAdapterMessage(params: {
   tools?: unknown[]
 }): boolean {
   const bridge = getTeamBridge()
-  if (!bridge) return false
+  const cleanedText = cleanRoomReplyText(params.text)
   const matches: Array<{ attemptId: string; cmd: TeamExecuteTurnCommand; sessionId?: string }> = []
   for (const [attemptId, entry] of awaitingLateTurns.entries()) {
     if (entry.cmd.member.accountId !== params.accountId) continue
@@ -320,13 +450,33 @@ export function forwardLateTeamAdapterMessage(params: {
       matches.push({ attemptId, cmd: entry.cmd, sessionId: params.sessionId || entry.sessionId })
     }
   }
-  if (matches.length !== 1) return false
-  const match = matches[0]!
+  if (matches.length === 1 && bridge) {
+    const match = matches[0]!
 
-  if (params.turnLifecycle === 'completed') {
-    awaitingLateTurns.delete(match.attemptId)
+    if (params.turnLifecycle === 'completed') {
+      awaitingLateTurns.delete(match.attemptId)
+      bridge.reportAdapterEvent({
+        type: 'completed',
+        roomId: match.cmd.roomId,
+        taskId: match.cmd.taskId,
+        epoch: match.cmd.epoch,
+        attemptId: match.cmd.attemptId,
+        botId: match.cmd.member.botId,
+        botName: match.cmd.member.name,
+        messageId: params.messageId,
+        text: cleanedText,
+        lifecycle: 'completed',
+        ...(match.sessionId ? { sessionId: match.sessionId } : {}),
+        ...(params.media?.length ? { media: params.media } : {}),
+        ...(params.widgets?.length ? { widgets: params.widgets } : {}),
+        ...(params.richWidgets?.length ? { richWidgets: params.richWidgets } : {}),
+        ...(params.tools?.length ? { tools: params.tools } : {})
+      })
+      return true
+    }
+
     bridge.reportAdapterEvent({
-      type: 'completed',
+      type: 'interim',
       roomId: match.cmd.roomId,
       taskId: match.cmd.taskId,
       epoch: match.cmd.epoch,
@@ -334,31 +484,47 @@ export function forwardLateTeamAdapterMessage(params: {
       botId: match.cmd.member.botId,
       botName: match.cmd.member.name,
       messageId: params.messageId,
-      text: params.text,
-      lifecycle: 'completed',
-      ...(match.sessionId ? { sessionId: match.sessionId } : {}),
-      ...(params.media?.length ? { media: params.media } : {}),
-      ...(params.widgets?.length ? { widgets: params.widgets } : {}),
-      ...(params.richWidgets?.length ? { richWidgets: params.richWidgets } : {}),
-      ...(params.tools?.length ? { tools: params.tools } : {})
+      text: cleanedText,
+      lifecycle: params.turnLifecycle === 'interim' ? 'interim' : 'unknown',
+      ...(match.sessionId ? { sessionId: match.sessionId } : {})
     })
     return true
   }
 
-  bridge.reportAdapterEvent({
-    type: 'interim',
-    roomId: match.cmd.roomId,
-    taskId: match.cmd.taskId,
-    epoch: match.cmd.epoch,
-    attemptId: match.cmd.attemptId,
-    botId: match.cmd.member.botId,
-    botName: match.cmd.member.name,
-    messageId: params.messageId,
-    text: params.text,
-    lifecycle: params.turnLifecycle === 'interim' ? 'interim' : 'unknown',
-    ...(match.sessionId ? { sessionId: match.sessionId } : {})
-  })
-  return true
+  // Fallback after renderer reload/crash: match against persisted team room sessions so late replies
+  // are routed to their team room (as stale notes) and NEVER leak into the bot's 1-1 DM.
+  if (params.sessionId) {
+    const persisted = knownTeamSessions.get(sessionLookupKey(params.accountId, params.sessionId))
+    if (persisted) {
+      if (bridge) {
+        bridge.reportAdapterEvent({
+          type: 'completed',
+          roomId: persisted.roomId,
+          taskId: persisted.taskId,
+          epoch: persisted.epoch,
+          attemptId: persisted.attemptId,
+          botId: persisted.botId,
+          botName: persisted.botName,
+          messageId: params.messageId,
+          text: cleanedText,
+          lifecycle: params.turnLifecycle === 'completed' ? 'completed' : 'unknown',
+          sessionId: params.sessionId,
+          ...(params.media?.length ? { media: params.media } : {}),
+          ...(params.widgets?.length ? { widgets: params.widgets } : {}),
+          ...(params.richWidgets?.length ? { richWidgets: params.richWidgets } : {}),
+          ...(params.tools?.length ? { tools: params.tools } : {})
+        })
+      }
+      return true
+    }
+  }
+
+  // Never let an orphaned `team-turn-*` conversation leak into the bot's 1-1 DM
+  if (params.conversationId?.startsWith('team-turn-')) {
+    return true
+  }
+
+  return false
 }
 
 export function clearTeamViewRuntimeForTests(): void {
@@ -366,17 +532,102 @@ export function clearTeamViewRuntimeForTests(): void {
   activeControllers.clear()
   activeTurnMeta.clear()
   awaitingLateTurns.clear()
+  knownTeamSessions.clear()
 }
+
+type BubbleEntry = Pick<
+  IncomingMessage,
+  'text' | 'media' | 'richWidgets' | 'widgets' | 'tools' | 'agentId' | 'sessionId' | 'turnLifecycle'
+>
+
+function hasBubbleContent(m: Pick<BubbleEntry, 'text' | 'media' | 'richWidgets' | 'widgets'>): boolean {
+  return Boolean(m.text.trim() || m.media?.length || m.richWidgets?.length || m.widgets?.length)
+}
+
+function mergeTurnBubbles(entries: Iterable<BubbleEntry>) {
+  const list = [...entries]
+  const text = list
+    .filter((m) => m.text.trim())
+    .map((m) => cleanRoomReplyText(m.text))
+    .filter((b) => b !== '')
+    .join('\n\n')
+
+  const media = [
+    ...new Map(list.flatMap((m) => (m.media ?? []).map((p) => [p.path, p] as const))).values()
+  ]
+  const richWidgetsByKey = new Map<string, ChatRichWidget>()
+  const widgetsByKey = new Map<string, ChatOptionWidget>()
+  const toolsByKey = new Map<string, ChatToolCall>()
+  let richIdx = 0
+  let optIdx = 0
+  let toolIdx = 0
+  for (const m of list) {
+    for (const w of m.richWidgets ?? []) {
+      const key = w.widgetId ? `${w.kind}:${w.widgetId}` : `idx:${richIdx++}`
+      richWidgetsByKey.set(key, w)
+    }
+    for (const w of m.widgets ?? []) {
+      const key = w.widgetId ? `opt:${w.widgetId}` : `idx:${optIdx++}`
+      widgetsByKey.set(key, w)
+    }
+    for (const tool of m.tools ?? []) {
+      const key = tool.id ? `tool:${tool.id}` : `idx:${toolIdx++}`
+      toolsByKey.set(key, tool)
+    }
+  }
+  return {
+    text,
+    media,
+    richWidgets: [...richWidgetsByKey.values()],
+    widgets: [...widgetsByKey.values()],
+    tools: [...toolsByKey.values()]
+  }
+}
+
+async function openTeamWorkspacePortal(scope: string): Promise<string> {
+  const bridge = getBridge()?.workspacePortal
+  if (!bridge) return ''
+  try {
+    const state = await bridge.manage({ op: 'open', scope })
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.dispatchEvent === 'function' &&
+      typeof CustomEvent === 'function'
+    ) {
+      window.dispatchEvent(new CustomEvent('botark:workspace-portal-updated', { detail: { scope } }))
+    }
+    if (!state.running || !state.entryUrl) return ''
+    return (
+      `\n\n本机工作区已挂载为在线文档：${state.entryUrl}\n` +
+      '需要查看、搜索或修改工作区时，用你的网页抓取工具打开这个地址，按页面上的说明操作即可。'
+    )
+  } catch {
+    return ''
+  }
+}
+
+const MAX_TEAM_TOOL_HOPS = 4
 
 /**
  * Executes a single adapter turn dispatched by the main-process TeamEngine.
  * Uses ONLY authoritative adapter lifecycle signals (`turnLifecycle`: 'interim' | 'completed' | undefined -> 'unknown').
- * ZERO prose-based ack or completion detection.
+ * Restores full feature parity with `memberReply`:
+ * - Hark per-room conversation creation (NEVER falls through to mainConversation)
+ * - Muse startSession
+ * - Hermes hermesSessionKey isolation
+ * - Multi-bubble accumulation with cleanRoomReplyText & rich payload deduplication
+ * - Workspace [TOOL] and portal support
+ * - activeRoomAccounts lock & adapter.connect()
+ * - Grok / Muse live event streaming & heartbeats during active turns
  */
 export async function executeRendererTeamTurn(
   cmd: TeamExecuteTurnCommand,
   reportEvent: (event: TeamAdapterCallbackEvent) => void,
-  onLiveReply?: (roomId: string, reply: RoomMessage | undefined) => void
+  onLiveReply?: (roomId: string, reply: RoomMessage | undefined) => void,
+  opts?: {
+    roomTitle?: string
+    onSessionAllocated?: (roomId: string, botId: string, sessionId: string) => void
+  }
 ): Promise<void> {
   const adapter = adapterRegistry.get(cmd.member.platform as PlatformId)
   if (!adapter) {
@@ -394,20 +645,120 @@ export async function executeRendererTeamTurn(
     return
   }
 
+  const lockKey = roomTurnLockKey(cmd.member)
+  if (activeRoomAccounts.has(lockKey)) {
+    reportEvent({
+      type: 'failed',
+      roomId: cmd.roomId,
+      taskId: cmd.taskId,
+      epoch: cmd.epoch,
+      attemptId: cmd.attemptId,
+      botId: cmd.member.botId,
+      botName: cmd.member.name,
+      error: `@${cmd.member.name} is busy with another active turn`,
+      reason: 'unavailable'
+    })
+    return
+  }
+
   const controller = new AbortController()
   activeControllers.set(cmd.attemptId, controller)
-  activeTurnMeta.set(cmd.attemptId, cmd)
   const { signal } = controller
   const conversationId = `team-turn-${cmd.attemptId}`
   let sessionId = cmd.member.sessionId
-  let sawInterimOnly = false
-  let completedMessage: IncomingMessage | undefined
-  let unknownMessage: IncomingMessage | undefined
+  const hermesSessionKey =
+    cmd.member.platform === 'hermes'
+      ? cmd.member.hermesSessionKey || `${cmd.roomId}-${cmd.member.botId}`
+      : undefined
 
-  const unsub = adapter.subscribe((event) => {
+  // Check adapter status and attempt adapter.connect() when disconnected / stale-busy
+  let status = adapter.getStatus(cmd.member.accountId)
+  if (status !== 'online' && status !== 'attention') {
+    const staleBusy =
+      status === 'busy' && !activeRoomAccounts.has(lockKey) && !isAccountBusyInStore(cmd.member.accountId)
+    if ((status !== 'busy' || staleBusy) && typeof adapter.connect === 'function') {
+      try {
+        const next = await adapter.connect(cmd.member.accountId)
+        if (signal.aborted) {
+          activeControllers.delete(cmd.attemptId)
+          return
+        }
+        status = next
+        if (next === 'online' || next === 'attention') {
+          useBotStore.getState().setAccountStatus?.(cmd.member.accountId, next)
+        }
+      } catch {
+        /* fall through to unavailable check */
+      }
+    }
+  }
+  if ((status !== 'online' && status !== 'attention') || activeRoomAccounts.has(lockKey)) {
+    activeControllers.delete(cmd.attemptId)
+    reportEvent({
+      type: 'failed',
+      roomId: cmd.roomId,
+      taskId: cmd.taskId,
+      epoch: cmd.epoch,
+      attemptId: cmd.attemptId,
+      botId: cmd.member.botId,
+      botName: cmd.member.name,
+      error: `@${cmd.member.name} is offline or busy`,
+      reason: 'unavailable'
+    })
+    return
+  }
+
+  activeRoomAccounts.add(lockKey)
+  const activeEntry: ActiveTurnEntry = { cmd, conversationId, sessionId }
+  activeTurnMeta.set(cmd.attemptId, activeEntry)
+
+  const syncSessionId = (nextSessionId: string | undefined) => {
+    if (!nextSessionId || nextSessionId === sessionId) return
+    sessionId = nextSessionId
+    activeEntry.sessionId = nextSessionId
+    knownTeamSessions.set(sessionLookupKey(cmd.member.accountId, nextSessionId), {
+      roomId: cmd.roomId,
+      taskId: cmd.taskId,
+      epoch: cmd.epoch,
+      attemptId: cmd.attemptId,
+      botId: cmd.member.botId,
+      botName: cmd.member.name,
+      accountId: cmd.member.accountId,
+      sessionId: nextSessionId
+    })
+    opts?.onSessionAllocated?.(cmd.roomId, cmd.member.botId, nextSessionId)
+  }
+
+  const replies = new Map<string, IncomingMessage>()
+  const live = new Map<string, BubbleEntry>()
+  let sawCompletedSignal = false
+  let sawInterimSignal = false
+  let lastMessageId: string | undefined
+
+  const publishLivePreview = () => {
+    if (!onLiveReply) return
+    const merged = mergeTurnBubbles(live.values())
+    if (!merged.text && !merged.media.length && !merged.richWidgets.length && !merged.widgets.length) {
+      onLiveReply(cmd.roomId, undefined)
+      return
+    }
+    onLiveReply(cmd.roomId, {
+      id: lastMessageId || `live_${cmd.attemptId}`,
+      author: cmd.member.name,
+      authorBotId: cmd.member.botId,
+      text: merged.text,
+      ...(merged.media.length ? { media: merged.media } : {}),
+      ...(merged.richWidgets.length ? { richWidgets: merged.richWidgets } : {}),
+      ...(merged.widgets.length ? { widgets: merged.widgets } : {}),
+      ...(merged.tools.length ? { tools: merged.tools } : {}),
+      createdAt: Date.now()
+    })
+  }
+
+  const unsubAdapter = adapter.subscribe((event) => {
     if (signal.aborted) return
     if (event.type === 'activity' && event.accountId === cmd.member.accountId) {
-      if (event.sessionId && !sessionId) sessionId = event.sessionId
+      if (event.sessionId && !sessionId) syncSessionId(event.sessionId)
       if (event.activity.busy) {
         reportEvent({
           type: 'heartbeat',
@@ -426,7 +777,8 @@ export async function executeRendererTeamTurn(
         event.conversationId === conversationId ||
         Boolean(sessionId && event.sessionId && event.sessionId === sessionId)
       if (!matches) return
-      if (event.sessionId && !sessionId) sessionId = event.sessionId
+      if (event.sessionId && !sessionId) syncSessionId(event.sessionId)
+      lastMessageId = event.messageId
       reportEvent({
         type: 'heartbeat',
         roomId: cmd.roomId,
@@ -435,15 +787,20 @@ export async function executeRendererTeamTurn(
         attemptId: cmd.attemptId,
         botId: cmd.member.botId
       })
-      if (onLiveReply && event.text) {
-        onLiveReply(cmd.roomId, {
-          id: event.messageId,
-          author: cmd.member.name,
-          authorBotId: cmd.member.botId,
-          text: event.text,
-          createdAt: Date.now()
+      const deltaText = stripFinalPrefix(event.text || '')
+      if (deltaText.trim() || event.media?.length || event.richWidgets?.length || event.widgets?.length || event.tools?.length) {
+        live.set(event.messageId, {
+          text: deltaText,
+          media: event.media,
+          richWidgets: event.richWidgets,
+          widgets: event.widgets,
+          tools: event.tools,
+          sessionId: event.sessionId
         })
+      } else {
+        live.delete(event.messageId)
       }
+      publishLivePreview()
       return
     }
     if (event.type === 'message' && event.message.accountId === cmd.member.accountId) {
@@ -452,10 +809,11 @@ export async function executeRendererTeamTurn(
         msg.conversationId === conversationId ||
         Boolean(sessionId && msg.sessionId && msg.sessionId === sessionId)
       if (!matches) return
-      if (msg.sessionId && !sessionId) sessionId = msg.sessionId
+      if (msg.sessionId && !sessionId) syncSessionId(msg.sessionId)
+      lastMessageId = msg.id
 
       if (msg.turnLifecycle === 'interim') {
-        sawInterimOnly = true
+        sawInterimSignal = true
         reportEvent({
           type: 'interim',
           roomId: cmd.roomId,
@@ -465,34 +823,242 @@ export async function executeRendererTeamTurn(
           botId: cmd.member.botId,
           botName: cmd.member.name,
           messageId: msg.id,
-          text: msg.text,
+          text: cleanRoomReplyText(msg.text),
           lifecycle: 'interim',
           ...(sessionId ? { sessionId } : {})
         })
-      } else if (msg.turnLifecycle === 'completed') {
-        sawInterimOnly = false
-        completedMessage = msg
       } else {
-        // Adapter gave NO turnLifecycle signal: record lifecycle as 'unknown' without guessing from prose.
-        unknownMessage = msg
+        if (msg.turnLifecycle === 'completed') {
+          sawCompletedSignal = true
+        }
+        // Accumulate EVERY bubble of the turn — never overwrite earlier bubbles!
+        if (hasBubbleContent(msg) || msg.tools?.length) {
+          replies.set(msg.id, msg)
+        }
       }
     }
   })
 
+  // Subscribe to platform main-process stream/activity events (Grok / Muse) for live preview & heartbeats
+  const unsubPlatform =
+    cmd.member.platform === 'grok'
+      ? getBridge()?.grok?.onEvent?.((event) => {
+          if (signal.aborted || event.accountId !== cmd.member.accountId) return
+          if (event.type === 'activity') {
+            if (cmd.member.agentId && event.agentId !== cmd.member.agentId) return
+            if (event.sessionId && !sessionId) syncSessionId(event.sessionId)
+            if (event.busy) {
+              reportEvent({
+                type: 'heartbeat',
+                roomId: cmd.roomId,
+                taskId: cmd.taskId,
+                epoch: cmd.epoch,
+                attemptId: cmd.attemptId,
+                botId: cmd.member.botId,
+                activityLabel: event.activityText || event.activityCode || undefined
+              })
+            }
+            return
+          }
+          if (event.type === 'stream') {
+            const matchesConv = event.conversationId === conversationId
+            const matchesSess = Boolean(sessionId && event.sessionId && event.sessionId === sessionId)
+            if (!matchesConv && !matchesSess) return
+            if (cmd.member.agentId && event.agentId !== cmd.member.agentId) return
+            if (event.sessionId && !sessionId) syncSessionId(event.sessionId)
+            lastMessageId = event.messageId
+            reportEvent({
+              type: 'heartbeat',
+              roomId: cmd.roomId,
+              taskId: cmd.taskId,
+              epoch: cmd.epoch,
+              attemptId: cmd.attemptId,
+              botId: cmd.member.botId
+            })
+            const text = stripFinalPrefix(event.text || '')
+            if (text.trim() || event.media?.length || event.richWidgets?.length || event.widgets?.length) {
+              live.set(event.messageId, {
+                text,
+                media: event.media,
+                richWidgets: event.richWidgets,
+                widgets: event.widgets,
+                tools: event.tools,
+                agentId: event.agentId,
+                sessionId: event.sessionId
+              })
+            } else {
+              live.delete(event.messageId)
+            }
+            publishLivePreview()
+          }
+        })
+      : cmd.member.platform === 'meta-muse'
+        ? getBridge()?.muse?.onEvent?.((event) => {
+            if (signal.aborted || event.type !== 'stream' || event.accountId !== cmd.member.accountId) return
+            const eventSessionId = (event as { sessionId?: string }).sessionId
+            const matchesConv = event.conversationId === conversationId
+            const matchesSess = Boolean(sessionId && eventSessionId && eventSessionId === sessionId)
+            if (!matchesConv && !matchesSess) return
+            if (eventSessionId && !sessionId) syncSessionId(eventSessionId)
+            lastMessageId = event.messageId
+            reportEvent({
+              type: 'heartbeat',
+              roomId: cmd.roomId,
+              taskId: cmd.taskId,
+              epoch: cmd.epoch,
+              attemptId: cmd.attemptId,
+              botId: cmd.member.botId
+            })
+            const text = stripFinalPrefix(event.text || '')
+            if (text.trim() || event.media?.length || event.richWidgets?.length || event.widgets?.length) {
+              live.set(event.messageId, {
+                text,
+                media: event.media,
+                richWidgets: event.richWidgets,
+                widgets: event.widgets,
+                tools: event.tools,
+                sessionId: eventSessionId
+              })
+            } else {
+              live.delete(event.messageId)
+            }
+            publishLivePreview()
+          })
+        : undefined
+
   try {
-    const receipt = await adapter.sendMessage({
-      conversationId,
-      accountId: cmd.member.accountId,
-      agentId: cmd.member.agentId,
-      sessionId,
-      text: cmd.prompt,
-      signal
-    })
-    if (signal.aborted) return
-    if (receipt.sessionId && !sessionId) sessionId = receipt.sessionId
+    // Restore Hark per-room conversation creation — NEVER fall through to user's personal Hark mainConversation!
+    if (!sessionId && cmd.member.platform === 'hark') {
+      const res = await getBridge()?.hark?.rpc({
+        accountId: cmd.member.accountId,
+        op: 'createConversation',
+        title: opts?.roomTitle || cmd.roomTitle || 'Team Room'
+      })
+      if (signal.aborted) return
+      const createdId =
+        res && res.ok
+          ? (res.data as { conversationId?: string } | undefined)?.conversationId
+          : undefined
+      if (!res || !res.ok || !createdId) {
+        reportEvent({
+          type: 'failed',
+          roomId: cmd.roomId,
+          taskId: cmd.taskId,
+          epoch: cmd.epoch,
+          attemptId: cmd.attemptId,
+          botId: cmd.member.botId,
+          botName: cmd.member.name,
+          error: (res && !res.ok ? res.message : undefined) ?? 'Hark per-room conversation unavailable',
+          reason: 'unavailable'
+        })
+        return
+      }
+      syncSessionId(createdId)
+    } else if (!sessionId && cmd.member.platform === 'meta-muse') {
+      try {
+        const started = await getBridge()?.muse?.startSession(cmd.member.accountId)
+        if (signal.aborted) return
+        if (started?.sessionId) syncSessionId(started.sessionId)
+      } catch (err) {
+        if (signal.aborted) return
+        console.warn('[team-view] muse.startSession failed; falling back to chat.stream session allocation', err)
+      }
+    }
+
+    // Workspace portal (for Hark / refusesRoomFrame) or [TOOL] protocol instructions
+    let promptText = cmd.prompt
+    if (refusesRoomFrame(cmd.member.platform as PlatformId)) {
+      const portal = await openTeamWorkspacePortal(cmd.roomId)
+      if (signal.aborted) return
+      if (portal) promptText += portal
+    } else {
+      const hub = getBridge()?.workspace
+      const workspace = hub
+        ? await hub.manage(cmd.roomId, { op: 'status' }).catch(() => undefined)
+        : undefined
+      if (signal.aborted) return
+      if (workspace?.tools.length) {
+        promptText +=
+          '\n\nTo request one workspace tool, reply with [TOOL] followed by JSON {"name":"…","args":{…}}. A person approves each call. ' +
+          'Use paths relative to the workspace directory and use "." for the workspace root. Available tools: ' +
+          JSON.stringify(
+            workspace.tools.map((t) => ({ name: t.name, description: t.description, schema: t.inputSchema }))
+          )
+      }
+    }
+
+    let currentPrompt = promptText
+    let receipt: Awaited<ReturnType<typeof adapter.sendMessage>> | undefined
+
+    for (let hop = 0; hop <= MAX_TEAM_TOOL_HOPS; hop++) {
+      receipt = await adapter.sendMessage({
+        conversationId,
+        accountId: cmd.member.accountId,
+        agentId: cmd.member.agentId,
+        sessionId,
+        hermesSessionKey,
+        text: currentPrompt,
+        signal
+      })
+      if (signal.aborted) return
+      if (receipt.sessionId && !sessionId) syncSessionId(receipt.sessionId)
+
+      // Check if the latest reply bubble is an explicit workspace [TOOL] request
+      const latestBubble = [...replies.values()].at(-1)
+      const latestText = latestBubble ? cleanRoomReplyText(latestBubble.text) : ''
+      if (
+        hop < MAX_TEAM_TOOL_HOPS &&
+        !refusesRoomFrame(cmd.member.platform as PlatformId) &&
+        latestBubble &&
+        /^\s*\[TOOL\]/i.test(latestText)
+      ) {
+        const hub = getBridge()?.workspace
+        if (hub) {
+          replies.delete(latestBubble.id)
+          live.clear()
+          let toolResultText: string
+          try {
+            const parsed = requestedTool(latestText)
+            if (!parsed) throw new Error('Invalid tool request')
+            reportEvent({
+              type: 'heartbeat',
+              roomId: cmd.roomId,
+              taskId: cmd.taskId,
+              epoch: cmd.epoch,
+              attemptId: cmd.attemptId,
+              botId: cmd.member.botId,
+              activityLabel: `Tool: ${parsed.name}`
+            })
+            toolResultText = await hub.run(
+              cmd.roomId,
+              parsed.name,
+              parsed.args,
+              opts?.roomTitle || cmd.roomTitle || cmd.roomId,
+              { botId: cmd.member.botId, accountId: cmd.member.accountId }
+            )
+          } catch (toolErr) {
+            toolResultText = `Tool request failed: ${toolErr instanceof Error ? toolErr.message : String(toolErr)}`
+          }
+          if (signal.aborted) return
+          currentPrompt = `[Tool result]\n${toolResultText}\n\nContinue with your response.`
+          continue
+        }
+      }
+      break
+    }
+
     onLiveReply?.(cmd.roomId, undefined)
 
-    if (completedMessage) {
+    const merged = mergeTurnBubbles(replies.values())
+    const hasOutput = Boolean(
+      merged.text ||
+        merged.media.length ||
+        merged.richWidgets.length ||
+        merged.widgets.length ||
+        merged.tools.length
+    )
+
+    if (sawCompletedSignal && hasOutput) {
       reportEvent({
         type: 'completed',
         roomId: cmd.roomId,
@@ -501,29 +1067,29 @@ export async function executeRendererTeamTurn(
         attemptId: cmd.attemptId,
         botId: cmd.member.botId,
         botName: cmd.member.name,
-        messageId: completedMessage.id,
-        text: completedMessage.text,
+        messageId: lastMessageId || createId('msg'),
+        text: merged.text,
         lifecycle: 'completed',
         ...(sessionId ? { sessionId } : {}),
-        ...(completedMessage.media?.length ? { media: completedMessage.media } : {}),
-        ...(completedMessage.widgets?.length ? { widgets: completedMessage.widgets } : {}),
-        ...(completedMessage.richWidgets?.length ? { richWidgets: completedMessage.richWidgets } : {}),
-        ...(completedMessage.tools?.length ? { tools: completedMessage.tools } : {})
+        ...(merged.media.length ? { media: merged.media } : {}),
+        ...(merged.widgets.length ? { widgets: merged.widgets } : {}),
+        ...(merged.richWidgets.length ? { richWidgets: merged.richWidgets } : {}),
+        ...(merged.tools.length ? { tools: merged.tools } : {})
       })
       return
     }
 
-    if (sawInterimOnly) {
+    if (sawInterimSignal && !sawCompletedSignal && !hasOutput) {
       // Adapter explicitly signaled 'interim' and has not yet emitted 'completed'.
       // Register for late correlated completion or timeout/reaper.
       awaitingLateTurns.set(cmd.attemptId, { cmd, conversationId, sessionId })
       return
     }
 
-    if (unknownMessage) {
-      // Adapter emitted a reply with NO turnLifecycle signal.
+    if (hasOutput) {
+      // Adapter emitted replies with NO turnLifecycle signal.
       // If receipt.noReply is true, keep it in-flight as unknown (rely on timeout + Retry/Skip).
-      if (receipt.noReply) {
+      if (receipt?.noReply) {
         awaitingLateTurns.set(cmd.attemptId, { cmd, conversationId, sessionId })
         reportEvent({
           type: 'interim',
@@ -533,8 +1099,8 @@ export async function executeRendererTeamTurn(
           attemptId: cmd.attemptId,
           botId: cmd.member.botId,
           botName: cmd.member.name,
-          messageId: unknownMessage.id,
-          text: unknownMessage.text,
+          messageId: lastMessageId || createId('interim'),
+          text: merged.text,
           lifecycle: 'unknown',
           ...(sessionId ? { sessionId } : {})
         })
@@ -548,19 +1114,19 @@ export async function executeRendererTeamTurn(
         attemptId: cmd.attemptId,
         botId: cmd.member.botId,
         botName: cmd.member.name,
-        messageId: unknownMessage.id,
-        text: unknownMessage.text,
-        lifecycle: 'unknown',
+        messageId: lastMessageId || createId('msg'),
+        text: merged.text,
+        lifecycle: sawCompletedSignal ? 'completed' : 'unknown',
         ...(sessionId ? { sessionId } : {}),
-        ...(unknownMessage.media?.length ? { media: unknownMessage.media } : {}),
-        ...(unknownMessage.widgets?.length ? { widgets: unknownMessage.widgets } : {}),
-        ...(unknownMessage.richWidgets?.length ? { richWidgets: unknownMessage.richWidgets } : {}),
-        ...(unknownMessage.tools?.length ? { tools: unknownMessage.tools } : {})
+        ...(merged.media.length ? { media: merged.media } : {}),
+        ...(merged.widgets.length ? { widgets: merged.widgets } : {}),
+        ...(merged.richWidgets.length ? { richWidgets: merged.richWidgets } : {}),
+        ...(merged.tools.length ? { tools: merged.tools } : {})
       })
       return
     }
 
-    if (receipt.noReply) {
+    if (receipt?.noReply) {
       // Silent non-reply with no signal: stays in-flight with lifecycle 'unknown' until timeout -> stuck + Retry/Skip
       awaitingLateTurns.set(cmd.attemptId, { cmd, conversationId, sessionId })
       return
@@ -595,7 +1161,9 @@ export async function executeRendererTeamTurn(
       reason: 'crash'
     })
   } finally {
-    unsub()
+    unsubAdapter()
+    unsubPlatform?.()
+    activeRoomAccounts.delete(lockKey)
     if (activeControllers.get(cmd.attemptId) === controller) {
       activeControllers.delete(cmd.attemptId)
       activeTurnMeta.delete(cmd.attemptId)

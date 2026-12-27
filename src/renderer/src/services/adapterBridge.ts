@@ -92,6 +92,7 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
           tools: message.tools
         })
       ) break
+      if (message.conversationId?.startsWith("team-turn-")) break
       if (forwardCorrelatedRoomReply(accountId, message.sessionId, message.text, message.id, message.conversationId, roomPayload)) break
       const bot = getEventBot(store.bots, accountId, message.conversationId, message.sessionId)
       if (!bot) return
@@ -319,6 +320,7 @@ export function startAdapterBridge(): () => void {
           ) {
             return
           }
+          if (event.conversationId?.startsWith("team-turn-")) return
           if (
             event.done &&
             (event.text || roomPayload) &&
