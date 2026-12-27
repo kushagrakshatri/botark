@@ -429,6 +429,12 @@ object UiText {
         "下次点击「新团队会话」直接启用此阵容" to "次回「新しいチームスレッド」でこの編成を即起動します",
         "移除智能体…" to "Bot を削除…",
         "这将同时从电脑端移除。" to "PC 側からも同時に削除されます。",
+        // Task 16: Native Hark Weather Card & Live Interactive Hark Panels
+        "天气" to "天気",
+        "体感" to "体感温度",
+        "日落" to "日の入り",
+        "风速" to "風速",
+        "湿度" to "湿度",
     )
 
     internal val rules: List<Pair<Regex, String>> = listOf(
@@ -516,6 +522,8 @@ object UiText {
         Regex("^确定删除「(.+)」？此操作也会从电脑端移除该会话。$") to "「$1」を削除しますか？PC 側からも削除されます。",
         Regex("^移除 (.+?)？$") to "$1 を削除しますか？",
         Regex("^这将同时从 (.+?) 移除。$") to "$1 からも同時に削除されます。",
+        Regex("^运行面板交互失败（HTTP (.+?)）$") to "パネル操作の実行に失敗（HTTP $1）",
+        Regex("^加载面板样式失败（HTTP (.+?)）$") to "パネルスタイルの読み込みに失敗（HTTP $1）",
     )
 
 
@@ -924,6 +932,12 @@ object UiText {
         "下次点击「新团队会话」直接启用此阵容" to "다음에 「새 팀 스레드」를 누르면 이 팀으로 바로 시작해요",
         "移除智能体…" to "봇 제거…",
         "这将同时从电脑端移除。" to "데스크톱에서도 함께 제거돼요.",
+        // Task 16: Native Hark Weather Card & Live Interactive Hark Panels
+        "天气" to "날씨",
+        "体感" to "체감",
+        "日落" to "일몰",
+        "风速" to "바람",
+        "湿度" to "습도",
     )
 
     internal val koreanRules: List<Pair<Regex, String>> = listOf(
@@ -1010,6 +1024,8 @@ object UiText {
         Regex("^确定删除「(.+)」？此操作也会从电脑端移除该会话。$") to "「$1」을(를) 삭제할까요? 데스크톱에서도 함께 삭제돼요.",
         Regex("^移除 (.+?)？$") to "$1을(를) 제거할까요?",
         Regex("^这将同时从 (.+?) 移除。$") to "$1에서도 함께 제거돼요.",
+        Regex("^运行面板交互失败（HTTP (.+?)）$") to "패널 작업을 실행하지 못했어요(HTTP $1)",
+        Regex("^加载面板样式失败（HTTP (.+?)）$") to "패널 스타일을 불러오지 못했어요(HTTP $1)",
     )
 
     internal val englishPlain: Map<String, String> = mapOf(
@@ -1416,6 +1432,12 @@ object UiText {
         "下次点击「新团队会话」直接启用此阵容" to "Use this squad for 1-tap New Team Thread",
         "移除智能体…" to "Remove bot…",
         "这将同时从电脑端移除。" to "This removes it from your desktop too.",
+        // Task 16: Native Hark Weather Card & Live Interactive Hark Panels
+        "天气" to "Weather",
+        "体感" to "Feels like",
+        "日落" to "Sunset",
+        "风速" to "Wind",
+        "湿度" to "Humidity",
     )
 
     internal val englishRules: List<Pair<Regex, String>> = listOf(
@@ -1502,6 +1524,8 @@ object UiText {
         Regex("^确定删除「(.+)」？此操作也会从电脑端移除该会话。$") to "Delete \"$1\"? This removes it from your desktop too.",
         Regex("^移除 (.+?)？$") to "Remove $1?",
         Regex("^这将同时从 (.+?) 移除。$") to "This removes it from your $1 too.",
+        Regex("^运行面板交互失败（HTTP (.+?)）$") to "Couldn't run panel action (HTTP $1)",
+        Regex("^加载面板样式失败（HTTP (.+?)）$") to "Couldn't load panel stylesheet (HTTP $1)",
     )
 
     fun tr(zh: String): String = tr(zh, language)

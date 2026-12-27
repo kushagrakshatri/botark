@@ -66,7 +66,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Resolves the default squad of bot IDs for 1-tap Team Thread creation:
@@ -374,6 +378,8 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     private var promptTemplatesJob: Job? = null
     private var surfacesJob: Job? = null
     private var filePreviewJob: Job? = null
+    /** In-memory cache of Hark widget stylesheets keyed by URL so tab switches never re-fetch. */
+    private val harkStyleSheetCache = ConcurrentHashMap<String, String>()
     @Volatile private var transcriptExportInFlight: Boolean = false
     /** Monotonic counter bumped on every applied snapshot/patch so a slow HTTP resync never clobbers newer WS state. */
     private var snapshotSeq: Long = 0L
@@ -667,6 +673,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
 
     fun wipeAllLocalData() {
         unpairDesktop()
+        harkStyleSheetCache.clear()
         vault.clearDirectHermesCredentials()
         teamPrefs.edit().remove(KEY_DEFAULT_SQUAD_BOT_IDS).apply()
         clearSnapshotCacheSerialized()
@@ -1429,6 +1436,71 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(busyHarkCardId = null) }
                 commandErrorChannel.send(e.message ?: tr("执行卡片操作失败"))
             }
+        }
+    }
+
+    /**
+     * Loads or invokes an interactive Hark panel app via the paired desktop bridge.
+     * Never throws; returns `{ "ok": false, "reason": "unreachable" }` when disconnected or errored.
+     */
+    suspend fun runHarkPanelApp(
+        accountId: String,
+        cardId: String,
+        action: String? = null,
+        input: JsonElement? = null
+    ): JsonObject {
+        val unreachable = JsonObject(
+            mapOf(
+                "ok" to JsonPrimitive(false),
+                "reason" to JsonPrimitive("unreachable")
+            )
+        )
+        if (accountId.isBlank() || cardId.isBlank()) return unreachable
+        val state = _uiState.value
+        val desktop = state.pairedDesktop ?: return unreachable
+        if (!state.connectionState.isDesktopReachable) return unreachable
+        return try {
+            val response = bridge.runHarkPanelApp(
+                desktop = desktop,
+                accountId = accountId,
+                cardId = cardId,
+                action = action,
+                input = input
+            )
+            response.result ?: unreachable
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            unreachable
+        }
+    }
+
+    /**
+     * Fetches a Hark widget stylesheet via the paired desktop bridge and caches it by URL in memory
+     * so switching tabs never re-fetches.
+     */
+    suspend fun fetchHarkStyleSheet(url: String): String? {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return null
+        harkStyleSheetCache[trimmed]?.let { return it }
+        val state = _uiState.value
+        val desktop = state.pairedDesktop ?: return null
+        if (!state.connectionState.isDesktopReachable) return null
+        return try {
+            val response = bridge.fetchHarkStyleSheet(desktop, trimmed)
+            val text = response.text
+            if (response.ok && text != null) {
+                if (text.isNotEmpty()) {
+                    harkStyleSheetCache[trimmed] = text
+                }
+                text
+            } else {
+                null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
         }
     }
 

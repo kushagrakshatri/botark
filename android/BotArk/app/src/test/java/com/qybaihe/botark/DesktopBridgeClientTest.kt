@@ -687,6 +687,98 @@ class DesktopBridgeClientTest {
     }
 
     @Test
+    fun buildsAndInvokesHarkPanelAppAndStyleSheetRoutes() {
+        val urlBridge = bridgeResponding { 200 }
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/hark-panel-app",
+            urlBridge.harkPanelAppUrl(desktop)
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/hark-stylesheet?url=https%3A%2F%2Fassets.hark.com%2Fassets%2Fwidget-v3.css",
+            urlBridge.harkStyleSheetUrl(desktop, "https://assets.hark.com/assets/widget-v3.css")
+        )
+
+        val panelBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/hark-panel-app") 200 else 404 },
+            responseBody = {
+                """{"ok":true,"result":{"ok":true,"data":{"cups":3}}}"""
+            }
+        )
+        // Load state (action & input omitted)
+        val loadResp = runBlocking {
+            panelBridge.runHarkPanelApp(
+                desktop = desktop,
+                accountId = "acc_hark",
+                cardId = "card_water"
+            )
+        }
+        assertTrue(loadResp.ok)
+        assertEquals(JsonPrimitive(true), loadResp.result?.get("ok"))
+        val loadReq = commands.last()
+        assertEquals("POST", loadReq.method)
+        assertEquals("Bearer test-token", loadReq.header("Authorization"))
+        val loadBody = Json.parseToJsonElement(bodyOf(loadReq)) as JsonObject
+        assertTrue("action" !in loadBody && "input" !in loadBody)
+        assertEquals(JsonPrimitive("acc_hark"), loadBody["accountId"])
+        assertEquals(JsonPrimitive("card_water"), loadBody["cardId"])
+
+        // Invoke action with structured input
+        val invokeInput = JsonObject(mapOf("oz" to JsonPrimitive(12)))
+        val invokeResp = runBlocking {
+            panelBridge.runHarkPanelApp(
+                desktop = desktop,
+                accountId = "acc_hark",
+                cardId = "card_water",
+                action = "log",
+                input = invokeInput
+            )
+        }
+        assertTrue(invokeResp.ok)
+        val invokeReq = commands.last()
+        assertEquals(
+            JsonObject(
+                mapOf(
+                    "accountId" to JsonPrimitive("acc_hark"),
+                    "cardId" to JsonPrimitive("card_water"),
+                    "action" to JsonPrimitive("log"),
+                    "input" to invokeInput
+                )
+            ),
+            Json.parseToJsonElement(bodyOf(invokeReq))
+        )
+
+        // Fetch stylesheet
+        val cssBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/hark-stylesheet") 200 else 404 },
+            responseBody = { """{"ok":true,"text":".panel{padding:8px;}"}""" }
+        )
+        val cssResp = runBlocking {
+            cssBridge.fetchHarkStyleSheet(desktop, "https://assets.hark.com/assets/widget-v3.css")
+        }
+        assertTrue(cssResp.ok)
+        assertEquals(".panel{padding:8px;}", cssResp.text)
+        val cssReq = commands.last()
+        assertEquals("GET", cssReq.method)
+        assertEquals("Bearer test-token", cssReq.header("Authorization"))
+        assertEquals("https://assets.hark.com/assets/widget-v3.css", cssReq.url.queryParameter("url"))
+
+        val unauthPanel = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).runHarkPanelApp(desktop, "acc_hark", "card_water") }
+        }
+        assertTrue(unauthPanel.unauthorized)
+
+        val unauthCss = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking {
+                bridgeResponding(status = { 401 }).fetchHarkStyleSheet(
+                    desktop,
+                    "https://assets.hark.com/assets/widget-v3.css"
+                )
+            }
+        }
+        assertTrue(unauthCss.unauthorized)
+    }
+
+    @Test
     fun buildsAndInvokesRoomManagementAndBotDeleteRoutes() {
         val urlBridge = bridgeResponding { 200 }
         assertEquals(

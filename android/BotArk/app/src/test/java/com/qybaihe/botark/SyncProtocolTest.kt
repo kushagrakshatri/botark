@@ -11,6 +11,12 @@ import com.qybaihe.botark.model.DecisionRequestTracker
 import com.qybaihe.botark.model.DirectHermesCredential
 import com.qybaihe.botark.model.ExecuteIdeaCardResponse
 import com.qybaihe.botark.model.HarkCardActionResponse
+import com.qybaihe.botark.model.HarkPanelAppResponse
+import com.qybaihe.botark.model.HarkStyleSheetResponse
+import com.qybaihe.botark.model.SyncedHarkPanel
+import com.qybaihe.botark.model.SyncedHarkStyleSheet
+import com.qybaihe.botark.model.SyncedHarkWeather
+import com.qybaihe.botark.model.SyncedSurfaceItem
 import com.qybaihe.botark.model.iconKind
 import com.qybaihe.botark.model.MOBILE_CAP_DECISIONS
 import com.qybaihe.botark.model.MOBILE_CAP_LIVE_RUNS
@@ -43,6 +49,14 @@ import com.qybaihe.botark.model.SyncedRoomBoard
 import com.qybaihe.botark.model.SyncedRoomMember
 import com.qybaihe.botark.model.SyncedRoomMessage
 import com.qybaihe.botark.model.SyncedSurfacesResponse
+import com.qybaihe.botark.ui.components.buildHarkPanelHostHtml
+import com.qybaihe.botark.ui.components.buildPanelRenderEnvelope
+import com.qybaihe.botark.ui.components.validateHarkPanelAssetUrl
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import com.qybaihe.botark.model.TranscriptExportApiResponse
 import com.qybaihe.botark.model.WorkspaceSnapshot
 import com.qybaihe.botark.model.WorkspaceSnapshotPatch
@@ -1714,6 +1728,151 @@ class SyncProtocolTest {
         )
         assertTrue(actionResp.ok)
         assertEquals("Logged 250ml", actionResp.message)
+    }
+
+    @Test
+    fun decodesHarkWeatherAndInteractivePanelItemsAndResponses() {
+        val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+        val weatherItem = json.decodeFromString<SyncedSurfaceItem>(
+            """
+            {
+              "id": "hark:weather",
+              "title": "Santa Clara County, CA",
+              "provider": "hark",
+              "accountId": "acc_hark_1",
+              "cardKind": "weather",
+              "weather": {
+                "location": "Santa Clara County, CA",
+                "temp": "55°F",
+                "condition": "Heavy Intensity Rain",
+                "feelsLike": "55°",
+                "wind": "12 mph",
+                "humidity": "88%",
+                "sunset": "4:56 PM",
+                "icon": "rain",
+                "advice": "Bring a waterproof jacket.",
+                "refreshedAt": 1735250000000
+              }
+            }
+            """.trimIndent()
+        )
+        assertEquals("weather", weatherItem.cardKind)
+        val weather = weatherItem.weather
+        assertNotNull(weather)
+        assertEquals("Santa Clara County, CA", weather!!.location)
+        assertEquals("55°F", weather.temp)
+        assertEquals("Heavy Intensity Rain", weather.condition)
+        assertEquals("55°", weather.feelsLike)
+        assertEquals("12 mph", weather.wind)
+        assertEquals("88%", weather.humidity)
+        assertEquals("4:56 PM", weather.sunset)
+        assertEquals("rain", weather.icon)
+        assertEquals("Bring a waterproof jacket.", weather.advice)
+        assertEquals(1735250000000.0, weather.refreshedAt!!, 0.0)
+        assertNull(weatherItem.panel)
+
+        val panelItem = json.decodeFromString<SyncedSurfaceItem>(
+            """
+            {
+              "id": "card_water_1",
+              "title": "Water Intake",
+              "badge": "Daily Health",
+              "provider": "hark",
+              "accountId": "acc_hark_1",
+              "cardKind": "widget",
+              "refreshable": true,
+              "panel": {
+                "cardId": "card_water_1",
+                "renderId": "card_water_1:1735250001000",
+                "body": "export default function Panel() { return null }",
+                "app": true,
+                "runtimeVersion": 3,
+                "styleSheet": {
+                  "sha": "abc123",
+                  "url": "https://assets.hark.com/assets/widget-v3.css"
+                },
+                "frameScriptUrl": "https://assets.hark.com/assets/panel-frame-4fa3377066d0.js"
+              }
+            }
+            """.trimIndent()
+        )
+        assertEquals("widget", panelItem.cardKind)
+        val panel = panelItem.panel
+        assertNotNull(panel)
+        assertEquals("card_water_1", panel!!.cardId)
+        assertEquals("card_water_1:1735250001000", panel.renderId)
+        assertTrue(panel.app)
+        assertEquals(3, panel.runtimeVersion)
+        assertEquals("abc123", panel.styleSheet?.sha)
+        assertEquals("https://assets.hark.com/assets/widget-v3.css", panel.styleSheet?.url)
+        assertEquals(SyncedHarkPanel.DEFAULT_FRAME_SCRIPT_URL, panel.frameScriptUrl)
+
+        // Default frameScriptUrl applies when omitted from wire JSON.
+        val minimalPanel = json.decodeFromString<SyncedHarkPanel>("""{"cardId":"c1","body":"<div/>"}""")
+        assertEquals(SyncedHarkPanel.DEFAULT_FRAME_SCRIPT_URL, minimalPanel.frameScriptUrl)
+        assertEquals(3, minimalPanel.runtimeVersion)
+        assertFalse(minimalPanel.app)
+
+        // Decode HarkPanelAppResponse (success + refusal + error)
+        val appOk = json.decodeFromString<HarkPanelAppResponse>(
+            """{"ok":true,"result":{"ok":true,"data":{"cups":4},"savedCopy":true}}"""
+        )
+        assertTrue(appOk.ok)
+        assertEquals(true, appOk.result?.get("ok")?.jsonPrimitive?.booleanOrNull)
+        assertEquals(4, appOk.result?.get("data")?.jsonObject?.get("cups")?.jsonPrimitive?.intOrNull)
+
+        val appRefused = json.decodeFromString<HarkPanelAppResponse>(
+            """{"ok":true,"result":{"ok":false,"reason":"refused","message":"Limit reached"}}"""
+        )
+        assertTrue(appRefused.ok)
+        assertEquals(false, appRefused.result?.get("ok")?.jsonPrimitive?.booleanOrNull)
+        assertEquals("refused", appRefused.result?.get("reason")?.jsonPrimitive?.contentOrNull)
+        assertEquals("Limit reached", appRefused.result?.get("message")?.jsonPrimitive?.contentOrNull)
+
+        val appErr = json.decodeFromString<HarkPanelAppResponse>(
+            """{"ok":false,"code":"invalid_request","message":"cardId must be a non-empty string"}"""
+        )
+        assertFalse(appErr.ok)
+        assertNull(appErr.result)
+        assertEquals("cardId must be a non-empty string", appErr.message)
+
+        // Decode HarkStyleSheetResponse
+        val cssOk = json.decodeFromString<HarkStyleSheetResponse>(
+            """{"ok":true,"text":".hark-card{color:#111;}"}"""
+        )
+        assertTrue(cssOk.ok)
+        assertEquals(".hark-card{color:#111;}", cssOk.text)
+        assertNull(cssOk.message)
+
+        val cssErr = json.decodeFromString<HarkStyleSheetResponse>(
+            """{"ok":false,"message":"Invalid stylesheet URL"}"""
+        )
+        assertFalse(cssErr.ok)
+        assertNull(cssErr.text)
+        assertEquals("Invalid stylesheet URL", cssErr.message)
+
+        // Panel host HTML + asset URL validation + render envelope helpers
+        assertEquals(
+            "https://assets.hark.com/assets/panel-frame-custom.js",
+            validateHarkPanelAssetUrl("https://assets.hark.com/assets/panel-frame-custom.js")
+        )
+        assertEquals(
+            SyncedHarkPanel.DEFAULT_FRAME_SCRIPT_URL,
+            validateHarkPanelAssetUrl("https://evil.example/panel-frame.js")
+        )
+        val hostHtml = buildHarkPanelHostHtml(panel.frameScriptUrl)
+        assertTrue(hostHtml.contains("""sandbox="allow-scripts""""))
+        assertTrue(hostHtml.contains("HarkPanelNative"))
+        assertTrue(hostHtml.contains("window.__harkDeliver"))
+        assertTrue(hostHtml.contains("panel-frame-4fa3377066d0.js"))
+
+        val renderEnv = buildPanelRenderEnvelope(panel, colorScheme = "dark", nowMs = 123456L)
+        assertEquals("hark.panelFrame", renderEnv["kind"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("render", renderEnv["type"]?.jsonPrimitive?.contentOrNull)
+        val renderObj = renderEnv["render"]!!.jsonObject
+        assertEquals("dark", renderObj["colorScheme"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("card_water_1:1735250001000", renderObj["renderId"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("abc123", renderObj["styleSheet"]?.jsonObject?.get("sha")?.jsonPrimitive?.contentOrNull)
     }
 
     @Test

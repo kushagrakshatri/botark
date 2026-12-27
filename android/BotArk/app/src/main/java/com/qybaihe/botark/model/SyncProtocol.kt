@@ -702,6 +702,44 @@ data class SyncedSurfaceFileRef(
     val inlineHtml: String? = null
 )
 
+/** Stylesheet reference bundled with a Hark interactive panel card. */
+@Serializable
+data class SyncedHarkStyleSheet(
+    val sha: String = "",
+    val url: String = ""
+)
+
+/** Interactive `panel-frame` runtime payload attached to a Hark widget card. */
+@Serializable
+data class SyncedHarkPanel(
+    val cardId: String = "",
+    val renderId: String = "",
+    val body: String = "",
+    val app: Boolean = false,
+    val runtimeVersion: Int = 3,
+    val styleSheet: SyncedHarkStyleSheet? = null,
+    val frameScriptUrl: String = DEFAULT_FRAME_SCRIPT_URL
+) {
+    companion object {
+        const val DEFAULT_FRAME_SCRIPT_URL = "https://assets.hark.com/assets/panel-frame-4fa3377066d0.js"
+    }
+}
+
+/** Native Hark Home weather card payload (`cardKind == "weather"`). */
+@Serializable
+data class SyncedHarkWeather(
+    val location: String = "",
+    val temp: String = "",
+    val condition: String = "",
+    val feelsLike: String? = null,
+    val wind: String? = null,
+    val humidity: String? = null,
+    val sunset: String? = null,
+    val icon: String? = null,
+    val advice: String? = null,
+    val refreshedAt: Double? = null
+)
+
 /** Unified Agent Surface item (`GET /api/mobile/v1/surfaces`). */
 @Serializable
 data class SyncedSurfaceItem(
@@ -719,9 +757,29 @@ data class SyncedSurfaceItem(
     val actionKind: String? = null,
     val cardKind: String? = null,
     val widgetHtml: String? = null,
+    val panel: SyncedHarkPanel? = null,
+    val weather: SyncedHarkWeather? = null,
     val refreshable: Boolean = false,
     val actions: List<SyncedSurfaceAction> = emptyList(),
     val fileRef: SyncedSurfaceFileRef? = null
+)
+
+/** Result of invoking an interactive Hark panel app (`POST /api/mobile/v1/surfaces/hark-panel-app`). */
+@Serializable
+data class HarkPanelAppResponse(
+    val ok: Boolean = false,
+    val result: JsonObject? = null,
+    val message: String? = null,
+    val code: String? = null
+)
+
+/** Result of fetching a Hark widget stylesheet (`GET /api/mobile/v1/surfaces/hark-stylesheet`). */
+@Serializable
+data class HarkStyleSheetResponse(
+    val ok: Boolean = false,
+    val text: String? = null,
+    val message: String? = null,
+    val code: String? = null
 )
 
 /** File / artifact preview payload (`GET /api/mobile/v1/surfaces/file-preview`). */

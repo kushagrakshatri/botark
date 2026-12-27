@@ -10,6 +10,8 @@ import com.qybaihe.botark.model.DecideDecisionRequest
 import com.qybaihe.botark.model.DirectHermesCredential
 import com.qybaihe.botark.model.ExecuteIdeaCardResponse
 import com.qybaihe.botark.model.HarkCardActionResponse
+import com.qybaihe.botark.model.HarkPanelAppResponse
+import com.qybaihe.botark.model.HarkStyleSheetResponse
 import com.qybaihe.botark.model.MOBILE_CLIENT_CAPABILITIES
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.MobileWsEnvelope
@@ -36,6 +38,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -107,6 +110,14 @@ private data class HarkCardActionBody(
     val cardId: String,
     val kind: String,
     val prompt: String? = null
+)
+
+@Serializable
+private data class HarkPanelAppBody(
+    val accountId: String,
+    val cardId: String,
+    val action: String? = null,
+    val input: JsonElement? = null
 )
 
 @Serializable
@@ -407,6 +418,25 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .host(desktop.activeHost)
             .port(desktop.port)
             .addPathSegments("api/mobile/v1/surfaces/hark-card-action")
+            .build()
+            .toString()
+
+    internal fun harkPanelAppUrl(desktop: PairedDesktopInfo): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/hark-panel-app")
+            .build()
+            .toString()
+
+    internal fun harkStyleSheetUrl(desktop: PairedDesktopInfo, url: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/hark-stylesheet")
+            .addQueryParameter("url", url.trim())
             .build()
             .toString()
 
@@ -783,6 +813,67 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             if (!resp.isSuccessful || payload == null || !payload.ok) {
                 throw DesktopBridgeException(
                     payload?.message?.let { tr(it) } ?: tr("执行卡片操作失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Loads or invokes an interactive Hark panel app (`POST /api/mobile/v1/surfaces/hark-panel-app`). */
+    suspend fun runHarkPanelApp(
+        desktop: PairedDesktopInfo,
+        accountId: String,
+        cardId: String,
+        action: String? = null,
+        input: JsonElement? = null
+    ): HarkPanelAppResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            HarkPanelAppBody(
+                accountId = accountId.trim(),
+                cardId = cardId.trim(),
+                action = action?.trim()?.takeIf { it.isNotEmpty() },
+                input = input
+            )
+        ).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(harkPanelAppUrl(desktop))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<HarkPanelAppResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("运行面板交互失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Fetches a Hark widget stylesheet (`GET /api/mobile/v1/surfaces/hark-stylesheet`). */
+    suspend fun fetchHarkStyleSheet(
+        desktop: PairedDesktopInfo,
+        url: String
+    ): HarkStyleSheetResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(harkStyleSheetUrl(desktop, url))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<HarkStyleSheetResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("加载面板样式失败（HTTP ${resp.code}）"),
                     code = payload?.code
                 )
             }

@@ -410,6 +410,12 @@ private fun BotArkRoot(
                     onHarkCardAction = { accountId, botId, cardId, kind, prompt ->
                         viewModel.runHarkCardAction(accountId, botId, cardId, kind, prompt)
                     },
+                    onRunHarkPanelApp = { accountId, cardId, action, input ->
+                        viewModel.runHarkPanelApp(accountId, cardId, action, input)
+                    },
+                    onFetchHarkStyleSheet = { url ->
+                        viewModel.fetchHarkStyleSheet(url)
+                    },
                     onPreviewArtifact = { item, fallbackAccountId ->
                         viewModel.openArtifactPreview(item, fallbackAccountId)
                     }

@@ -1,13 +1,5 @@
 package com.qybaihe.botark.ui.screens
 
-import android.content.Context
-import android.graphics.Color as AndroidColor
-import android.view.MotionEvent
-import android.view.View
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,8 +7,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -57,10 +47,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -70,22 +58,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import com.qybaihe.botark.model.BridgeConnectionState
 import com.qybaihe.botark.model.PlatformId
-import com.qybaihe.botark.model.SyncedSurfaceAction
 import com.qybaihe.botark.model.SyncedSurfaceGroup
 import com.qybaihe.botark.model.SyncedSurfaceItem
 import com.qybaihe.botark.model.isSafeExternalUrl
 import com.qybaihe.botark.tr
-import com.qybaihe.botark.ui.components.MarkdownMessageBody
+import com.qybaihe.botark.ui.components.HarkInteractivePanelCard
+import com.qybaihe.botark.ui.components.HarkNativeWeatherCard
 import com.qybaihe.botark.ui.components.PlatformIcon
 import com.qybaihe.botark.ui.theme.ArkColors
 import com.qybaihe.botark.ui.theme.ArkMonoFamily
@@ -93,6 +79,9 @@ import com.qybaihe.botark.ui.theme.ArkSansFamily
 import com.qybaihe.botark.ui.theme.LivingPulseDot
 import com.qybaihe.botark.ui.theme.brandColor
 import com.qybaihe.botark.viewmodel.BotArkUiState
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -129,6 +118,10 @@ fun HomeScreen(
     onRefreshSurfaces: (String) -> Unit,
     onExecuteIdeaCard: (accountId: String, ideaCardId: String) -> Unit,
     onHarkCardAction: (accountId: String, botId: String?, cardId: String, kind: String, prompt: String?) -> Unit = { _, _, _, _, _ -> },
+    onRunHarkPanelApp: suspend (accountId: String, cardId: String, action: String?, input: JsonElement?) -> JsonObject = { _, _, _, _ ->
+        JsonObject(mapOf("ok" to JsonPrimitive(false), "reason" to JsonPrimitive("unreachable")))
+    },
+    onFetchHarkStyleSheet: suspend (url: String) -> String? = { null },
     onPreviewArtifact: (item: SyncedSurfaceItem, fallbackAccountId: String?) -> Unit = { _, _ -> }
 ) {
     val palette = ArkColors.current
@@ -161,6 +154,9 @@ fun HomeScreen(
             .filter { it.status == "ok" && it.items.isNotEmpty() }
             .flatMap { group -> group.items.map { item -> ResolvedSurfaceEntry(item, group) } }
     }
+    val weatherEntries = remember(visibleHomeEntries) {
+        visibleHomeEntries.filter { it.item.cardKind == "weather" && it.item.weather != null }
+    }
     val harkWidgets = remember(visibleHomeEntries) {
         visibleHomeEntries.filter { it.item.cardKind == "widget" }
     }
@@ -174,8 +170,9 @@ fun HomeScreen(
             it.item.cardKind == "goal" || it.item.cardKind == "project"
         }
     }
-    val otherHomeEntries = remember(visibleHomeEntries, harkWidgets, suggestions, goalsAndProjects) {
+    val otherHomeEntries = remember(visibleHomeEntries, weatherEntries, harkWidgets, suggestions, goalsAndProjects) {
         val categorized = buildSet {
+            weatherEntries.forEach { add(it) }
             harkWidgets.forEach { add(it) }
             suggestions.forEach { add(it) }
             goalsAndProjects.forEach { add(it) }
@@ -413,7 +410,19 @@ fun HomeScreen(
                                         }
                                     }
 
-                                    // 2. Hark Live Widgets (front and center!)
+                                    // 2. Native Hark Weather Card(s)
+                                    if (weatherEntries.isNotEmpty()) {
+                                        items(
+                                            items = weatherEntries,
+                                            key = { "weather:${it.accountId.orEmpty()}:${it.item.id}" }
+                                        ) { entry ->
+                                            entry.item.weather?.let { weather ->
+                                                HarkNativeWeatherCard(weather = weather)
+                                            }
+                                        }
+                                    }
+
+                                    // 3. Hark Live Interactive Panels (front and center!)
                                     if (harkWidgets.isNotEmpty()) {
                                         item(key = "sec_widgets_hdr") {
                                             HomeSectionHeading(
@@ -425,16 +434,34 @@ fun HomeScreen(
                                             items = harkWidgets,
                                             key = { "widget:${it.accountId.orEmpty()}:${it.item.id}" }
                                         ) { entry ->
-                                            HarkLiveWidgetCard(
-                                                entry = entry,
-                                                busy = state.busyHarkCardId == entry.item.id,
-                                                anyBusy = state.busyHarkCardId != null,
-                                                onAction = { kind, prompt ->
-                                                    val accId = entry.accountId ?: return@HarkLiveWidgetCard
-                                                    onHarkCardAction(accId, entry.botId, entry.item.id, kind, prompt)
+                                            HarkInteractivePanelCard(
+                                                item = entry.item,
+                                                onRunPanelApp = onRunHarkPanelApp,
+                                                onFetchStyleSheet = onFetchHarkStyleSheet,
+                                                onCardAction = { action ->
+                                                    when (action.type) {
+                                                        "open_url" -> action.url?.let(openExternalUrl)
+                                                        else -> {
+                                                            val accId = entry.accountId ?: return@HarkInteractivePanelCard
+                                                            val prompt = action.prompt?.trim()?.takeIf { it.isNotEmpty() }
+                                                                ?: action.label
+                                                            onHarkCardAction(accId, entry.botId, entry.item.id, "prompt", prompt)
+                                                        }
+                                                    }
                                                 },
+                                                onRefresh = {
+                                                    val accId = entry.accountId ?: return@HarkInteractivePanelCard
+                                                    onHarkCardAction(accId, entry.botId, entry.item.id, "refresh", null)
+                                                },
+                                                onDismiss = {
+                                                    val accId = entry.accountId ?: return@HarkInteractivePanelCard
+                                                    onHarkCardAction(accId, entry.botId, entry.item.id, "dismiss", null)
+                                                },
+                                                busy = state.busyHarkCardId == entry.item.id,
+                                                accountIdOverride = entry.accountId,
+                                                anyBusy = state.busyHarkCardId != null,
                                                 onOpenUrl = openExternalUrl,
-                                                onOpenBot = onOpenBot
+                                                onOpenFallbackBody = entry.botId?.let { id -> { onOpenBot(id) } }
                                             )
                                         }
                                     }
@@ -744,382 +771,6 @@ private fun HomeSectionHeading(title: String, count: Int) {
                 .padding(horizontal = 6.5.dp, vertical = 1.5.dp)
         )
     }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun HarkLiveWidgetCard(
-    entry: ResolvedSurfaceEntry,
-    busy: Boolean,
-    anyBusy: Boolean,
-    onAction: (kind: String, prompt: String?) -> Unit,
-    onOpenUrl: (String) -> Unit,
-    onOpenBot: (String) -> Unit
-) {
-    val palette = ArkColors.current
-    val item = entry.item
-    val isDark = palette.canvas.luminance() < 0.5f
-    val shape = RoundedCornerShape(18.dp)
-    val canRunCardActions = entry.accountId != null && item.id.isNotBlank()
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .shadow(6.dp, shape, ambientColor = Color.Black.copy(alpha = 0.06f))
-            .clip(shape)
-            .background(palette.surface)
-            .border(0.85.dp, palette.hairline, shape)
-    ) {
-        // Crisp widget header
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 9.dp)
-        ) {
-            PlatformIcon(platform = PlatformId.HARK, size = 16.dp)
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                Text(
-                    text = item.title.ifBlank { item.id },
-                    fontSize = 14.sp,
-                    fontFamily = ArkSansFamily,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                val metaLine = listOfNotNull(
-                    item.badge?.trim()?.takeIf { it.isNotEmpty() },
-                    item.subtitle?.trim()?.takeIf { it.isNotEmpty() && it != item.title }
-                ).joinToString(" · ")
-                if (metaLine.isNotEmpty()) {
-                    Text(
-                        text = metaLine,
-                        fontSize = 10.5.sp,
-                        fontFamily = ArkSansFamily,
-                        color = palette.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            if (busy) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(15.dp),
-                    strokeWidth = 1.8.dp,
-                    color = palette.accent
-                )
-            } else if (canRunCardActions && item.refreshable) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(palette.subtleFill)
-                        .clickable(enabled = !anyBusy) { onAction("refresh", null) }
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = tr("刷新"),
-                        tint = palette.textSecondary,
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-            }
-
-            if (canRunCardActions) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .clickable(enabled = !anyBusy) { onAction("dismiss", null) }
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = tr("忽略"),
-                        tint = palette.textTertiary,
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-            }
-        }
-
-        // Sandboxed HTML widget body OR crisp Markdown fallback
-        val widgetHtml = item.widgetHtml?.trim()?.takeIf { it.isNotEmpty() }
-        if (widgetHtml != null) {
-            HorizontalDivider(thickness = 0.6.dp, color = palette.hairline)
-            HarkSandboxedWidgetWebView(
-                cardId = item.id,
-                html = widgetHtml,
-                isDark = isDark,
-                onOpenUrl = onOpenUrl
-            )
-        } else {
-            val fallbackBody = item.body?.trim()?.takeIf { it.isNotEmpty() }
-                ?: item.subtitle?.trim()?.takeIf { it.isNotEmpty() }
-            if (fallbackBody != null) {
-                HorizontalDivider(thickness = 0.6.dp, color = palette.hairline)
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .then(
-                            if (entry.botId != null) Modifier.clickable { onOpenBot(entry.botId!!) } else Modifier
-                        )
-                        .padding(horizontal = 14.dp, vertical = 11.dp)
-                ) {
-                    MarkdownMessageBody(
-                        raw = fallbackBody,
-                        textColor = palette.textPrimary,
-                        onOpenUrl = onOpenUrl
-                    )
-                }
-            }
-        }
-
-        // Interactive action pills at bottom of widget card
-        if (item.actions.isNotEmpty()) {
-            HorizontalDivider(thickness = 0.6.dp, color = palette.hairline)
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                verticalArrangement = Arrangement.spacedBy(7.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
-            ) {
-                item.actions.forEachIndexed { idx, action ->
-                    HarkWidgetActionPill(
-                        action = action,
-                        primary = idx == 0 && action.type == "prompt",
-                        enabled = !anyBusy && (action.type == "open_url" || canRunCardActions),
-                        onClick = {
-                            when (action.type) {
-                                "open_url" -> action.url?.let(onOpenUrl)
-                                else -> {
-                                    val prompt = action.prompt?.trim()?.takeIf { it.isNotEmpty() } ?: action.label
-                                    onAction("prompt", prompt)
-                                }
-                            }
-                        }
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HarkWidgetActionPill(
-    action: SyncedSurfaceAction,
-    primary: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit
-) {
-    val palette = ArkColors.current
-    val isUrl = action.type == "open_url"
-    val bg = when {
-        primary -> palette.ink
-        isUrl -> palette.accent.copy(alpha = 0.10f)
-        else -> palette.subtleFill
-    }
-    val fg = when {
-        primary -> palette.onInk
-        isUrl -> palette.accent
-        else -> palette.textPrimary
-    }
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        modifier = Modifier
-            .clip(CircleShape)
-            .background(bg)
-            .border(
-                0.7.dp,
-                if (primary) Color.Transparent else if (isUrl) palette.accent.copy(alpha = 0.25f) else palette.hairline,
-                CircleShape
-            )
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.5.dp)
-    ) {
-        Text(
-            text = action.label,
-            fontSize = 11.5.sp,
-            fontFamily = ArkSansFamily,
-            fontWeight = FontWeight.SemiBold,
-            color = fg,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-        if (isUrl) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                contentDescription = null,
-                tint = fg,
-                modifier = Modifier.size(11.5.dp)
-            )
-        }
-    }
-}
-
-/**
- * Sandboxed, non-scroll-trapping WebView used exclusively for Hark HTML widgets.
- * `javaScriptEnabled = false`, `allowFileAccess = false`, height bounded to 120..260dp.
- */
-private class NonScrollingWidgetWebView(context: Context) : WebView(context) {
-    override fun scrollTo(x: Int, y: Int) {
-        super.scrollTo(0, 0)
-    }
-
-    override fun overScrollBy(
-        deltaX: Int,
-        deltaY: Int,
-        scrollX: Int,
-        scrollY: Int,
-        scrollRangeX: Int,
-        scrollRangeY: Int,
-        maxOverScrollX: Int,
-        maxOverScrollY: Int,
-        isTouchEvent: Boolean
-    ): Boolean = false
-
-    override fun onTouchEvent(event: MotionEvent?): Boolean {
-        // Never trap vertical LazyColumn scroll; allow tap clicks through.
-        parent?.requestDisallowInterceptTouchEvent(false)
-        if (event?.action == MotionEvent.ACTION_MOVE) return false
-        return super.onTouchEvent(event)
-    }
-}
-
-@Composable
-private fun HarkSandboxedWidgetWebView(
-    cardId: String,
-    html: String,
-    isDark: Boolean,
-    onOpenUrl: (String) -> Unit
-) {
-    val wrapped = remember(html, isDark) { wrapHarkWidgetHtml(html, isDark) }
-    var heightDp by remember(cardId, html) { mutableIntStateOf(152) }
-    var webViewRef by remember(cardId) { mutableStateOf<WebView?>(null) }
-
-    DisposableEffect(cardId) {
-        onDispose {
-            webViewRef?.apply {
-                stopLoading()
-                loadUrl("about:blank")
-                destroy()
-            }
-            webViewRef = null
-        }
-    }
-
-    AndroidView(
-        factory = { ctx ->
-            NonScrollingWidgetWebView(ctx).apply {
-                setBackgroundColor(if (isDark) AndroidColor.parseColor("#161820") else AndroidColor.WHITE)
-                isVerticalScrollBarEnabled = false
-                isHorizontalScrollBarEnabled = false
-                overScrollMode = View.OVER_SCROLL_NEVER
-                isNestedScrollingEnabled = false
-                settings.apply {
-                    javaScriptEnabled = false
-                    allowFileAccess = false
-                    allowContentAccess = false
-                    @Suppress("DEPRECATION")
-                    allowFileAccessFromFileURLs = false
-                    @Suppress("DEPRECATION")
-                    allowUniversalAccessFromFileURLs = false
-                    domStorageEnabled = false
-                    @Suppress("DEPRECATION")
-                    databaseEnabled = false
-                    cacheMode = WebSettings.LOAD_NO_CACHE
-                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                    useWideViewPort = true
-                    loadWithOverviewMode = true
-                }
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(
-                        view: WebView?,
-                        request: WebResourceRequest?
-                    ): Boolean {
-                        val url = request?.url?.toString().orEmpty()
-                        if (url == "about:blank") return false
-                        if (url.startsWith("https://", ignoreCase = true) && isSafeExternalUrl(url)) {
-                            onOpenUrl(url)
-                        }
-                        return true
-                    }
-
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        view?.post {
-                            val measured = view.contentHeight
-                            if (measured > 0) {
-                                heightDp = (measured + 12).coerceIn(120, 260)
-                            }
-                        }
-                    }
-                }
-                tag = wrapped
-                loadDataWithBaseURL("about:blank", wrapped, "text/html", "utf-8", null)
-                webViewRef = this
-            }
-        },
-        update = { view ->
-            if (view.tag != wrapped) {
-                view.tag = wrapped
-                view.loadDataWithBaseURL("about:blank", wrapped, "text/html", "utf-8", null)
-            }
-        },
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(heightDp.dp)
-    )
-}
-
-internal fun wrapHarkWidgetHtml(rawHtml: String, isDark: Boolean): String {
-    val bg = if (isDark) "#161820" else "#FFFFFF"
-    val fg = if (isDark) "#F8F7F4" else "#14151A"
-    val muted = if (isDark) "#9CA3AF" else "#6B7280"
-    val subtle = if (isDark) "rgba(255,255,255,0.06)" else "rgba(28,25,23,0.04)"
-    val border = if (isDark) "rgba(255,255,255,0.10)" else "rgba(28,25,23,0.08)"
-    val accent = if (isDark) "#5B7BFF" else "#3B5BFF"
-
-    return """
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-          <style>
-            :root { color-scheme: ${if (isDark) "dark" else "light"}; }
-            * { box-sizing: border-box; }
-            html, body {
-              margin: 0;
-              padding: 12px 14px;
-              background: $bg;
-              color: $fg;
-              font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-              font-size: 13.5px;
-              line-height: 1.45;
-              overflow: hidden;
-              word-wrap: break-word;
-            }
-            h1, h2, h3, h4 { margin: 0 0 6px 0; font-weight: 600; color: $fg; }
-            p { margin: 0 0 6px 0; }
-            p:last-child { margin-bottom: 0; }
-            small, .muted, .subtitle { color: $muted; }
-            img, svg { max-width: 100%; height: auto; border-radius: 8px; }
-            table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
-            th, td { border-bottom: 1px solid $border; padding: 5px 6px; text-align: left; }
-            progress { width: 100%; height: 8px; border-radius: 999px; accent-color: $accent; }
-            .card, .box, .stat { background: $subtle; border: 1px solid $border; border-radius: 10px; padding: 8px 10px; }
-            a { color: $accent; text-decoration: none; }
-          </style>
-        </head>
-        <body>$rawHtml</body>
-        </html>
-    """.trimIndent()
 }
 
 @Composable

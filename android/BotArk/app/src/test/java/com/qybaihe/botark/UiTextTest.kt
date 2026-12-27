@@ -436,4 +436,35 @@ class UiTextTest {
         assertEquals("Couldn't delete thread (HTTP 500)", en("删除会话失败（HTTP 500）"))
         assertEquals("Couldn't remove bot (HTTP 404)", en("移除智能体失败（HTTP 404）"))
     }
+
+    @Test
+    fun harkWeatherAndInteractivePanelStringsTranslateAcrossLocales() {
+        assertEquals("Weather", en("天气"))
+        assertEquals("天気", ja("天气"))
+        assertEquals("날씨", ko("天气"))
+
+        assertEquals("Feels like", en("体感"))
+        assertEquals("体感温度", ja("体感"))
+        assertEquals("체감", ko("体感"))
+
+        assertEquals("Sunset", en("日落"))
+        assertEquals("日の入り", ja("日落"))
+        assertEquals("일몰", ko("日落"))
+
+        assertEquals("Wind", en("风速"))
+        assertEquals("風速", ja("风速"))
+        assertEquals("바람", ko("风速"))
+
+        assertEquals("Humidity", en("湿度"))
+        assertEquals("湿度", ja("湿度"))
+        assertEquals("습도", ko("湿度"))
+
+        assertEquals("Couldn't run panel action (HTTP 502)", en("运行面板交互失败（HTTP 502）"))
+        assertEquals("パネル操作の実行に失敗（HTTP 502）", ja("运行面板交互失败（HTTP 502）"))
+        assertEquals("패널 작업을 실행하지 못했어요(HTTP 502)", ko("运行面板交互失败（HTTP 502）"))
+
+        assertEquals("Couldn't load panel stylesheet (HTTP 400)", en("加载面板样式失败（HTTP 400）"))
+        assertEquals("パネルスタイルの読み込みに失敗（HTTP 400）", ja("加载面板样式失败（HTTP 400）"))
+        assertEquals("패널 스타일을 불러오지 못했어요(HTTP 400)", ko("加载面板样式失败（HTTP 400）"))
+    }
 }
