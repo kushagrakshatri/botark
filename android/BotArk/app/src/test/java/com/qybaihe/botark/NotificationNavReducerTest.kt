@@ -37,6 +37,9 @@ class NotificationNavReducerTest {
 
         val sync = reducer.reduce(NotificationNavReducer.TAB_SYNC, null, null)
         assertEquals(NavTab.SYNC, sync?.target?.tab)
+
+        val home = reducer.reduce(NotificationNavReducer.TAB_HOME, null, null)
+        assertEquals(NavTab.HOME, home?.target?.tab)
     }
 
     @Test

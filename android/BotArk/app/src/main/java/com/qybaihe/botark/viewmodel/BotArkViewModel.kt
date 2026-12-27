@@ -2,6 +2,7 @@ package com.qybaihe.botark.viewmodel
 
 import com.qybaihe.botark.tr
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.qybaihe.botark.model.BridgeConnectionState
@@ -21,18 +22,23 @@ import com.qybaihe.botark.model.PairedDesktopInfo
 import com.qybaihe.botark.model.PairingPayload
 import com.qybaihe.botark.model.PendingApprovalItem
 import com.qybaihe.botark.model.PlatformId
+import com.qybaihe.botark.model.RoomCreateRequestTracker
 import com.qybaihe.botark.model.SnapshotPatchOutcome
 import com.qybaihe.botark.model.SnapshotPatchTracker
 import com.qybaihe.botark.model.SyncedAccount
 import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedDecision
 import com.qybaihe.botark.model.SyncedDecisionOption
+import com.qybaihe.botark.model.SyncedFilePreviewResponse
 import com.qybaihe.botark.model.SyncedGroup
 import com.qybaihe.botark.model.SyncedLiveRun
 import com.qybaihe.botark.model.SyncedMediaPart
 import com.qybaihe.botark.model.SyncedMessage
 import com.qybaihe.botark.model.SyncedPromptTemplate
+import com.qybaihe.botark.model.SyncedRoom
 import com.qybaihe.botark.model.SyncedRoomMessage
+import com.qybaihe.botark.model.SyncedSurfaceItem
+import com.qybaihe.botark.model.SyncedSurfacesResponse
 import com.qybaihe.botark.model.TranscriptExportApiResponse
 import com.qybaihe.botark.model.WorkspaceSnapshot
 import com.qybaihe.botark.model.sortLiveRuns
@@ -58,8 +64,88 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Resolves the default squad of bot IDs for 1-tap Team Thread creation:
+ * 1. Filters [savedIds] to currently existing collab-eligible bots (preferring online bots,
+ *    falling back to all existing saved bots if at least 2 exist);
+ * 2. If no usable saved squad exists, auto-infers from the most recent `team`-mode room's
+ *    still-existing online members;
+ * 3. Otherwise falls back to all currently online collab-eligible bots (up to [maxMembers]).
+ */
+fun resolveDefaultSquad(
+    savedIds: List<String>,
+    bots: List<SyncedBot>,
+    rooms: List<SyncedRoom>,
+    accounts: Map<String, SyncedAccount> = emptyMap(),
+    maxMembers: Int = CreateRoomRequest.MAX_MEMBERS
+): List<String> {
+    val eligibleBots = bots.filter { bot ->
+        bot.platformId.supportsCollabRooms &&
+            bot.platformId != PlatformId.HERMES &&
+            !bot.isStandaloneWeb &&
+            !bot.id.startsWith("bot_and_")
+    }
+    val eligibleIds = eligibleBots.mapTo(linkedSetOf()) { it.id }
+    val onlineIds = eligibleBots
+        .filter { bot ->
+            if (accounts.isEmpty()) true else accounts[bot.activeAccountId]?.status?.isLive == true
+        }
+        .mapTo(linkedSetOf()) { it.id }
+
+    val existingSaved = savedIds
+        .asSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() && it in eligibleIds }
+        .distinct()
+        .toList()
+    val savedOnline = existingSaved.filter { it in onlineIds }.take(maxMembers)
+    if (savedOnline.size >= CreateRoomRequest.MIN_MEMBERS) {
+        return savedOnline
+    }
+    if (existingSaved.size >= CreateRoomRequest.MIN_MEMBERS) {
+        return existingSaved.take(maxMembers)
+    }
+
+    val teamRooms = rooms
+        .filter { it.isTeamMode }
+        .sortedByDescending { it.updatedAtMs }
+    for (room in teamRooms) {
+        val recentTeamOnline = room.members
+            .asSequence()
+            .map { it.botId }
+            .filter { it in onlineIds }
+            .distinct()
+            .take(maxMembers)
+            .toList()
+        if (recentTeamOnline.size >= CreateRoomRequest.MIN_MEMBERS) {
+            return recentTeamOnline
+        }
+    }
+
+    return onlineIds.take(maxMembers)
+}
+
+data class ArtifactPreviewState(
+    val title: String,
+    val provider: String,
+    val loading: Boolean = false,
+    val error: String? = null,
+    val preview: SyncedFilePreviewResponse? = null,
+    val accountId: String? = null,
+    val agentId: String? = null,
+    val path: String? = null,
+    val artifactId: String? = null,
+    val name: String? = null,
+    val mimeType: String? = null
+)
 
 data class BotArkUiState(
     val snapshot: WorkspaceSnapshot = WorkspaceSnapshot.EMPTY,
@@ -76,6 +162,16 @@ data class BotArkUiState(
     val promptTemplates: List<SyncedPromptTemplate> = emptyList(),
     val stoppingLiveRunIds: Set<String> = emptySet(),
     val exportingTranscript: Boolean = false,
+    val surfaces: SyncedSurfacesResponse? = null,
+    val surfacesLoading: Boolean = false,
+    val surfacesError: String? = null,
+    val executingIdeaCardId: String? = null,
+    val busyHarkCardId: String? = null,
+    val busyFeedActionKey: String? = null,
+    val busyScheduleId: String? = null,
+    val updatingDotGoal: Boolean = false,
+    val artifactPreview: ArtifactPreviewState? = null,
+    val defaultSquadBotIds: List<String> = emptyList(),
     val lastError: String? = null,
     val lastDisconnectDiagnostic: String? = null
 ) {
@@ -199,10 +295,25 @@ data class BotArkUiState(
     val eligibleRoomBots: List<SyncedBot>
         get() = snapshot.bots.filter { bot ->
             bot.platformId.supportsCollabRooms &&
+                bot.platformId != PlatformId.HERMES &&
                 !bot.isStandaloneWeb &&
                 !bot.id.startsWith("bot_and_") &&
                 directCredential(bot) == null &&
                 status(bot).isLive
+        }
+
+    val resolvedDefaultSquadIds: List<String>
+        get() = resolveDefaultSquad(
+            savedIds = defaultSquadBotIds,
+            bots = snapshot.bots.filter { directCredential(it) == null },
+            rooms = snapshot.rooms,
+            accounts = snapshot.accounts
+        )
+
+    val resolvedDefaultSquadBots: List<SyncedBot>
+        get() {
+            val byId = snapshot.bots.associateBy { it.id }
+            return resolvedDefaultSquadIds.mapNotNull { byId[it] }
         }
 
     companion object {
@@ -210,8 +321,12 @@ data class BotArkUiState(
             title: String,
             goal: String,
             memberIds: List<String>,
-            turnLimit: Int
+            turnLimit: Int,
+            mode: String = CreateRoomRequest.MODE_AUTO
         ): String? {
+            if (mode !in CreateRoomRequest.VALID_MODES) {
+                return tr("协作模式无效")
+            }
             val cleaned = memberIds.map { it.trim() }
             if (cleaned.any { it.isEmpty() } || cleaned.toSet().size != cleaned.size) {
                 return tr("每位成员只能选择一次")
@@ -235,6 +350,7 @@ data class BotArkUiState(
 
 class BotArkViewModel(application: Application) : AndroidViewModel(application) {
     private val vault = SecureVault(application)
+    private val teamPrefs = application.getSharedPreferences(TEAM_PREFS_NAME, Context.MODE_PRIVATE)
     private val bridge = DesktopBridgeClient()
     private val directHermes = DirectHermesClient()
     private val json = Json {
@@ -266,6 +382,10 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     private val pendingConclusionKeys = mutableSetOf<String>()
     private val pendingLiveRunStops = mutableSetOf<String>()
     private var promptTemplatesJob: Job? = null
+    private var surfacesJob: Job? = null
+    private var filePreviewJob: Job? = null
+    /** In-memory cache of Hark widget stylesheets keyed by URL so tab switches never re-fetch. */
+    private val harkStyleSheetCache = ConcurrentHashMap<String, String>()
     @Volatile private var transcriptExportInFlight: Boolean = false
     /** Monotonic counter bumped on every applied snapshot/patch so a slow HTTP resync never clobbers newer WS state. */
     private var snapshotSeq: Long = 0L
@@ -285,10 +405,12 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         val desktop = vault.loadPairedDesktop()
         val creds = vault.loadDirectHermesCredentials()
         val cached = vault.loadSnapshotCache()
+        val savedSquad = loadDefaultSquadBotIds()
         _uiState.value = BotArkUiState(
             snapshot = cached,
             pairedDesktop = desktop,
             directHermesCredentials = creds,
+            defaultSquadBotIds = savedSquad,
             connectionState = if (desktop != null) {
                 BridgeConnectionState.Offline(desktop.hostName)
             } else {
@@ -298,6 +420,32 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         if (desktop != null) {
             reconnectDesktop()
         }
+    }
+
+    private fun loadDefaultSquadBotIds(): List<String> {
+        val raw = teamPrefs.getString(KEY_DEFAULT_SQUAD_BOT_IDS, null)?.trim()
+        if (raw.isNullOrEmpty()) return emptyList()
+        return runCatching {
+            json.decodeFromString<List<String>>(raw)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(CreateRoomRequest.MAX_MEMBERS)
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveDefaultSquad(botIds: List<String>) {
+        val cleaned = botIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(CreateRoomRequest.MAX_MEMBERS)
+        if (cleaned.isEmpty()) {
+            teamPrefs.edit().remove(KEY_DEFAULT_SQUAD_BOT_IDS).apply()
+        } else {
+            teamPrefs.edit().putString(KEY_DEFAULT_SQUAD_BOT_IDS, json.encodeToString(cleaned)).apply()
+        }
+        _uiState.update { it.copy(defaultSquadBotIds = cleaned) }
     }
 
     fun pair(rawUri: String, onSuccess: () -> Unit = {}) {
@@ -498,6 +646,10 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         bridge.disconnectWebSocket()
         promptTemplatesJob?.cancel()
         promptTemplatesJob = null
+        surfacesJob?.cancel()
+        surfacesJob = null
+        filePreviewJob?.cancel()
+        filePreviewJob = null
         vault.clearPairedDesktop()
         pendingDecisionIds.clear()
         pendingConclusionKeys.clear()
@@ -514,6 +666,15 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 decisionFeedback = emptyMap(),
                 promptTemplates = emptyList(),
                 stoppingLiveRunIds = emptySet(),
+                surfaces = null,
+                surfacesLoading = false,
+                surfacesError = null,
+                executingIdeaCardId = null,
+                busyHarkCardId = null,
+                busyFeedActionKey = null,
+                busyScheduleId = null,
+                updatingDotGoal = false,
+                artifactPreview = null,
                 lastDisconnectDiagnostic = null
             )
         }
@@ -521,7 +682,9 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
 
     fun wipeAllLocalData() {
         unpairDesktop()
+        harkStyleSheetCache.clear()
         vault.clearDirectHermesCredentials()
+        teamPrefs.edit().remove(KEY_DEFAULT_SQUAD_BOT_IDS).apply()
         clearSnapshotCacheSerialized()
         _uiState.value = BotArkUiState()
     }
@@ -850,6 +1013,797 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /** Marks a team room's goal as done and immediately refreshes the snapshot. */
+    fun markRoomGoalDone(roomId: String) {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("标记完成失败")) {
+            bridge.markRoomGoalDone(desktop, roomId)
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
+    /** Resumes a paused or stalled team room goal and immediately refreshes the snapshot. */
+    fun continueRoomGoal(roomId: String) {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("继续协作失败")) {
+            bridge.continueRoomGoal(desktop, roomId)
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
+    private suspend fun refreshSnapshotAfterCommand(desktop: PairedDesktopInfo) {
+        runCatching {
+            val fetched = bridge.fetchSnapshotState(desktop)
+            if (_uiState.value.pairedDesktop?.deviceId != desktop.deviceId) return
+            val previous = _uiState.value.snapshot
+            val fresh = mergeWithLocalStandalone(previous, fetched.snapshot)
+            snapshotSeq += 1
+            persistSnapshotCache(fresh)
+            if (fetched.snapshotRevision != null) {
+                patchTracker.onFullSnapshot(fetched.snapshotRevision, fetched.snapshotEpoch)
+            }
+            _uiState.update {
+                it.copy(
+                    snapshot = fresh,
+                    desktopCapabilities = fetched.capabilities.toSet().ifEmpty { it.desktopCapabilities }
+                )
+            }
+        }
+    }
+
+    /** Fetches unified Hark / Muse / BotArk surfaces without blocking snapshot sync. */
+    fun refreshSurfaces(section: String = "all") {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null) {
+            _uiState.update { it.copy(surfacesLoading = false, surfacesError = null) }
+            return
+        }
+        if (!state.connectionState.isDesktopReachable) {
+            _uiState.update { it.copy(surfacesLoading = false, surfacesError = tr("电脑端未连接")) }
+            return
+        }
+        surfacesJob?.cancel()
+        _uiState.update { it.copy(surfacesLoading = true, surfacesError = null) }
+        surfacesJob = viewModelScope.launch {
+            try {
+                val fetched = bridge.fetchSurfaces(desktop, section)
+                if (_uiState.value.pairedDesktop?.deviceId != desktop.deviceId) return@launch
+                _uiState.update { current ->
+                    val merged = when {
+                        section == "all" || current.surfaces == null -> fetched
+                        section == "home" -> current.surfaces.copy(ok = true, fetchedAtMs = fetched.fetchedAtMs, home = fetched.home)
+                        section == "feed" -> current.surfaces.copy(ok = true, fetchedAtMs = fetched.fetchedAtMs, feed = fetched.feed)
+                        section == "schedules" -> current.surfaces.copy(ok = true, fetchedAtMs = fetched.fetchedAtMs, schedules = fetched.schedules)
+                        section == "files" -> current.surfaces.copy(ok = true, fetchedAtMs = fetched.fetchedAtMs, files = fetched.files)
+                        section == "memory" -> current.surfaces.copy(ok = true, fetchedAtMs = fetched.fetchedAtMs, memory = fetched.memory)
+                        else -> fetched
+                    }
+                    current.copy(
+                        surfaces = merged,
+                        surfacesLoading = false,
+                        surfacesError = null
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DesktopBridgeException) {
+                _uiState.update {
+                    it.copy(
+                        surfacesLoading = false,
+                        surfacesError = e.message ?: tr("加载首页内容失败")
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        surfacesLoading = false,
+                        surfacesError = e.message ?: tr("加载首页内容失败")
+                    )
+                }
+            }
+        }
+    }
+
+    /** Executes a Muse Idea Card from the unified Home tab and refreshes surfaces on success. */
+    fun executeIdeaCard(accountId: String, ideaCardId: String) {
+        if (accountId.isBlank() || ideaCardId.isBlank()) return
+        val state = _uiState.value
+        if (state.executingIdeaCardId != null) return
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        _uiState.update { it.copy(executingIdeaCardId = ideaCardId) }
+        viewModelScope.launch {
+            try {
+                val response = bridge.executeIdeaCard(desktop, accountId, ideaCardId)
+                val notice = response.message?.trim()?.takeIf { it.isNotEmpty() }?.let { tr(it) }
+                    ?: tr("已开始执行")
+                commandErrorChannel.send(notice)
+                _uiState.update { it.copy(executingIdeaCardId = null) }
+                refreshSurfaces()
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(executingIdeaCardId = null) }
+                throw e
+            } catch (e: DesktopBridgeException) {
+                _uiState.update { it.copy(executingIdeaCardId = null) }
+                commandErrorChannel.send(e.message ?: tr("执行任务卡片失败"))
+            } catch (e: Exception) {
+                _uiState.update { it.copy(executingIdeaCardId = null) }
+                commandErrorChannel.send(e.message ?: tr("执行任务卡片失败"))
+            }
+        }
+    }
+
+    /** Opens the native artifact preview modal for a surface item (Files / Spaces / Pages / Artifacts). */
+    fun openArtifactPreview(item: SyncedSurfaceItem, fallbackAccountId: String? = null) {
+        val ref = item.fileRef
+        val title = item.title.ifBlank { ref?.name ?: item.id }
+        val provider = item.provider.ifBlank { "botark" }
+        val accountId = item.accountId?.takeIf { it.isNotBlank() } ?: fallbackAccountId?.takeIf { it.isNotBlank() }
+        val path = ref?.path?.takeIf { it.isNotBlank() } ?: item.url?.takeIf { it.isNotBlank() }
+        val artifactId = ref?.artifactId?.takeIf { it.isNotBlank() }
+            ?: if (path == null && provider == "botark") item.id.takeIf { it.isNotBlank() } else null
+        openFileArtifactPreview(
+            provider = provider,
+            accountId = accountId,
+            agentId = ref?.agentId,
+            path = path,
+            artifactId = artifactId,
+            name = ref?.name ?: title,
+            mimeType = ref?.mimeType,
+            inlineText = ref?.inlineText,
+            inlineHtml = ref?.inlineHtml,
+            title = title
+        )
+    }
+
+    /**
+     * Opens the native artifact previewer. Populates immediately when [inlineHtml] or
+     * [inlineText] is already provided; otherwise fetches from `/api/mobile/v1/surfaces/file-preview`.
+     */
+    fun openFileArtifactPreview(
+        provider: String,
+        accountId: String? = null,
+        path: String? = null,
+        artifactId: String? = null,
+        name: String? = null,
+        mimeType: String? = null,
+        inlineText: String? = null,
+        inlineHtml: String? = null,
+        title: String? = null,
+        agentId: String? = null
+    ) {
+        filePreviewJob?.cancel()
+        val displayTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: name?.trim()?.takeIf { it.isNotEmpty() }
+            ?: path?.substringAfterLast('/')?.trim()?.takeIf { it.isNotEmpty() }
+            ?: tr("文件预览")
+        val resolvedName = name?.trim()?.takeIf { it.isNotEmpty() } ?: displayTitle
+
+        if (!inlineHtml.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(
+                    artifactPreview = ArtifactPreviewState(
+                        title = displayTitle,
+                        provider = provider,
+                        loading = false,
+                        preview = SyncedFilePreviewResponse(
+                            ok = true,
+                            name = resolvedName,
+                            mimeType = mimeType?.takeIf { m -> m.isNotBlank() } ?: "text/html",
+                            kind = "html",
+                            html = inlineHtml
+                        ),
+                        accountId = accountId,
+                        path = path,
+                        artifactId = artifactId,
+                        name = resolvedName,
+                        mimeType = mimeType
+                    )
+                )
+            }
+            return
+        }
+
+        if (!inlineText.isNullOrBlank()) {
+            val lowerMime = mimeType?.lowercase().orEmpty()
+            val lowerName = resolvedName.lowercase()
+            val isMarkdown = lowerMime.contains("markdown") ||
+                lowerName.endsWith(".md") ||
+                lowerName.endsWith(".markdown") ||
+                lowerName.endsWith(".mdx")
+            val kind = if (isMarkdown) "markdown" else "text"
+            _uiState.update {
+                it.copy(
+                    artifactPreview = ArtifactPreviewState(
+                        title = displayTitle,
+                        provider = provider,
+                        loading = false,
+                        preview = SyncedFilePreviewResponse(
+                            ok = true,
+                            name = resolvedName,
+                            mimeType = mimeType?.takeIf { m -> m.isNotBlank() }
+                                ?: if (isMarkdown) "text/markdown" else "text/plain",
+                            kind = kind,
+                            text = inlineText
+                        ),
+                        accountId = accountId,
+                        path = path,
+                        artifactId = artifactId,
+                        name = resolvedName,
+                        mimeType = mimeType
+                    )
+                )
+            }
+            return
+        }
+
+        if (path != null && path.startsWith("data:image/", ignoreCase = true)) {
+            val comma = path.indexOf(',')
+            if (comma > 0) {
+                val detectedMime = path.substring(5, comma).substringBefore(';').ifBlank { mimeType ?: "image/png" }
+                val b64 = path.substring(comma + 1)
+                _uiState.update {
+                    it.copy(
+                        artifactPreview = ArtifactPreviewState(
+                            title = displayTitle,
+                            provider = provider,
+                            loading = false,
+                            preview = SyncedFilePreviewResponse(
+                                ok = true,
+                                name = resolvedName,
+                                mimeType = detectedMime,
+                                kind = "image",
+                                dataBase64 = b64
+                            ),
+                            accountId = accountId,
+                            path = path,
+                            artifactId = artifactId,
+                            name = resolvedName,
+                            mimeType = detectedMime
+                        )
+                    )
+                }
+                return
+            }
+        }
+
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            _uiState.update {
+                it.copy(
+                    artifactPreview = ArtifactPreviewState(
+                        title = displayTitle,
+                        provider = provider,
+                        loading = false,
+                        error = tr("电脑端未连接"),
+                        accountId = accountId,
+                        agentId = agentId,
+                        path = path,
+                        artifactId = artifactId,
+                        name = resolvedName,
+                        mimeType = mimeType
+                    )
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                artifactPreview = ArtifactPreviewState(
+                    title = displayTitle,
+                    provider = provider,
+                    loading = true,
+                    error = null,
+                    preview = null,
+                    accountId = accountId,
+                    agentId = agentId,
+                    path = path,
+                    artifactId = artifactId,
+                    name = resolvedName,
+                    mimeType = mimeType
+                )
+            )
+        }
+
+        filePreviewJob = viewModelScope.launch {
+            try {
+                val resp = bridge.fetchFilePreview(
+                    desktop = desktop,
+                    provider = provider,
+                    accountId = accountId,
+                    path = path,
+                    artifactId = artifactId,
+                    name = resolvedName,
+                    mimeType = mimeType,
+                    agentId = agentId
+                )
+                _uiState.update { current ->
+                    val active = current.artifactPreview ?: return@update current
+                    current.copy(
+                        artifactPreview = active.copy(
+                            loading = false,
+                            error = null,
+                            preview = resp
+                        )
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DesktopBridgeException) {
+                _uiState.update { current ->
+                    val active = current.artifactPreview ?: return@update current
+                    current.copy(
+                        artifactPreview = active.copy(
+                            loading = false,
+                            error = e.message ?: tr("加载文件预览失败")
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { current ->
+                    val active = current.artifactPreview ?: return@update current
+                    current.copy(
+                        artifactPreview = active.copy(
+                            loading = false,
+                            error = e.message ?: tr("加载文件预览失败")
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun retryArtifactPreview() {
+        val active = _uiState.value.artifactPreview ?: return
+        openFileArtifactPreview(
+            provider = active.provider,
+            accountId = active.accountId,
+            path = active.path,
+            artifactId = active.artifactId,
+            name = active.name,
+            mimeType = active.mimeType,
+            title = active.title,
+            agentId = active.agentId
+        )
+    }
+
+    fun dismissArtifactPreview() {
+        filePreviewJob?.cancel()
+        filePreviewJob = null
+        _uiState.update { it.copy(artifactPreview = null) }
+    }
+
+    /** Runs a Hark Home card action (`dismiss`, `refresh`, or `prompt`). */
+    fun runHarkCardAction(
+        accountId: String,
+        botId: String? = null,
+        cardId: String,
+        kind: String,
+        prompt: String? = null
+    ) {
+        if (accountId.isBlank() || cardId.isBlank()) return
+        val state = _uiState.value
+        if (state.busyHarkCardId != null) return
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        _uiState.update { it.copy(busyHarkCardId = cardId) }
+        viewModelScope.launch {
+            try {
+                val response = bridge.runHarkCardAction(
+                    desktop = desktop,
+                    accountId = accountId,
+                    botId = botId,
+                    cardId = cardId,
+                    kind = kind,
+                    prompt = prompt
+                )
+                _uiState.update { current ->
+                    val updatedSurfaces = if (kind == "dismiss" && current.surfaces != null) {
+                        current.surfaces.copy(
+                            home = current.surfaces.home.map { group ->
+                                if (group.provider == "hark" && (group.accountId == null || group.accountId == accountId)) {
+                                    group.copy(items = group.items.filterNot { item -> item.id == cardId })
+                                } else {
+                                    group
+                                }
+                            }
+                        )
+                    } else {
+                        current.surfaces
+                    }
+                    current.copy(busyHarkCardId = null, surfaces = updatedSurfaces)
+                }
+                when (kind) {
+                    "prompt" -> {
+                        val notice = response.message?.trim()?.takeIf { it.isNotEmpty() }?.let { tr(it) }
+                            ?: tr("已发送给 Hark")
+                        commandErrorChannel.send(notice)
+                    }
+                    "dismiss", "refresh" -> {
+                        refreshSurfaces("home")
+                    }
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(busyHarkCardId = null) }
+                throw e
+            } catch (e: DesktopBridgeException) {
+                _uiState.update { it.copy(busyHarkCardId = null) }
+                commandErrorChannel.send(e.message ?: tr("执行卡片操作失败"))
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busyHarkCardId = null) }
+                commandErrorChannel.send(e.message ?: tr("执行卡片操作失败"))
+            }
+        }
+    }
+
+    /** Runs a Muse Feed or Ideas feedback action (`react`, `regenerate`, `update_prompt`, `idea_feedback`). */
+    fun runMuseFeedAction(
+        accountId: String,
+        kind: String,
+        unitId: String? = null,
+        reaction: String? = null,
+        prompt: String? = null,
+        ideaId: String? = null,
+        feedback: String? = null,
+        onSuccess: () -> Unit = {}
+    ) {
+        if (accountId.isBlank() || kind.isBlank()) return
+        val state = _uiState.value
+        if (state.busyFeedActionKey != null) return
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        val busyKey = when (kind) {
+            "react" -> "react:${unitId.orEmpty()}"
+            "idea_feedback" -> "idea:${ideaId.orEmpty()}"
+            else -> kind
+        }
+        _uiState.update { it.copy(busyFeedActionKey = busyKey) }
+        viewModelScope.launch {
+            try {
+                val response = bridge.runMuseFeedAction(
+                    desktop = desktop,
+                    accountId = accountId,
+                    kind = kind,
+                    unitId = unitId,
+                    reaction = reaction,
+                    prompt = prompt,
+                    ideaId = ideaId,
+                    feedback = feedback
+                )
+                _uiState.update { current ->
+                    val updatedSurfaces = current.surfaces?.let { surf ->
+                        when (kind) {
+                            "react" -> {
+                                val nextReaction = reaction?.trim()?.takeIf { it.isNotEmpty() && it != "none" }
+                                surf.copy(
+                                    feed = surf.feed.map { group ->
+                                        if (group.provider == "muse" && (group.accountId == null || group.accountId == accountId)) {
+                                            group.copy(
+                                                items = group.items.map { item ->
+                                                    if (item.id == unitId || item.feedMeta?.unitId == unitId) {
+                                                        item.copy(
+                                                            status = nextReaction,
+                                                            feedMeta = (item.feedMeta ?: com.qybaihe.botark.model.SyncedFeedMeta(unitId = unitId.orEmpty()))
+                                                                .copy(reaction = nextReaction)
+                                                        )
+                                                    } else item
+                                                }
+                                            )
+                                        } else group
+                                    }
+                                )
+                            }
+                            "update_prompt" -> {
+                                val nextPrompt = response.prompt?.trim()?.takeIf { it.isNotEmpty() } ?: prompt?.trim()
+                                surf.copy(
+                                    feed = surf.feed.map { group ->
+                                        if (group.key.startsWith("muse_feed") && (group.accountId == null || group.accountId == accountId)) {
+                                            group.copy(
+                                                items = group.items.map { item ->
+                                                    val updatedMeta = (item.feedMeta ?: com.qybaihe.botark.model.SyncedFeedMeta(unitId = item.id))
+                                                        .copy(prompt = nextPrompt)
+                                                    if (item.id == "feed_prompt") {
+                                                        item.copy(body = nextPrompt, feedMeta = updatedMeta)
+                                                    } else {
+                                                        item.copy(feedMeta = updatedMeta)
+                                                    }
+                                                }
+                                            )
+                                        } else group
+                                    }
+                                )
+                            }
+                            else -> surf
+                        }
+                    }
+                    current.copy(busyFeedActionKey = null, surfaces = updatedSurfaces)
+                }
+                onSuccess()
+                when (kind) {
+                    "regenerate" -> {
+                        commandErrorChannel.send(tr("已开始重新生成信息流"))
+                        refreshSurfaces("feed")
+                    }
+                    "update_prompt" -> {
+                        commandErrorChannel.send(tr("信息流提示词已更新"))
+                        refreshSurfaces("feed")
+                    }
+                    "idea_feedback" -> {
+                        commandErrorChannel.send(tr("已提交反馈"))
+                    }
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(busyFeedActionKey = null) }
+                throw e
+            } catch (e: DesktopBridgeException) {
+                _uiState.update { it.copy(busyFeedActionKey = null) }
+                commandErrorChannel.send(e.message ?: tr("执行信息流操作失败"))
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busyFeedActionKey = null) }
+                commandErrorChannel.send(e.message ?: tr("执行信息流操作失败"))
+            }
+        }
+    }
+
+    /** Toggles a Grok scheduled automation or routine and optimistically updates the Schedules tab. */
+    fun toggleGrokSchedule(
+        accountId: String,
+        agentId: String,
+        automationId: String,
+        isEnabled: Boolean,
+        isRoutine: Boolean? = null
+    ) {
+        if (accountId.isBlank() || agentId.isBlank() || automationId.isBlank()) return
+        val state = _uiState.value
+        if (state.busyScheduleId != null) return
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        _uiState.update { it.copy(busyScheduleId = automationId) }
+        viewModelScope.launch {
+            try {
+                val resp = bridge.toggleGrokSchedule(
+                    desktop = desktop,
+                    accountId = accountId,
+                    agentId = agentId,
+                    automationId = automationId,
+                    isEnabled = isEnabled,
+                    isRoutine = isRoutine
+                )
+                val nextStatus = if (resp.isEnabled) "active" else "paused"
+                _uiState.update { current ->
+                    val updatedSurfaces = current.surfaces?.let { surf ->
+                        surf.copy(
+                            schedules = surf.schedules.map { group ->
+                                if (group.provider == "grok" && (group.accountId == null || group.accountId == accountId)) {
+                                    group.copy(
+                                        items = group.items.map { item ->
+                                            if (item.id == automationId || item.scheduleMeta?.automationId == automationId) {
+                                                item.copy(status = nextStatus)
+                                            } else item
+                                        }
+                                    )
+                                } else group
+                            }
+                        )
+                    }
+                    current.copy(busyScheduleId = null, surfaces = updatedSurfaces)
+                }
+                commandErrorChannel.send(if (resp.isEnabled) tr("已启用定时任务") else tr("已暂停定时任务"))
+                refreshSurfaces("schedules")
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(busyScheduleId = null) }
+                throw e
+            } catch (e: DesktopBridgeException) {
+                _uiState.update { it.copy(busyScheduleId = null) }
+                commandErrorChannel.send(e.message ?: tr("切换定时任务失败"))
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busyScheduleId = null) }
+                commandErrorChannel.send(e.message ?: tr("切换定时任务失败"))
+            }
+        }
+    }
+
+    /** Updates or clears Dot's Long-Term Goal from the unified Home tab. */
+    fun updateDotGoal(
+        accountId: String,
+        goal: String,
+        onSaved: () -> Unit = {}
+    ) {
+        if (accountId.isBlank()) return
+        val state = _uiState.value
+        if (state.updatingDotGoal) return
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        val trimmedGoal = goal.trim()
+        _uiState.update { it.copy(updatingDotGoal = true) }
+        viewModelScope.launch {
+            try {
+                val resp = bridge.updateDotGoal(desktop, accountId, trimmedGoal)
+                val resolvedGoal = resp.goal?.trim() ?: trimmedGoal
+                _uiState.update { current ->
+                    val updatedSurfaces = current.surfaces?.let { surf ->
+                        surf.copy(
+                            home = surf.home.map { group ->
+                                if (group.key.startsWith("dot_goal") && (group.accountId == null || group.accountId == accountId)) {
+                                    val nextItems = if (resolvedGoal.isEmpty()) {
+                                        emptyList()
+                                    } else {
+                                        listOf(
+                                            SyncedSurfaceItem(
+                                                id = "dot_goal",
+                                                title = resolvedGoal.take(180),
+                                                body = resolvedGoal,
+                                                status = "active",
+                                                badge = "Goal",
+                                                provider = "dot",
+                                                accountId = accountId,
+                                                botId = group.botId,
+                                                cardKind = "goal",
+                                                actionKind = "open_bot"
+                                            )
+                                        )
+                                    }
+                                    group.copy(items = nextItems)
+                                } else group
+                            }
+                        )
+                    }
+                    current.copy(updatingDotGoal = false, surfaces = updatedSurfaces)
+                }
+                onSaved()
+                commandErrorChannel.send(if (resolvedGoal.isEmpty()) tr("Dot 目标已清除") else tr("Dot 目标已更新"))
+                refreshSurfaces("home")
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(updatingDotGoal = false) }
+                throw e
+            } catch (e: DesktopBridgeException) {
+                _uiState.update { it.copy(updatingDotGoal = false) }
+                commandErrorChannel.send(e.message ?: tr("更新 Dot 目标失败"))
+            } catch (e: Exception) {
+                _uiState.update { it.copy(updatingDotGoal = false) }
+                commandErrorChannel.send(e.message ?: tr("更新 Dot 目标失败"))
+            }
+        }
+    }
+
+    /** Launches a 1-tap Team Thread pre-seeded with a Muse Feed card so the user can discuss it with their squad. */
+    fun discussFeedItemWithTeam(
+        title: String,
+        summary: String?,
+        url: String? = null,
+        onOpened: (String) -> Unit
+    ) {
+        val state = _uiState.value
+        if (!state.canCreateRooms || state.pairedDesktop == null) {
+            viewModelScope.launch {
+                commandErrorChannel.send(tr("当前电脑端暂不支持新建协作群，请更新 BotArk 电脑端并重新连接"))
+            }
+            return
+        }
+        val resolvedIds = state.resolvedDefaultSquadIds
+        if (resolvedIds.size < CreateRoomRequest.MIN_MEMBERS) {
+            viewModelScope.launch {
+                commandErrorChannel.send(tr("请先连接至少两位支持协作群的智能体"))
+            }
+            return
+        }
+        val cleanTitle = title.trim().take(CreateRoomRequest.TITLE_MAX_CHARS)
+        val goalParts = buildList {
+            if (cleanTitle.isNotEmpty()) {
+                add("${tr("讨论信息流话题")}：$cleanTitle")
+            }
+            summary?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+            url?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+        }
+        val goal = goalParts.joinToString("\n\n").take(CreateRoomRequest.GOAL_MAX_CHARS)
+        createRoom(
+            title = cleanTitle,
+            goal = goal,
+            memberIds = resolvedIds,
+            mode = CreateRoomRequest.MODE_TEAM,
+            turnLimit = CreateRoomRequest.DEFAULT_TURN_LIMIT,
+            clientRequestId = RoomCreateRequestTracker.newClientRequestId(),
+            pinned = false,
+            onSuccess = onOpened,
+            onError = { message ->
+                viewModelScope.launch { commandErrorChannel.send(message) }
+            }
+        )
+    }
+
+    /**
+     * Loads or invokes an interactive Hark panel app via the paired desktop bridge.
+     * Never throws; returns `{ "ok": false, "reason": "unreachable" }` when disconnected or errored.
+     */
+    suspend fun runHarkPanelApp(
+        accountId: String,
+        cardId: String,
+        action: String? = null,
+        input: JsonElement? = null
+    ): JsonObject {
+        val unreachable = JsonObject(
+            mapOf(
+                "ok" to JsonPrimitive(false),
+                "reason" to JsonPrimitive("unreachable")
+            )
+        )
+        if (accountId.isBlank() || cardId.isBlank()) return unreachable
+        val state = _uiState.value
+        val desktop = state.pairedDesktop ?: return unreachable
+        if (!state.connectionState.isDesktopReachable) return unreachable
+        return try {
+            val response = bridge.runHarkPanelApp(
+                desktop = desktop,
+                accountId = accountId,
+                cardId = cardId,
+                action = action,
+                input = input
+            )
+            response.result ?: unreachable
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            unreachable
+        }
+    }
+
+    /**
+     * Fetches a Hark widget stylesheet via the paired desktop bridge and caches it by URL in memory
+     * so switching tabs never re-fetches.
+     */
+    suspend fun fetchHarkStyleSheet(url: String): String? {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return null
+        harkStyleSheetCache[trimmed]?.let { return it }
+        val state = _uiState.value
+        val desktop = state.pairedDesktop ?: return null
+        if (!state.connectionState.isDesktopReachable) return null
+        return try {
+            val response = bridge.fetchHarkStyleSheet(desktop, trimmed)
+            val text = response.text
+            if (response.ok && text != null) {
+                if (text.isNotEmpty()) {
+                    harkStyleSheetCache[trimmed] = text
+                }
+                text
+            } else {
+                null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /** Stops an active bot/room run on the desktop. Double-tap guarded per `runId`. */
     fun stopLiveRun(runId: String) {
         if (runId.isBlank() || !pendingLiveRunStops.add(runId)) return
@@ -974,6 +1928,157 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun startQuickTeamThread(
+        memberBotIds: List<String>? = null,
+        onOpened: (String) -> Unit
+    ) {
+        val state = _uiState.value
+        if (!state.canCreateRooms || state.pairedDesktop == null) {
+            viewModelScope.launch {
+                commandErrorChannel.send(tr("当前电脑端暂不支持新建协作群，请更新 BotArk 电脑端并重新连接"))
+            }
+            return
+        }
+        val resolvedIds = if (memberBotIds != null) {
+            resolveDefaultSquad(
+                savedIds = memberBotIds,
+                bots = state.snapshot.bots.filter { state.directCredential(it) == null },
+                rooms = emptyList(),
+                accounts = state.snapshot.accounts
+            )
+        } else {
+            state.resolvedDefaultSquadIds
+        }
+        if (resolvedIds.size < CreateRoomRequest.MIN_MEMBERS) {
+            viewModelScope.launch {
+                commandErrorChannel.send(tr("请先连接至少两位支持协作群的智能体"))
+            }
+            return
+        }
+        createRoom(
+            title = "",
+            goal = "",
+            memberIds = resolvedIds,
+            mode = CreateRoomRequest.MODE_TEAM,
+            turnLimit = CreateRoomRequest.DEFAULT_TURN_LIMIT,
+            clientRequestId = RoomCreateRequestTracker.newClientRequestId(),
+            pinned = false,
+            onSuccess = onOpened,
+            onError = { message ->
+                viewModelScope.launch { commandErrorChannel.send(message) }
+            }
+        )
+    }
+
+    fun toggleRoomPinned(roomId: String, pinned: Boolean? = null) {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("更新置顶状态失败")) {
+            val response = bridge.setRoomPinned(desktop, roomId, pinned)
+            _uiState.update { current ->
+                val rooms = current.snapshot.rooms.map { room ->
+                    if (room.id == roomId) room.copy(pinned = response.pinned) else room
+                }
+                val next = current.snapshot.copy(rooms = rooms)
+                persistSnapshotCache(next)
+                current.copy(snapshot = next)
+            }
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
+    fun renameRoom(roomId: String, newTitle: String) {
+        val trimmed = newTitle.trim()
+        if (trimmed.isEmpty()) {
+            viewModelScope.launch { commandErrorChannel.send(tr("名称不能为空")) }
+            return
+        }
+        if (trimmed.length > CreateRoomRequest.TITLE_MAX_CHARS) {
+            viewModelScope.launch {
+                commandErrorChannel.send(tr("群聊名称最多 ${CreateRoomRequest.TITLE_MAX_CHARS} 个字符"))
+            }
+            return
+        }
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("重命名会话失败")) {
+            val response = bridge.renameRoom(desktop, roomId, trimmed)
+            val resolvedTitle = response.title.ifBlank { trimmed }
+            _uiState.update { current ->
+                val rooms = current.snapshot.rooms.map { room ->
+                    if (room.id == roomId) room.copy(title = resolvedTitle) else room
+                }
+                val next = current.snapshot.copy(rooms = rooms)
+                persistSnapshotCache(next)
+                current.copy(snapshot = next)
+            }
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
+    fun deleteRoom(roomId: String, onDeleted: () -> Unit = {}) {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("删除会话失败")) {
+            bridge.deleteRoom(desktop, roomId)
+            _uiState.update { current ->
+                val rooms = current.snapshot.rooms.filterNot { it.id == roomId }
+                val next = current.snapshot.copy(rooms = rooms)
+                persistSnapshotCache(next)
+                current.copy(snapshot = next)
+            }
+            onDeleted()
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
+    fun deleteBot(botId: String, onDeleted: () -> Unit = {}) {
+        val state = _uiState.value
+        val targetBot = state.snapshot.bots.firstOrNull { it.id == botId }
+        if (targetBot != null && (targetBot.isStandaloneWeb || targetBot.id.startsWith("bot_and_"))) {
+            removeStandaloneBot(botId)
+            onDeleted()
+            return
+        }
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("移除智能体失败")) {
+            bridge.deleteBot(desktop, botId)
+            if (botId in _uiState.value.defaultSquadBotIds) {
+                saveDefaultSquad(_uiState.value.defaultSquadBotIds.filterNot { it == botId })
+            }
+            _uiState.update { current ->
+                val snap = current.snapshot
+                val newBots = snap.bots.filterNot { it.id == botId }
+                val newMessages = snap.messages.toMutableMap().apply { remove(botId) }
+                val next = snap.copy(
+                    bots = newBots,
+                    messages = newMessages,
+                    selectedBotId = if (snap.selectedBotId == botId) null else snap.selectedBotId
+                )
+                persistSnapshotCache(next)
+                current.copy(snapshot = next)
+            }
+            onDeleted()
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
     fun createRoom(
         title: String,
         goal: String,
@@ -981,10 +2086,11 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         mode: String,
         turnLimit: Int,
         clientRequestId: String,
+        pinned: Boolean? = null,
         onSuccess: (String) -> Unit,
         onError: (String) -> Unit
     ) {
-        val validationError = BotArkUiState.validateRoomCreation(title, goal, memberIds, turnLimit)
+        val validationError = BotArkUiState.validateRoomCreation(title, goal, memberIds, turnLimit, mode)
         if (validationError != null) {
             onError(validationError)
             return
@@ -1001,8 +2107,9 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
             clientRequestId = clientRequestId,
             mode = mode,
             turnLimit = turnLimit,
-            title = title.trim().takeIf { it.isNotEmpty() },
-            goal = goal.trim().takeIf { it.isNotEmpty() }
+            title = title.trim(),
+            goal = goal.trim().takeIf { it.isNotEmpty() },
+            pinned = pinned
         )
         _uiState.update { it.copy(creatingRoom = true) }
         viewModelScope.launch {
@@ -1320,7 +2427,9 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                         text = env.text.orEmpty(),
                         createdAt = System.currentTimeMillis().toDouble(),
                         tools = env.tools,
-                        media = env.media
+                        media = env.media,
+                        richWidgets = env.richWidgets,
+                        widgets = env.widgets
                     )
                 )
             }
@@ -1510,5 +2619,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     companion object {
         const val MAX_RESYNC_ATTEMPTS = 3
         const val RESYNC_RETRY_BASE_MS = 1_000L
+        private const val TEAM_PREFS_NAME = "botark_team_prefs"
+        private const val KEY_DEFAULT_SQUAD_BOT_IDS = "default_squad_bot_ids"
     }
 }

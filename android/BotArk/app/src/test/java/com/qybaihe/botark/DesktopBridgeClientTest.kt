@@ -468,6 +468,529 @@ class DesktopBridgeClientTest {
         assertTrue(unauthorized.unauthorized)
     }
 
+    @Test
+    fun buildsAndInvokesSurfacesIdeaCardAndRoomGoalControlRoutes() {
+        val urlBridge = bridgeResponding { 200 }
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces?section=all",
+            urlBridge.surfacesUrl(desktop)
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces?section=memory",
+            urlBridge.surfacesUrl(desktop, "memory")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room%2Falpha%201/goal-done",
+            urlBridge.goalDoneUrl(desktop, "room/alpha 1")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room%2Falpha%201/goal-continue",
+            urlBridge.goalContinueUrl(desktop, "room/alpha 1")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/idea-cards/execute",
+            urlBridge.executeIdeaCardUrl(desktop)
+        )
+
+        val surfacesBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces") 200 else 404 },
+            responseBody = {
+                """
+                {
+                  "ok": true,
+                  "fetchedAtMs": 1700000000000,
+                  "home": [{"key": "hark_home", "title": "Hark Home", "provider": "hark", "status": "ok", "items": []}],
+                  "schedules": [],
+                  "files": [],
+                  "memory": []
+                }
+                """.trimIndent()
+            }
+        )
+        val surfaces = runBlocking { surfacesBridge.fetchSurfaces(desktop, "home") }
+        assertTrue(surfaces.ok)
+        assertEquals(1, surfaces.home.size)
+        val surfacesReq = commands.last()
+        assertEquals("GET", surfacesReq.method)
+        assertEquals("home", surfacesReq.url.queryParameter("section"))
+        assertEquals("Bearer test-token", surfacesReq.header("Authorization"))
+
+        val goalBridge = bridgeResponding(
+            status = { 200 },
+            responseBody = { """{"ok":true}""" }
+        )
+        runBlocking {
+            goalBridge.markRoomGoalDone(desktop, "room/1")
+            goalBridge.continueRoomGoal(desktop, "room/1")
+        }
+        val continueReq = commands.last()
+        val doneReq = commands[commands.size - 2]
+        assertEquals("POST", doneReq.method)
+        assertEquals("/api/mobile/v1/rooms/room%2F1/goal-done", doneReq.url.encodedPath)
+        assertEquals("Bearer test-token", doneReq.header("Authorization"))
+        assertEquals("{}", bodyOf(doneReq))
+        assertEquals("POST", continueReq.method)
+        assertEquals("/api/mobile/v1/rooms/room%2F1/goal-continue", continueReq.url.encodedPath)
+        assertEquals("Bearer test-token", continueReq.header("Authorization"))
+        assertEquals("{}", bodyOf(continueReq))
+
+        val ideaBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/idea-cards/execute") 200 else 404 },
+            responseBody = { """{"ok":true,"message":"Queued"}""" }
+        )
+        val exec = runBlocking { ideaBridge.executeIdeaCard(desktop, "acc_muse", "idea_42") }
+        assertTrue(exec.ok)
+        assertEquals("Queued", exec.message)
+        val ideaReq = commands.last()
+        assertEquals("POST", ideaReq.method)
+        assertEquals("Bearer test-token", ideaReq.header("Authorization"))
+        assertEquals(
+            JsonObject(
+                mapOf(
+                    "accountId" to JsonPrimitive("acc_muse"),
+                    "ideaCardId" to JsonPrimitive("idea_42")
+                )
+            ),
+            Json.parseToJsonElement(bodyOf(ideaReq))
+        )
+
+        val unauthSurfaces = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).fetchSurfaces(desktop) }
+        }
+        assertTrue(unauthSurfaces.unauthorized)
+
+        val unauthDone = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).markRoomGoalDone(desktop, "room_1") }
+        }
+        assertTrue(unauthDone.unauthorized)
+    }
+
+    @Test
+    fun buildsAndInvokesFilePreviewAndHarkCardActionRoutes() {
+        val urlBridge = bridgeResponding { 200 }
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/file-preview?provider=muse&accountId=acc_1&path=docs%2Fplan.md&artifactId=art_9&name=plan.md&mimeType=text%2Fmarkdown",
+            urlBridge.filePreviewUrl(
+                desktop = desktop,
+                provider = "muse",
+                accountId = "acc_1",
+                path = "docs/plan.md",
+                artifactId = "art_9",
+                name = "plan.md",
+                mimeType = "text/markdown"
+            )
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/file-preview?provider=botark&artifactId=art_1",
+            urlBridge.filePreviewUrl(
+                desktop = desktop,
+                provider = "botark",
+                accountId = "  ",
+                artifactId = "art_1"
+            )
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/hark-card-action",
+            urlBridge.harkCardActionUrl(desktop)
+        )
+
+        val previewBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/file-preview") 200 else 404 },
+            responseBody = {
+                """
+                {
+                  "ok": true,
+                  "name": "report.md",
+                  "mimeType": "text/markdown",
+                  "kind": "markdown",
+                  "text": "# Summary\nAll good.",
+                  "truncated": false
+                }
+                """.trimIndent()
+            }
+        )
+        val preview = runBlocking {
+            previewBridge.fetchFilePreview(
+                desktop = desktop,
+                provider = "muse",
+                accountId = "acc_muse",
+                path = "muse-artifact://rep_1",
+                artifactId = "rep_1",
+                name = "report.md",
+                mimeType = "text/markdown"
+            )
+        }
+        assertTrue(preview.ok)
+        assertEquals("markdown", preview.kind)
+        assertEquals("# Summary\nAll good.", preview.text)
+        val previewReq = commands.last()
+        assertEquals("GET", previewReq.method)
+        assertEquals("Bearer test-token", previewReq.header("Authorization"))
+        assertEquals("muse", previewReq.url.queryParameter("provider"))
+        assertEquals("acc_muse", previewReq.url.queryParameter("accountId"))
+        assertEquals("muse-artifact://rep_1", previewReq.url.queryParameter("path"))
+        assertEquals("rep_1", previewReq.url.queryParameter("artifactId"))
+
+        val actionBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/hark-card-action") 200 else 404 },
+            responseBody = { """{"ok":true,"message":"Water logged"}""" }
+        )
+        val actionResp = runBlocking {
+            actionBridge.runHarkCardAction(
+                desktop = desktop,
+                accountId = "acc_hark",
+                botId = "bot_hark",
+                cardId = "card_water",
+                kind = "prompt",
+                prompt = "Log 250ml"
+            )
+        }
+        assertTrue(actionResp.ok)
+        assertEquals("Water logged", actionResp.message)
+        val promptReq = commands.last()
+        assertEquals("POST", promptReq.method)
+        assertEquals("Bearer test-token", promptReq.header("Authorization"))
+        assertEquals(
+            JsonObject(
+                mapOf(
+                    "accountId" to JsonPrimitive("acc_hark"),
+                    "botId" to JsonPrimitive("bot_hark"),
+                    "cardId" to JsonPrimitive("card_water"),
+                    "kind" to JsonPrimitive("prompt"),
+                    "prompt" to JsonPrimitive("Log 250ml")
+                )
+            ),
+            Json.parseToJsonElement(bodyOf(promptReq))
+        )
+
+        runBlocking {
+            actionBridge.runHarkCardAction(
+                desktop = desktop,
+                accountId = "acc_hark",
+                cardId = "card_water",
+                kind = "dismiss"
+            )
+        }
+        val dismissBody = Json.parseToJsonElement(bodyOf(commands.last())) as JsonObject
+        assertTrue("botId" !in dismissBody && "prompt" !in dismissBody)
+        assertEquals(JsonPrimitive("dismiss"), dismissBody["kind"])
+
+        val unauthPreview = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).fetchFilePreview(desktop, "hark", "acc_1", path = "a.txt") }
+        }
+        assertTrue(unauthPreview.unauthorized)
+
+        val unauthAction = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).runHarkCardAction(desktop, "acc_1", cardId = "c1", kind = "refresh") }
+        }
+        assertTrue(unauthAction.unauthorized)
+    }
+
+    @Test
+    fun buildsAndInvokesHarkPanelAppAndStyleSheetRoutes() {
+        val urlBridge = bridgeResponding { 200 }
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/hark-panel-app",
+            urlBridge.harkPanelAppUrl(desktop)
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/hark-stylesheet?url=https%3A%2F%2Fassets.hark.com%2Fassets%2Fwidget-v3.css",
+            urlBridge.harkStyleSheetUrl(desktop, "https://assets.hark.com/assets/widget-v3.css")
+        )
+
+        val panelBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/hark-panel-app") 200 else 404 },
+            responseBody = {
+                """{"ok":true,"result":{"ok":true,"data":{"cups":3}}}"""
+            }
+        )
+        // Load state (action & input omitted)
+        val loadResp = runBlocking {
+            panelBridge.runHarkPanelApp(
+                desktop = desktop,
+                accountId = "acc_hark",
+                cardId = "card_water"
+            )
+        }
+        assertTrue(loadResp.ok)
+        assertEquals(JsonPrimitive(true), loadResp.result?.get("ok"))
+        val loadReq = commands.last()
+        assertEquals("POST", loadReq.method)
+        assertEquals("Bearer test-token", loadReq.header("Authorization"))
+        val loadBody = Json.parseToJsonElement(bodyOf(loadReq)) as JsonObject
+        assertTrue("action" !in loadBody && "input" !in loadBody)
+        assertEquals(JsonPrimitive("acc_hark"), loadBody["accountId"])
+        assertEquals(JsonPrimitive("card_water"), loadBody["cardId"])
+
+        // Invoke action with structured input
+        val invokeInput = JsonObject(mapOf("oz" to JsonPrimitive(12)))
+        val invokeResp = runBlocking {
+            panelBridge.runHarkPanelApp(
+                desktop = desktop,
+                accountId = "acc_hark",
+                cardId = "card_water",
+                action = "log",
+                input = invokeInput
+            )
+        }
+        assertTrue(invokeResp.ok)
+        val invokeReq = commands.last()
+        assertEquals(
+            JsonObject(
+                mapOf(
+                    "accountId" to JsonPrimitive("acc_hark"),
+                    "cardId" to JsonPrimitive("card_water"),
+                    "action" to JsonPrimitive("log"),
+                    "input" to invokeInput
+                )
+            ),
+            Json.parseToJsonElement(bodyOf(invokeReq))
+        )
+
+        // Fetch stylesheet
+        val cssBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/hark-stylesheet") 200 else 404 },
+            responseBody = { """{"ok":true,"text":".panel{padding:8px;}"}""" }
+        )
+        val cssResp = runBlocking {
+            cssBridge.fetchHarkStyleSheet(desktop, "https://assets.hark.com/assets/widget-v3.css")
+        }
+        assertTrue(cssResp.ok)
+        assertEquals(".panel{padding:8px;}", cssResp.text)
+        val cssReq = commands.last()
+        assertEquals("GET", cssReq.method)
+        assertEquals("Bearer test-token", cssReq.header("Authorization"))
+        assertEquals("https://assets.hark.com/assets/widget-v3.css", cssReq.url.queryParameter("url"))
+
+        val unauthPanel = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).runHarkPanelApp(desktop, "acc_hark", "card_water") }
+        }
+        assertTrue(unauthPanel.unauthorized)
+
+        val unauthCss = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking {
+                bridgeResponding(status = { 401 }).fetchHarkStyleSheet(
+                    desktop,
+                    "https://assets.hark.com/assets/widget-v3.css"
+                )
+            }
+        }
+        assertTrue(unauthCss.unauthorized)
+    }
+
+    @Test
+    fun buildsAndInvokesRoomManagementAndBotDeleteRoutes() {
+        val urlBridge = bridgeResponding { 200 }
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room%2Falpha%201/pin",
+            urlBridge.roomPinUrl(desktop, "room/alpha 1")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room%2Falpha%201/rename",
+            urlBridge.roomRenameUrl(desktop, "room/alpha 1")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room%2Falpha%201",
+            urlBridge.roomDeleteUrl(desktop, "room/alpha 1")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/bots/bot%2Fstale%202",
+            urlBridge.botDeleteUrl(desktop, "bot/stale 2")
+        )
+
+        val pinBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/rooms/room_1/pin") 200 else 404 },
+            responseBody = { """{"ok":true,"roomId":"room_1","pinned":true}""" }
+        )
+        val pinResp = runBlocking { pinBridge.setRoomPinned(desktop, "room_1", true) }
+        assertTrue(pinResp.ok)
+        assertEquals("room_1", pinResp.roomId)
+        assertTrue(pinResp.pinned)
+        val pinReq = commands.last()
+        assertEquals("POST", pinReq.method)
+        assertEquals("Bearer test-token", pinReq.header("Authorization"))
+        assertEquals(
+            JsonObject(mapOf("pinned" to JsonPrimitive(true))),
+            Json.parseToJsonElement(bodyOf(pinReq))
+        )
+
+        val renameBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/rooms/room_1/rename") 200 else 404 },
+            responseBody = { """{"ok":true,"roomId":"room_1","title":"Release Plan"}""" }
+        )
+        val renameResp = runBlocking { renameBridge.renameRoom(desktop, "room_1", "  Release Plan  ") }
+        assertTrue(renameResp.ok)
+        assertEquals("Release Plan", renameResp.title)
+        val renameReq = commands.last()
+        assertEquals("POST", renameReq.method)
+        assertEquals("Bearer test-token", renameReq.header("Authorization"))
+        assertEquals(
+            JsonObject(mapOf("title" to JsonPrimitive("Release Plan"))),
+            Json.parseToJsonElement(bodyOf(renameReq))
+        )
+
+        val deleteRoomBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/rooms/room_1") 200 else 404 },
+            responseBody = { """{"ok":true,"roomId":"room_1"}""" }
+        )
+        val delRoomResp = runBlocking { deleteRoomBridge.deleteRoom(desktop, "room_1") }
+        assertTrue(delRoomResp.ok)
+        assertEquals("room_1", delRoomResp.roomId)
+        val delRoomReq = commands.last()
+        assertEquals("DELETE", delRoomReq.method)
+        assertEquals("Bearer test-token", delRoomReq.header("Authorization"))
+
+        val deleteBotBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/bots/bot_stale") 200 else 404 },
+            responseBody = { """{"ok":true,"botId":"bot_stale"}""" }
+        )
+        val delBotResp = runBlocking { deleteBotBridge.deleteBot(desktop, "bot_stale") }
+        assertTrue(delBotResp.ok)
+        assertEquals("bot_stale", delBotResp.botId)
+        val delBotReq = commands.last()
+        assertEquals("DELETE", delBotReq.method)
+        assertEquals("Bearer test-token", delBotReq.header("Authorization"))
+
+        val unauthPin = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).setRoomPinned(desktop, "r1", true) }
+        }
+        assertTrue(unauthPin.unauthorized)
+
+        val unauthDeleteBot = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).deleteBot(desktop, "b1") }
+        }
+        assertTrue(unauthDeleteBot.unauthorized)
+    }
+
+    @Test
+    fun buildsAndInvokesMuseFeedActionGrokScheduleToggleAndDotGoalRoutes() {
+        val urlBridge = bridgeResponding { 200 }
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces?section=feed",
+            urlBridge.surfacesUrl(desktop, "feed")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/muse-feed-action",
+            urlBridge.museFeedActionUrl(desktop)
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/grok-schedule-toggle",
+            urlBridge.grokScheduleToggleUrl(desktop)
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/dot-goal",
+            urlBridge.dotGoalUrl(desktop)
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/surfaces/file-preview?provider=grok&accountId=acc_g&agentId=ag_1&path=grokstore%3A%2F%2Fs1%2Fnotes.md&name=notes.md",
+            urlBridge.filePreviewUrl(
+                desktop = desktop,
+                provider = "grok",
+                accountId = "acc_g",
+                path = "grokstore://s1/notes.md",
+                name = "notes.md",
+                agentId = "ag_1"
+            )
+        )
+
+        val feedBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/muse-feed-action") 200 else 404 },
+            responseBody = { """{"ok":true,"prompt":"AI systems","message":"Feed prompt updated"}""" }
+        )
+        val feedResp = runBlocking {
+            feedBridge.runMuseFeedAction(
+                desktop = desktop,
+                accountId = "acc_muse",
+                kind = "update_prompt",
+                prompt = "AI systems"
+            )
+        }
+        assertTrue(feedResp.ok)
+        assertEquals("AI systems", feedResp.prompt)
+        val feedReq = commands.last()
+        assertEquals("POST", feedReq.method)
+        assertEquals("Bearer test-token", feedReq.header("Authorization"))
+        assertEquals(
+            JsonObject(
+                mapOf(
+                    "accountId" to JsonPrimitive("acc_muse"),
+                    "kind" to JsonPrimitive("update_prompt"),
+                    "prompt" to JsonPrimitive("AI systems")
+                )
+            ),
+            Json.parseToJsonElement(bodyOf(feedReq))
+        )
+
+        val grokBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/grok-schedule-toggle") 200 else 404 },
+            responseBody = { """{"ok":true,"isEnabled":false,"message":"Schedule paused"}""" }
+        )
+        val grokResp = runBlocking {
+            grokBridge.toggleGrokSchedule(
+                desktop = desktop,
+                accountId = "acc_grok",
+                agentId = "ag_1",
+                automationId = "auto_7",
+                isEnabled = false,
+                isRoutine = true
+            )
+        }
+        assertTrue(grokResp.ok)
+        assertEquals(false, grokResp.isEnabled)
+        val grokReq = commands.last()
+        assertEquals("POST", grokReq.method)
+        assertEquals("Bearer test-token", grokReq.header("Authorization"))
+        assertEquals(
+            JsonObject(
+                mapOf(
+                    "accountId" to JsonPrimitive("acc_grok"),
+                    "agentId" to JsonPrimitive("ag_1"),
+                    "automationId" to JsonPrimitive("auto_7"),
+                    "isEnabled" to JsonPrimitive(false),
+                    "isRoutine" to JsonPrimitive(true)
+                )
+            ),
+            Json.parseToJsonElement(bodyOf(grokReq))
+        )
+
+        val dotBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/surfaces/dot-goal") 200 else 404 },
+            responseBody = { """{"ok":true,"goal":"Ship v1","message":"Goal updated"}""" }
+        )
+        val dotResp = runBlocking {
+            dotBridge.updateDotGoal(desktop = desktop, accountId = "acc_dot", goal = "Ship v1")
+        }
+        assertTrue(dotResp.ok)
+        assertEquals("Ship v1", dotResp.goal)
+        val dotReq = commands.last()
+        assertEquals("POST", dotReq.method)
+        assertEquals("Bearer test-token", dotReq.header("Authorization"))
+        assertEquals(
+            JsonObject(
+                mapOf(
+                    "accountId" to JsonPrimitive("acc_dot"),
+                    "goal" to JsonPrimitive("Ship v1")
+                )
+            ),
+            Json.parseToJsonElement(bodyOf(dotReq))
+        )
+
+        val unauthFeed = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).runMuseFeedAction(desktop, "acc_muse", "regenerate") }
+        }
+        assertTrue(unauthFeed.unauthorized)
+
+        val unauthGrok = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).toggleGrokSchedule(desktop, "acc_grok", "ag_1", "auto_1", true) }
+        }
+        assertTrue(unauthGrok.unauthorized)
+
+        val unauthDot = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).updateDotGoal(desktop, "acc_dot", "Goal") }
+        }
+        assertTrue(unauthDot.unauthorized)
+    }
+
     private fun bridgeResponding(
         responseBody: (Request) -> String = { "" },
         status: (Request) -> Int

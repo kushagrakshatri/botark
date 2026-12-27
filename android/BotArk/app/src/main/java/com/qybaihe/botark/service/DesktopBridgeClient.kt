@@ -2,22 +2,35 @@ package com.qybaihe.botark.service
 
 import com.qybaihe.botark.tr
 import android.os.Build
+import com.qybaihe.botark.model.BotDeleteResponse
 import com.qybaihe.botark.model.CreateRoomApiResponse
 import com.qybaihe.botark.model.CreateRoomRequest
 import com.qybaihe.botark.model.DecideDecisionApiResponse
 import com.qybaihe.botark.model.DecideDecisionRequest
 import com.qybaihe.botark.model.DirectHermesCredential
+import com.qybaihe.botark.model.DotGoalResponse
+import com.qybaihe.botark.model.ExecuteIdeaCardResponse
+import com.qybaihe.botark.model.GrokScheduleToggleResponse
+import com.qybaihe.botark.model.HarkCardActionResponse
+import com.qybaihe.botark.model.HarkPanelAppResponse
+import com.qybaihe.botark.model.HarkStyleSheetResponse
 import com.qybaihe.botark.model.MOBILE_CLIENT_CAPABILITIES
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.MobileWsEnvelope
+import com.qybaihe.botark.model.MuseFeedActionResponse
 import com.qybaihe.botark.model.PairApiResponse
 import com.qybaihe.botark.model.PairedDesktopInfo
 import com.qybaihe.botark.model.PairingPayload
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.PromptTemplatesApiResponse
+import com.qybaihe.botark.model.RoomDeleteResponse
+import com.qybaihe.botark.model.RoomPinResponse
+import com.qybaihe.botark.model.RoomRenameResponse
 import com.qybaihe.botark.model.SnapshotFetchResult
 import com.qybaihe.botark.model.StopLiveRunApiResponse
+import com.qybaihe.botark.model.SyncedFilePreviewResponse
 import com.qybaihe.botark.model.SyncedPromptTemplate
+import com.qybaihe.botark.model.SyncedSurfacesResponse
 import com.qybaihe.botark.model.TranscriptExportApiResponse
 import com.qybaihe.botark.model.WorkspaceSnapshot
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +41,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -79,6 +93,61 @@ private data class SnapshotApiResponse(
 
 @Serializable
 private data class SendConclusionBody(val messageId: String)
+
+@Serializable
+private data class RoomPinBody(val pinned: Boolean? = null)
+
+@Serializable
+private data class RoomRenameBody(val title: String)
+
+@Serializable
+private data class ExecuteIdeaCardBody(
+    val accountId: String,
+    val ideaCardId: String
+)
+
+@Serializable
+private data class HarkCardActionBody(
+    val accountId: String,
+    val botId: String? = null,
+    val cardId: String,
+    val kind: String,
+    val prompt: String? = null
+)
+
+@Serializable
+private data class HarkPanelAppBody(
+    val accountId: String,
+    val cardId: String,
+    val action: String? = null,
+    val input: JsonElement? = null
+)
+
+@Serializable
+private data class MuseFeedActionBody(
+    val accountId: String,
+    val kind: String,
+    val unitId: String? = null,
+    val reaction: String? = null,
+    val prompt: String? = null,
+    val ideaId: String? = null,
+    val feedback: String? = null
+)
+
+@Serializable
+private data class GrokScheduleToggleBody(
+    val accountId: String,
+    val agentId: String,
+    val automationId: String,
+    val isEnabled: Boolean,
+    val isRoutine: Boolean? = null
+)
+
+@Serializable
+private data class DotGoalBody(
+    val accountId: String,
+    val goal: String
+)
 
 @Serializable
 private data class WsHelloFrame(val type: String, val capabilities: List<String>)
@@ -264,6 +333,171 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .build()
             .toString()
 
+    internal fun goalDoneUrl(desktop: PairedDesktopInfo, roomId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/rooms")
+            .addPathSegment(roomId)
+            .addPathSegment("goal-done")
+            .build()
+            .toString()
+
+    internal fun goalContinueUrl(desktop: PairedDesktopInfo, roomId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/rooms")
+            .addPathSegment(roomId)
+            .addPathSegment("goal-continue")
+            .build()
+            .toString()
+
+    internal fun roomPinUrl(desktop: PairedDesktopInfo, roomId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/rooms")
+            .addPathSegment(roomId)
+            .addPathSegment("pin")
+            .build()
+            .toString()
+
+    internal fun roomRenameUrl(desktop: PairedDesktopInfo, roomId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/rooms")
+            .addPathSegment(roomId)
+            .addPathSegment("rename")
+            .build()
+            .toString()
+
+    internal fun roomDeleteUrl(desktop: PairedDesktopInfo, roomId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/rooms")
+            .addPathSegment(roomId)
+            .build()
+            .toString()
+
+    internal fun botDeleteUrl(desktop: PairedDesktopInfo, botId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/bots")
+            .addPathSegment(botId)
+            .build()
+            .toString()
+
+    internal fun surfacesUrl(desktop: PairedDesktopInfo, section: String = "all"): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces")
+            .addQueryParameter("section", section)
+            .build()
+            .toString()
+
+    internal fun executeIdeaCardUrl(desktop: PairedDesktopInfo): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/idea-cards/execute")
+            .build()
+            .toString()
+
+    internal fun filePreviewUrl(
+        desktop: PairedDesktopInfo,
+        provider: String,
+        accountId: String? = null,
+        path: String? = null,
+        artifactId: String? = null,
+        name: String? = null,
+        mimeType: String? = null,
+        agentId: String? = null
+    ): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/file-preview")
+            .addQueryParameter("provider", provider)
+            .apply {
+                accountId?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("accountId", it) }
+                agentId?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("agentId", it) }
+                path?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("path", it) }
+                artifactId?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("artifactId", it) }
+                name?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("name", it) }
+                mimeType?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("mimeType", it) }
+            }
+            .build()
+            .toString()
+
+    internal fun harkCardActionUrl(desktop: PairedDesktopInfo): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/hark-card-action")
+            .build()
+            .toString()
+
+    internal fun harkPanelAppUrl(desktop: PairedDesktopInfo): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/hark-panel-app")
+            .build()
+            .toString()
+
+    internal fun harkStyleSheetUrl(desktop: PairedDesktopInfo, url: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/hark-stylesheet")
+            .addQueryParameter("url", url.trim())
+            .build()
+            .toString()
+
+    internal fun museFeedActionUrl(desktop: PairedDesktopInfo): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/muse-feed-action")
+            .build()
+            .toString()
+
+    internal fun grokScheduleToggleUrl(desktop: PairedDesktopInfo): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/grok-schedule-toggle")
+            .build()
+            .toString()
+
+    internal fun dotGoalUrl(desktop: PairedDesktopInfo): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/surfaces/dot-goal")
+            .build()
+            .toString()
+
     suspend fun pair(
         payload: PairingPayload
     ): Triple<PairedDesktopInfo, WorkspaceSnapshot, List<DirectHermesCredential>> = withContext(Dispatchers.IO) {
@@ -380,6 +614,442 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
 
     suspend fun stopRoom(desktop: PairedDesktopInfo, roomId: String) {
         postCommand(desktop, "rooms", roomId, "stop", failure = tr("停止协作失败"))
+    }
+
+    /** Marks a room's team goal as done (`POST /api/mobile/v1/rooms/{roomId}/goal-done`). */
+    suspend fun markRoomGoalDone(desktop: PairedDesktopInfo, roomId: String) = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(goalDoneUrl(desktop, roomId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<DesktopCommandResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful) {
+                throw DesktopBridgeException(payload?.message?.let { tr(it) } ?: tr("标记完成失败（HTTP ${resp.code}）"))
+            }
+        }
+    }
+
+    /** Continues a paused or stalled room goal (`POST /api/mobile/v1/rooms/{roomId}/goal-continue`). */
+    suspend fun continueRoomGoal(desktop: PairedDesktopInfo, roomId: String) = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(goalContinueUrl(desktop, roomId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<DesktopCommandResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful) {
+                throw DesktopBridgeException(payload?.message?.let { tr(it) } ?: tr("继续协作失败（HTTP ${resp.code}）"))
+            }
+        }
+    }
+
+    /** Pins or unpins a room (`POST /api/mobile/v1/rooms/{roomId}/pin`). */
+    suspend fun setRoomPinned(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        pinned: Boolean? = null
+    ): RoomPinResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(RoomPinBody(pinned = pinned)).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(roomPinUrl(desktop, roomId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<RoomPinResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("更新置顶状态失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Renames a room (`POST /api/mobile/v1/rooms/{roomId}/rename`). */
+    suspend fun renameRoom(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        title: String
+    ): RoomRenameResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(RoomRenameBody(title = title.trim())).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(roomRenameUrl(desktop, roomId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<RoomRenameResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("重命名会话失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Deletes a room (`DELETE /api/mobile/v1/rooms/{roomId}`). */
+    suspend fun deleteRoom(
+        desktop: PairedDesktopInfo,
+        roomId: String
+    ): RoomDeleteResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(roomDeleteUrl(desktop, roomId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .delete()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<RoomDeleteResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("删除会话失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Deletes a desktop-synced bot (`DELETE /api/mobile/v1/bots/{botId}`). */
+    suspend fun deleteBot(
+        desktop: PairedDesktopInfo,
+        botId: String
+    ): BotDeleteResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(botDeleteUrl(desktop, botId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .delete()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<BotDeleteResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("移除智能体失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Fetches unified Hark / Muse / BotArk surfaces (`GET /api/mobile/v1/surfaces`). */
+    suspend fun fetchSurfaces(
+        desktop: PairedDesktopInfo,
+        section: String = "all"
+    ): SyncedSurfacesResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(surfacesUrl(desktop, section))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<SyncedSurfacesResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("加载首页内容失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Executes a Muse Idea Card (`POST /api/mobile/v1/surfaces/idea-cards/execute`). */
+    suspend fun executeIdeaCard(
+        desktop: PairedDesktopInfo,
+        accountId: String,
+        ideaCardId: String
+    ): ExecuteIdeaCardResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            ExecuteIdeaCardBody(accountId = accountId, ideaCardId = ideaCardId)
+        ).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(executeIdeaCardUrl(desktop))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<ExecuteIdeaCardResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("执行任务卡片失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Fetches a Muse / Grok / Dot / Hark / BotArk file or artifact preview (`GET /api/mobile/v1/surfaces/file-preview`). */
+    suspend fun fetchFilePreview(
+        desktop: PairedDesktopInfo,
+        provider: String,
+        accountId: String? = null,
+        path: String? = null,
+        artifactId: String? = null,
+        name: String? = null,
+        mimeType: String? = null,
+        agentId: String? = null
+    ): SyncedFilePreviewResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(filePreviewUrl(desktop, provider, accountId, path, artifactId, name, mimeType, agentId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<SyncedFilePreviewResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("加载文件预览失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Runs a Hark home card action (`POST /api/mobile/v1/surfaces/hark-card-action`). */
+    suspend fun runHarkCardAction(
+        desktop: PairedDesktopInfo,
+        accountId: String,
+        botId: String? = null,
+        cardId: String,
+        kind: String,
+        prompt: String? = null
+    ): HarkCardActionResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            HarkCardActionBody(
+                accountId = accountId,
+                botId = botId?.trim()?.takeIf { it.isNotEmpty() },
+                cardId = cardId,
+                kind = kind,
+                prompt = prompt?.trim()?.takeIf { it.isNotEmpty() }
+            )
+        ).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(harkCardActionUrl(desktop))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<HarkCardActionResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("执行卡片操作失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Loads or invokes an interactive Hark panel app (`POST /api/mobile/v1/surfaces/hark-panel-app`). */
+    suspend fun runHarkPanelApp(
+        desktop: PairedDesktopInfo,
+        accountId: String,
+        cardId: String,
+        action: String? = null,
+        input: JsonElement? = null
+    ): HarkPanelAppResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            HarkPanelAppBody(
+                accountId = accountId.trim(),
+                cardId = cardId.trim(),
+                action = action?.trim()?.takeIf { it.isNotEmpty() },
+                input = input
+            )
+        ).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(harkPanelAppUrl(desktop))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<HarkPanelAppResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("运行面板交互失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Fetches a Hark widget stylesheet (`GET /api/mobile/v1/surfaces/hark-stylesheet`). */
+    suspend fun fetchHarkStyleSheet(
+        desktop: PairedDesktopInfo,
+        url: String
+    ): HarkStyleSheetResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(harkStyleSheetUrl(desktop, url))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<HarkStyleSheetResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("加载面板样式失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Runs a Muse Feed or Ideas feedback action (`POST /api/mobile/v1/surfaces/muse-feed-action`). */
+    suspend fun runMuseFeedAction(
+        desktop: PairedDesktopInfo,
+        accountId: String,
+        kind: String,
+        unitId: String? = null,
+        reaction: String? = null,
+        prompt: String? = null,
+        ideaId: String? = null,
+        feedback: String? = null
+    ): MuseFeedActionResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            MuseFeedActionBody(
+                accountId = accountId.trim(),
+                kind = kind.trim(),
+                unitId = unitId?.trim()?.takeIf { it.isNotEmpty() },
+                reaction = reaction?.trim()?.takeIf { it.isNotEmpty() },
+                prompt = prompt?.trim()?.takeIf { it.isNotEmpty() },
+                ideaId = ideaId?.trim()?.takeIf { it.isNotEmpty() },
+                feedback = feedback?.trim()?.takeIf { it.isNotEmpty() }
+            )
+        ).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(museFeedActionUrl(desktop))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<MuseFeedActionResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("执行信息流操作失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Toggles a Grok scheduled automation or routine (`POST /api/mobile/v1/surfaces/grok-schedule-toggle`). */
+    suspend fun toggleGrokSchedule(
+        desktop: PairedDesktopInfo,
+        accountId: String,
+        agentId: String,
+        automationId: String,
+        isEnabled: Boolean,
+        isRoutine: Boolean? = null
+    ): GrokScheduleToggleResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            GrokScheduleToggleBody(
+                accountId = accountId.trim(),
+                agentId = agentId.trim(),
+                automationId = automationId.trim(),
+                isEnabled = isEnabled,
+                isRoutine = isRoutine
+            )
+        ).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(grokScheduleToggleUrl(desktop))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<GrokScheduleToggleResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("切换定时任务失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Updates or clears Dot's Long-Term Goal (`POST /api/mobile/v1/surfaces/dot-goal`). */
+    suspend fun updateDotGoal(
+        desktop: PairedDesktopInfo,
+        accountId: String,
+        goal: String
+    ): DotGoalResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            DotGoalBody(
+                accountId = accountId.trim(),
+                goal = goal.trim()
+            )
+        ).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(dotGoalUrl(desktop))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<DotGoalResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("更新 Dot 目标失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
     }
 
     /** Sends an assistant reply from a branched room back to its parent room as a conclusion. */

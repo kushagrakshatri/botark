@@ -165,7 +165,7 @@ describe('bounded turnPrompt sliding window & routing preservation', () => {
         id: `later_${i}`,
         author: i % 2 === 0 ? 'Dot' : 'Muse',
         authorBotId: i % 2 === 0 ? 'bot_dot' : 'bot_muse',
-        text: `Turn ${i + 2} update\n\n${'```ts\nconst value = 42;\n```\n'.repeat(65)}`
+        text: `Turn ${i + 2} update\n\n${'```ts\nconst value = 42;\n```\n'.repeat(500)}`
       }))
     ]
     const maintained = advanceRoomMemory(makeRoom(messages), { now: 123 })

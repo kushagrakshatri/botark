@@ -21,6 +21,7 @@
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "test": "vitest run",
+    "eval:conductor": "node scripts/eval-conductor.mjs",
     "peer-sync-relay": "node scripts/peer-sync-relay.mjs",
     "test:e2e": "vitest run --config vitest.e2e.config.mts",
     "postinstall": "install-electron",

@@ -108,6 +108,22 @@ import type {
 } from './ipc'
 import type {
   MobileBridgeLiveEvent,
+  MobileDotGoalCommand,
+  MobileDotGoalResult,
+  MobileExecuteIdeaCardCommand,
+  MobileExecuteIdeaCardResult,
+  MobileGrokScheduleToggleCommand,
+  MobileGrokScheduleToggleResult,
+  MobileHarkCardActionCommand,
+  MobileHarkCardActionResult,
+  MobileHarkPanelAppCommand,
+  MobileHarkPanelAppResult,
+  MobileHarkStyleSheetCommand,
+  MobileHarkStyleSheetResult,
+  MobileManageCommand,
+  MobileManageResult,
+  MobileMuseFeedActionCommand,
+  MobileMuseFeedActionResult,
   MobileRelayCommand,
   MobileRoomCreateCommand,
   MobileRoomCreateResult,
@@ -116,6 +132,10 @@ import type {
   MobileRoomSendConclusionResult,
   MobileSendCommand,
   MobileSendResult,
+  MobileSurfaceFilePreviewCommand,
+  MobileSurfaceFilePreviewResult,
+  MobileSurfacesCommand,
+  MobileSurfacesResult,
   MobileSyncStateView,
   MobileTranscriptExportCommand,
   MobileTranscriptExportResult,
@@ -381,6 +401,56 @@ export interface MobileSyncBridge {
       command: MobileTranscriptExportCommand
     ) => Promise<MobileTranscriptExportResult> | MobileTranscriptExportResult
   ): () => void
+  onSurfacesCommand?(
+    listener: (
+      command: MobileSurfacesCommand
+    ) => Promise<MobileSurfacesResult> | MobileSurfacesResult
+  ): () => void
+  onExecuteIdeaCardCommand?(
+    listener: (
+      command: MobileExecuteIdeaCardCommand
+    ) => Promise<MobileExecuteIdeaCardResult> | MobileExecuteIdeaCardResult
+  ): () => void
+  onSurfaceFilePreviewCommand?(
+    listener: (
+      command: MobileSurfaceFilePreviewCommand
+    ) => Promise<MobileSurfaceFilePreviewResult> | MobileSurfaceFilePreviewResult
+  ): () => void
+  onHarkCardActionCommand?(
+    listener: (
+      command: MobileHarkCardActionCommand
+    ) => Promise<MobileHarkCardActionResult> | MobileHarkCardActionResult
+  ): () => void
+  onHarkPanelAppCommand?(
+    listener: (
+      command: MobileHarkPanelAppCommand
+    ) => Promise<MobileHarkPanelAppResult> | MobileHarkPanelAppResult
+  ): () => void
+  onHarkStyleSheetCommand?(
+    listener: (
+      command: MobileHarkStyleSheetCommand
+    ) => Promise<MobileHarkStyleSheetResult> | MobileHarkStyleSheetResult
+  ): () => void
+  onMuseFeedActionCommand?(
+    listener: (
+      command: MobileMuseFeedActionCommand
+    ) => Promise<MobileMuseFeedActionResult> | MobileMuseFeedActionResult
+  ): () => void
+  onGrokScheduleToggleCommand?(
+    listener: (
+      command: MobileGrokScheduleToggleCommand
+    ) => Promise<MobileGrokScheduleToggleResult> | MobileGrokScheduleToggleResult
+  ): () => void
+  onDotGoalCommand?(
+    listener: (
+      command: MobileDotGoalCommand
+    ) => Promise<MobileDotGoalResult> | MobileDotGoalResult
+  ): () => void
+  onManageCommand?(
+    listener: (
+      command: MobileManageCommand
+    ) => Promise<MobileManageResult> | MobileManageResult
+  ): () => void
 }
 
 export interface VaultBridge {
@@ -431,6 +501,7 @@ export interface BotHubBridge {
   readonly schedules?: SchedulesBridge
   readonly outbox?: OutboxBridge
   readonly promptTemplates?: PromptTemplatesBridge
+  readonly team?: import('./teamEngine').TeamEngineBridge
   readonly vault?: VaultBridge
   readonly transcriptExport?: import('./transcriptExport').TranscriptExportBridge
 }

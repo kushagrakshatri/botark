@@ -6,8 +6,23 @@ import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
 import { usePrefsStore, type Locale } from '@/store/prefsStore'
 import type { Bot } from '@/types'
 import type { CollabRoom } from './model'
-import { flushRoomPersistence, renameRoom, setRoomAdministrator, stopRoom, useRooms } from './roomStore'
-import { roomDisplayTitle } from './roomTitle'
+import {
+  addRoom,
+  createRoomFromSquad,
+  flushRoomPersistence,
+  renameRoom,
+  setPinRoom,
+  setRoomAdministrator,
+  stopRoom,
+  submitBrief,
+  useRooms
+} from './roomStore'
+import {
+  DEFAULT_THREAD_TITLE,
+  deriveRoomTitleFromPrompt,
+  isGenericRoomTitle,
+  roomDisplayTitle
+} from './roomTitle'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
 import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
 import { BotList } from '@/components/sidebar/BotList'
@@ -594,5 +609,250 @@ describe('coordinator room title localization', () => {
     expect(findButton(container, 'Bot appearance')).toBeDefined()
     expect(findButton(container, 'Pin')).toBeDefined()
     expect(findButton(container, 'Delete bot')).toBeDefined()
+  })
+
+  it('groups pinned rooms under Projects and caps Recent threads at 6 with a Show N more toggle', async () => {
+    const now = Date.now()
+    const pinnedProject: CollabRoom = {
+      id: 'proj-hearsay',
+      title: 'Hearsay',
+      pinned: true,
+      members: [],
+      messages: [],
+      mode: 'team',
+      limit: 8,
+      brief: '',
+      createdAt: now - 10_000
+    }
+    const threads: CollabRoom[] = Array.from({ length: 8 }, (_, idx) => ({
+      id: `thread-${idx + 1}`,
+      title: `Recent Thread ${idx + 1}`,
+      pinned: false,
+      members: [],
+      messages: [],
+      mode: 'team',
+      limit: 8,
+      brief: '',
+      createdAt: now - idx * 1_000
+    }))
+    useRooms.setState({ rooms: [pinnedProject, ...threads], speakers: {}, errors: {} })
+
+    root = createRoot(container as unknown as Element)
+    await act(async () => {
+      root!.render(createElement(BotList))
+    })
+
+    const text = container.textContent
+    expect(text).toContain('Projects')
+    expect(text).toContain('Hearsay')
+    expect(text).toContain('Recent threads')
+    expect(text).toContain('Recent Thread 1')
+    expect(text).toContain('Recent Thread 6')
+    expect(text).not.toContain('Recent Thread 7')
+    expect(text).not.toContain('Recent Thread 8')
+    expect(text).toContain('Show 2 more')
+
+    const toggleMore = allNodes(container).find(
+      (node) => node.attributes?.['data-testid'] === 'recent-threads-toggle-more'
+    )!
+    expect(toggleMore).toBeDefined()
+    await fire(toggleMore, 'click')
+    expect(container.textContent).toContain('Recent Thread 7')
+    expect(container.textContent).toContain('Recent Thread 8')
+    expect(container.textContent).toContain('Show fewer')
+
+    await fire(toggleMore, 'click')
+    expect(container.textContent).not.toContain('Recent Thread 8')
+
+    // Collapsing the Recent threads header hides the thread list.
+    const recentToggle = allNodes(container).find(
+      (node) => node.nodeName === 'BUTTON' && node.attributes?.['aria-controls'] === 'recent-threads-list'
+    )!
+    await fire(recentToggle, 'click')
+    expect(container.textContent).not.toContain('Recent Thread 1')
+    expect(container.textContent).toContain('Hearsay')
+  })
+})
+
+describe('auto-title helpers (isGenericRoomTitle & deriveRoomTitleFromPrompt)', () => {
+  const squad = [
+    { name: 'Grok Bot' },
+    { name: 'Dot' },
+    { name: 'Muse' },
+    { name: 'Hark · Kush' }
+  ]
+
+  it('detects blank, placeholder, and member-list concatenation titles as generic', () => {
+    expect(isGenericRoomTitle('', squad)).toBe(true)
+    expect(isGenericRoomTitle('   ', squad)).toBe(true)
+    expect(isGenericRoomTitle('New Thread', squad)).toBe(true)
+    expect(isGenericRoomTitle('Team Thread', squad)).toBe(true)
+    expect(isGenericRoomTitle('team thread', squad)).toBe(true)
+    expect(isGenericRoomTitle('Untitled', squad)).toBe(true)
+    expect(isGenericRoomTitle('新话题', squad)).toBe(true)
+    expect(isGenericRoomTitle('新群聊', squad)).toBe(true)
+
+    expect(isGenericRoomTitle('Grok Bot · Dot · Muse', squad)).toBe(true)
+    expect(isGenericRoomTitle('Grok, Dot, Muse', squad)).toBe(true)
+    expect(isGenericRoomTitle('Muse、Dot', squad)).toBe(true)
+    expect(isGenericRoomTitle('Grok + Dot', squad)).toBe(true)
+    expect(
+      isGenericRoomTitle(
+        'Grok Bot · Dot · kushagrakshatri16@gmail.com · Muse · Muse · Hark · Kush',
+        squad
+      )
+    ).toBe(true)
+    // Even after several original members were removed from the room
+    expect(
+      isGenericRoomTitle(
+        'Grok Bot · Dot · kushagrakshatri16@gmail.com · Muse · Muse · Hark · Kush',
+        [{ name: 'Dot' }, { name: 'Muse' }]
+      )
+    ).toBe(true)
+  })
+
+  it('preserves explicit human project titles and coordinator titles', () => {
+    expect(isGenericRoomTitle('Hearsay', squad)).toBe(false)
+    expect(isGenericRoomTitle('SuperAgent', squad)).toBe(false)
+    expect(isGenericRoomTitle('Pilot', squad)).toBe(false)
+    expect(isGenericRoomTitle('Closed Source', squad)).toBe(false)
+    expect(isGenericRoomTitle('Adapt • Hard Team', squad)).toBe(false)
+    expect(isGenericRoomTitle('Q2 · Budget', squad)).toBe(false)
+    expect(isGenericRoomTitle('Muse · 管理员调度', squad)).toBe(false)
+    expect(isGenericRoomTitle('Muse · Admin-managed', squad)).toBe(false)
+  })
+
+  it('derives clean titles by stripping @mentions, fillers, markdown, and URLs', () => {
+    expect(
+      deriveRoomTitleFromPrompt('@Dot @Grok Bot hey team, can you please debug the mobile sync timeout?')
+    ).toBe('Debug the mobile sync timeout?')
+    expect(
+      deriveRoomTitleFromPrompt('@Hark · Kush quick question: why did CI fail on macOS? Check logs.')
+    ).toBe('Why did CI fail on macOS?')
+    expect(
+      deriveRoomTitleFromPrompt('Hi everyone, please review **room_title** in `roomStore.ts` https://github.com/org/repo/pull/42')
+    ).toBe('Review room_title in roomStore.ts')
+    expect(
+      deriveRoomTitleFromPrompt('> ## [Android Sync Plan](https://example.com/plan)\nSecond line ignored')
+    ).toBe('Android Sync Plan')
+    expect(
+      deriveRoomTitleFromPrompt('请帮我排查 Android 弱网重连超时问题。顺便看看日志。')
+    ).toBe('排查 Android 弱网重连超时问题')
+  })
+
+  it('truncates cleanly on English word boundaries and CJK characters, adding ellipsis only when truncated', () => {
+    const short = deriveRoomTitleFromPrompt('Ship mobile room management endpoints', 48)
+    expect(short).toBe('Ship mobile room management endpoints')
+    expect(short.includes('…')).toBe(false)
+
+    const longEn = deriveRoomTitleFromPrompt(
+      'Implement a comprehensive distributed consensus algorithm for multi-agent room coordination',
+      48
+    )
+    expect([...longEn].length).toBeLessThanOrEqual(48)
+    expect(longEn.endsWith('…')).toBe(true)
+    expect(longEn).toBe('Implement a comprehensive distributed consensus…')
+
+    const longCjk = deriveRoomTitleFromPrompt(
+      '分析为什么移动端在切换网络之后同步房间列表会出现重复标题和延迟问题',
+      18
+    )
+    expect([...longCjk].length).toBeLessThanOrEqual(18)
+    expect(longCjk.endsWith('…')).toBe(true)
+  })
+
+  it('returns empty string when nothing meaningful remains', () => {
+    expect(deriveRoomTitleFromPrompt('')).toBe('')
+    expect(deriveRoomTitleFromPrompt('   ')).toBe('')
+    expect(deriveRoomTitleFromPrompt('@Dot @Grok Bot')).toBe('')
+    expect(deriveRoomTitleFromPrompt('@Dot https://example.com')).toBe('')
+    expect(deriveRoomTitleFromPrompt('Hey team, please!')).toBe('')
+    expect(deriveRoomTitleFromPrompt('```\nconst x = 1\n```')).toBe('')
+  })
+})
+
+describe('roomStore auto-titling, pinning, and squad cloning', () => {
+  afterEach(() => {
+    for (const room of useRooms.getState().rooms) stopRoom(room.id)
+    flushRoomPersistence()
+    useRooms.setState({ rooms: [], speakers: {}, errors: {}, slackDestinations: {} })
+  })
+
+  it('auto-titles generic rooms on first human prompt and keeps custom project titles intact', async () => {
+    const genericRoom: CollabRoom = {
+      id: 'room-generic',
+      title: DEFAULT_THREAD_TITLE,
+      members: [
+        { botId: 'b1', accountId: 'a1', platform: 'dot', name: 'Dot', cursor: 0 },
+        { botId: 'b2', accountId: 'a2', platform: 'grok', name: 'Grok Bot', cursor: 0 }
+      ],
+      messages: [],
+      mode: 'manual',
+      limit: 6,
+      brief: ''
+    }
+    const memberListRoom: CollabRoom = {
+      ...genericRoom,
+      id: 'room-members',
+      title: 'Dot · Grok Bot'
+    }
+    const projectRoom: CollabRoom = {
+      ...genericRoom,
+      id: 'room-project',
+      title: 'Hearsay',
+      pinned: true
+    }
+    useRooms.setState({ rooms: [genericRoom, memberListRoom, projectRoom], speakers: {}, errors: {} })
+
+    await submitBrief('room-generic', '@Dot hey team, please audit the login retry flow')
+    expect(useRooms.getState().rooms.find((r) => r.id === 'room-generic')?.title).toBe(
+      'Audit the login retry flow'
+    )
+
+    // Subsequent human prompts must not overwrite the derived title.
+    await submitBrief('room-generic', '@Dot also check websocket reconnects')
+    expect(useRooms.getState().rooms.find((r) => r.id === 'room-generic')?.title).toBe(
+      'Audit the login retry flow'
+    )
+
+    await submitBrief('room-members', 'Quick question: compare Postgres vs SQLite for logs?')
+    expect(useRooms.getState().rooms.find((r) => r.id === 'room-members')?.title).toBe(
+      'Compare Postgres vs SQLite for logs?'
+    )
+
+    // Custom project room keeps its title even on its very first message.
+    await submitBrief('room-project', 'Draft the launch announcement for Hearsay v2')
+    expect(useRooms.getState().rooms.find((r) => r.id === 'room-project')?.title).toBe('Hearsay')
+  })
+
+  it('supports setPinRoom, blank addRoom defaulting to Team Thread, and createRoomFromSquad', () => {
+    useBotStore.setState({
+      accounts: {
+        acc1: { id: 'acc1', platformId: 'dot', status: 'online', handle: 'dot', displayName: 'Dot' },
+        acc2: { id: 'acc2', platformId: 'grok', status: 'online', handle: 'grok', displayName: 'Grok Bot' }
+      },
+      bots: [
+        { id: 'bot1', name: 'Dot', emoji: '', description: '', platformId: 'dot', groupId: 'g-work', accountIds: ['acc1'], activeAccountId: 'acc1', memory: [], notes: '', createdAt: 1, unread: 0 },
+        { id: 'bot2', name: 'Grok Bot', emoji: '', description: '', platformId: 'grok', groupId: 'g-work', accountIds: ['acc2'], activeAccountId: 'acc2', memory: [], notes: '', createdAt: 1, unread: 0 }
+      ]
+    })
+
+    const created = addRoom('   ', ['bot1', 'bot2'], 'team', 10, { pinned: true })
+    expect(created.title).toBe('Team Thread')
+    expect(created.pinned).toBe(true)
+
+    setPinRoom(created.id, false)
+    expect(useRooms.getState().rooms.find((r) => r.id === created.id)?.pinned).toBe(false)
+    setPinRoom(created.id, true)
+    expect(useRooms.getState().rooms.find((r) => r.id === created.id)?.pinned).toBe(true)
+
+    const fresh = createRoomFromSquad(created.id)
+    expect(fresh.id).not.toBe(created.id)
+    expect(fresh.title).toBe('Team Thread')
+    expect(fresh.pinned).toBeUndefined()
+    expect(fresh.mode).toBe('team')
+    expect(fresh.limit).toBe(10)
+    expect(fresh.members.map((m) => m.botId)).toEqual(['bot1', 'bot2'])
+    expect(fresh.messages).toEqual([])
   })
 })

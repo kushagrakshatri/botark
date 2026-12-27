@@ -2,7 +2,9 @@ import { belongsToSelectedSession } from './sessionEvents'
 import {
   clearFailedMediaForAccount,
   createMobileSnapshotBuilder,
-  resolveMediaForMobile
+  resolveMediaForMobile,
+  sanitizeMobileOptionWidgets,
+  sanitizeMobileRichWidgets
 } from './mobileSnapshotBuilder'
 import {
   acquireDesktopLiveRunsSync,
@@ -19,10 +21,13 @@ import {
   MOBILE_LIVE_RUN_SUMMARY_MAX_CHARS,
   MOBILE_LIVE_RUNS_MAX_ENTRIES,
   MOBILE_ROOM_DEFAULT_TURN_LIMIT,
+  MOBILE_ROOM_TITLE_MAX_CHARS,
   MOBILE_TRANSCRIPT_EXPORT_MAX_BYTES,
   validateMobileRoomCreateInput,
   type MobileDecisionDecideCommand,
   type MobileDecisionDecideResult,
+  type MobileManageCommand,
+  type MobileManageResult,
   type MobilePlatformId,
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
@@ -57,7 +62,28 @@ import {
   transcriptMarkdownLabels
 } from '@/lib/conversationExport'
 import { isHumanRoomMessage, supportsCollabRooms, type CollabRoom } from '@/rooms/model'
-import { addRoom, sendBranchConclusionToParent, stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
+import {
+  addRoom,
+  continueRoomGoal,
+  deleteRoom,
+  markRoomGoalDone,
+  renameRoom,
+  sendBranchConclusionToParent,
+  setPinRoom,
+  stopRoom,
+  submitBrief,
+  useRooms
+} from '@/rooms/roomStore'
+import {
+  executeMobileIdeaCard,
+  fetchMobileSurfaces,
+  previewMobileSurfaceFile,
+  runMobileDotGoal,
+  runMobileGrokScheduleToggle,
+  runMobileHarkCardAction,
+  runMobileHarkPanelApp,
+  runMobileMuseFeedAction
+} from './mobileSurfaces'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import {
@@ -253,9 +279,10 @@ function createCompanionRoom(
     memberIds,
     mode = 'auto',
     turnLimit = MOBILE_ROOM_DEFAULT_TURN_LIMIT,
+    pinned,
     clientRequestId
   } = validated.command
-  const fingerprint = JSON.stringify([title, goal, memberIds, mode, turnLimit])
+  const fingerprint = JSON.stringify([title, goal, memberIds, mode, turnLimit, pinned ?? false])
   const requestKey = clientRequestId
     ? JSON.stringify([command.deviceId ?? '', clientRequestId])
     : undefined
@@ -298,7 +325,13 @@ function createCompanionRoom(
     }
   }
   try {
-    const room = addRoom(title, memberIds, mode, turnLimit)
+    const room = addRoom(
+      title,
+      memberIds,
+      mode,
+      turnLimit,
+      pinned !== undefined ? { pinned } : undefined
+    )
     if (requestKey) {
       if (recentRoomCreates.size >= MAX_RECENT_ROOM_CREATES) {
         const oldest = recentRoomCreates.keys().next().value
@@ -319,6 +352,61 @@ function createCompanionRoom(
       status: 400,
       code: 'invalid_request',
       message: error instanceof Error ? error.message : String(error)
+    }
+  }
+}
+
+async function handleCompanionManageCommand(
+  command: MobileManageCommand,
+  publishNow: () => MobileWorkspaceSnapshot
+): Promise<MobileManageResult> {
+  switch (command.kind) {
+    case 'pinRoom': {
+      const room = useRooms.getState().rooms.find((r) => r.id === command.roomId)
+      if (!room) {
+        return { ok: false, status: 404, code: 'not_found', message: 'Room not found on the desktop' }
+      }
+      const nextPinned = command.pinned !== undefined ? command.pinned : !room.pinned
+      setPinRoom(room.id, nextPinned)
+      publishNow()
+      return { ok: true, kind: 'pinRoom', roomId: room.id, pinned: nextPinned }
+    }
+    case 'renameRoom': {
+      const title = command.title.trim()
+      if (!title || [...title].length > MOBILE_ROOM_TITLE_MAX_CHARS) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'invalid_request',
+          message: `Title must be 1–${MOBILE_ROOM_TITLE_MAX_CHARS} characters`
+        }
+      }
+      const room = useRooms.getState().rooms.find((r) => r.id === command.roomId)
+      if (!room) {
+        return { ok: false, status: 404, code: 'not_found', message: 'Room not found on the desktop' }
+      }
+      renameRoom(room.id, title)
+      publishNow()
+      return { ok: true, kind: 'renameRoom', roomId: room.id, title }
+    }
+    case 'deleteRoom': {
+      const room = useRooms.getState().rooms.find((r) => r.id === command.roomId)
+      if (!room) {
+        return { ok: false, status: 404, code: 'not_found', message: 'Room not found on the desktop' }
+      }
+      deleteRoom(room.id)
+      publishNow()
+      return { ok: true, kind: 'deleteRoom', roomId: room.id }
+    }
+    case 'deleteBot': {
+      const store = useBotStore.getState()
+      const bot = store.bots.find((b) => b.id === command.botId)
+      if (!bot) {
+        return { ok: false, status: 404, code: 'not_found', message: 'Bot not found on the desktop' }
+      }
+      await store.removeBot(bot.id)
+      publishNow()
+      return { ok: true, kind: 'deleteBot', botId: bot.id }
     }
   }
 }
@@ -639,6 +727,7 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     if (
       state.rooms !== prev.rooms ||
       state.speakers !== prev.speakers ||
+      state.activeSpeakers !== prev.activeSpeakers ||
       state.liveReplies !== prev.liveReplies ||
       state.turnProgress !== prev.turnProgress ||
       state.errors !== prev.errors
@@ -669,7 +758,9 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     }
     if (!hasClients() && event.type !== 'approvals') return
     switch (event.type) {
-      case 'message_delta':
+      case 'message_delta': {
+        const richWidgets = sanitizeMobileRichWidgets(event.richWidgets)
+        const widgets = sanitizeMobileOptionWidgets(event.widgets)
         mobileSync.pushEvent({
           type: 'message_delta',
           botId: botIdForEvent(event.conversationId),
@@ -677,10 +768,15 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
           messageId: event.messageId,
           text: event.text,
           tools: event.tools,
-          media: resolveMediaForMobile(event.accountId, event.media, undefined, scheduleSnapshotPush)
+          media: resolveMediaForMobile(event.accountId, event.media, undefined, scheduleSnapshotPush),
+          ...(richWidgets ? { richWidgets } : {}),
+          ...(widgets ? { widgets } : {})
         })
         break
-      case 'message':
+      }
+      case 'message': {
+        const richWidgets = sanitizeMobileRichWidgets(event.message.richWidgets)
+        const widgets = sanitizeMobileOptionWidgets(event.message.widgets)
         mobileSync.pushEvent({
           type: 'message',
           botId: botIdForEvent(event.message.conversationId),
@@ -697,10 +793,13 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
               event.message.media,
               undefined,
               scheduleSnapshotPush
-            )
+            ),
+            ...(richWidgets ? { richWidgets } : {}),
+            ...(widgets ? { widgets } : {})
           }
         })
         break
+      }
       case 'typing':
         mobileSync.pushEvent({
           type: 'typing',
@@ -739,6 +838,36 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
   const unsubscribeExportTranscript = mobileSync.onExportTranscriptCommand?.((command) =>
     buildMobileTranscriptExport(command)
   )
+  const unsubscribeSurfaces = mobileSync.onSurfacesCommand?.((command) =>
+    fetchMobileSurfaces(command.section)
+  )
+  const unsubscribeExecuteIdeaCard = mobileSync.onExecuteIdeaCardCommand?.((command) =>
+    executeMobileIdeaCard(command)
+  )
+  const unsubscribeSurfaceFilePreview = mobileSync.onSurfaceFilePreviewCommand?.((command) =>
+    previewMobileSurfaceFile(command)
+  )
+  const unsubscribeHarkCardAction = mobileSync.onHarkCardActionCommand?.((command) =>
+    runMobileHarkCardAction(command)
+  )
+  const unsubscribeHarkPanelApp = mobileSync.onHarkPanelAppCommand?.((command) =>
+    runMobileHarkPanelApp(command)
+  )
+  const unsubscribeMuseFeedAction = mobileSync.onMuseFeedActionCommand?.((command) =>
+    runMobileMuseFeedAction(command)
+  )
+  const unsubscribeGrokScheduleToggle = mobileSync.onGrokScheduleToggleCommand?.((command) =>
+    runMobileGrokScheduleToggle(command)
+  )
+  const unsubscribeDotGoal = mobileSync.onDotGoalCommand?.((command) =>
+    runMobileDotGoal(command)
+  )
+  const unsubscribeManage = mobileSync.onManageCommand?.((command) =>
+    handleCompanionManageCommand(command, () => {
+      cancelSnapshotPush()
+      return pushWorkspaceSnapshot()
+    })
+  )
 
   // Execute the remaining commands sent from paired devices.
   const unsubCommands = mobileSync.onCommand((cmd) => {
@@ -747,6 +876,12 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
       void store.cancelGeneration(cmd.botId)
     } else if (cmd.kind === 'stopRoom') {
       stopRoom(cmd.roomId)
+      scheduleSnapshotPush()
+    } else if (cmd.kind === 'markRoomGoalDone') {
+      markRoomGoalDone(cmd.roomId)
+      scheduleSnapshotPush()
+    } else if (cmd.kind === 'continueRoomGoal') {
+      void continueRoomGoal(cmd.roomId)
       scheduleSnapshotPush()
     } else if (cmd.kind === 'newSession') {
       const bot = store.bots.find((b) => b.id === cmd.botId)
@@ -863,6 +998,15 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     unsubscribeRoomCreate?.()
     unsubscribeDecisionDecide?.()
     unsubscribeExportTranscript?.()
+    unsubscribeSurfaces?.()
+    unsubscribeExecuteIdeaCard?.()
+    unsubscribeSurfaceFilePreview?.()
+    unsubscribeHarkCardAction?.()
+    unsubscribeHarkPanelApp?.()
+    unsubscribeMuseFeedAction?.()
+    unsubscribeGrokScheduleToggle?.()
+    unsubscribeDotGoal?.()
+    unsubscribeManage?.()
     unsubCommands()
     unsubState()
     unsubDispatchDecisions?.()

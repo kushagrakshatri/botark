@@ -47,14 +47,19 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -75,6 +80,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
@@ -93,6 +99,7 @@ import com.qybaihe.botark.model.AttachmentTooLargeException
 import com.qybaihe.botark.model.ConnectionStatus
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.PendingApprovalItem
+import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedMediaPart
 import com.qybaihe.botark.model.SyncedMessage
@@ -101,17 +108,19 @@ import com.qybaihe.botark.model.SyncedToolCall
 import com.qybaihe.botark.model.TranscriptExportApiResponse
 import com.qybaihe.botark.model.filterPromptTemplates
 import com.qybaihe.botark.model.imageAttachmentName
+import com.qybaihe.botark.model.isSafeExternalUrl
 import com.qybaihe.botark.model.normalizeAttachmentMime
 import com.qybaihe.botark.model.parseSlashQuery
 import com.qybaihe.botark.model.readBytesCapped
 import com.qybaihe.botark.model.sanitizeAttachmentName
 import com.qybaihe.botark.service.TranscriptShare
+import com.qybaihe.botark.ui.components.MarkdownMessageBody
 import com.qybaihe.botark.ui.components.PendingTemplateFill
 import com.qybaihe.botark.ui.components.PromptTemplateFillDialog
 import com.qybaihe.botark.ui.components.PromptTemplateSlashPopup
-import com.qybaihe.botark.ui.components.TranscriptExportMenu
+import com.qybaihe.botark.ui.components.RichArtifactPreviewRequest
+import com.qybaihe.botark.ui.components.RichWidgetsSection
 import com.qybaihe.botark.ui.components.buildTemplateInsertion
-import com.qybaihe.botark.ui.components.renderMarkdown
 import com.qybaihe.botark.ui.components.BotAvatar
 import com.qybaihe.botark.ui.components.PlatformBadgePill
 import com.qybaihe.botark.ui.components.PlatformIcon
@@ -147,10 +156,26 @@ fun ChatScreen(
     onStop: (SyncedBot) -> Unit,
     onNewSession: (SyncedBot) -> Unit,
     onDecideApproval: (PendingApprovalItem, String) -> Unit,
-    onExportTranscript: (String, String, (Result<TranscriptExportApiResponse>) -> Unit) -> Unit = { _, _, _ -> }
+    onDeleteBot: (SyncedBot) -> Unit = {},
+    onExportTranscript: (String, String, (Result<TranscriptExportApiResponse>) -> Unit) -> Unit = { _, _, _ -> },
+    onOpenArtifactPreview: (
+        provider: String,
+        accountId: String?,
+        path: String?,
+        artifactId: String?,
+        name: String?,
+        mimeType: String?,
+        inlineText: String?,
+        inlineHtml: String?,
+        title: String?
+    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> }
 ) {
     val palette = ArkColors.current
     val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+    val openExternalUrl: (String) -> Unit = remember(uriHandler) {
+        { url -> if (isSafeExternalUrl(url)) runCatching { uriHandler.openUri(url) } }
+    }
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val bot = state.snapshot.bots.firstOrNull { it.id == botId }
@@ -175,6 +200,8 @@ fun ChatScreen(
     var previewImage by remember { mutableStateOf<ImageBitmap?>(null) }
     var previewVideoFile by remember { mutableStateOf<File?>(null) }
     var pendingTemplateFill by remember(botId) { mutableStateOf<PendingTemplateFill?>(null) }
+    var showHeaderMenu by remember(botId) { mutableStateOf(false) }
+    var showDeleteDialog by remember(botId) { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     // IME composition safe: never open or filter the slash popup while a CJK composition is active.
@@ -359,13 +386,88 @@ fun ChatScreen(
                 }
                 Spacer(Modifier.width(8.dp))
             }
-            if (isDesktopBot) {
-                TranscriptExportMenu(
-                    enabled = canExport,
-                    busy = state.exportingTranscript,
-                    onExport = { format -> handleExport(format, false) },
-                    onCopyMarkdown = { handleExport("md", true) }
-                )
+            val isLocalBot = bot.isStandaloneWeb || bot.id.startsWith("bot_and_")
+            val canRemoveBot = isLocalBot || state.connectionState.isDesktopReachable
+            Box {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(palette.surface)
+                        .border(0.8.dp, palette.hairline, CircleShape)
+                        .clickable(enabled = !state.exportingTranscript) { showHeaderMenu = true }
+                ) {
+                    if (state.exportingTranscript) {
+                        CircularProgressIndicator(
+                            strokeWidth = 1.8.dp,
+                            color = palette.textSecondary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.MoreHoriz,
+                            contentDescription = tr("更多操作"),
+                            tint = if (canExport || canRemoveBot) palette.textPrimary else palette.textTertiary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                DropdownMenu(
+                    expanded = showHeaderMenu,
+                    onDismissRequest = { showHeaderMenu = false }
+                ) {
+                    if (isDesktopBot) {
+                        DropdownMenuItem(
+                            text = { Text(tr("导出 Markdown…"), fontSize = 13.5.sp, fontFamily = ArkSansFamily) },
+                            enabled = canExport,
+                            onClick = {
+                                showHeaderMenu = false
+                                handleExport("md", false)
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(tr("导出 JSON…"), fontSize = 13.5.sp, fontFamily = ArkSansFamily) },
+                            enabled = canExport,
+                            onClick = {
+                                showHeaderMenu = false
+                                handleExport("json", false)
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(tr("复制为 Markdown"), fontSize = 13.5.sp, fontFamily = ArkSansFamily) },
+                            enabled = canExport,
+                            onClick = {
+                                showHeaderMenu = false
+                                handleExport("md", true)
+                            }
+                        )
+                        HorizontalDivider()
+                    }
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = tr("移除智能体…"),
+                                fontSize = 13.5.sp,
+                                fontFamily = ArkSansFamily,
+                                color = palette.rose
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = palette.rose,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        },
+                        enabled = canRemoveBot,
+                        onClick = {
+                            showHeaderMenu = false
+                            showDeleteDialog = true
+                        }
+                    )
+                }
             }
         }
 
@@ -403,9 +505,16 @@ fun ChatScreen(
                     }
                 }
             } else {
+                val surfaceProvider = when (bot.platformId) {
+                    PlatformId.META_MUSE -> "muse"
+                    PlatformId.HARK -> "hark"
+                    else -> "botark"
+                }
                 items(messages, key = { it.id }) { msg ->
+                    val resolvedAccountId = msg.accountId.takeIf { it.isNotBlank() } ?: bot.activeAccountId
                     MessageBubbleRow(
                         message = msg,
+                        canPreviewRemoteFiles = surfaceProvider == "muse" || surfaceProvider == "hark",
                         onOpenImage = { previewImage = it },
                         onOpenVideo = { part ->
                             scope.launch {
@@ -416,7 +525,42 @@ fun ChatScreen(
                                     attachError = tr("视频正在同步，请稍候重试")
                                 }
                             }
-                        }
+                        },
+                        onOpenFilePart = { part ->
+                            val fileName = part.name?.takeIf { it.isNotBlank() }
+                                ?: part.path.substringAfterLast('/').takeIf { it.isNotBlank() }
+                            onOpenArtifactPreview(
+                                surfaceProvider,
+                                resolvedAccountId,
+                                part.path.takeIf { it.isNotBlank() },
+                                null,
+                                fileName,
+                                part.mimeType,
+                                null,
+                                null,
+                                fileName
+                            )
+                        },
+                        onPreviewRichArtifact = { req ->
+                            onOpenArtifactPreview(
+                                surfaceProvider,
+                                resolvedAccountId,
+                                req.path,
+                                null,
+                                req.title,
+                                req.mimeType,
+                                req.inlineText,
+                                req.inlineHtml,
+                                req.title
+                            )
+                        },
+                        onSendOption = { optionText ->
+                            val clean = optionText.trim()
+                            if (canSend && clean.isNotEmpty()) {
+                                onSend(bot, clean, emptyList())
+                            }
+                        },
+                        onOpenUrl = openExternalUrl
                     )
                 }
             }
@@ -645,6 +789,18 @@ fun ChatScreen(
     )
     }
 
+    if (showDeleteDialog) {
+        RemoveBotConfirmDialog(
+            bot = bot,
+            hostName = state.pairedDesktop?.hostName,
+            onConfirm = {
+                showDeleteDialog = false
+                onDeleteBot(bot)
+            },
+            onDismiss = { showDeleteDialog = false }
+        )
+    }
+
     pendingTemplateFill?.let { fill ->
         PromptTemplateFillDialog(
             template = fill.template,
@@ -807,8 +963,13 @@ private fun PendingAttachmentChip(
 @Composable
 private fun MessageBubbleRow(
     message: SyncedMessage,
+    canPreviewRemoteFiles: Boolean = false,
     onOpenImage: (ImageBitmap) -> Unit,
-    onOpenVideo: (SyncedMediaPart) -> Unit
+    onOpenVideo: (SyncedMediaPart) -> Unit,
+    onOpenFilePart: ((SyncedMediaPart) -> Unit)? = null,
+    onPreviewRichArtifact: ((RichArtifactPreviewRequest) -> Unit)? = null,
+    onSendOption: (String) -> Unit = {},
+    onOpenUrl: (String) -> Unit = {}
 ) {
     val palette = ArkColors.current
     Row(
@@ -871,12 +1032,15 @@ private fun MessageBubbleRow(
                             )
                         }
                         else -> {
+                            val canTapFile = onOpenFilePart != null &&
+                                part.path.isNotBlank() &&
+                                (canPreviewRemoteFiles || part.kind == "file")
                             MediaCardPill(
                                 title = part.name ?: part.path.substringAfterLast('/'),
-                                subtitle = part.mimeType ?: tr("文件附件"),
+                                subtitle = part.mimeType ?: if (canTapFile) tr("点击预览文件") else tr("文件附件"),
                                 isSyncing = false,
                                 isVideo = false,
-                                onClick = null
+                                onClick = if (canTapFile) ({ onOpenFilePart?.invoke(part) }) else null
                             )
                         }
                     }
@@ -890,13 +1054,7 @@ private fun MessageBubbleRow(
                     bottomStart = if (message.isUser) 18.dp else 6.dp,
                     bottomEnd = if (message.isUser) 6.dp else 18.dp
                 )
-                val formatted = remember(message.text) { renderMarkdown(message.text) }
-                Text(
-                    text = formatted,
-                    fontSize = 13.8.sp,
-                    fontFamily = ArkSansFamily,
-                    lineHeight = 20.5.sp,
-                    color = if (message.isUser) palette.onInk else palette.textPrimary,
+                Box(
                     modifier = Modifier
                         .shadow(4.dp, bubbleShape, ambientColor = Color.Black.copy(alpha = 0.06f))
                         .clip(bubbleShape)
@@ -905,6 +1063,22 @@ private fun MessageBubbleRow(
                             if (message.isUser) Modifier else Modifier.border(0.8.dp, palette.hairline, bubbleShape)
                         )
                         .padding(horizontal = 13.dp, vertical = 10.dp)
+                ) {
+                    MarkdownMessageBody(
+                        raw = message.text,
+                        textColor = if (message.isUser) palette.onInk else palette.textPrimary,
+                        onOpenUrl = onOpenUrl
+                    )
+                }
+            }
+
+            if (!message.richWidgets.isNullOrEmpty() || !message.widgets.isNullOrEmpty()) {
+                RichWidgetsSection(
+                    richWidgets = message.richWidgets,
+                    optionWidgets = message.widgets,
+                    onSendOption = onSendOption,
+                    onOpenUrl = onOpenUrl,
+                    onPreviewArtifact = onPreviewRichArtifact
                 )
             }
 

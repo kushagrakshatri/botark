@@ -3,14 +3,15 @@ import { createServer, type IncomingHttpHeaders, type Server as HttpServer } fro
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js'
-import type {
-  DispatchAgentTarget,
-  DispatchGrokAgentOption,
-  DispatchOperationCategory,
-  DispatchPolicyMode,
-  DispatchRoomMessagesSnapshot,
-  DispatchRoomSnapshot,
-  DispatchTokenKind
+import {
+  parseBotArkDispatchAgentId,
+  type DispatchAgentTarget,
+  type DispatchGrokAgentOption,
+  type DispatchOperationCategory,
+  type DispatchPolicyMode,
+  type DispatchRoomMessagesSnapshot,
+  type DispatchRoomSnapshot,
+  type DispatchTokenKind
 } from '@shared/dispatchMcp'
 import { MINI_APP_UNTRUSTED_NOTICE, type MiniAppSummaryView } from '@shared/miniApps'
 import type { MiniAppToolResponse } from '../miniapps/service'
@@ -43,6 +44,16 @@ import {
   toPublicRoomView
 } from './dispatchRooms'
 import { sharedMcpJsonSchemaValidator } from './mcpValidator'
+import {
+  normalizeLeaseScope,
+  canonicalLeaseKey,
+  isLeaseKind,
+  MAX_APPROVAL_ACTION_CHARS,
+  normalizeAction,
+  ResourceLeaseRegistry,
+  toPublicLease,
+  type ResourceLease
+} from './resourceLeases'
 
 const LOOPBACK_HOST = '127.0.0.1'
 const MAX_REQUEST_BODY_BYTES = 256 * 1024
@@ -56,20 +67,28 @@ const DISPATCH_TOOLS: Tool[] = [
   {
     name: 'list_agents',
     description:
-      'List the BotArk / Grok Bot agents this token is allowed to delegate tasks to. Returns { agents: [{ id, name, description }] }.',
+      'List the BotArk agents this token is allowed to delegate tasks to. Returns { agents: [{ id, name, description, platform?, online? }] }.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false }
   },
   {
     name: 'delegate_task',
     description:
-      'Delegate one self-contained task to an allowlisted BotArk / Grok Bot agent in a fresh, isolated conversation. ' +
+      'Delegate one self-contained task to an allowlisted BotArk agent in a fresh, isolated conversation. ' +
       'Pass only the current task text in `task` (never forward chat history or private transcripts). ' +
+      'Pass `wait_ms: 0` to start asynchronously and immediately receive { task_id, status: "running" } for parallel fan-out. ' +
       'Returns { task_id, status, result } when finished, or { task_id, status: "running" } if still working—poll get_task_result with that task_id.',
     inputSchema: {
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'The `id` of an agent returned by list_agents.' },
-        task: { type: 'string', description: 'The self-contained task instruction to send to the agent.' }
+        task: { type: 'string', description: 'The self-contained task instruction to send to the agent.' },
+        wait_ms: {
+          type: 'integer',
+          minimum: 0,
+          maximum: DISPATCH_MAX_WAIT_MS,
+          description:
+            'Optional milliseconds to wait for completion before returning { task_id, status: "running" }. Set to 0 for immediate async return.'
+        }
       },
       required: ['agent_id', 'task'],
       additionalProperties: false
@@ -189,6 +208,78 @@ const DISPATCH_TOOLS: Tool[] = [
       required: ['run_id'],
       additionalProperties: false
     }
+  },
+  {
+    name: 'claim_resource',
+    description:
+      'Take an exclusive lease on a shared resource BEFORE acting on it (pushing a branch, merging a PR, rebuilding or swapping an app, deploying, editing a file). ' +
+      'Atomic: only one caller can hold a key. Returns { granted: true, key, fencing_token, expires_at } or { granted: false, held_by }. ' +
+      'If not granted, do not perform the action; review the holder\'s work instead. Calling again while you hold it renews the lease.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['git_branch', 'pull_request', 'app_bundle', 'deploy', 'file', 'other'] },
+        target: { type: 'string', description: 'What you will act on, e.g. "kushagrakshatri/botark@feat/x", "botark#4", "/Applications/BotArk.app".' },
+        reason: { type: 'string', description: 'One line: what you are about to do.' },
+        scope: { type: 'string', description: 'Required. The work scope from your room prompt ("room:<id>/task:<id>"), so BotArk ties this lock to that goal.' },
+        ttl_ms: { type: 'number', description: 'Lease length in ms (30s to 2h, default 15 min).' }
+      },
+      required: ['kind', 'target', 'scope'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'release_resource',
+    description: 'Release a lease you hold, using the fencing_token claim_resource returned. Returns { released }.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['git_branch', 'pull_request', 'app_bundle', 'deploy', 'file', 'other'] },
+        target: { type: 'string' },
+        fencing_token: { type: 'number' }
+      },
+      required: ['kind', 'target', 'fencing_token'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'request_action_approval',
+    description:
+      'Ask the user to approve ONE exact action on a resource you hold a lease on (claim_resource first). Shows an approval card in BotArk and waits. ' +
+      'Returns { approved: true, approval_id, expires_at } or { approved: false, reason }. The approval is bound to this lease grant and this exact action text.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['git_branch', 'pull_request', 'app_bundle', 'deploy', 'file', 'other'] },
+        target: { type: 'string' },
+        fencing_token: { type: 'number' },
+        action: { type: 'string', description: 'Exactly what you will do, e.g. "swap /Applications/BotArk.app with build 9841bd0, keep backup".' }
+      },
+      required: ['kind', 'target', 'fencing_token', 'action'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'use_action_approval',
+    description:
+      'Call immediately before performing an approved action. Single use: returns { authorized: true } once; a replay, expired approval, changed action, or lost lease returns { authorized: false, reason } and you must not act.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        approval_id: { type: 'string' },
+        kind: { type: 'string', enum: ['git_branch', 'pull_request', 'app_bundle', 'deploy', 'file', 'other'] },
+        target: { type: 'string' },
+        fencing_token: { type: 'number' },
+        action: { type: 'string' }
+      },
+      required: ['approval_id', 'kind', 'target', 'fencing_token', 'action'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'list_claims',
+    description: 'List live resource leases: { leases: [{ key, holder, reason?, expires_at }] }. Check before acting on shared resources.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
   }
 ]
 
@@ -241,6 +332,8 @@ export interface DispatchServerDeps {
   registry?: DispatchTaskRegistry
   defaultWaitMs?: number
   maxWaitMs?: number
+  /** Hard execution timeout before aborting an in-flight task. Defaults to `maxWaitMs`. */
+  taskHardTimeoutMs?: number
   /** Mini-app registry & sandbox handlers (#298). */
   submitMiniApp?: (
     input: MiniAppSubmissionInput,
@@ -272,6 +365,23 @@ export interface DispatchServerDeps {
   getMiniAppName?: (appId: string) => string | undefined
   /** Live runs registry (#219 Phase 3). Defaults to a fresh in-memory registry. */
   activeRuns?: ActiveRunsRegistry
+  /** Enforced resource leases shared by every dispatch caller. */
+  leases?: ResourceLeaseRegistry
+  /** Hooks for bridging MCP resource leases and action approvals into TeamEngine. */
+  onLeaseAcquired?: (lease: ResourceLease) => void
+  onLeaseReleased?: (lease: ResourceLease) => void
+  onActionApprovalRequested?: (info: {
+    lease: ResourceLease
+    action: string
+    callerLabel: string
+    callerId: string
+    approvalId: string
+  }) => void
+  onActionApprovalSettled?: (info: {
+    lease: ResourceLease
+    approvalId: string
+    resolution: DispatchApprovalResolution
+  }) => void
   /** Snapshot of local collaboration rooms (excluding PeerSync multi-owner rooms). */
   listRooms?: () => Promise<DispatchRoomSnapshot[]>
   /**
@@ -393,6 +503,7 @@ function writeJson(res: import('node:http').ServerResponse, status: number, body
 export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<RunningDispatchServer> {
   const registry = deps.registry ?? new DispatchTaskRegistry()
   const activeRuns = deps.activeRuns ?? new ActiveRunsRegistry()
+  const leases = deps.leases ?? new ResourceLeaseRegistry()
   /** Main-process-owned delegated runs that `stop_run` can abort directly without a renderer round-trip. */
   const localRunAborts = new Map<string, { controller: AbortController; stoppedByUser: boolean }>()
   const stopLocalRun = (runId: string): boolean => {
@@ -405,6 +516,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
     return true
   }
   const maxWaitMs = deps.maxWaitMs ?? DISPATCH_MAX_WAIT_MS
+  const taskHardTimeoutMs = Math.max(1, deps.taskHardTimeoutMs ?? maxWaitMs)
   const defaultWaitMs = Math.min(maxWaitMs, deps.defaultWaitMs ?? DISPATCH_DEFAULT_WAIT_MS)
   const confirmTimeoutMs = deps.confirmTimeoutMs ?? DISPATCH_CONFIRM_TIMEOUT_MS
   const host = deps.host?.trim() || LOOPBACK_HOST
@@ -673,7 +785,9 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         agents: agents.map((agent) => ({
           id: agent.id,
           name: agent.name,
-          description: agent.description
+          description: agent.description,
+          ...(agent.platformId ? { platform: agent.platformId } : {}),
+          ...(typeof agent.online === 'boolean' ? { online: agent.online } : {})
         }))
       })
     }
@@ -743,6 +857,28 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         )
       }
 
+      const rawWaitMs = args['wait_ms']
+      let waitMs = defaultWaitMs
+      if (rawWaitMs !== undefined) {
+        if (typeof rawWaitMs !== 'number' || !Number.isFinite(rawWaitMs) || rawWaitMs < 0) {
+          emitAudit({
+            ...auditBase,
+            target: targetId,
+            decision: 'allow',
+            outcome: 'error',
+            errorCategory: 'invalid_request'
+          })
+          return jsonResult(
+            {
+              error: 'invalid_wait_ms',
+              message: `wait_ms must be an integer between 0 and ${maxWaitMs}.`
+            },
+            true
+          )
+        }
+        waitMs = Math.min(maxWaitMs, Math.floor(rawWaitMs))
+      }
+
       let decision: 'allow' | 'approved' = 'allow'
       let agentName = target.agentId
       if (policy === 'ask') {
@@ -806,13 +942,14 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       inFlight.set(taskId, controller)
       const localRun = { controller, stoppedByUser: false }
       localRunAborts.set(runId, localRun)
+      const delegatedBotId = parseBotArkDispatchAgentId(target.agentId)
       activeRuns.upsert(
         {
           runId,
           kind: 'bot',
-          botId: target.agentId,
+          botId: delegatedBotId ?? target.agentId,
           botName: agentName,
-          platformId: 'grok',
+          platformId: delegatedBotId ? 'botark' : 'grok',
           accountId: target.accountId,
           agentId: target.agentId,
           phase: 'connecting',
@@ -836,7 +973,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         revocationListeners.set(callerCredKey, tokenRevListeners)
       }
       tokenRevListeners.add(notifyRevoked)
-      const timeout = setTimeout(() => controller.abort(), maxWaitMs)
+      const timeout = setTimeout(() => controller.abort(), taskHardTimeoutMs)
       timeout.unref?.()
 
       const execution = deps
@@ -862,7 +999,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
             : localRun.stoppedByUser
               ? 'Task was stopped.'
               : controller.signal.aborted
-                ? 'Timed out waiting for the Grok agent reply.'
+                ? 'Timed out waiting for the agent reply.'
                 : error instanceof Error
                   ? error.message
                   : String(error)
@@ -879,16 +1016,18 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
           if (tokenRevListeners.size === 0) revocationListeners.delete(callerCredKey)
         })
 
-      let timer: ReturnType<typeof setTimeout> | undefined
-      await Promise.race([
-        execution,
-        revokedDuringRun,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, defaultWaitMs)
-          timer.unref?.()
-        })
-      ])
-      clearTimeout(timer)
+      if (waitMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        await Promise.race([
+          execution,
+          revokedDuringRun,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, waitMs)
+            timer.unref?.()
+          })
+        ])
+        clearTimeout(timer)
+      }
       tokenRevListeners.delete(notifyRevoked)
       if (tokenRevListeners.size === 0) revocationListeners.delete(callerCredKey)
       deps.onActivity?.()
@@ -1397,6 +1536,123 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       })
       if (!result.stopped) return runNotFound()
       return jsonResult({ ok: true, run_id: runId, stopped: true, message: 'Run stopped.' })
+    }
+
+    if (name === 'claim_resource' || name === 'release_resource' || name === 'list_claims' || name === 'request_action_approval' || name === 'use_action_approval') {
+      if (closed) return jsonResult({ error: 'server_closed', message: 'The BotArk connector is stopped.' }, true)
+      if (isCallerRevoked(caller)) {
+        onRevokedMidFlight()
+        leases.releaseAllFor(credentialKey(caller))
+        emitAudit({ ...auditBase, decision: 'revoked', outcome: 'error', errorCategory: 'revoked' })
+        return jsonResult({ error: 'token_revoked', message: 'This access token was revoked.' }, true)
+      }
+      const holder = { id: credentialKey(caller), label: caller.tokenLabel }
+      if (name === 'list_claims') {
+        const live = leases.list().map((l) => toPublicLease({ key: l.key, holder: l.holder, ...(l.reason ? { reason: l.reason } : {}), expiresAt: l.expiresAt }))
+        emitAudit({ ...auditBase, summary: `Listed ${live.length} lease(s)`, decision: 'allow', outcome: 'ok' })
+        return jsonResult({ leases: live })
+      }
+      const kind = args['kind']
+      const target = typeof args['target'] === 'string' ? args['target'] : ''
+      if (!isLeaseKind(kind) || !canonicalLeaseKey(kind, target)) {
+        emitAudit({ ...auditBase, decision: 'allow', outcome: 'error', errorCategory: 'invalid_request' })
+        return jsonResult({ error: 'invalid_resource', message: 'kind must be one of the listed kinds and target a non-empty string (max 200 chars).' }, true)
+      }
+      const fencingToken = typeof args['fencing_token'] === 'number' ? args['fencing_token'] : NaN
+      const action = typeof args['action'] === 'string' ? args['action'] : ''
+      if (name === 'request_action_approval') {
+        const key = canonicalLeaseKey(kind, target)!
+        const normalizedAct = normalizeAction(action)
+        if (!normalizedAct) {
+          return jsonResult({ error: 'invalid_action', message: `action must be non-empty and at most ${MAX_APPROVAL_ACTION_CHARS} characters; describe exactly what you will do.` }, true)
+        }
+        const currentLease = leases.current(kind, target)
+        if (!currentLease || !leases.isCurrent(kind, target, holder.id, fencingToken)) {
+          emitAudit({ ...auditBase, target: key, decision: 'denied', outcome: 'error', errorCategory: 'invalid_request' })
+          return jsonResult({ approved: false, reason: 'no_current_lease' })
+        }
+        const approvalId = `appr_${randomUUID()}`
+        deps.onActionApprovalRequested?.({
+          lease: currentLease,
+          action: normalizedAct,
+          callerLabel: caller.tokenLabel,
+          callerId: holder.id,
+          approvalId
+        })
+        const resolution: DispatchApprovalResolution = deps.requestApproval
+          ? await deps.requestApproval({
+              id: approvalId,
+              tokenId: caller.tokenId,
+              tokenLabel: caller.tokenLabel,
+              clientAddress,
+              tool: name,
+              category: 'manage',
+              target: key,
+              summary: `${caller.tokenLabel} wants to: ${normalizedAct} (holds lock ${key})`,
+              timeoutMs: confirmTimeoutMs
+            }).catch(() => 'denied' as const)
+          : 'denied'
+        deps.onActionApprovalSettled?.({
+          lease: currentLease,
+          approvalId,
+          resolution
+        })
+        if (resolution !== 'approved') {
+          emitAudit({ ...auditBase, target: key, decision: resolution === 'timeout' ? 'timeout' : 'denied', outcome: 'error', errorCategory: resolution === 'timeout' ? 'timeout' : 'declined' })
+          return jsonResult({ approved: false, reason: resolution })
+        }
+        const approval = leases.grantApproval({ kind, target, holderId: holder.id, fencingToken, action, id: approvalId })
+        if (!approval) {
+          emitAudit({ ...auditBase, target: key, decision: 'approved', outcome: 'error', errorCategory: 'invalid_request' })
+          // Either the lease changed while the card was open, or the approval could not be stored durably.
+          return jsonResult({ approved: false, reason: leases.isCurrent(kind, target, holder.id, fencingToken) ? 'not_recorded' : 'lease_lost_while_waiting' })
+        }
+        emitAudit({ ...auditBase, target: key, summary: 'Action approved', decision: 'approved', outcome: 'ok' })
+        return jsonResult({ approved: true, approval_id: approval.id, expires_at: new Date(approval.expiresAt).toISOString() })
+      }
+      if (name === 'use_action_approval') {
+        const approvalId = typeof args['approval_id'] === 'string' ? args['approval_id'] : ''
+        const result = leases.consumeApproval({ id: approvalId, kind, target, holderId: holder.id, fencingToken, action })
+        emitAudit({ ...auditBase, target: canonicalLeaseKey(kind, target)!, summary: result.authorized ? 'Approval used' : `Approval refused: ${result.reason}`, decision: result.authorized ? 'allow' : 'denied', outcome: result.authorized ? 'ok' : 'error' })
+        return jsonResult(result.authorized ? { authorized: true } : { authorized: false, reason: result.reason })
+      }
+      if (name === 'release_resource') {
+        const beforeRelease = leases.current(kind, target)
+        const released = leases.release({ kind, target, holder, fencingToken })
+        if (released && beforeRelease) {
+          deps.onLeaseReleased?.(beforeRelease)
+        }
+        emitAudit({ ...auditBase, target: canonicalLeaseKey(kind, target)!, decision: 'allow', outcome: released ? 'ok' : 'error', ...(released ? {} : { errorCategory: 'not_found' }) })
+        return jsonResult({ released })
+      }
+      if (!normalizeLeaseScope(args['scope'])) {
+        emitAudit({ ...auditBase, decision: 'allow', outcome: 'error', errorCategory: 'invalid_request' })
+        return jsonResult({ error: 'scope_required', message: 'Pass scope: the "room:<id>/task:<id>" from your room prompt. Unscoped locks are not granted.' }, true)
+      }
+      const result = leases.acquire({
+        kind,
+        target,
+        holder,
+        ...(typeof args['ttl_ms'] === 'number' ? { ttlMs: args['ttl_ms'] } : {}),
+        ...(typeof args['reason'] === 'string' ? { reason: args['reason'] } : {}),
+        ...(typeof args['scope'] === 'string' ? { scope: args['scope'] } : {})
+      })
+      if (!result) {
+        emitAudit({ ...auditBase, decision: 'allow', outcome: 'error', errorCategory: 'invalid_request' })
+        return jsonResult({ error: 'lease_unavailable', message: 'Could not create a lease for that resource.' }, true)
+      }
+      deps.onActivity?.()
+      if (!result.granted) {
+        if (result.reason === 'scope_mismatch') {
+          emitAudit({ ...auditBase, target: result.heldBy.key, summary: 'Lease renewal refused: different scope', decision: 'denied', outcome: 'error', errorCategory: 'invalid_request' })
+          return jsonResult({ granted: false, reason: 'scope_mismatch', held_by: toPublicLease(result.heldBy) })
+        }
+        emitAudit({ ...auditBase, target: result.heldBy.key, summary: `Lease held by ${result.heldBy.holder.label}`, decision: 'allow', outcome: 'ok' })
+        return jsonResult({ granted: false, held_by: toPublicLease(result.heldBy) })
+      }
+      deps.onLeaseAcquired?.(result.lease)
+      emitAudit({ ...auditBase, target: result.lease.key, summary: result.renewed ? 'Lease renewed' : 'Lease granted', decision: 'allow', outcome: 'ok' })
+      return jsonResult({ granted: true, renewed: result.renewed, ...toPublicLease(result.lease) })
     }
 
     emitAudit({ ...auditBase, decision: 'denied', outcome: 'error', errorCategory: 'unknown_tool' })

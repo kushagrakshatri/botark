@@ -1,7 +1,7 @@
 package com.qybaihe.botark
 
 /** Compose-free mirror of [MainTab] so navigation reduction is unit-testable on the JVM. */
-enum class NavTab { CHATS, ROOMS, APPROVALS, SYNC }
+enum class NavTab { HOME, CHATS, ROOMS, APPROVALS, SYNC }
 
 /** Where a notification tap (or debug intent) should land inside [MainActivity]. */
 data class NotificationNavTarget(
@@ -27,6 +27,7 @@ class NotificationNavReducer {
 
     fun reduce(tabExtra: String?, botIdExtra: String?, roomIdExtra: String?): NotificationNavEvent? {
         val target = when (tabExtra) {
+            TAB_HOME -> NotificationNavTarget(NavTab.HOME)
             TAB_APPROVALS -> NotificationNavTarget(NavTab.APPROVALS)
             TAB_CHATS -> NotificationNavTarget(
                 tab = NavTab.CHATS,
@@ -44,6 +45,7 @@ class NotificationNavReducer {
     }
 
     companion object {
+        const val TAB_HOME = "home"
         const val TAB_APPROVALS = "approvals"
         const val TAB_CHATS = "chats"
         const val TAB_ROOMS = "rooms"

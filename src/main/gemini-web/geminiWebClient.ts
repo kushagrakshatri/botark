@@ -15,6 +15,11 @@ import { session as electronSession } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
+  createGoogleCookieKeepaliveRegistry,
+  rotateGoogleSessionCookies,
+  type GoogleCookieRotationResult
+} from '../googleCookieRotation'
+import {
   buildGoogleAuthUserCandidates,
   isGoogleSigningCookie,
   parseGoogleAuthUser
@@ -99,6 +104,7 @@ const activeRuns = new Map<string, ActiveRun>()
 const knownAccounts = new Set<string>()
 const bootstrapCache = new Map<string, { bootstrap: GeminiWebBootstrap; fetchedAt: number }>()
 const sessionCursors = new Map<string, GeminiWebTurnCursor>()
+const cookieKeepalive = createGoogleCookieKeepaliveRegistry()
 let reqIdCounter = Math.floor(100000 + Math.random() * 800000)
 
 // Reserved origin cookie stores the verified Google multi-account index inside
@@ -162,6 +168,8 @@ export function listGeminiWebAccounts(): string[] {
 
 export function clearGeminiWebAccountState(accountId: string): void {
   cancelGeminiWebRun(accountId)
+  cookieKeepalive.stopKeepalive(accountId)
+  cookieKeepalive.clearCooldown(accountId)
   accountPrefs.delete(accountId)
   knownAccounts.delete(accountId)
   for (const key of [...bootstrapCache.keys()]) {
@@ -183,9 +191,36 @@ export function cancelGeminiWebRun(accountId: string): void {
 export function cancelAllGeminiWebRuns(target: string): void {
   if (target === '*') {
     for (const id of [...activeRuns.keys()]) cancelGeminiWebRun(id)
+    cookieKeepalive.stopAll()
   } else {
     cancelGeminiWebRun(target)
   }
+}
+
+export async function rotateGeminiWebCookies(
+  accountId: string,
+  signal?: AbortSignal
+): Promise<GoogleCookieRotationResult> {
+  try {
+    await applyProxyToPartition(accountId)
+  } catch (error) {
+    return {
+      attempted: false,
+      rotated: false,
+      hasAccountsCookie: false,
+      error: error instanceof Error ? error.message : String(error)
+    }
+  }
+  const ses = electronSession.fromPartition(partitionForAccount(accountId))
+  const userAgent = isGoogleFirefoxCompatMode(ses)
+    ? buildGoogleFirefoxCompatUa()
+    : cleanChromeUserAgentForGoogle(ses.getUserAgent())
+  return rotateGoogleSessionCookies({
+    ses,
+    origin: GEMINI_WEB_ORIGIN,
+    userAgent,
+    signal
+  })
 }
 
 export function invalidateGeminiWebBootstrap(accountId: string): void {
@@ -398,8 +433,9 @@ export async function fetchGeminiWebBootstrap(
   let lastRedirectKind: GeminiWebRedirectKind | undefined
   let lastRedirectHops = 0
   let sawCookieRotation = false
+  let attemptedRotateCookies = false
   try {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       const { res, html, finalUrl, redirectHops, redirectKind, cookiesRotated } = await fetchBootstrapOnce(
         prepared,
         startUrl,
@@ -424,10 +460,26 @@ export async function fetchGeminiWebBootstrap(
         // SetOSID / cookie rotation during bootstrap can land on a transient shell before the
         // newly issued host cookies are sent; retry once with the updated partition jar.
         if (attempt === 0 && sawCookieRotation) continue
+        const isSignInRedirect = redirectKind === 'google-signin' || redirectKind === 'account-chooser'
+        if (
+          !isSignInRedirect &&
+          !attemptedRotateCookies &&
+          !signal.aborted &&
+          cookieKeepalive.shouldAttemptOnDemandRotation(accountId)
+        ) {
+          attemptedRotateCookies = true
+          cookieKeepalive.markRotationAttempted(accountId)
+          const rotation = await rotateGeminiWebCookies(accountId, signal)
+          signal.throwIfAborted()
+          if (rotation.rotated) {
+            sawCookieRotation = true
+            continue
+          }
+        }
         throw new GeminiWebRpcError(
           401,
           'Gemini Web session expired or not signed in',
-          redirectKind === 'google-signin' || redirectKind === 'account-chooser' ? 'SIGN_IN_REDIRECT' : 'SESSION_EXPIRED',
+          isSignInRedirect ? 'SIGN_IN_REDIRECT' : 'SESSION_EXPIRED',
           redirectKind
         )
       }
@@ -641,6 +693,7 @@ export async function probeGeminiWebSession(
         }
       }
       knownAccounts.add(accountId)
+      cookieKeepalive.ensureKeepalive(accountId, () => rotateGeminiWebCookies(accountId))
       await logProbeDiagnostic('ok', { httpStatus: 200, authUser, attemptedAuthUsers })
       return { signedIn: true, profile: bootstrap.profile, bootstrap }
     } catch (error) {

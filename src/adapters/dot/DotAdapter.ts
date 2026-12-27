@@ -182,6 +182,7 @@ export class DotAdapter implements PlatformAdapter {
               accountId: event.accountId,
               text: event.text,
               createdAt: Date.now(),
+              turnLifecycle: keepBusy ? 'interim' : 'completed',
               tools: event.tools,
               richWidgets: event.richWidgets,
               media: event.media
@@ -470,6 +471,7 @@ export class DotAdapter implements PlatformAdapter {
                 accountId: message.accountId,
                 text: rText,
                 createdAt: Date.now(),
+                turnLifecycle: 'completed',
                 ...(rMedia?.length ? { media: rMedia } : {})
               }
             })
@@ -490,6 +492,7 @@ export class DotAdapter implements PlatformAdapter {
             accountId: message.accountId,
             text: replyText,
             createdAt: Date.now(),
+            turnLifecycle: 'completed',
             ...(replyTools?.length ? { tools: replyTools } : {}),
             ...(replyMedia?.length ? { media: replyMedia } : {})
           }

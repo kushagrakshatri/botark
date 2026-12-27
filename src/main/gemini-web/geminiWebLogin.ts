@@ -290,6 +290,9 @@ export async function openGeminiWebLoginWindow(accountId: string, parent?: Brows
         const cookieNames = await listGeminiWebCookieNames(accountId)
         if (authUser !== preferredAuthUser || win.isDestroyed() || !ownsAttempt()) return
         settling = true
+        if (typeof ses.cookies.flushStore === 'function') {
+          await ses.cookies.flushStore().catch(() => undefined)
+        }
         closeGeminiWebLoginWindow(accountId)
         emit(signedInEvent(accountId, probe.profile, cookieNames))
       })
@@ -403,6 +406,9 @@ export async function openGeminiWebLoginWindow(accountId: string, parent?: Brows
       if (probe.signedIn) {
         const cookieNames = await listGeminiWebCookieNames(accountId)
         if (!ownsAttempt()) return
+        if (typeof ses.cookies.flushStore === 'function') {
+          await ses.cookies.flushStore().catch(() => undefined)
+        }
         finishAttempt()
         emit(signedInEvent(accountId, probe.profile, cookieNames))
         return

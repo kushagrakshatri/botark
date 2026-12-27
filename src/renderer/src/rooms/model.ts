@@ -4,20 +4,56 @@ import { isToolRequest } from './toolRequests'
 import {
   DEFAULT_MEMORY_MAX_CHARS,
   effectiveMemoryPromptChars,
+  isFinalReplyText,
   normalizeTurnPromptOptions,
   resolveTurnMemory,
   roomMemoryBlock,
   sliceSafe,
+  stripFinalMarker,
   stripRoomProtocolLines,
   truncateRoomMessage,
   type RoomMemory,
   type RoomPromptBudget,
   type TurnPromptOptions
 } from './roomMemory'
-import type { ChatMediaPart } from '@/types'
+import type { Bot, BotAccount, ChatMediaPart, ChatOptionWidget, ChatRichWidget, ChatToolCall } from '@/types'
+import { t, translate } from '@/lib/i18n'
+import type { Locale } from '@/store/prefsStore'
+import { formatTeamBoardBlock } from './teamBoard'
+import { TEAM_WORKING_RULES_PLAIN, TEAM_WORKING_RULES_PROTOCOL } from './teamCoordination'
+import { formatTaskArtifactsForPrompt } from './roomArtifactRuntime'
+import {
+  normalizeMentionName,
+  resolveTeamMemberTarget,
+  shortMentionAliases
+} from './teamProtocol'
 
 export { advanceRoomMemory } from './roomMemory'
 export type { RoomMemory, RoomPromptBudget, RoomPromptBudgetPreset, TurnPromptOptions } from './roomMemory'
+export {
+  normalizeMentionName,
+  resolveTeamMemberTarget
+}
+export {
+  applyReplyUpdatesToBoard,
+  BACKGROUND_ITEM_TTL_MS,
+  boardItemMatchesCorrelation,
+  completeBackgroundBoardItem,
+  extractBoardUpdates,
+  findBackgroundBoardItems,
+  formatTeamBoardBlock,
+  isTerminalBoardStatus,
+  MAX_LEAD_HISTORY,
+  normalizeLeadHistory,
+  normalizeRoomBoard,
+  reapExpiredBackgroundItems,
+  recordLeadHistory,
+  stripTeamControlLines,
+  summarizeReplyForBoard,
+  upsertBoardItem,
+  type BoardItemCorrelation,
+  type ExtractedBoardUpdates
+} from './teamBoard'
 
 export interface RoomMember {
   botId: string
@@ -68,6 +104,9 @@ export interface RoomMessage {
   text: string
   media?: ChatMediaPart[]
   mediaSource?: Pick<RoomMember, 'accountId' | 'platform' | 'agentId' | 'sessionId'>
+  richWidgets?: ChatRichWidget[]
+  widgets?: ChatOptionWidget[]
+  tools?: ChatToolCall[]
   references?: RoomReference[]
   authorBotId?: string
   notice?: boolean
@@ -83,6 +122,116 @@ export interface RoomMessage {
   createdAt?: number
 }
 
+export type RoomMode = 'manual' | 'auto' | 'team'
+export type TeamRoutingMode = 'auto' | 'continue' | 'team' | 'new_goal'
+export type RoomBoardItemStatus = 'pending' | 'running' | 'background' | 'done' | 'failed' | 'skipped'
+export type RoomBoardPhase = 'kickoff' | 'executing' | 'reviewing' | 'done'
+
+export interface RoomBoardItem {
+  id: string
+  ownerBotId: string
+  ownerName: string
+  summary: string
+  status: RoomBoardItemStatus
+  artifactUrl?: string
+  updatedAt: number
+  /** Optional board task id used to correlate background completions. */
+  taskId?: string
+  /** Optional in-flight attempt id stamped when a turn is parked as background. */
+  attemptId?: string
+  /** Optional member session the parked turn was sent on; late replies from another session never complete it. */
+  sessionId?: string
+  /** Optional: the lead assigned this work, so skipping it (member offline) leaves the goal open. */
+  required?: boolean
+  /** Optional: wave number in which this item was created or parked. */
+  wave?: number
+  /** Optional: timestamp when the item's turn started. */
+  startedAt?: number
+  /** Optional: expiry timestamp for a background item; expired items are reaped to failed. */
+  expiresAt?: number
+  /** Optional: true when a background item was reaped after expiring. */
+  timedOut?: boolean
+  /** Optional: true when the peer ended its turn without usable output. */
+  noOutput?: boolean
+  /** Optional: authoritative adapter turn lifecycle signal. */
+  lifecycle?: 'interim' | 'completed' | 'unknown'
+  /** Optional: true when the peer explicitly opted out via [PASS]. */
+  passed?: boolean
+}
+
+export interface RoomBoardDispatchReceipt {
+  wave: number
+  at: number
+  dispatched: Array<{ botId: string; name: string }>
+  skipped: Array<{ botId: string; name: string; reason: string }>
+  unresolved?: string[]
+}
+
+export interface RoomBoardPendingApproval {
+  id: string
+  taskId: string
+  ownerBotId: string
+  ownerName: string
+  summary: string
+  actionLabel?: string
+  options?: string[]
+  createdAt: number
+}
+
+/** A member's claim on an action (push, build, swap...), so no one else performs it too. */
+export interface RoomBoardClaim {
+  /** Normalized label used for matching. */
+  key: string
+  label: string
+  ownerBotId: string
+  ownerName: string
+  claimedAt: number
+}
+
+export interface RoomBoard {
+  taskId: string
+  brief: string
+  leadBotId?: string
+  phase: RoomBoardPhase
+  wave: number
+  items: RoomBoardItem[]
+  decisions: string[]
+  openQuestions: string[]
+  /** Optional, additive: live action claims carried across briefs. */
+  claims?: RoomBoardClaim[]
+  /** Optional, additive: the round stopped but the goal is open (work continues, or waiting on the user). */
+  checkpoint?: RoomBoardCheckpoint
+  /** Optional, additive: first-class scoped approval waiting on a specific owner bot. */
+  pendingApproval?: RoomBoardPendingApproval
+  /** Automatic dispatch intent: unresolved after a crash means recovery, not replay. */
+  resumeDispatch?: { taskId: string; triggerId: string; leadBotId: string; round: number }
+  /** Optional, additive: non-blocking verification warnings attached when [FINAL] closed with unverified claims or open items. */
+  verificationNotes?: string[]
+  /** Optional, additive: visible receipt of the most recent wave dispatch attempt. */
+  lastDispatch?: RoomBoardDispatchReceipt
+  /** Optional: true when the room is frozen by user intent. */
+  frozen?: boolean
+  /** Optional: reason the room was frozen. */
+  frozenReason?: string
+  /** Optional: current TeamEngine epoch number. */
+  epoch?: number
+  /** Optional: latest conductor flag/reason. */
+  conductorFlag?: string
+  /** Optional: true when the latest conductor decision used deterministic fallback. */
+  conductorFallback?: boolean
+  updatedAt: number
+}
+
+export interface RoomBoardCheckpoint {
+  kind: 'checkpoint' | 'needs_user'
+  at: number
+  /** Why the goal is still open, e.g. "Grok Bot working in background". */
+  reasons: string[]
+  /** Resume only after correlated background work settles; keeps the original round budget. */
+  resumeRound?: number
+  resumeTriggerId?: string
+}
+
 export interface CollabRoom {
   id: string
   title: string
@@ -95,7 +244,7 @@ export interface CollabRoom {
   avatarColor?: string
   members: RoomMember[]
   messages: RoomMessage[]
-  mode: 'manual' | 'auto'
+  mode: RoomMode
   limit: number
   brief: string
   /** Present on a native coordination room owned by this administrator. */
@@ -111,10 +260,10 @@ export interface CollabRoom {
   promptBudget?: RoomPromptBudget
   /** Present on a local room branched from a parent room message; never injected into prompts (mirrored to mobile as `MobileSyncedRoom.branchOrigin`). */
   branchOrigin?: RoomBranchOrigin
-}
-
-export function normalizeMentionName(name: string): string {
-  return name.normalize('NFC').replace(/[\p{Zs}\t]+/gu, ' ').replace(/ *[·•・] */g, '·').trim().toLowerCase()
+  /** Structured Living Task Board for `mode: 'team'` rooms. */
+  board?: RoomBoard
+  /** Ordered list of recently elected Lead botIds (most recent last, capped at 32). */
+  leadHistory?: string[]
 }
 
 const horizontalSpace = '[\\p{Zs}\\t]'
@@ -163,12 +312,23 @@ function compileMentionRoster(members: ReadonlyArray<RoomMember>): CompiledMenti
   }
 
   const byName = new Map<string, RoomMember>()
+  const aliasCandidates = new Map<string, RoomMember | null>()
   let signature = ''
   for (let i = 0; i < members.length; i++) {
     const member = members[i]!
     const name = normalizeMentionName(member.name)
     if (name && !byName.has(name)) byName.set(name, member)
+    if (name) {
+      for (const alias of shortMentionAliases(name)) {
+        const existing = aliasCandidates.get(alias)
+        if (existing === undefined) aliasCandidates.set(alias, member)
+        else if (existing && existing.botId !== member.botId) aliasCandidates.set(alias, null)
+      }
+    }
     signature += `${member.botId.length}:${member.botId}${member.name.length}:${member.name};`
+  }
+  for (const [alias, member] of aliasCandidates) {
+    if (member && !byName.has(alias)) byName.set(alias, member)
   }
 
   let matcher: RegExp | undefined
@@ -253,33 +413,6 @@ export function mentions(text: string, members: ReadonlyArray<RoomMember>): Room
   return result
 }
 
-function explicitHandoff(text: string): { botIds: string[]; text: string } | undefined {
-  const reply = text.trimStart()
-  const parse = (raw: string): string[] | undefined => {
-    try {
-      const botIds: unknown = JSON.parse(raw)
-      if (Array.isArray(botIds) && botIds.every((id): id is string => typeof id === 'string' && Boolean(id))) {
-        return [...new Set(botIds)]
-      }
-    } catch {
-      /* invalid header is ordinary text */
-    }
-    return undefined
-  }
-  const header = /^\[HANDOFF\][\p{Zs}\t]*(\[[^\r\n]*\])[\p{Zs}\t]*(?:\r?\n|$)/iu.exec(reply)
-  if (header) {
-    const botIds = parse(header[1]!)
-    if (botIds) return { botIds, text: reply.slice(header[0].length).trimStart() }
-  }
-  // Some agents append the control line at the end instead of the first line.
-  const trailing = /(?:^|\r?\n)[\p{Zs}\t]*\[HANDOFF\][\p{Zs}\t]*(\[[^\r\n]*\])[\p{Zs}\t]*$/iu.exec(reply)
-  if (trailing) {
-    const botIds = parse(trailing[1]!)
-    if (botIds) return { botIds, text: reply.slice(0, trailing.index).trimEnd() }
-  }
-  return undefined
-}
-
 const handoffRequest = /^(?:在吗|在不在|回一声|回一下|说话|回复|回答|测试|看看|请|帮忙|处理|核实|检查|确认|审阅|评估|麻烦|能否|可否|能不能|(?:你|您)(?:在吗|在不在|能否|能不能|可以|方便)|\b(?:please|reply|review|check|could you|can you|would you)\b)/iu
 const relayedHandoffRequest = /^用户(?:在问|叫|让|请|想让|想知道)(?:你|您).*?(?:在不在|在吗|回一声|回一下|说话|回复|回答)/u
 const thanksOrCourtesy = /^(?:感谢|多谢|谢谢|thanks\b|thank you\b|请(?:查收|知悉|参考)|please\s+(?:see|find|note)\s+(?!if\b|whether\b))/iu
@@ -308,33 +441,66 @@ function directHandoff(text: string, members: ReadonlyArray<RoomMember>): RoomMe
   }
 }
 
-type RoomReply =
+export type RoomReply =
   | { kind: 'tool'; text: string }
   | { kind: 'final'; text: string }
-  | { kind: 'post'; text: string; botIds: string[] }
+  | {
+      kind: 'post'
+      text: string
+      botIds: string[]
+      unresolvedTargets?: string[]
+      passed?: boolean
+      passReason?: string
+      explicitHandoff?: boolean
+      needsUser?: { question?: string; actionLabel?: string; options?: string[] }
+    }
 
 export function classifyRoomReply(reply: string, speakerId: string, roster: RoomMember[], room: CollabRoom, hasMedia = false): RoomReply {
   if (isToolRequest(reply)) return { kind: 'tool', text: reply }
   const isCoordinator = speakerId === room.coordinatorId
-  const canDelegate = isCoordinator || (!room.coordinatorId && room.mode === 'auto')
-  const handoff = explicitHandoff(reply)
-  let text = handoff?.text ?? reply
+  const isTeam = !room.coordinatorId && room.mode === 'team'
 
-  if ((!room.coordinatorId || isCoordinator) && isFinal(reply)) {
-    const body = stripFinalPrefix(reply)
+  // Team v3: NO text-matching rules decide control flow in Team rooms.
+  // [HANDOFF]/[FINAL]/[CHECKPOINT]/[LEAD] in agent messages are plain content;
+  // only the main-process TeamEngine + Conductor drives routing.
+  if (isTeam) {
+    return { kind: 'post', text: reply, botIds: [] }
+  }
+
+  const canDelegate = isCoordinator || (!room.coordinatorId && room.mode === 'auto')
+  const canFinalize = isCoordinator || !room.coordinatorId
+
+  let text = reply
+  if (canFinalize && isFinal(reply)) {
+    const body = stripFinalPrefix(text)
     if (!body.trim() && !hasMedia) return { kind: 'post', text: body, botIds: [] }
     const target = canDelegate ? directHandoff(body, roster) : undefined
     if (!target || target.botId === speakerId || !room.members.some((m) => m.botId === target.botId)) {
-      return { kind: 'final', text: reply }
+      return { kind: 'final', text }
     }
     text = body
   }
 
   if (room.coordinatorId && !isCoordinator) return { kind: 'post', text, botIds: [room.coordinatorId] }
   if (!canDelegate) return { kind: 'post', text, botIds: [] }
-  const botIds = handoff
-    ? handoff.botIds.filter((id) => roster.some((m) => m.botId === id))
-    : mentions(text, roster).map((m) => m.botId)
+
+  // Non-team legacy auto/coordinator rooms still allow explicit first-line JSON [HANDOFF] ["botId"]
+  const legacyHandoffMatch = /^[\p{Zs}\t]*\[HANDOFF\][\p{Zs}\t]+(\[[^\r\n]+\])[\p{Zs}\t]*(?:\r?\n)?/iu.exec(text)
+  if (legacyHandoffMatch) {
+    try {
+      const parsed: unknown = JSON.parse(legacyHandoffMatch[1]!)
+      if (Array.isArray(parsed) && parsed.every((id): id is string => typeof id === 'string')) {
+        const rosterIds = new Set(roster.map((m) => m.botId))
+        const validIds = [...new Set(parsed.filter((id) => rosterIds.has(id)))]
+        const cleaned = text.slice(legacyHandoffMatch[0].length).replace(/^\r?\n/, '')
+        return { kind: 'post', text: cleaned, botIds: validIds }
+      }
+    } catch {
+      /* ignore malformed JSON */
+    }
+  }
+
+  const botIds = mentions(text, roster).map((m) => m.botId)
   return { kind: 'post', text, botIds }
 }
 
@@ -376,8 +542,16 @@ export function visibleRoomMessages(messages: readonly RoomMessage[]): RoomMessa
   )
 }
 
+const ROOM_NOTICE_LOCALES: readonly Locale[] = ['en', 'zh', 'ja', 'es', 'ko', 'ca']
+const ROOM_NOTICE_DELIVERED_KEY = '{0} received the message but hasn’t replied yet.'
+const ROOM_NOTICE_UNDELIVERED_KEY = 'The message wasn’t delivered to {0}.'
+
+function formatRoomFailureNotice(locale: Locale, name: string, delivered: boolean): string {
+  return translate(locale, delivered ? ROOM_NOTICE_DELIVERED_KEY : ROOM_NOTICE_UNDELIVERED_KEY, { 0: name })
+}
+
 export function roomFailureNotice(name: string, delivered: boolean): string {
-  return delivered ? `${name} 已收到消息，本轮还没有回复。` : `${name} 本轮未送达。`
+  return t(delivered ? ROOM_NOTICE_DELIVERED_KEY : ROOM_NOTICE_UNDELIVERED_KEY, { 0: name })
 }
 
 const ROOM_NOTICE_SUFFIXES = [
@@ -402,6 +576,16 @@ export function roomNoticeMember(text: string, members: ReadonlyArray<RoomMember
     const name = normalizeMentionName(trimmed.slice(enPrefix.length, -1))
     const exact = byLength.find((m) => normalizeMentionName(m.name) === name)
     if (exact) return exact
+  }
+  for (const member of byLength) {
+    for (const locale of ROOM_NOTICE_LOCALES) {
+      if (
+        trimmed === formatRoomFailureNotice(locale, member.name, true) ||
+        trimmed === formatRoomFailureNotice(locale, member.name, false)
+      ) {
+        return member
+      }
+    }
   }
   if (/^[@＠]/u.test(trimmed)) return mentions(trimmed, members)[0]
   for (const member of byLength) {
@@ -435,6 +619,52 @@ export function supportsCollabRooms(platform: PlatformId): boolean {
   return platform !== 'orca' && platform !== 'today'
 }
 
+/**
+ * The 5 primary cloud agents targeted for default multi-agent collaboration squads.
+ * Local gateway bots like Hermes continue to work as standalone 1-1 DM bots,
+ * while staying excluded from default collaboration room pickers / auto-squads.
+ */
+export const DEFAULT_COLLAB_CLOUD_PLATFORMS: readonly PlatformId[] = [
+  'hark',
+  'meta-muse',
+  'grok',
+  'dot',
+  'antigravity'
+]
+
+const DEFAULT_COLLAB_CLOUD_ORDER = new Map<PlatformId, number>(
+  DEFAULT_COLLAB_CLOUD_PLATFORMS.map((p, index) => [p, index])
+)
+
+export function isDefaultCollabPlatform(platform: PlatformId): boolean {
+  return supportsCollabRooms(platform) && platform !== 'hermes'
+}
+
+function isCollabReadyStatus(status?: BotAccount['status']): boolean {
+  return status === 'online' || status === 'attention' || status === 'busy'
+}
+
+/**
+ * Selects default collaboration members from connected bots:
+ * excludes `hermes` (and 1-1-only platforms), prioritizing the 5 cloud agents
+ * (`hark`, `meta-muse`, `grok`, `dot`, `antigravity`) before other eligible bots.
+ */
+export function selectDefaultCollabBots(
+  bots: readonly Bot[],
+  accounts: Readonly<Record<string, BotAccount>>,
+  maxCount = 3
+): Bot[] {
+  const ready = bots.filter(
+    (b) => isDefaultCollabPlatform(b.platformId) && isCollabReadyStatus(accounts[b.activeAccountId]?.status)
+  )
+  const prioritized = [...ready].sort((a, b) => {
+    const aOrder = DEFAULT_COLLAB_CLOUD_ORDER.get(a.platformId) ?? Number.MAX_SAFE_INTEGER
+    const bOrder = DEFAULT_COLLAB_CLOUD_ORDER.get(b.platformId) ?? Number.MAX_SAFE_INTEGER
+    return aOrder - bOrder
+  })
+  return prioritized.slice(0, Math.max(0, maxCount))
+}
+
 /** Deterministic revision key for the room's current human brief. */
 export function roomBriefKey(room: CollabRoom): string {
   const briefIndex = room.messages.findLastIndex(isHumanRoomMessage)
@@ -456,8 +686,13 @@ export function turnPrompt(
 ): string {
   const opts = normalizeTurnPromptOptions(options, room.promptBudget)
   const isCoordinator = member.botId === room.coordinatorId
+  const isTeam = !room.coordinatorId && room.mode === 'team'
+  const teamPhase = isTeam ? room.board?.phase : undefined
+  const teamLeadId = isTeam ? room.board?.leadBotId : undefined
+  const isTeamLead = isTeam && Boolean(teamLeadId) && member.botId === teamLeadId
+  const teamLeadMember = teamLeadId ? room.members.find((m) => m.botId === teamLeadId) : undefined
   const plainAssistant = refusesRoomFrame(member.platform) && !isCoordinator
-  const canDelegate = isCoordinator || (!room.coordinatorId && room.mode === 'auto')
+  const canDelegate = isCoordinator || isTeamLead || (!room.coordinatorId && room.mode === 'auto')
 
   // Repair un-rebased cursors (e.g. after legacy front-trimming): replay the retained
   // window with full framing and memory instead of silently dropping unseen messages.
@@ -481,7 +716,33 @@ export function turnPrompt(
   const isContextMessage = (m: RoomMessage) => !m.authorBotId || !isToolRequest(m.text)
 
   const botIds = room.members.map((m) => `@${m.name} = ${JSON.stringify(m.botId)}`).join(', ')
-  const frame = plainAssistant
+  const teamFrame = isTeam
+    ? plainAssistant
+      ? teamPhase === 'kickoff'
+        ? `Please help with the user’s request below. Share your sharpest angle, risks, or evidence concisely, and state the concrete part you propose to own. Skip filler pleasantries.\n\n${TEAM_WORKING_RULES_PLAIN}`
+        : isTeamLead
+          ? `You are leading this task for the team. Coordinate teammates by @Name when parallel input or review is needed, or provide a clear final synthesis covering consensus, disagreements, artifacts, and next action. When synthesizing peer replies, preserve every verified peer finding — never silently drop a peer finding (if you reject one, name it briefly under Excluded:).\n\n${TEAM_WORKING_RULES_PLAIN}`
+          : `Please focus directly on executing or critiquing your assigned part of the user’s request using the team status and discussion below. Skip filler pleasantries; your output will be folded into the lead’s next review.\n\n${TEAM_WORKING_RULES_PLAIN}`
+      : [
+          `Collaboration room: ${room.title}. You are @${member.name}.`,
+          `Members: ${room.members.map((m) => '@' + m.name).join(', ')}.`,
+          teamPhase === 'kickoff'
+            ? 'Kickoff wave (parallel): respond concisely with (a) your sharpest angle, key risk, or evidence, (b) the concrete piece you propose to own, and optionally a [LEAD] @ExactName line if a peer should lead this task. Do not write filler pleasantries ("I agree with X", "Over to you").'
+            : isTeamLead
+              ? [
+                  'You are the Elected Lead for this task. Coordinate parallel waves by addressing multiple peers at once (@A @B, [HANDOFF] ["<idA>", "<idB>"] on its own line anywhere in your reply using bot IDs or short names, or a ```botark-team {"action":"dispatch","targets":[...]} ``` JSON block) so they run concurrently; their outputs return to you together after the wave settles.',
+                  'Run a parallel peer-critique wave on actual artifacts when warranted. Record key takeaways with optional [DECISION] / [QUESTION] / [ARTIFACT] lines.',
+                  'When synthesizing peer replies, preserve every verified peer finding — never silently drop a peer finding (if you reject one, name it briefly under Excluded:).',
+                  `Bot IDs: ${botIds}.`,
+                  'Emit [FINAL] only when the goal is complete and verified (Consensus · Disagreements · Artifacts with proof). Use [CHECKPOINT] when awaiting background results; the room automatically resumes after correlated completion. ' +
+                    'Emit [NEEDS YOU] on line 1 only when the team must pause for a human decision, approval, or input that only the user can provide.'
+                ].join('\n\n')
+              : `Focus directly on executing or critiquing your assigned piece (no filler pleasantries). If you have no relevant access or delta, reply [PASS] <brief reason> to keep the transcript clean. Your output returns automatically to the Elected Lead${teamLeadMember ? ` (@${teamLeadMember.name})` : ''} once this parallel wave settles. Optional board lines: [DECISION] ..., [QUESTION] ..., [ARTIFACT] <url>.`,
+          TEAM_WORKING_RULES_PROTOCOL
+        ].filter(Boolean).join('\n\n')
+    : undefined
+
+  const frame = teamFrame ?? (plainAssistant
     ? 'Please help with the user’s request using the discussion and references below.'
     : [
         `Collaboration room: ${room.title}. You are @${member.name}.`,
@@ -498,13 +759,22 @@ export function turnPrompt(
             `Bot IDs: ${botIds}.`),
         (!room.coordinatorId || isCoordinator) &&
           (compactFrame
-            ? 'Use [FINAL] on its own first line only when no teammate needs to speak and you are giving the final answer.'
-            : 'Use [FINAL] on its own first line only when no teammate needs to speak anymore and you are giving the final answer to the user.')
-      ].filter(Boolean).join('\n\n')
+            ? 'Use [FINAL] on its own first line only when no teammate needs to speak and you are giving the final answer.' +
+              (isTeam ? ' In a team, emit [FINAL] when ready to deliver the final answer, or [NEEDS YOU] when only the user can decide or unblock the next step.' : '')
+            : 'Use [FINAL] on its own first line only when no teammate needs to speak anymore and you are giving the final answer to the user.' +
+              (isTeam ? ' In a team, emit [FINAL] when ready to deliver the final answer, or [NEEDS YOU] when only the user can decide or unblock the next step.' : ''))
+      ].filter(Boolean).join('\n\n'))
+
+  const teamBoardSection = isTeam && room.board
+    ? formatTeamBoardBlock(room, plainAssistant, Math.min(1_800, Math.max(320, Math.floor(opts.maxChars * 0.25))))
+    : ''
+  const artifactsSection = isTeam && room.board
+    ? formatTaskArtifactsForPrompt(room.id, room.board.taskId, plainAssistant, Math.min(900, Math.max(200, Math.floor(opts.maxChars * 0.1))))
+    : ''
 
   const briefIndex = room.messages.findLastIndex(isHumanRoomMessage)
   const currentBriefKey = roomBriefKey(room)
-  const briefCap = Math.min(3_600, Math.max(480, Math.floor(opts.maxChars * 0.35)))
+  const briefCap = Math.min(16_000, Math.max(480, Math.floor(opts.maxChars * 0.5)))
   const briefLabel = plainAssistant ? 'User request:\n' : 'Human brief: '
   const buildBriefSection = (missedBrief: RoomMessage | undefined): string => {
     if (missedBrief) {
@@ -544,7 +814,7 @@ export function turnPrompt(
   let briefSection = buildBriefSection(provisionalBrief)
   let triggerSection = buildTriggerSection(provisionalTrigger)
   const reservedMemory = wantsMemory(windowStart) ? memoryCap + 2 : 0
-  const reservedFixed = frame.length + briefSection.length + triggerSection.length + reservedMemory + 16
+  const reservedFixed = frame.length + teamBoardSection.length + artifactsSection.length + briefSection.length + triggerSection.length + reservedMemory + 20
 
   let chosen: Array<{ index: number; message: RoomMessage; formatted: string }> = []
   const selectRecent = (budget: number, startIndex = windowStart) => {
@@ -602,7 +872,7 @@ export function turnPrompt(
   const assemble = (): string => {
     const joined = chosen.map((c) => c.formatted).join('\n')
     const context = joined ? (plainAssistant ? `Recent discussion:\n${joined}` : joined) : ''
-    return [frame, briefSection, triggerSection, memorySection, context].filter(Boolean).join('\n\n')
+    return [frame, teamBoardSection, artifactsSection, briefSection, triggerSection, memorySection, context].filter(Boolean).join('\n\n')
   }
 
   selectRecent(Math.max(120, opts.maxChars - reservedFixed))
@@ -646,11 +916,11 @@ export function turnPrompt(
 }
 
 export function isFinal(text: string): boolean {
-  return /^\[FINAL\](?:\s|$)/i.test(text.trimStart())
+  return isFinalReplyText(text)
 }
 
 export function stripFinalPrefix(text: string): string {
-  return text.replace(/^\s*\[FINAL\]\s*/i, '')
+  return stripFinalMarker(text)
 }
 
 const PROTOCOL_TAG_NAMES = new Set(['event-ref', 'elicitation', 'elicitationsgroup'])

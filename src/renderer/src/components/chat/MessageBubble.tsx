@@ -101,7 +101,7 @@ function DeliveryState({ message, onRetry }: Pick<MessageBubbleProps, 'message' 
   }
 }
 
-function ToolChips({ tools }: { tools: ChatToolCall[] }) {
+export function ToolChips({ tools }: { tools: ChatToolCall[] }) {
   if (!tools.length) return null
   return (
     <ul className="mb-1.5 flex max-w-[78%] flex-col gap-1" aria-label={t('Tools')}>
@@ -140,21 +140,30 @@ function ToolChips({ tools }: { tools: ChatToolCall[] }) {
   )
 }
 
-function RichWidgets({
+export function RichWidgets({
   widgets,
   botId,
   accountId,
   messageId,
-  onOpenDoc
+  onOpenDoc,
+  onSendText
 }: {
   widgets: ChatRichWidget[]
   botId: string
   accountId: string
   messageId: string
   onOpenDoc: (target: NativeDocumentTarget) => void
+  onSendText?: (text: string) => void
 }) {
   useDesktopLocale()
   const sendMessage = useBotStore((s) => s.sendMessage)
+  const triggerSend = (text: string) => {
+    if (onSendText) {
+      onSendText(text)
+    } else if (botId) {
+      void sendMessage(botId, text)
+    }
+  }
   if (!widgets.length) return null
   return (
     <ul className="mb-1.5 flex max-w-[85%] flex-col gap-2" aria-label={t('Widgets')}>
@@ -449,7 +458,7 @@ function RichWidgets({
                             await getBridge()?.muse?.openHttps?.('https://app.hark.com/settings/connected-accounts')
                             return
                           }
-                          void sendMessage(botId, b.actionText || b.label)
+                          triggerSend(b.actionText || b.label)
                         }}
                         className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3 py-1 text-[12px] font-medium text-ink hover:bg-hover"
                       >
@@ -486,7 +495,7 @@ function RichWidgets({
                     ) : it.sendText ? (
                       <button
                         type="button"
-                        onClick={() => void sendMessage(botId, it.sendText!)}
+                        onClick={() => triggerSend(it.sendText!)}
                         className="shrink-0 rounded-full border border-line-strong px-2.5 py-0.5 text-[11px] font-medium text-ink hover:bg-hover"
                       >
                         {t('Send')}
@@ -507,7 +516,7 @@ function RichWidgets({
                   <button
                     key={v.id}
                     type="button"
-                    onClick={() => void sendMessage(botId, v.name)}
+                    onClick={() => triggerSend(v.name)}
                     className={cn(
                       'rounded-full border px-3 py-1 text-[12px] transition-colors',
                       v.selected
@@ -619,7 +628,7 @@ function RichWidgets({
                   <button
                     key={c.id}
                     type="button"
-                    onClick={() => void sendMessage(botId, c.prompt || c.title)}
+                    onClick={() => triggerSend(c.prompt || c.title)}
                     className="flex flex-col items-start rounded-lg border border-line bg-hover/30 p-2 text-left transition-colors hover:bg-hover"
                   >
                     <span className="text-[12.5px] font-medium text-ink">{c.title}</span>
@@ -831,18 +840,32 @@ function GrokFormCard({
   )
 }
 
-function OptionChips({ message, widget }: { message: ChatMessage; widget: ChatOptionWidget }) {
+export function OptionChips({
+  message,
+  widget,
+  onSelectOption
+}: {
+  message?: Pick<ChatMessage, 'botId' | 'id'>
+  widget: ChatOptionWidget
+  onSelectOption?: (text: string, index: number) => void
+}) {
   useDesktopLocale()
   const selectChatOption = useBotStore((s) => s.selectChatOption)
   const [customOpen, setCustomOpen] = useState(false)
   const [customText, setCustomText] = useState('')
-  const selected = widget.selectedText
+  const [localSelected, setLocalSelected] = useState<string | null>(null)
+  const selected = widget.selectedText ?? localSelected
   const filled = widget.buttonStyle === 'center_aligned_filled'
   const disabled = Boolean(selected)
 
   const pick = (text: string, index: number) => {
     if (disabled) return
-    void selectChatOption(message.botId, message.id, widget.widgetId, text, index)
+    if (onSelectOption) {
+      setLocalSelected(text)
+      onSelectOption(text, index)
+      return
+    }
+    if (message) void selectChatOption(message.botId, message.id, widget.widgetId, text, index)
   }
 
   return (

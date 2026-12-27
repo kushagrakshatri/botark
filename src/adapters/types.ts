@@ -115,6 +115,11 @@ export interface IncomingMessage {
    * channel (not a BotArk send reply and not a native-web-UI 1-on-1 response).
    */
   spontaneous?: boolean
+  /**
+   * Authoritative turn completion status emitted by adapters that track live
+   * remote execution state ('interim' = agent still busy, 'completed' = settled).
+   */
+  turnLifecycle?: 'interim' | 'completed'
   widgets?: MuseOptionWidget[]
   tools?: MuseToolCall[]
   media?: MuseMediaPart[]

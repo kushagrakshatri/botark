@@ -34,6 +34,7 @@ import { resizeComposerTextarea } from '@/lib/composerAutosize'
 import { focusRoomMessage, ROOM_FOCUS_EVENT, takeRoomMessageFocus } from './roomFocus'
 import { MarkdownText } from '@/components/chat/MarkdownText'
 import { MediaPreview } from '@/components/chat/MediaPreview'
+import { OptionChips, RichWidgets, ToolChips } from '@/components/chat/MessageBubble'
 import { NativeDocumentDialog, type NativeDocumentTarget } from '@/components/chat/NativeDocumentDialog'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import {
@@ -72,12 +73,14 @@ import {
   roomRecipient,
   splitMentionSegments,
   stripFinalPrefix,
-  supportsCollabRooms,
+  isDefaultCollabPlatform,
+  selectDefaultCollabBots,
   visibleRoomMessages,
   type CollabRoom,
   type RoomMember,
   type RoomMessage,
-  type RoomReference
+  type RoomReference,
+  type TeamRoutingMode
 } from './model'
 import { RoomAvatarCluster } from './RoomAvatarCluster'
 import { BranchSourceBadge, RoomBranchBanner, SendConclusionDialog } from './RoomBranchControls'
@@ -88,6 +91,7 @@ import {
   addRoom,
   branchRoom,
   continueRoom,
+  createRoomFromSquad,
   markRoomReadIfViewing,
   retryRoomBrief,
   roomSlackDestination,
@@ -156,11 +160,13 @@ function CreateRoom() {
 
   const isReadyStatus = (status?: string) =>
     status === 'online' || status === 'attention' || status === 'busy'
-  const onlineBots = useMemo(
-    () => bots.filter((b) => supportsCollabRooms(b.platformId) && isReadyStatus(accounts[b.activeAccountId]?.status)),
-    [bots, accounts]
+  const collabBots = useMemo(
+    () => bots.filter((b) => b.platformId !== 'hermes'),
+    [bots]
   )
-  const [ids, setIds] = useState<string[]>(() => onlineBots.slice(0, 3).map((b) => b.id))
+  const [ids, setIds] = useState<string[]>(() =>
+    selectDefaultCollabBots(bots, accounts, 3).map((b) => b.id)
+  )
   const [title, setTitle] = useState('')
   const [mode, setMode] = useState<CollabRoom['mode']>('auto')
   const [limit, setLimit] = useState(8)
@@ -192,7 +198,7 @@ function CreateRoom() {
 
   const placeholderTitle =
     selectedBots.length >= 2
-      ? desktopCopy("群聊名称（默认：{0}）", "Group chat name (default: {0})", [(selectedBots.map((b) => b.name).join(' · '))])
+      ? desktopCopy("群聊名称（留空将按首条消息自动命名）", "Thread name (optional — auto-titled from first message)")
       : desktopCopy("群聊名称（选填）", "Group chat name (optional)")
 
   return (
@@ -257,16 +263,16 @@ function CreateRoom() {
               <span className="tabular-nums">{ids.length} / 6</span>
             </div>
 
-            {bots.length === 0 ? (
+            {collabBots.length === 0 ? (
               <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-line-strong py-8 text-center">
                 <Button size="sm" variant="primary" onClick={() => setAddBotOpen(true)}>
                   <Plus />{desktopCopy(" 添加 Bot", " Add Bot")}</Button>
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {bots.map((b) => {
+                {collabBots.map((b) => {
                   const acc = accounts[b.activeAccountId]
-                  const roomEligible = supportsCollabRooms(b.platformId)
+                  const roomEligible = isDefaultCollabPlatform(b.platformId)
                   const isOnline = roomEligible && isReadyStatus(acc?.status)
                   const orderIndex = ids.indexOf(b.id)
                   const checked = orderIndex >= 0
@@ -379,6 +385,7 @@ function CreateRoom() {
               aria-label={desktopCopy("发言模式", "Reply mode")}
               options={[
                 { value: 'auto', label: desktopCopy("自主接力", "Automatic handoff"), icon: <ArkPromptSparkSvg /> },
+                { value: 'team', label: desktopCopy("团队（选举主控）", "Team (Elected Lead)") },
                 { value: 'manual', label: desktopCopy("手动 @", "Manual @mentions") }
               ]}
             />
@@ -513,6 +520,7 @@ export const RoomMessageRow = memo(function RoomMessageRow({
   finalDeliverable,
   isLive = false,
   onMentionReply,
+  onWidgetReply,
   onExport,
   onBranch,
   onSendToParent
@@ -522,6 +530,7 @@ export const RoomMessageRow = memo(function RoomMessageRow({
   finalDeliverable: boolean
   isLive?: boolean
   onMentionReply: (memberName: string) => void
+  onWidgetReply?: (memberName: string, replyText: string) => void
   onExport: (messageId: string) => void
   onBranch?: (messageId: string) => void
   onSendToParent?: (messageId: string) => void
@@ -583,6 +592,9 @@ export const RoomMessageRow = memo(function RoomMessageRow({
 
   const cleanText = finalDeliverable ? stripFinalPrefix(message.text) : message.text
   const source = message.mediaSource
+  const widgetAccountId = source?.accountId ?? member?.accountId ?? bot?.activeAccountId ?? ''
+  const widgetPlatformId = source?.platform ?? member?.platform ?? bot?.platformId
+  const widgetAgentId = source?.agentId ?? member?.agentId ?? bot?.selectedAgentId
   const onFileLinkClick = source ? (path: string, title: string) => setDocument({
     accountId: source.accountId,
     platformId: source.platform,
@@ -601,6 +613,42 @@ export const RoomMessageRow = memo(function RoomMessageRow({
         onOpenDoc={(target) => setDocument({ ...target, platformId: source.platform })}
       />
     </div>
+  ) : null
+  const replyAuthorName = member?.name ?? message.author
+  const toolsBlock = message.tools?.length ? <ToolChips tools={message.tools} /> : null
+  const richWidgetsBlock = message.richWidgets?.length ? (
+    <div className={cn('w-full', (cleanText || message.media?.length) && 'mt-2')}>
+      <RichWidgets
+        widgets={message.richWidgets}
+        botId={authorBotId ?? ''}
+        accountId={widgetAccountId}
+        messageId={message.id}
+        onOpenDoc={(target) =>
+          setDocument({
+            ...target,
+            platformId: target.platformId ?? widgetPlatformId,
+            agentId: target.agentId ?? widgetAgentId
+          })
+        }
+        onSendText={(replyText) => {
+          if (!isLive) onWidgetReply?.(replyAuthorName, replyText)
+        }}
+      />
+    </div>
+  ) : null
+  const optionWidgets = message.widgets?.filter((w) => w.kind === 'option') ?? []
+  const optionWidgetsBlock = optionWidgets.length > 0 ? (
+    <>
+      {optionWidgets.map((w) => (
+        <OptionChips
+          key={w.widgetId || w.options.join('|')}
+          widget={w}
+          onSelectOption={(replyText) => {
+            if (!isLive) onWidgetReply?.(replyAuthorName, replyText)
+          }}
+        />
+      ))}
+    </>
   ) : null
   const handoffs = message.handoffBotIds?.flatMap((id) => {
     const target = members.find((m) => m.botId === id)
@@ -671,8 +719,11 @@ export const RoomMessageRow = memo(function RoomMessageRow({
             </div>
           </div>
           <div className="px-5 py-4 text-[14px] leading-[23px] text-ink">
+            {toolsBlock}
             {cleanText && <MarkdownText text={cleanText} onFileLinkClick={onFileLinkClick} />}
             {media}
+            {richWidgetsBlock}
+            {optionWidgetsBlock}
             {preview}
           </div>
         </div>
@@ -704,12 +755,15 @@ export const RoomMessageRow = memo(function RoomMessageRow({
           )}
         </div>
 
+        {toolsBlock}
         {cleanText && (
           <div className="rounded-2xl bg-bubble px-4 py-3 text-[14px] leading-[22px] text-ink">
             <MarkdownText text={cleanText} onFileLinkClick={onFileLinkClick} />
           </div>
         )}
         {media}
+        {richWidgetsBlock}
+        {optionWidgetsBlock}
         {preview}
 
         <div className="mt-1 flex items-center gap-2 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
@@ -758,13 +812,14 @@ export const RoomMessageRow = memo(function RoomMessageRow({
 })
 
 const RoomTranscript = memo(function RoomTranscript({
-  members, messages, finalId, liveMessageId, onMentionReply, onExport, onBranch, onSendToParent
+  members, messages, finalId, liveMessageId, onMentionReply, onWidgetReply, onExport, onBranch, onSendToParent
 }: {
   members: RoomMember[]
   messages: RoomMessage[]
   finalId?: string
   liveMessageId?: string
   onMentionReply: (name: string) => void
+  onWidgetReply?: (memberName: string, replyText: string) => void
   onExport: (messageId: string) => void
   onBranch?: (messageId: string) => void
   onSendToParent?: (messageId: string) => void
@@ -778,6 +833,7 @@ const RoomTranscript = memo(function RoomTranscript({
         finalDeliverable={message.final === true || message.id === finalId}
         isLive={message.id === liveMessageId}
         onMentionReply={onMentionReply}
+        onWidgetReply={onWidgetReply}
         onExport={onExport}
         onBranch={onBranch}
         onSendToParent={onSendToParent}
@@ -814,6 +870,7 @@ export function RoomView({ id }: { id: string }) {
   const locale = useLocale()
   const room = useRooms((s) => s.rooms.find((r) => r.id === id))
   const speaker = useRooms((s) => s.speakers[id])
+  const activeSpeakers = useRooms((s) => s.activeSpeakers[id])
   const liveReply = useRooms((s) => s.liveReplies[id])
   const progress = useRooms((s) => s.turnProgress[id])
   const error = useRooms((s) => s.errors[id])
@@ -835,6 +892,7 @@ export function RoomView({ id }: { id: string }) {
   const [conclusionMessageId, setConclusionMessageId] = useState<string | undefined>(undefined)
   const [sentToParent, setSentToParent] = useState<{ parentRoomId: string; title: string } | null>(null)
   const [text, setText] = useState('')
+  const [routingMode, setRoutingMode] = useState<'continue' | 'team' | 'new_goal'>('continue')
   const [references, setReferences] = useState<RoomReference[]>([])
   const [readingFiles, setReadingFiles] = useState(false)
   const [attachFeedback, setAttachFeedback] = useState<string[]>([])
@@ -886,6 +944,7 @@ export function RoomView({ id }: { id: string }) {
     setConclusionOpen(false)
     setConclusionMessageId(undefined)
     setSentToParent(null)
+    setRoutingMode('continue')
   }, [id])
 
   useLayoutEffect(() => {
@@ -955,6 +1014,17 @@ export function RoomView({ id }: { id: string }) {
     if (current) void exportRoomMarkdownFile(current, messageId)
   }, [id])
 
+  const handleWidgetReply = useCallback((memberName: string, replyText: string) => {
+    const current = useRooms.getState().rooms.find((r) => r.id === id)
+    const trimmed = replyText.trim()
+    if (!current || !trimmed) return
+    const payload =
+      !current.coordinatorId && current.mode === 'manual' && memberName && !trimmed.startsWith('@')
+        ? `@${memberName} ${trimmed}`
+        : trimmed
+    void submitBrief(id, payload)
+  }, [id])
+
   const branchable = Boolean(
     room &&
     canBranchRoom(room, {
@@ -994,16 +1064,27 @@ export function RoomView({ id }: { id: string }) {
   const prompts = usePromptSlashMenu(textareaRef, text, setText, resize, recipient, mentionCandidates.length > 0, id)
   if (!room) return <CreateRoom />
 
+  const showTeamRoutingPills = !room.coordinatorId && room.mode === 'team' && Boolean(room.board)
+  const activeTeamLeadId = room.board?.pendingApproval?.ownerBotId ?? room.board?.leadBotId
+  const activeTeamLead = activeTeamLeadId
+    ? room.members.find((m) => m.botId === activeTeamLeadId)
+    : undefined
+  const shortLeadName = activeTeamLead
+    ? activeTeamLead.name.split(/\s*[·•・]\s*/)[0]?.trim() || activeTeamLead.name
+    : undefined
+
   // Sending is gated while attachment files are still being read, so a brief
   // can never go out without a file that then resurrects into the next draft.
   const canSend = !readingFiles && Boolean(text.trim() || references.length)
   const submit = () => {
     if (!canSend) return
-    void submitBrief(id, text, { references })
+    const modeToSend: TeamRoutingMode | undefined = showTeamRoutingPills ? routingMode : undefined
+    void submitBrief(id, text, { references, ...(modeToSend ? { routingMode: modeToSend } : {}) })
     setText('')
     setReferences([])
     setAttachFeedback([])
     setMentionCursor(0)
+    if (routingMode !== 'continue') setRoutingMode('continue')
   }
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1033,19 +1114,22 @@ export function RoomView({ id }: { id: string }) {
     }
   }
 
-  const speakingMember = speaker ? room.members.find((m) => m.name === speaker) : undefined
-  const speakerReplyVisible = Boolean(speaker && liveReply && liveReply.author === speaker)
+  const parallelSpeakers = activeSpeakers && activeSpeakers.length >= 2 ? activeSpeakers : undefined
+  const speakingMember = !parallelSpeakers && speaker ? room.members.find((m) => m.name === speaker) : undefined
+  const speakerReplyVisible = Boolean(!parallelSpeakers && speaker && liveReply && liveReply.author === speaker)
   const speakingBot = speakingMember
     ? bots.find((b) => b.id === speakingMember.botId)
     : undefined
   const hermesAccount = room.members.find((m) => m.platform === 'hermes')?.accountId
   const slackDestination = roomSlackDestination(room)
   const slackLabel = (slackDestination?.channel ?? room.slackChannel ?? audience?.replace(/^Slack\s+/, ''))?.trim()
-  const roomStatusLine = speaker
-    ? `@${speaker} ${desktopCopy("正在回复…", "Replying…")}`
-    : room.finalId
-      ? desktopCopy("已定稿", "Finalized")
-      : desktopCopy("{0} 位成员", "{0} Members", [room.members.length])
+  const roomStatusLine = parallelSpeakers
+    ? desktopCopy("并行协作中：{0}", "Working in parallel: {0}", [parallelSpeakers.join(', ')])
+    : speaker
+      ? `@${speaker} ${desktopCopy("正在回复…", "Replying…")}`
+      : room.finalId
+        ? desktopCopy("已定稿", "Finalized")
+        : desktopCopy("{0} 位成员", "{0} Members", [room.members.length])
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
@@ -1057,7 +1141,11 @@ export function RoomView({ id }: { id: string }) {
               role="status"
               className="hidden min-w-0 truncate text-[12px] shimmer-text sm:inline"
             >
-              {progress ? `${progress.turn}/${progress.limit} · ` : ''}@{speaker}{desktopCopy(" 思考中…", " Thinking…")}</span>
+              {progress ? `${progress.turn}/${progress.limit} · ` : ''}
+              {parallelSpeakers
+                ? desktopCopy("并行协作中：{0}", "Working in parallel: {0}", [parallelSpeakers.join(', ')])
+                : `@${speaker}${desktopCopy(" 思考中…", " Thinking…")}`}
+            </span>
           ) : slackLabel ? (
             <span
               title={desktopCopy("已映射 Slack {0}", "Linked Slack: {0}", [(slackLabel)])}
@@ -1086,6 +1174,7 @@ export function RoomView({ id }: { id: string }) {
           <RoomAvatarCluster
             members={room.members}
             speakingName={speaker}
+            speakingNames={activeSpeakers}
             size="xs"
             ringClassName="ring-main"
             seed={room.id}
@@ -1118,8 +1207,22 @@ export function RoomView({ id }: { id: string }) {
           />
         </button>
 
-        {/* Quiet Icon-Only Right Actions */}
+        {/* Quiet Right Actions */}
         <div className="no-drag flex min-w-0 flex-1 items-center justify-end gap-1">
+          <button
+            type="button"
+            data-testid="room-new-thread"
+            title={desktopCopy("用当前团队开启新话题", "Start a fresh thread with this team")}
+            aria-label={desktopCopy("新话题", "New thread")}
+            onClick={() => {
+              const created = createRoomFromSquad(room.id)
+              selectBot(created.id)
+            }}
+            className="press inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-line bg-surface px-2.5 text-[12px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+          >
+            <Plus className="size-3.5 shrink-0" aria-hidden />
+            <span className="hidden sm:inline">{desktopCopy("新话题", "New thread")}</span>
+          </button>
           <IconButton
             label={roomWatched ? t('Watching this turn') : t('Notify when finished')}
             active={roomWatched}
@@ -1251,6 +1354,7 @@ export function RoomView({ id }: { id: string }) {
               finalId={room.finalId}
               liveMessageId={liveReply?.id}
               onMentionReply={insertMention}
+              onWidgetReply={handleWidgetReply}
               onExport={exportMessage}
               onBranch={branchable ? handleBranch : undefined}
               onSendToParent={room.branchOrigin && branchParentExists ? handleOpenConclusion : undefined}
@@ -1258,18 +1362,31 @@ export function RoomView({ id }: { id: string }) {
 
             {speaker && !speakerReplyVisible && (
               <div className="mx-auto flex w-full max-w-[780px] items-center gap-3 animate-veil-in">
-                <BotAvatar
-                  emoji={speakingBot?.emoji ?? '🤖'}
-                  seed={speakingBot?.id ?? speakingMember?.botId ?? speaker}
-                  avatar={speakingBot?.avatar}
-                  avatarShape={speakingBot?.avatarShape}
-                  avatarColor={speakingBot?.avatarColor}
-                  platformId={speakingMember?.platform}
-                  isWorking
-                  size="sm"
-                />
+                {parallelSpeakers ? (
+                  <RoomAvatarCluster
+                    members={room.members.filter((m) => parallelSpeakers.includes(m.name))}
+                    speakingNames={parallelSpeakers}
+                    size="sm"
+                    ringClassName="ring-main"
+                  />
+                ) : (
+                  <BotAvatar
+                    emoji={speakingBot?.emoji ?? '🤖'}
+                    seed={speakingBot?.id ?? speakingMember?.botId ?? speaker}
+                    avatar={speakingBot?.avatar}
+                    avatarShape={speakingBot?.avatarShape}
+                    avatarColor={speakingBot?.avatarColor}
+                    platformId={speakingMember?.platform}
+                    isWorking
+                    size="sm"
+                  />
+                )}
                 <div className="inline-flex items-center gap-2.5 rounded-2xl bg-bubble px-4 py-2.5">
-                  <span className="text-[13px] shimmer-text">@{speaker}{desktopCopy(" 正在回复…", " Replying…")}</span>
+                  <span className="text-[13px] shimmer-text">
+                    {parallelSpeakers
+                      ? desktopCopy("并行协作中：{0}", "Working in parallel: {0}", [parallelSpeakers.join(', ')])
+                      : `@${speaker}${desktopCopy(" 正在回复…", " Replying…")}`}
+                  </span>
                   <button
                     type="button"
                     onClick={() => stopRoom(id)}
@@ -1326,6 +1443,59 @@ export function RoomView({ id }: { id: string }) {
                     <span className="min-w-0 flex-1 truncate font-medium text-ink">
                       {m.name}
                     </span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {showTeamRoutingPills && (
+            <div
+              data-testid="team-routing-pills"
+              role="group"
+              aria-label={desktopCopy("消息路由模式", "Message routing mode")}
+              className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1"
+            >
+              {(
+                [
+                  {
+                    value: 'continue' as const,
+                    testId: 'team-routing-pill-continue',
+                    label: shortLeadName
+                      ? desktopCopy('继续 · {0}', 'Continue · {0}', [shortLeadName])
+                      : desktopCopy('继续', 'Continue')
+                  },
+                  {
+                    value: 'team' as const,
+                    testId: 'team-routing-pill-team',
+                    label: desktopCopy('询问全队', 'Ask Team')
+                  },
+                  {
+                    value: 'new_goal' as const,
+                    testId: 'team-routing-pill-new-goal',
+                    label: desktopCopy('新目标', 'New Goal')
+                  }
+                ] as const
+              ).map((pill) => {
+                const active = routingMode === pill.value
+                return (
+                  <button
+                    key={pill.value}
+                    type="button"
+                    data-testid={pill.testId}
+                    aria-pressed={active}
+                    onClick={() => {
+                      setRoutingMode(pill.value)
+                      textareaRef.current?.focus()
+                    }}
+                    className={cn(
+                      'press inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition-colors',
+                      active
+                        ? 'border-accent-600/35 bg-accent-50 text-accent-600'
+                        : 'border-line bg-surface text-ink-secondary hover:bg-hover hover:text-ink'
+                    )}
+                  >
+                    {pill.label}
                   </button>
                 )
               })}
@@ -1406,7 +1576,15 @@ export function RoomView({ id }: { id: string }) {
                 placeholder={
                   !room.coordinatorId && room.mode === 'manual'
                     ? desktopCopy("当前为手动 @ 模式，输入 @ 成员名点名回复…", "Manual mode: @mention a member to get a reply…")
-                    : desktopCopy("发消息，或输入 @ 点名接力…", "Send a message or @mention a member…")
+                    : showTeamRoutingPills
+                      ? routingMode === 'team'
+                        ? desktopCopy("就此目标询问整个团队…", "Ask the whole team on this goal…")
+                        : routingMode === 'new_goal'
+                          ? desktopCopy("开始一个新的团队目标…", "Start a new team goal…")
+                          : shortLeadName
+                            ? desktopCopy("与 {0} 继续…", "Continue with {0}…", [shortLeadName])
+                            : desktopCopy("继续当前目标…", "Continue this goal…")
+                      : desktopCopy("发消息，或输入 @ 点名接力…", "Send a message or @mention a member…")
                 }
                 aria-label={desktopCopy("发消息到 {0}", "Message {0}", [(roomDisplayTitle(room))])}
                 className="block max-h-[200px] min-h-8 flex-1 resize-none bg-transparent px-1.5 py-[5px] text-[14px] leading-[22px] text-ink outline-none placeholder:text-ink-muted"

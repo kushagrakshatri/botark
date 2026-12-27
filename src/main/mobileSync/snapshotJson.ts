@@ -1,6 +1,7 @@
 import type {
   MobileSyncedMessage,
   MobileSyncedRoom,
+  MobileSyncedRoomBoard,
   MobileSyncedRoomBranchOrigin,
   MobileSyncedRoomMember,
   MobileSyncedRoomMemory,
@@ -58,6 +59,7 @@ const CANONICAL_ROOM_KEYS = [
   'isFinal',
   'running',
   'speaker',
+  'activeSpeakers',
   'turn',
   'turnLimit',
   'error',
@@ -69,9 +71,22 @@ const CANONICAL_ROOM_KEYS = [
   'memory',
   'promptBudget',
   'branchOrigin',
+  'board',
   'updatedAtMs'
 ] as const
-const OPTIONAL_ROOM_KEYS = new Set<string>(['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory', 'promptBudget', 'branchOrigin'])
+const OPTIONAL_ROOM_KEYS = new Set<string>([
+  'pinned',
+  'coordinatorId',
+  'speaker',
+  'activeSpeakers',
+  'turn',
+  'error',
+  'liveReply',
+  'memory',
+  'promptBudget',
+  'branchOrigin',
+  'board'
+])
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
@@ -155,6 +170,8 @@ export class MobileSnapshotJsonEncoder {
   private readonly roomLiveReplyJson = new WeakMap<MobileSyncedRoomMessage, string>()
   private readonly roomMemoryJson = new WeakMap<MobileSyncedRoomMemory, string>()
   private readonly roomBranchOriginJson = new WeakMap<MobileSyncedRoomBranchOrigin, string>()
+  private readonly roomActiveSpeakersJson = new WeakMap<string[], string>()
+  private readonly roomBoardJson = new WeakMap<MobileSyncedRoomBoard, string>()
 
   private canFastPath(snapshot: MobileWorkspaceSnapshot): boolean {
     if (
@@ -206,6 +223,9 @@ export class MobileSnapshotJsonEncoder {
       (room.coordinatorId !== undefined ? `"coordinatorId":${JSON.stringify(room.coordinatorId)},` : '') +
       `"goal":${JSON.stringify(room.goal)},"isFinal":${room.isFinal},"running":${room.running},` +
       (room.speaker !== undefined ? `"speaker":${JSON.stringify(room.speaker)},` : '') +
+      (room.activeSpeakers !== undefined
+        ? `"activeSpeakers":${Array.isArray(room.activeSpeakers) ? this.encodeWeak(this.roomActiveSpeakersJson, room.activeSpeakers) : JSON.stringify(room.activeSpeakers)},`
+        : '') +
       (room.turn !== undefined ? `"turn":${JSON.stringify(room.turn)},` : '') +
       `"turnLimit":${room.turnLimit},` +
       (room.error !== undefined ? `"error":${JSON.stringify(room.error)},` : '') +
@@ -222,6 +242,9 @@ export class MobileSnapshotJsonEncoder {
       (room.promptBudget !== undefined ? `,"promptBudget":${JSON.stringify(room.promptBudget)}` : '') +
       (room.branchOrigin !== undefined
         ? `,"branchOrigin":${isPlainRecord(room.branchOrigin) ? this.encodeWeak(this.roomBranchOriginJson, room.branchOrigin) : JSON.stringify(room.branchOrigin)}`
+        : '') +
+      (room.board !== undefined
+        ? `,"board":${isPlainRecord(room.board) ? this.encodeWeak(this.roomBoardJson, room.board) : JSON.stringify(room.board)}`
         : '') +
       `,"updatedAtMs":${room.updatedAtMs}}`
     this.roomJson.set(room, json)

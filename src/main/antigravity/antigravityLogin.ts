@@ -296,6 +296,9 @@ export async function openAntigravityLoginWindow(accountId: string, parent?: Bro
         const cookieNames = await listAntigravityCookieNames(accountId)
         if (authUser !== preferredAuthUser || win.isDestroyed() || !ownsAttempt()) return
         settling = true
+        if (typeof ses.cookies.flushStore === 'function') {
+          await ses.cookies.flushStore().catch(() => undefined)
+        }
         closeAntigravityLoginWindow(accountId)
         emit(signedInEvent(accountId, probe.profile, cookieNames))
       })
@@ -409,6 +412,9 @@ export async function openAntigravityLoginWindow(accountId: string, parent?: Bro
       if (probe.signedIn) {
         const cookieNames = await listAntigravityCookieNames(accountId)
         if (!ownsAttempt()) return
+        if (typeof ses.cookies.flushStore === 'function') {
+          await ses.cookies.flushStore().catch(() => undefined)
+        }
         finishAttempt()
         emit(signedInEvent(accountId, probe.profile, cookieNames))
         return

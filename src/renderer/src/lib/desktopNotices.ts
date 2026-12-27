@@ -491,6 +491,7 @@ export const desktopNotices: Record<string, string> = {
   "验证期间 DS Bot 账号配置已更改，请重试": "DS Bot account configuration changed during validation, please try again",
   "验证期间 Hermes 账号配置已更改，请重试": "Hermes account configuration changed during validation, please try again",
   "请先在下方勾选至少一个允许委派的 Grok Bot 智能体。": "Select at least one Grok Bot agent below before enabling the connector.",
+  "请先在下方勾选至少一个允许委派的 BotArk 智能体。": "Select at least one BotArk agent below before enabling the connector.",
   "已取消开启跨平台调度连接器。": "Connector setup was canceled.",
   "Gemini 网页版每条消息最多上传 10 张图片": "Gemini Web supports up to 10 images per message",
   "图片附件「{0}」内容为空，无法上传": "Image attachment \"{0}\" is empty and cannot be uploaded",

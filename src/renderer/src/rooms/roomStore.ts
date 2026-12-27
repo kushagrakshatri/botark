@@ -12,26 +12,51 @@ import { isSupersededTurnError, SEND_HARD_TIMEOUT_MS, SEND_TIMEOUT_TEXT, SendTim
 import { registerLocalRoomsProvider } from '@/lib/workspaceNavigation'
 import type { Bot } from '@/types'
 import {
+  BACKGROUND_ITEM_TTL_MS,
   classifyRoomReply,
+  completeBackgroundBoardItem,
+  findBackgroundBoardItems,
   cleanRoomReplyText,
   freshRoomSession,
   isFinal,
   isHumanRoomMessage,
   mentions,
+  normalizeLeadHistory,
   normalizeMentionName,
+  normalizeRoomBoard,
   refusesRoomFrame,
   roomBriefKey,
   roomFailureNotice,
   roomNoticeMember,
   roomRecipient,
   stripFinalPrefix,
+  isDefaultCollabPlatform,
   supportsCollabRooms,
   turnPrompt,
+  type BoardItemCorrelation,
   type CollabRoom,
+  type RoomBoard,
+  type RoomBoardItem,
   type RoomMember,
   type RoomMessage,
-  type RoomReference
+  type RoomReference,
+  type TeamRoutingMode
 } from './model'
+
+export type { TeamRoutingMode } from './model'
+import {
+  activeSpeakersFromTeamState,
+  applyTeamEngineStateToCollabRoom,
+  cancelRendererTeamTurn,
+  clearKnownTeamSessionsForRoom,
+  collectUnavailableMemberKeys,
+  executeRendererTeamTurn,
+  getTeamBridge,
+  registerKnownTeamSessions,
+  toTeamMemberInfo
+} from './teamEngineView'
+import { activeRoomAccounts as activeAccounts, roomTurnLockKey as turnLockKey } from './roomLocks'
+import type { TeamRoomState } from '@shared/teamEngine'
 import {
   buildBranchConclusionMessage,
   canBranchRoom,
@@ -47,12 +72,19 @@ import {
   setRoomMemoryNotes
 } from './roomMemory'
 import { createShardedRoomStorage } from './roomStorage'
-import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
+import {
+  COORDINATOR_ROOM_SUFFIX,
+  DEFAULT_THREAD_TITLE,
+  deriveRoomTitleFromPrompt,
+  isGenericRoomTitle
+} from './roomTitle'
 import { requestedTool } from './toolRequests'
+import { recordReplyArtifacts } from './roomArtifactRuntime'
 
 export interface RoomTurnProgress {
   turn: number
   limit: number
+  activityLabel?: string
 }
 
 export interface RoomQueuedTurnRef {
@@ -91,6 +123,7 @@ interface RoomState {
   slackDestinations: Record<string, SlackDestination | undefined>
   rooms: CollabRoom[]
   speakers: Record<string, string | undefined>
+  activeSpeakers: Record<string, string[] | undefined>
   liveReplies: Record<string, RoomMessage | undefined>
   turnProgress: Record<string, RoomTurnProgress | undefined>
   errors: Record<string, string | undefined>
@@ -133,6 +166,7 @@ export const useRooms = create<RoomState>()(
     (): RoomState => ({
       rooms: [],
       speakers: {},
+      activeSpeakers: {},
       liveReplies: {},
       turnProgress: {},
       errors: {},
@@ -156,6 +190,13 @@ export const useRooms = create<RoomState>()(
                 const memory = r.memory !== undefined ? normalizeRoomMemory(r.memory) : undefined
                 const promptBudget = r.promptBudget !== undefined ? normalizeRoomPromptBudget(r.promptBudget) : undefined
                 const branchOrigin = r.branchOrigin !== undefined ? normalizeRoomBranchOrigin(r.branchOrigin) : undefined
+                let board = r.board !== undefined ? normalizeRoomBoard(r.board) : undefined
+                if (board?.resumeDispatch) {
+                  board = { ...board, checkpoint: { kind: 'needs_user', at: Date.now(), reasons: [
+                    'An automatic continuation was interrupted. Its remote action may still be running; check the agent before explicitly continuing.'
+                  ] } }
+                }
+                const leadHistory = r.leadHistory !== undefined ? normalizeLeadHistory(r.leadHistory) : undefined
                 return {
                   id: String(r.id),
                   title: typeof r.title === 'string' && r.title.trim() ? r.title : '协作讨论',
@@ -172,7 +213,7 @@ export const useRooms = create<RoomState>()(
                   messages: Array.isArray(r.messages) ? (r.messages as RoomMessage[]).map((m) =>
                     r.finalId && m?.id === r.finalId ? { ...m, final: true } : m
                   ) : [],
-                  mode: r.mode === 'manual' ? ('manual' as const) : ('auto' as const),
+                  mode: r.mode === 'manual' ? ('manual' as const) : r.mode === 'team' ? ('team' as const) : ('auto' as const),
                   limit: typeof r.limit === 'number' && r.limit > 0 ? r.limit : 6,
                   brief: typeof r.brief === 'string' ? r.brief : '',
                   coordinatorId: typeof r.coordinatorId === 'string' ? r.coordinatorId : undefined,
@@ -183,7 +224,9 @@ export const useRooms = create<RoomState>()(
                   createdAt: typeof r.createdAt === 'number' ? r.createdAt : undefined,
                   ...(memory ? { memory } : {}),
                   ...(promptBudget ? { promptBudget } : {}),
-                  ...(branchOrigin ? { branchOrigin } : {})
+                  ...(branchOrigin ? { branchOrigin } : {}),
+                  ...(board ? { board } : {}),
+                  ...(leadHistory ? { leadHistory } : {})
                 }
               })
           : []
@@ -198,8 +241,13 @@ registerLocalRoomsProvider(() => useRooms.getState().rooms)
 const isConnectedStatus = (status?: ConnectionStatus) =>
   status === 'online' || status === 'attention' || status === 'busy'
 
-function turnLockKey(member: Pick<RoomMember, 'accountId' | 'agentId'>): string {
-  return member.agentId ? `${member.accountId}::${member.agentId}` : member.accountId
+function syncTeamRoomRosterIfNeeded(room: CollabRoom | undefined): void {
+  if (!room || room.mode !== 'team' || room.coordinatorId) return
+  const bridge = getTeamBridge()
+  if (!bridge) return
+  void bridge
+    .syncRoster(room.id, toTeamMemberInfo(room.members), room.brief || undefined)
+    .catch(() => undefined)
 }
 
 function findBotForMember(member: RoomMember, bots: Bot[], occupiedIds: ReadonlySet<string>): Bot | undefined {
@@ -315,7 +363,7 @@ export function setRoomAdministrator(botId: string, enabled: boolean) {
   const { bots, accounts } = useBotStore.getState()
   const owner = bots.find((b) => b.id === botId)
   if (!enabled || !owner || !supportsCollabRooms(owner.platformId)) return
-  const members = [owner, ...bots.filter((b) => b !== owner && supportsCollabRooms(b.platformId))].map(initialMember)
+  const members = [owner, ...bots.filter((b) => b !== owner && isDefaultCollabPlatform(b.platformId))].map(initialMember)
   const room: CollabRoom = {
     id: createId('room'), title: owner.name + COORDINATOR_ROOM_SUFFIX, coordinatorId: owner.id,
     members: reconcileRoomMemberList(members, bots, accounts).members,
@@ -339,7 +387,7 @@ function reconcileRooms(targetRoomId?: string) {
         anyChanged = true
         return revokeCoordination(room)
       }
-      const roster = [owner, ...bots.filter((b) => b !== owner && supportsCollabRooms(b.platformId))].map((b) =>
+      const roster = [owner, ...bots.filter((b) => b !== owner && isDefaultCollabPlatform(b.platformId))].map((b) =>
         members.find((m) => m.botId === b.id) ?? initialMember(b)
       )
       if (roster.length !== members.length || roster.some((m, i) => m !== members[i])) {
@@ -357,6 +405,11 @@ function reconcileRooms(targetRoomId?: string) {
   })
   if (anyChanged) {
     useRooms.setState({ rooms: nextRooms })
+    for (const room of nextRooms) {
+      if (!targetRoomId || room.id === targetRoomId) {
+        syncTeamRoomRosterIfNeeded(room)
+      }
+    }
   }
 }
 
@@ -414,9 +467,9 @@ function emitRoomRun(event: RoomRunLifecycleEvent): void {
 
 /** True while a room loop is active (used by scheduled prompts to avoid interrupting a turn). */
 export function isRoomRunning(id: string): boolean {
-  return runs.has(id) || Boolean(useRooms.getState().speakers[id])
+  const state = useRooms.getState()
+  return runs.has(id) || Boolean(state.speakers[id]) || Boolean(state.activeSpeakers[id]?.length)
 }
-const activeAccounts = new Set<string>()
 
 export function getRoomBusyAccountKeys(): ReadonlySet<string> {
   return activeAccounts
@@ -437,12 +490,122 @@ const roomById = (id: string) => useRooms.getState().rooms.find((r) => r.id === 
 
 const forwardedSpontaneousRefs = new Set<string>()
 
-/** Append a bot-initiated message (not a room turn reply) to every room the bot belongs to. */
-export function appendSpontaneousBotMessage(botId: string, text: string, refId?: string): void {
+function isBackgroundItemExpired(item: RoomBoardItem, now: number): boolean {
+  return (item.expiresAt ?? item.updatedAt + BACKGROUND_ITEM_TTL_MS) <= now
+}
+
+export function hasLiveCurrentWaveBackground(board: RoomBoard | undefined, now = Date.now()): boolean {
+  if (!board) return false
+  return board.items.some(
+    (item) =>
+      item.status === 'background' &&
+      (item.taskId === undefined || item.taskId === board.taskId) &&
+      (item.wave === undefined || item.wave >= board.wave) &&
+      !isBackgroundItemExpired(item, now)
+  )
+}
+
+/**
+ * Refreshes `expiresAt` on any live `background` board item belonging to `accountId`
+ * (and matching `sessionId` when present) so genuinely active long-running tasks
+ * stay alive while truly dead ones expire cleanly.
+ */
+export function touchBackgroundBoardItem(
+  accountId: string,
+  sessionId: string | undefined,
+  now = Date.now()
+): void {
+  if (!accountId) return
+  const rooms = useRooms.getState().rooms
+  let anyChanged = false
+  const nextRooms = rooms.map((room) => {
+    // Team rooms are owned exclusively by TeamEngine (heartbeats flow through forwardTeamHeartbeat).
+    if (room.mode === 'team' && !room.coordinatorId) return room
+    const board = room.board
+    if (!board) return room
+    const matchingBotIds = new Set(
+      room.members.filter((m) => m.accountId === accountId).map((m) => m.botId)
+    )
+    if (matchingBotIds.size === 0) return room
+    let roomChanged = false
+    const nextItems = board.items.map((item) => {
+      if (item.status !== 'background' || !matchingBotIds.has(item.ownerBotId)) return item
+      if (sessionId && item.sessionId && item.sessionId !== sessionId) return item
+      roomChanged = true
+      return {
+        ...item,
+        expiresAt: now + BACKGROUND_ITEM_TTL_MS,
+        updatedAt: now
+      }
+    })
+    if (!roomChanged) return room
+    anyChanged = true
+    return {
+      ...room,
+      board: {
+        ...board,
+        items: nextItems,
+        updatedAt: now
+      }
+    }
+  })
+  if (anyChanged) {
+    useRooms.setState({ rooms: nextRooms })
+  }
+}
+
+export interface SpontaneousRoomCorrelation extends BoardItemCorrelation {
+  roomId?: string
+}
+
+export interface SpontaneousRoomPayload {
+  media?: RoomMessage['media']
+  widgets?: RoomMessage['widgets']
+  richWidgets?: RoomMessage['richWidgets']
+}
+
+function hasRoomPayload(payload?: SpontaneousRoomPayload): boolean {
+  return Boolean(payload?.media?.length || payload?.widgets?.length || payload?.richWidgets?.length)
+}
+
+/**
+ * Append a bot-initiated message (not a room turn reply).
+ * Transcript posts still fan out to every room containing the bot unless `roomId`
+ * correlation is known. Background board completion never uses `ownerBotId` alone:
+ * it requires a unique in-flight background item, or explicit room/task/item/attempt correlation.
+ */
+export function appendSpontaneousBotMessage(
+  botId: string,
+  text: string,
+  refId?: string,
+  correlation?: SpontaneousRoomCorrelation,
+  payload?: SpontaneousRoomPayload
+): void {
   const body = text.trim()
-  if (!body) return
+  const hasPayload = hasRoomPayload(payload)
+  if (!body && !hasPayload) return
   const state = useRooms.getState()
-  for (const room of state.rooms) {
+  const candidateRooms = state.rooms.filter((room) => {
+    // Team rooms must never route or mutate board state from spontaneous prose paths.
+    if (room.mode === 'team' && !room.coordinatorId) return false
+    if (correlation?.roomId && room.id !== correlation.roomId) return false
+    return room.members.some((m) => m.botId === botId)
+  })
+
+  const backgroundMatches: Array<{ roomId: string; item: RoomBoardItem }> = []
+  for (const room of candidateRooms) {
+    if (!room.board) continue
+    for (const item of findBackgroundBoardItems(room.board, botId, correlation)) {
+      if (!correlation?.sessionId && !(correlation?.roomId && correlation.itemId && correlation.attemptId)) continue
+      if (correlation.sessionId && !item.sessionId && !correlation.attemptId) continue
+      backgroundMatches.push({ roomId: room.id, item })
+    }
+  }
+  // Completing by ownerBotId across rooms is unsafe. Only a unique correlated
+  // (or uniquely pending) background item may flip to done.
+  const completionTarget = backgroundMatches.length === 1 ? backgroundMatches[0] : undefined
+
+  for (const room of candidateRooms) {
     const member = room.members.find((m) => m.botId === botId)
     if (!member) continue
     // Per-room dedupe on the source message id (re-delivered events must not double-post).
@@ -455,13 +618,99 @@ export function appendSpontaneousBotMessage(botId: string, text: string, refId?:
         forwardedSpontaneousRefs.delete(forwardedSpontaneousRefs.values().next().value!)
       }
     }
+    const media = payload?.media?.length ? payload.media : undefined
+    const widgets = payload?.widgets?.length ? payload.widgets : undefined
+    const richWidgets = payload?.richWidgets?.length ? payload.richWidgets : undefined
+    const mediaSource =
+      media || widgets || richWidgets || (member.platform === 'grok' && /grok(?:att|store|doc):\/\//i.test(body))
+        ? {
+            accountId: member.accountId,
+            platform: member.platform,
+            agentId: member.agentId,
+            sessionId: correlation?.sessionId ?? member.sessionId
+          }
+        : undefined
     // Append only — never submitBrief() (which would stop an active run and re-trigger room turns).
     const post: RoomMessage = {
       id: createId('post'), author: member.name, authorBotId: botId, text: body,
+      ...(hasPayload && !body ? { localOnly: true } : {}),
+      ...(media ? { media } : {}),
+      ...(mediaSource ? { mediaSource } : {}),
+      ...(widgets ? { widgets } : {}),
+      ...(richWidgets ? { richWidgets } : {}),
       ...(refId ? { sourceMessageId: refId } : {}), createdAt: Date.now()
     }
-    update(room.id, (r) => advanceRoomMemory({ ...r, messages: [...r.messages, post] }))
+    update(room.id, (r) => {
+      const next = advanceRoomMemory({ ...r, messages: [...r.messages, post] })
+      if (!next.board || !completionTarget || completionTarget.roomId !== r.id) return next
+      const completed = completeBackgroundBoardItem(next.board, botId, member.name, body, {
+        itemId: completionTarget.item.id,
+        ...(completionTarget.item.taskId ? { taskId: completionTarget.item.taskId } : {}),
+        ...(completionTarget.item.attemptId ? { attemptId: completionTarget.item.attemptId } : {}),
+        ...(correlation?.taskId ? { taskId: correlation.taskId } : {}),
+        ...(correlation?.itemId ? { itemId: correlation.itemId } : {}),
+        ...(correlation?.attemptId ? { attemptId: correlation.attemptId } : {}),
+        ...(completionTarget.item.sessionId ? { sessionId: completionTarget.item.sessionId } : {})
+      })
+      if (completed !== next.board) {
+        recordReplyArtifacts({
+          roomId: r.id,
+          taskId: completionTarget.item.taskId ?? next.board.taskId,
+          itemId: completionTarget.item.id,
+          ...(completionTarget.item.attemptId ? { attemptId: completionTarget.item.attemptId } : {}),
+          botId,
+          botName: member.name,
+          text: body
+        })
+      }
+      return { ...next, board: completed !== next.board && completed.checkpoint?.resumeRound !== undefined ? { ...completed, checkpoint: { ...completed.checkpoint, resumeTriggerId: post.id } } : completed }
+    })
   }
+}
+
+/** Route late adapter events by the parked room session, not the active direct-chat bot.
+ * If more than one room/attempt matches, do not forward to any.
+ */
+const pendingLateRoomReplies = new Map<string, {
+  roomId: string
+  botId: string
+  accountId: string
+  taskId: string
+  sessionId?: string
+  reply?: { sessionId: string; text: string; refId: string; payload?: SpontaneousRoomPayload }
+}>()
+export function forwardCorrelatedRoomReply(
+  accountId: string,
+  sessionId: string | undefined,
+  text: string,
+  refId: string,
+  conversationId?: string,
+  payload?: SpontaneousRoomPayload
+): boolean {
+  const hasPayload = hasRoomPayload(payload)
+  const active = conversationId ? pendingLateRoomReplies.get(conversationId) : undefined
+  if (active && active.accountId === accountId && sessionId && (!active.sessionId || active.sessionId === sessionId)) {
+    active.reply = { sessionId, text, refId, ...(hasPayload ? { payload } : {}) }
+    return true
+  }
+  if (!sessionId || (!text.trim() && !hasPayload)) return false
+  const matches = useRooms.getState().rooms.flatMap((room) =>
+    room.board && !(room.mode === 'team' && !room.coordinatorId)
+      ? room.members
+          .filter((member) => member.accountId === accountId)
+          .flatMap((member) =>
+            findBackgroundBoardItems(room.board!, member.botId, { sessionId })
+              .filter((item) => item.sessionId === sessionId)
+              .map((item) => ({ roomId: room.id, botId: member.botId, item }))
+          )
+      : []
+  )
+  if (matches.length !== 1) return false
+  const match = matches[0]!
+  appendSpontaneousBotMessage(match.botId, text, refId, {
+    roomId: match.roomId, sessionId, itemId: match.item.id, taskId: match.item.taskId, attemptId: match.item.attemptId
+  }, payload)
+  return true
 }
 
 export const roomRunFinished = (id: string) => runs.get(id)?.finished
@@ -566,6 +815,12 @@ function recordHandoff(roomId: string, post: RoomMessage, botId: string) {
 }
 
 export function stopRoom(id: string) {
+  const room = roomById(id)
+  if (room?.mode === 'team' && !room.coordinatorId) {
+    void freezeRoom(id, 'Stopped by user')
+    return
+  }
+  for (const [key, entry] of pendingLateRoomReplies) if (entry.roomId === id) pendingLateRoomReplies.delete(key)
   const run = runs.get(id)
   runs.delete(id)
   run?.controller.abort()
@@ -574,10 +829,255 @@ export function stopRoom(id: string) {
   void useOutboxStore.getState().pauseRoom(id, 'room-stopped').catch(() => undefined)
   useRooms.setState((s) => ({
     speakers: { ...s.speakers, [id]: undefined },
+    activeSpeakers: { ...s.activeSpeakers, [id]: undefined },
     liveReplies: { ...s.liveReplies, [id]: undefined },
     turnProgress: { ...s.turnProgress, [id]: undefined },
     roundLimitPauses: { ...s.roundLimitPauses, [id]: undefined }
   }))
+}
+
+function removeRoomActiveSpeakerPatch(
+  state: RoomState,
+  id: string,
+  memberName: string
+): Pick<RoomState, 'speakers' | 'activeSpeakers'> {
+  const prevList = state.activeSpeakers[id]
+  if (prevList?.length) {
+    const nextList = prevList.filter((name) => name !== memberName)
+    return {
+      activeSpeakers: { ...state.activeSpeakers, [id]: nextList.length ? nextList : undefined },
+      speakers: { ...state.speakers, [id]: nextList.length ? nextList.join(', ') : undefined }
+    }
+  }
+  return {
+    activeSpeakers: state.activeSpeakers,
+    speakers: clearRoomSpeaker(state, id, memberName)
+  }
+}
+
+const lastAppliedTeamSeq = new Map<string, number>()
+
+export function applyTeamEngineState(engineState: TeamRoomState): void {
+  const prevSeq = lastAppliedTeamSeq.get(engineState.roomId) ?? -1
+  if (engineState.seq > 0 && engineState.seq < prevSeq) {
+    // Never overwrite a newer pushed engine state with an older IPC response
+    return
+  }
+  if (engineState.seq > 0) {
+    lastAppliedTeamSeq.set(engineState.roomId, engineState.seq)
+  } else if (engineState.seq === 0) {
+    // Room was cleared/reset to initial state
+    lastAppliedTeamSeq.set(engineState.roomId, 0)
+  }
+  registerKnownTeamSessions(engineState)
+  const speakers = activeSpeakersFromTeamState(engineState)
+  useRooms.setState((s) => ({
+    rooms: s.rooms.map((r) =>
+      r.id === engineState.roomId
+        ? withRoomUnread(r, advanceRoomMemory(applyTeamEngineStateToCollabRoom(r, engineState)))
+        : r
+    ),
+    activeSpeakers: { ...s.activeSpeakers, [engineState.roomId]: speakers.length ? speakers : undefined },
+    speakers: { ...s.speakers, [engineState.roomId]: speakers.length ? speakers.join(', ') : undefined },
+    ...(engineState.frozen ? { liveReplies: { ...s.liveReplies, [engineState.roomId]: undefined } } : {})
+  }))
+}
+
+export function resetTeamEngineViewSeqForTests(): void {
+  lastAppliedTeamSeq.clear()
+}
+
+/**
+ * Connects the renderer roomStore view to the main-process TeamEngine over IPC:
+ * - Hydrates existing team room states on startup / renderer reload
+ * - Subscribes to engine state updates
+ * - Executes / cancels adapter turns requested by the main-process engine
+ */
+export function startTeamEngineBridge(): () => void {
+  const bridge = getTeamBridge()
+  if (!bridge) return () => undefined
+
+  const pushAvailability = () => {
+    bridge.updateAvailability?.(collectUnavailableMemberKeys())
+  }
+
+  const unsubs: Array<() => void> = []
+  unsubs.push(bridge.onStateChanged((state) => applyTeamEngineState(state)))
+  unsubs.push(
+    bridge.onExecuteTurn((cmd) => {
+      const room = roomById(cmd.roomId)
+      void executeRendererTeamTurn(
+        cmd,
+        (ev) => bridge.reportAdapterEvent(ev),
+        (roomId, liveReply) => {
+          useRooms.setState((s) => ({
+            liveReplies: { ...s.liveReplies, [roomId]: liveReply }
+          }))
+        },
+        {
+          roomTitle: room?.title,
+          onSessionAllocated: (roomId, botId, sessionId) => {
+            update(roomId, (r) => ({
+              ...r,
+              members: r.members.map((m) => (m.botId === botId ? { ...m, sessionId } : m))
+            }))
+          }
+        }
+      ).finally(pushAvailability)
+      pushAvailability()
+    })
+  )
+  unsubs.push(bridge.onCancelTurn((cmd) => cancelRendererTeamTurn(cmd)))
+  unsubs.push(
+    useBotStore.subscribe((state, prev) => {
+      if (
+        state.accounts !== prev.accounts ||
+        state.typing !== prev.typing ||
+        state.activity !== prev.activity
+      ) {
+        pushAvailability()
+      }
+    })
+  )
+
+  bridge.notifyRendererReady?.(true)
+  pushAvailability()
+
+  void bridge
+    .listStates()
+    .then((states) => {
+      for (const state of states) applyTeamEngineState(state)
+    })
+    .catch(() => undefined)
+
+  return () => {
+    bridge.notifyRendererReady?.(false)
+    for (const unsub of unsubs) unsub()
+  }
+}
+
+async function ensureTeamRosterSynced(room: CollabRoom): Promise<boolean> {
+  const bridge = getTeamBridge()
+  if (!bridge) return false
+  await bridge.syncRoster(room.id, toTeamMemberInfo(room.members), room.brief || undefined)
+  return true
+}
+
+/**
+ * Freeze Room: one intent that stops new dispatches, cancels in-flight work where
+ * the adapter supports cancel, bumps epoch, and voids pending approvals.
+ */
+export async function freezeRoom(roomId: string, reason = 'Frozen by user'): Promise<void> {
+  const bridge = getTeamBridge()
+  if (bridge) {
+    const next = await bridge.sendIntent({ type: 'freeze_room', roomId, reason })
+    applyTeamEngineState(next)
+    return
+  }
+  update(roomId, (r) => {
+    if (!r.board) return r
+    const { pendingApproval: _voided, ...rest } = r.board
+    return {
+      ...r,
+      board: {
+        ...rest,
+        frozen: true,
+        frozenReason: reason,
+        checkpoint: { kind: 'checkpoint', at: Date.now(), reasons: [reason] },
+        updatedAt: Date.now()
+      }
+    }
+  })
+  useRooms.setState((s) => ({
+    speakers: { ...s.speakers, [roomId]: undefined },
+    activeSpeakers: { ...s.activeSpeakers, [roomId]: undefined },
+    liveReplies: { ...s.liveReplies, [roomId]: undefined }
+  }))
+}
+
+export function markRoomGoalDone(roomId: string): void {
+  const bridge = getTeamBridge()
+  if (bridge) {
+    void bridge
+      .sendIntent({ type: 'mark_done', roomId, reason: 'Marked done by user' })
+      .then((next) => applyTeamEngineState(next))
+      .catch(() => undefined)
+    return
+  }
+  update(roomId, (r) => {
+    if (!r.board) return r
+    const { checkpoint: _cleared, pendingApproval: _clearedApproval, ...rest } = r.board
+    return {
+      ...r,
+      board: {
+        ...rest,
+        phase: 'done',
+        updatedAt: Date.now()
+      }
+    }
+  })
+}
+
+export async function continueRoomGoal(roomId: string): Promise<void> {
+  const room = roomById(roomId)
+  if (!room || room.mode !== 'team' || room.coordinatorId) return
+  const bridge = getTeamBridge()
+  if (!bridge) {
+    setError(roomId, 'Team engine unavailable')
+    return
+  }
+  await ensureTeamRosterSynced(room)
+  const next = await bridge.sendIntent({ type: 'continue_goal', roomId })
+  applyTeamEngineState(next)
+}
+
+export async function resolveRoomPendingApproval(
+  id: string,
+  decision: { approvalId: string; approved: boolean; option?: string; note?: string }
+): Promise<boolean> {
+  const room = roomById(id)
+  if (!room || room.mode !== 'team' || room.coordinatorId) return false
+  const bridge = getTeamBridge()
+  if (!bridge) return false
+  await ensureTeamRosterSynced(room)
+  const next = decision.approved
+    ? await bridge.sendIntent({
+        type: 'approve',
+        roomId: id,
+        approvalId: decision.approvalId,
+        ...(decision.option ? { option: decision.option } : {}),
+        ...(decision.note ? { note: decision.note } : {})
+      })
+    : await bridge.sendIntent({
+        type: 'deny',
+        roomId: id,
+        approvalId: decision.approvalId,
+        ...(decision.note ? { note: decision.note } : {})
+      })
+  applyTeamEngineState(next)
+  return true
+}
+
+export async function retryRoomBoardMember(roomId: string, botId: string): Promise<boolean> {
+  const room = roomById(roomId)
+  if (!room || room.mode !== 'team' || room.coordinatorId) return false
+  const bridge = getTeamBridge()
+  if (!bridge) return false
+  await ensureTeamRosterSynced(room)
+  const next = await bridge.sendIntent({ type: 'retry_peer', roomId, botId })
+  applyTeamEngineState(next)
+  return true
+}
+
+export async function skipRoomBoardMemberAndResume(roomId: string, botId: string): Promise<boolean> {
+  const room = roomById(roomId)
+  if (!room || room.mode !== 'team' || room.coordinatorId) return false
+  const bridge = getTeamBridge()
+  if (!bridge) return false
+  await ensureTeamRosterSynced(room)
+  const next = await bridge.sendIntent({ type: 'skip_peer', roomId, botId })
+  applyTeamEngineState(next)
+  return true
 }
 
 function setError(id: string, error?: string) {
@@ -653,6 +1153,10 @@ export function togglePinRoom(id: string) {
   update(id, (room) => ({ ...room, pinned: !room.pinned }))
 }
 
+export function setPinRoom(id: string, pinned: boolean) {
+  update(id, (room) => ({ ...room, pinned: Boolean(pinned) }))
+}
+
 export function updateRoomConfig(
   id: string,
   patch: Partial<Pick<CollabRoom, 'mode' | 'limit' | 'promptBudget'>>
@@ -672,19 +1176,42 @@ export function updateRoomConfig(
     }
     return next
   })
+  syncTeamRoomRosterIfNeeded(roomById(id))
 }
 
 export function clearRoomTranscript(id: string) {
-  stopRoom(id)
+  const existing = roomById(id)
+  const isTeam = Boolean(existing && existing.mode === 'team' && !existing.coordinatorId)
+  if (!isTeam) {
+    stopRoom(id)
+  }
   setError(id, undefined)
+  lastAppliedTeamSeq.delete(id)
+  clearKnownTeamSessionsForRoom(id)
   update(id, (r) => ({
     ...r,
     messages: [],
     finalId: undefined,
     brief: '',
     memory: undefined,
+    board: undefined,
     members: r.members.map((m) => ({ ...m, ...freshRoomSession(m.platform) }))
   }))
+  if (isTeam) {
+    const bridge = getTeamBridge()
+    const freshRoom = roomById(id)
+    if (bridge) {
+      void bridge
+        .sendIntent({ type: 'clear_room', roomId: id })
+        .then(() => {
+          if (freshRoom) {
+            return bridge.syncRoster(freshRoom.id, toTeamMemberInfo(freshRoom.members), '')
+          }
+          return undefined
+        })
+        .catch(() => undefined)
+    }
+  }
 }
 
 export function updateRoomMemoryNotes(id: string, notes: string) {
@@ -700,14 +1227,22 @@ export function resetRoomMemory(id: string) {
 }
 
 export function deleteRoom(id: string) {
-  stopRoom(id)
-  const toRemove = new Set(
-    useRooms
-      .getState()
-      .rooms.filter((r) => r.id === id || r.slackParent === id)
-      .map((r) => r.id)
-  )
-  for (const rid of toRemove) stopRoom(rid)
+  const matchingRooms = useRooms
+    .getState()
+    .rooms.filter((r) => r.id === id || r.slackParent === id)
+  const toRemove = new Set(matchingRooms.map((r) => r.id))
+  const bridge = getTeamBridge()
+  for (const room of matchingRooms) {
+    if (room.mode === 'team' && !room.coordinatorId) {
+      lastAppliedTeamSeq.delete(room.id)
+      clearKnownTeamSessionsForRoom(room.id)
+      if (bridge) {
+        void bridge.sendIntent({ type: 'delete_room', roomId: room.id }).catch(() => undefined)
+      }
+    } else {
+      stopRoom(room.id)
+    }
+  }
   useRooms.setState((s) => ({
     rooms: s.rooms.filter((r) => !toRemove.has(r.id))
   }))
@@ -727,7 +1262,13 @@ export function deleteRoom(id: string) {
   }
 }
 
-export function addRoom(title: string, ids: string[], mode: CollabRoom['mode'], limit: number) {
+export function addRoom(
+  title: string,
+  ids: string[],
+  mode: CollabRoom['mode'],
+  limit: number,
+  options?: { pinned?: boolean }
+) {
   const { bots, accounts } = useBotStore.getState()
   const usedNames = new Set<string>()
   const members: RoomMember[] = [...new Set(ids)].map((id) => {
@@ -768,7 +1309,8 @@ export function addRoom(title: string, ids: string[], mode: CollabRoom['mode'], 
   if (!Number.isInteger(limit) || limit < 1 || limit > 24) throw new Error('轮数应为 1–24')
   const room: CollabRoom = {
     id: createId('room'),
-    title: title.trim() || members.map((m) => m.name).join(' · '),
+    title: title.trim() || DEFAULT_THREAD_TITLE,
+    ...(options?.pinned !== undefined ? { pinned: Boolean(options.pinned) } : {}),
     members,
     messages: [],
     mode,
@@ -777,6 +1319,55 @@ export function addRoom(title: string, ids: string[], mode: CollabRoom['mode'], 
     createdAt: Date.now()
   }
   useRooms.setState((s) => ({ rooms: [...s.rooms, room] }))
+  syncTeamRoomRosterIfNeeded(room)
+  return room
+}
+
+/**
+ * Starts a fresh thread using either an existing room's squad (members, mode,
+ * coordinatorId, limit) or an explicit list of bot IDs. Defaults to unpinned
+ * with `'Team Thread'` so the first human prompt auto-titles it cleanly.
+ */
+export function createRoomFromSquad(
+  sourceRoomIdOrBotIds: string | readonly string[],
+  options?: {
+    title?: string
+    mode?: CollabRoom['mode']
+    limit?: number
+    pinned?: boolean
+  }
+): CollabRoom {
+  if (Array.isArray(sourceRoomIdOrBotIds)) {
+    return addRoom(
+      options?.title ?? '',
+      [...sourceRoomIdOrBotIds],
+      options?.mode ?? 'auto',
+      options?.limit ?? 8,
+      options?.pinned !== undefined ? { pinned: options.pinned } : undefined
+    )
+  }
+  const source = roomById(sourceRoomIdOrBotIds as string)
+  if (!source) throw new Error('未找到该群聊')
+  const mode = options?.mode ?? source.mode
+  const limit = options?.limit ?? source.limit
+  if (!Number.isInteger(limit) || limit < 1 || limit > 24) throw new Error('轮数应为 1–24')
+  const room: CollabRoom = {
+    id: createId('room'),
+    title: options?.title?.trim() || DEFAULT_THREAD_TITLE,
+    ...(options?.pinned !== undefined ? { pinned: Boolean(options.pinned) } : {}),
+    members: source.members.map((m) => ({
+      ...m,
+      ...freshRoomSession(m.platform)
+    })),
+    messages: [],
+    mode,
+    limit,
+    brief: '',
+    ...(source.coordinatorId ? { coordinatorId: source.coordinatorId } : {}),
+    createdAt: Date.now()
+  }
+  useRooms.setState((s) => ({ rooms: [...s.rooms, room] }))
+  syncTeamRoomRosterIfNeeded(room)
   return room
 }
 
@@ -801,6 +1392,7 @@ export function branchRoom(
   const branched = createBranchedRoom(parent, messageId, { title })
   if (!branched) return undefined
   useRooms.setState((s) => ({ rooms: [...s.rooms, branched] }))
+  syncTeamRoomRosterIfNeeded(branched)
   return branched
 }
 
@@ -850,6 +1442,7 @@ export function removeMember(roomId: string, botId: string): { ok: boolean; erro
     errors: { ...s.errors, [roomId]: undefined },
     roundLimitPauses: { ...s.roundLimitPauses, [roomId]: undefined }
   }))
+  syncTeamRoomRosterIfNeeded(roomById(roomId))
   return { ok: true }
 }
 
@@ -906,6 +1499,7 @@ export function addMemberToRoom(roomId: string, botId: string): { ok: boolean; e
     errors: { ...s.errors, [roomId]: undefined },
     roundLimitPauses: { ...s.roundLimitPauses, [roomId]: undefined }
   }))
+  syncTeamRoomRosterIfNeeded(roomById(roomId))
   return { ok: true }
 }
 
@@ -973,6 +1567,8 @@ export function moveMemberToRoom(
       [targetRoomId]: undefined
     }
   }))
+  syncTeamRoomRosterIfNeeded(roomById(sourceRoomId))
+  syncTeamRoomRosterIfNeeded(roomById(targetRoomId))
   return { ok: true }
 }
 
@@ -1079,7 +1675,11 @@ function isAccountBusyInStore(accountId: string): boolean {
   return state.bots.some((b) => b.activeAccountId === accountId && state.typing[b.id])
 }
 
-type RoomIncomingReply = Pick<IncomingMessage, 'text' | 'media' | 'agentId' | 'sessionId'>
+type RoomIncomingReply = Pick<IncomingMessage, 'text' | 'media' | 'richWidgets' | 'widgets' | 'tools' | 'agentId' | 'sessionId' | 'turnLifecycle'>
+
+function hasIncomingReplyContent(m: Pick<RoomIncomingReply, 'text' | 'media' | 'richWidgets' | 'widgets'>): boolean {
+  return Boolean(m.text.trim() || m.media?.length || m.richWidgets?.length || m.widgets?.length)
+}
 
 function collectRoomReply(incoming: Iterable<RoomIncomingReply>, member: RoomMember, sessionId?: string) {
   const messages = [...incoming]
@@ -1088,15 +1688,42 @@ function collectRoomReply(incoming: Iterable<RoomIncomingReply>, member: RoomMem
   const bubbles = messages.filter((m) => m.text.trim()).map((m) => cleanRoomReplyText(m.text))
   const text = bubbles.filter((b) => b !== '').join('\n\n')
   const media = [...new Map(messages.flatMap((m) => (m.media ?? []).map((part) => [part.path, part] as const))).values()]
-  const sourceMessage = messages.find((m) => m.media?.length ||
-    (member.platform === 'grok' && /grok(?:att|store|doc):\/\//i.test(m.text)))
+  const richWidgetsByKey = new Map<string, NonNullable<RoomIncomingReply['richWidgets']>[number]>()
+  const widgetsByKey = new Map<string, NonNullable<RoomIncomingReply['widgets']>[number]>()
+  const toolsByKey = new Map<string, NonNullable<RoomIncomingReply['tools']>[number]>()
+  let richIdx = 0
+  let optIdx = 0
+  let toolIdx = 0
+  for (const m of messages) {
+    for (const w of m.richWidgets ?? []) {
+      const key = w.widgetId ? `${w.kind}:${w.widgetId}` : `idx:${richIdx++}`
+      richWidgetsByKey.set(key, w)
+    }
+    for (const w of m.widgets ?? []) {
+      const key = w.widgetId ? `opt:${w.widgetId}` : `idx:${optIdx++}`
+      widgetsByKey.set(key, w)
+    }
+    for (const tool of m.tools ?? []) {
+      const key = tool.id ? `tool:${tool.id}` : `idx:${toolIdx++}`
+      toolsByKey.set(key, tool)
+    }
+  }
+  const richWidgets = [...richWidgetsByKey.values()]
+  const widgets = [...widgetsByKey.values()]
+  const tools = [...toolsByKey.values()]
+  const sourceMessage = messages.find((m) =>
+    m.media?.length ||
+    m.richWidgets?.length ||
+    m.widgets?.length ||
+    (member.platform === 'grok' && /grok(?:att|store|doc):\/\//i.test(m.text))
+  )
   const mediaSource = sourceMessage ? {
     accountId: member.accountId,
     platform: member.platform,
     agentId: sourceMessage?.agentId ?? member.agentId,
     sessionId: sourceMessage?.sessionId ?? sessionId
   } : undefined
-  return { text, media, mediaSource }
+  return { text, media, richWidgets, widgets, tools, mediaSource }
 }
 
 async function memberReply(
@@ -1146,12 +1773,15 @@ async function memberReply(
   }
   activeAccounts.add(lockKey)
   const conversationId = 'room-turn-' + createId('turn')
+  if (room.mode === 'team' && !room.coordinatorId && room.board) pendingLateRoomReplies.set(conversationId, {
+    roomId: room.id, botId: member.botId, accountId: member.accountId, taskId: room.board.taskId, sessionId: member.sessionId
+  })
   let accepted = false
   let dispatched = false
   let sessionId = member.sessionId
   const replies = new Map<string, RoomIncomingReply>()
   const unsubscribe = adapter.onMessage((m) => {
-    if (m.conversationId === conversationId && m.accountId === member.accountId && (m.text.trim() || m.media?.length)) {
+    if (m.conversationId === conversationId && m.accountId === member.accountId && hasIncomingReplyContent(m)) {
       replies.set(m.id, m)
       if (m.sessionId && !sessionId) sessionId = m.sessionId
     }
@@ -1160,16 +1790,39 @@ async function memberReply(
   const publishLiveReply = () => {
     const draft = collectRoomReply(live.values(), member, sessionId)
     emitRoomRun({ type: 'activity', roomId: room.id, botId: member.botId })
-    useRooms.setState((s) => ({ liveReplies: { ...s.liveReplies, [room.id]: live.size
-      ? { id: postId, author: member.name, authorBotId: member.botId, ...draft }
-      : undefined } }))
+    useRooms.setState((s) => ({
+      liveReplies: {
+        ...s.liveReplies,
+        [room.id]: live.size
+          ? {
+              id: postId,
+              author: member.name,
+              authorBotId: member.botId,
+              text: draft.text,
+              media: draft.media,
+              mediaSource: draft.mediaSource,
+              ...(draft.richWidgets.length ? { richWidgets: draft.richWidgets } : {}),
+              ...(draft.widgets.length ? { widgets: draft.widgets } : {}),
+              ...(draft.tools.length ? { tools: draft.tools } : {})
+            }
+          : undefined
+      }
+    }))
   }
   const unsubscribeLive = member.platform === 'grok' ? getBridge()?.grok?.onEvent?.((event) => {
     if (signal.aborted || event.type !== 'stream' || event.conversationId !== conversationId ||
         event.accountId !== member.accountId || (member.agentId && event.agentId !== member.agentId)) return
     const text = stripFinalPrefix(event.text)
-    if (text.trim() || event.media?.length) {
-      live.set(event.messageId, { text, media: event.media, agentId: event.agentId, sessionId: event.sessionId })
+    if (text.trim() || event.media?.length || event.richWidgets?.length || event.widgets?.length) {
+      live.set(event.messageId, {
+        text,
+        media: event.media,
+        richWidgets: event.richWidgets,
+        widgets: event.widgets,
+        tools: event.tools,
+        agentId: event.agentId,
+        sessionId: event.sessionId
+      })
     } else if (!live.delete(event.messageId)) {
       return
     }
@@ -1180,13 +1833,68 @@ async function memberReply(
     const eventSessionId = (event as { sessionId?: string }).sessionId
     if (eventSessionId && !sessionId) sessionId = eventSessionId
     const text = stripFinalPrefix(event.text)
-    if (text.trim() || event.media?.length) {
-      live.set(event.messageId, { text, media: event.media, sessionId: eventSessionId })
+    if (text.trim() || event.media?.length || event.richWidgets?.length || event.widgets?.length) {
+      live.set(event.messageId, {
+        text,
+        media: event.media,
+        richWidgets: event.richWidgets,
+        widgets: event.widgets,
+        tools: event.tools,
+        sessionId: eventSessionId
+      })
     } else if (!live.delete(event.messageId)) {
       return
     }
     publishLiveReply()
   }) : undefined
+  const unsubscribeAdapter = adapter.subscribe?.((event) => {
+    if (signal.aborted) return
+    if (event.type === 'message_delta') {
+      if (event.accountId !== member.accountId) return
+      const matchesConv = event.conversationId === conversationId
+      const matchesSession = Boolean(sessionId && event.sessionId && event.sessionId === sessionId)
+      if (!matchesConv && !matchesSession) return
+      if (event.sessionId && !sessionId) sessionId = event.sessionId
+      const text = stripFinalPrefix(event.text)
+      if (text.trim() || event.media?.length || event.richWidgets?.length || event.widgets?.length || event.tools?.length) {
+        live.set(event.messageId, {
+          text,
+          media: event.media,
+          richWidgets: event.richWidgets,
+          widgets: event.widgets,
+          tools: event.tools,
+          sessionId: event.sessionId
+        })
+      } else if (!live.delete(event.messageId)) {
+        return
+      }
+      publishLiveReply()
+      return
+    }
+    if (event.type === 'activity') {
+      if (event.accountId !== member.accountId) return
+      if (sessionId && event.sessionId && event.sessionId !== sessionId) return
+      if (event.sessionId && !sessionId) sessionId = event.sessionId
+      const rawLabel = (event.activity.text || event.activity.code || '').trim()
+      const label = event.activity.busy && rawLabel && rawLabel !== 'idle' ? rawLabel : undefined
+      emitRoomRun({
+        type: 'activity',
+        roomId: room.id,
+        botId: member.botId,
+        ...(label && SAFE_ROOM_TOOL_NAME_RE.test(label) ? { summary: label } : {})
+      })
+      useRooms.setState((s) => {
+        const prev = s.turnProgress[room.id]
+        if (!prev || prev.activityLabel === label) return s
+        return {
+          turnProgress: {
+            ...s.turnProgress,
+            [room.id]: label ? { ...prev, activityLabel: label } : { turn: prev.turn, limit: prev.limit }
+          }
+        }
+      })
+    }
+  })
   let requestedSessionId: string | undefined
   const buildReply = (resolvedSessionId?: string) => {
     const incoming = [...replies.values()]
@@ -1195,7 +1903,7 @@ async function memberReply(
       : undefined
     const finalSessionId = rotatedIncoming || resolvedSessionId || sessionId
     const reply = collectRoomReply(incoming, member, finalSessionId)
-    if (!reply.text && !reply.media.length) return undefined
+    if (!reply.text && !reply.media.length && !reply.richWidgets.length && !reply.widgets.length) return undefined
     // Interpret a final marker from its own bubble while retaining earlier replies.
     // finalBubble is the *cleaned* tail bubble: collectRoomReply cleans each
     // bubble with the same function, so its length always matches the tail of
@@ -1206,14 +1914,24 @@ async function memberReply(
     // but cleans to '', and testing that raw tail with isFinal would miss a
     // [FINAL] marker on the real last bubble, leaving the round open.
     let cleanedTail: string | undefined
+    let lastBubble: RoomIncomingReply | undefined
     for (let idx = incoming.length - 1; idx >= 0; idx--) {
-      const cleaned = cleanRoomReplyText(incoming[idx]!.text)
-      if (cleaned) { cleanedTail = cleaned; break }
+      const candidate = incoming[idx]!
+      const cleaned = cleanRoomReplyText(candidate.text)
+      if (cleaned) {
+        cleanedTail = cleaned
+        lastBubble = candidate
+        break
+      }
+      if (!lastBubble && hasIncomingReplyContent(candidate)) {
+        lastBubble = candidate
+      }
     }
     const finalBubble = (member.platform === 'grok' || member.platform === 'meta-muse') &&
-      cleanedTail && isFinal(cleanedTail) && !isFinal(reply.text) ? cleanedTail : undefined
+      cleanedTail && cleanedTail !== reply.text && isFinal(cleanedTail) && !/^\[FINAL\](?:\s|$)/i.test(reply.text.trimStart()) ? cleanedTail : undefined
     const sessionRotated = Boolean(requestedSessionId && finalSessionId && finalSessionId !== requestedSessionId)
-    return { ...reply, finalBubble, sessionId: finalSessionId, hermesSessionKey, sessionRotated }
+    const progressOnly = lastBubble?.turnLifecycle === 'interim'
+    return { ...reply, finalBubble, progressOnly, sessionId: finalSessionId, hermesSessionKey, sessionRotated }
   }
   const hermesSessionKey = member.platform === 'hermes'
     ? member.hermesSessionKey || `${room.id}-${member.botId}` : undefined
@@ -1302,6 +2020,8 @@ async function memberReply(
     signal.addEventListener('abort', cancel, { once: true })
     dispatched = true
     requestedSessionId = sessionId
+    const pendingLate = pendingLateRoomReplies.get(conversationId)
+    if (pendingLate) pendingLate.sessionId = sessionId
     const receipt = await withTimeout(new Promise<SendReceipt>((resolve, reject) => {
       if (signal.aborted) {
         reject(signal.reason ?? new Error('Aborted'))
@@ -1344,26 +2064,39 @@ async function memberReply(
     const resolvedSessionId = receipt.sessionId || sessionId
     const reply = buildReply(resolvedSessionId)
     if (!reply) throw new RoomTurnError(NO_REPLY_ERROR, true)
+    if (room.mode === 'team' && !room.coordinatorId && reply.progressOnly && !/^\s*\[TOOL\]/i.test(reply.text)) {
+      if (reply.sessionId) update(room.id, (r) => ({ ...r, members: r.members.map((m) => m.botId === member.botId ? { ...m, sessionId: reply.sessionId } : m) }))
+      throw new RoomTurnError('Progress update received; awaiting result', true)
+    }
+    pendingLateRoomReplies.delete(conversationId)
     return reply
   } catch (error) {
     if (signal.aborted || error instanceof RoomTurnError || isSupersededTurnError(error)) throw error
+    if (pendingLateRoomReplies.get(conversationId)?.reply?.sessionId && !sessionId) {
+      sessionId = pendingLateRoomReplies.get(conversationId)!.reply!.sessionId
+      update(room.id, (r) => ({ ...r, members: r.members.map((m) => m.botId === member.botId ? { ...m, sessionId } : m) }))
+    }
     if (dispatched) {
       const completed = buildReply(sessionId)
       if (completed) {
         if (error instanceof SendTimeoutError) cancel()
+        pendingLateRoomReplies.delete(conversationId)
         return completed
       }
     }
     if (error instanceof SendTimeoutError) {
-      if (dispatched) cancel()
+      // An accepted cloud turn may still complete asynchronously; don't cancel it.
+      if (dispatched && !accepted && !(room.mode === 'team' && !room.coordinatorId)) cancel()
       throw new RoomTurnError(SEND_TIMEOUT_TEXT, accepted || dispatched)
     }
     // An adapter's 'no-reply' means the platform took the message even when onAccepted never fired.
     const delivered = accepted || (error instanceof AdapterError && error.code === 'no-reply')
     throw new RoomTurnError(error instanceof Error ? error.message : String(error), delivered)
   } finally {
+    if (signal.aborted) pendingLateRoomReplies.delete(conversationId)
     unsubscribe()
     unsubscribeLive?.()
+    unsubscribeAdapter?.()
     activeAccounts.delete(lockKey)
     signal.removeEventListener('abort', cancel)
   }
@@ -1556,6 +2289,7 @@ async function runRoomLoop(
       emitRoomRun({ type: 'phase', roomId: id, phase: 'connecting', botId: member.botId })
       useRooms.setState((s) => ({
         speakers: { ...s.speakers, [id]: member.name },
+        activeSpeakers: { ...s.activeSpeakers, [id]: [member.name] },
         turnProgress: { ...s.turnProgress, [id]: { turn: turn + 1, limit } }
       }))
       const postId = createId('post')
@@ -1637,7 +2371,7 @@ async function runRoomLoop(
           }
           emitRoomRun({ type: 'phase', roomId: id, phase: 'retrying', botId: member.botId })
           useRooms.setState((s) => ({
-            speakers: clearRoomSpeaker(s, id, member.name),
+            ...removeRoomActiveSpeakerPatch(s, id, member.name),
             liveReplies: { ...s.liveReplies, [id]: undefined }
           }))
           continue
@@ -1647,7 +2381,7 @@ async function runRoomLoop(
             options.onTurnSettled?.({ ok: false, accepted: true, failureKind: 'superseded' })
           }
           useRooms.setState((s) => ({
-            speakers: clearRoomSpeaker(s, id, member.name),
+            ...removeRoomActiveSpeakerPatch(s, id, member.name),
             liveReplies: { ...s.liveReplies, [id]: undefined }
           }))
           break
@@ -1675,7 +2409,7 @@ async function runRoomLoop(
         }
         useRooms.setState((s) => ({
           rooms: s.rooms.map((r) => r.id === id ? { ...r, messages: [...r.messages, notice] } : r),
-          speakers: clearRoomSpeaker(s, id, member.name),
+          ...removeRoomActiveSpeakerPatch(s, id, member.name),
           liveReplies: { ...s.liveReplies, [id]: undefined }
         }))
         if (isCoordinator) break
@@ -1699,7 +2433,8 @@ async function runRoomLoop(
       // Only slice by finalBubble when it is verifiably the tail of reply.text.
       const finalBubble = reply.finalBubble && reply.text.endsWith(reply.finalBubble)
         ? reply.finalBubble : undefined
-      const classified = classifyRoomReply(finalBubble ?? reply.text, member.botId, current.members, latest, reply.media.length > 0)
+      const hasRichPayload = reply.media.length > 0 || reply.richWidgets.length > 0 || reply.widgets.length > 0
+      const classified = classifyRoomReply(finalBubble ?? reply.text, member.botId, current.members, latest, hasRichPayload)
       const currentMembers = new Map(latest.members.map((m) => [m.botId, m]))
       const targets = classified.kind === 'post' ? classified.botIds : []
       const done = classified.kind === 'final'
@@ -1713,13 +2448,16 @@ async function runRoomLoop(
         author: member.name,
         authorBotId: member.botId,
         ...(done ? { final: true } : {}),
-        ...(toolRequest || (reply.media.length && !stripFinalPrefix(postText).trim()) ? { localOnly: true } : {}),
+        ...(toolRequest || (hasRichPayload && !stripFinalPrefix(postText).trim()) ? { localOnly: true } : {}),
         ...(reply.media.length ? { media: reply.media } : {}),
         ...(reply.mediaSource ? { mediaSource: reply.mediaSource } : {}),
+        ...(reply.richWidgets.length ? { richWidgets: reply.richWidgets } : {}),
+        ...(reply.widgets.length ? { widgets: reply.widgets } : {}),
+        ...(reply.tools.length ? { tools: reply.tools } : {}),
         text: postText,
         createdAt: Date.now()
       }
-      const appendPost = Boolean(post.text || post.media?.length || targets.length)
+      const appendPost = Boolean(post.text || post.media?.length || post.richWidgets?.length || post.widgets?.length || targets.length)
       const hasSession = Boolean(reply.sessionId || reply.hermesSessionKey)
       // A rotated/recreated upstream session starts empty: reset cursor so the next turn
       // re-seeds full framing, brief, and room memory instead of delta-only context.
@@ -1739,7 +2477,7 @@ async function runRoomLoop(
           messages: appendPost ? [...r.messages, post] : r.messages,
           members
         })) : r),
-        speakers: clearRoomSpeaker(s, id, member.name),
+        ...removeRoomActiveSpeakerPatch(s, id, member.name),
         liveReplies: { ...s.liveReplies, [id]: undefined }
       }))
       if (done) break
@@ -1799,6 +2537,7 @@ async function runRoomLoop(
       emitRoomRun({ type: 'end', roomId: id })
       useRooms.setState((s) => ({
         speakers: { ...s.speakers, [id]: undefined },
+        activeSpeakers: { ...s.activeSpeakers, [id]: undefined },
         liveReplies: { ...s.liveReplies, [id]: undefined },
         turnProgress: { ...s.turnProgress, [id]: undefined }
       }))
@@ -1877,6 +2616,10 @@ export async function continueRoom(id: string, extraRounds?: number): Promise<vo
   const limitOverride = typeof extraRounds === 'number' && Number.isFinite(extraRounds)
     ? Math.max(1, Math.min(24, Math.round(extraRounds)))
     : undefined
+  if (room.mode === 'team' && !room.coordinatorId) {
+    await continueRoomGoal(id)
+    return
+  }
   await runRoomLoop(id, run, queue, { limitOverride, pendingTool: pause?.pendingTool })
 }
 
@@ -1941,7 +2684,7 @@ export async function deliverQueuedRoomMemberTurn(
 export async function submitBrief(
   id: string,
   input: string,
-  { author = 'User', messageId = createId('post'), references = [], slackDestination, timeouts, scheduleId, onAccepted }: {
+  { author = 'User', messageId = createId('post'), references = [], slackDestination, timeouts, scheduleId, onAccepted, routingMode }: {
     author?: string
     messageId?: string
     references?: RoomReference[]
@@ -1949,12 +2692,62 @@ export async function submitBrief(
     timeouts?: RoomRunTimeouts
     scheduleId?: string
     onAccepted?: () => void
+    routingMode?: TeamRoutingMode
   } = {}
 ) {
   reconcileRooms(id)
   const room = roomById(id)
   const text = input.trim() || (references.length ? '请查看随附资料。' : '')
   if (!room || !text) return
+  if (room.mode === 'team' && !room.coordinatorId) {
+    setError(id)
+    if (room.members.length === 0) {
+      setError(id, '群聊没有可对话的成员')
+      return
+    }
+    const bridge = getTeamBridge()
+    if (!bridge) {
+      setError(id, 'Main-process team engine is not available')
+      return
+    }
+    const message: RoomMessage = {
+      id: messageId,
+      author,
+      text,
+      createdAt: Date.now(),
+      ...(references.length ? { references } : {}),
+      ...(scheduleId ? { scheduleId } : {})
+    }
+    update(id, (r) => {
+      const isFirstHuman =
+        isHumanRoomMessage(message) &&
+        !r.messages.some((m) => !m.notice && isHumanRoomMessage(m))
+      const derivedTitle =
+        isFirstHuman && isGenericRoomTitle(r.title, r.members)
+          ? deriveRoomTitleFromPrompt(input, 48, r.members)
+          : ''
+      return advanceRoomMemory({
+        ...r,
+        ...(derivedTitle ? { title: derivedTitle } : {}),
+        brief: routingMode === 'new_goal' || !r.brief ? text : r.brief,
+        finalId: undefined,
+        messages: r.messages.some((m) => m.id === message.id) ? r.messages : [...r.messages, message]
+      })
+    })
+    onAccepted?.()
+    await ensureTeamRosterSynced(roomById(id) ?? room)
+    const next = await bridge.sendIntent({
+      type: 'user_message',
+      roomId: id,
+      messageId,
+      author,
+      text,
+      ...(routingMode ? { routingMode } : {}),
+      ...(references.length ? { references } : {})
+    })
+    applyTeamEngineState(next)
+    return
+  }
   stopRoom(id)
   void useOutboxStore.getState().clearRoom(id).catch(() => undefined)
   setError(id)
@@ -1967,7 +2760,26 @@ export async function submitBrief(
     ...(scheduleId ? { scheduleId } : {})
   }
   try {
-    update(id, (r) => advanceRoomMemory({ ...r, brief: text, finalId: undefined, messages: [...r.messages, message] }))
+    update(id, (r) => {
+      const isFirstHuman =
+        isHumanRoomMessage(message) &&
+        !r.messages.some((m) => !m.notice && isHumanRoomMessage(m))
+      const derivedTitle =
+        isFirstHuman && isGenericRoomTitle(r.title, r.members)
+          ? deriveRoomTitleFromPrompt(input, 48, r.members)
+          : ''
+      return advanceRoomMemory({
+        ...r,
+        ...(derivedTitle ? { title: derivedTitle } : {}),
+        brief: text,
+        finalId: undefined,
+        messages: [...r.messages, message]
+      })
+    })
+    if (room.members.length === 0) {
+      setError(id, '群聊没有可对话的成员')
+      return
+    }
     const coordinator = room.members.find((m) => m.botId === room.coordinatorId)
     const initial = coordinator ? [coordinator] : mentions(text, room.members)
     if (!initial.length && room.mode === 'auto') {
@@ -1980,10 +2792,6 @@ export async function submitBrief(
       if (first) initial.push(first)
     }
     const queue: QueuedRoomTurn[] = initial.map((member) => ({ member, trigger: message }))
-    if (room.members.length === 0) {
-      setError(id, '群聊没有可对话的成员')
-      return
-    }
     if (!queue.length && room.mode === 'manual') {
       setError(
         id,
@@ -2001,6 +2809,7 @@ export async function submitBrief(
       emitRoomRun({ type: 'end', roomId: id })
       useRooms.setState((s) => ({
         speakers: { ...s.speakers, [id]: undefined },
+        activeSpeakers: { ...s.activeSpeakers, [id]: undefined },
         liveReplies: { ...s.liveReplies, [id]: undefined },
         turnProgress: { ...s.turnProgress, [id]: undefined }
       }))

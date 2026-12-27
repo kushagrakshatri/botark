@@ -6,7 +6,8 @@ import { useDsBotSecretsStore } from "@/store/dsBotSecretsStore"
 import { usePeerSelection } from "@/services/peerSelection"
 import { HISTORY_POLL_INTERVAL_MS, historyRefreshCoordinator, type HistoryRefreshReason } from "@/store/historyRefresh"
 import { replyWatchdog as watchdog } from "@/store/replyWatchdog"
-import { appendSpontaneousBotMessage } from "@/rooms/roomStore"
+import { appendSpontaneousBotMessage, forwardCorrelatedRoomReply, touchBackgroundBoardItem } from "@/rooms/roomStore"
+import { forwardLateTeamAdapterMessage, forwardTeamHeartbeat } from "@/rooms/teamEngineView"
 import { notifyBotReply } from "@/services/desktopNotifications"
 import type { Bot } from "@/types"
 
@@ -69,12 +70,36 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
   switch (event.type) {
     case "message": {
       const message = event.message
+      const roomPayload =
+        message.media?.length || message.widgets?.length || message.richWidgets?.length
+          ? {
+              ...(message.media?.length ? { media: message.media } : {}),
+              ...(message.widgets?.length ? { widgets: message.widgets } : {}),
+              ...(message.richWidgets?.length ? { richWidgets: message.richWidgets } : {})
+            }
+          : undefined
+      if (
+        forwardLateTeamAdapterMessage({
+          accountId,
+          sessionId: message.sessionId,
+          conversationId: message.conversationId,
+          messageId: message.id,
+          text: message.text,
+          turnLifecycle: message.turnLifecycle,
+          media: message.media,
+          widgets: message.widgets,
+          richWidgets: message.richWidgets,
+          tools: message.tools
+        })
+      ) break
+      if (message.conversationId?.startsWith("team-turn-")) break
+      if (forwardCorrelatedRoomReply(accountId, message.sessionId, message.text, message.id, message.conversationId, roomPayload)) break
       const bot = getEventBot(store.bots, accountId, message.conversationId, message.sessionId)
       if (!bot) return
       watchdog.touch(bot.id)
       const forwardToRooms = shouldForwardSpontaneousMessage(store, bot, message)
       store.receiveMessage({ ...message, conversationId: bot.id })
-      if (forwardToRooms) appendSpontaneousBotMessage(bot.id, message.text, message.id)
+      if (forwardToRooms) appendSpontaneousBotMessage(bot.id, message.text, message.id, message.sessionId ? { sessionId: message.sessionId } : undefined, roomPayload)
       notifyBotReply(bot, message)
       break
     }
@@ -94,6 +119,8 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
       store.setAccountStatus(event.accountId, event.status, event.detail)
       break
     case "message_delta": {
+      touchBackgroundBoardItem(accountId, event.sessionId)
+      forwardTeamHeartbeat(accountId, event.sessionId)
       const bot = getEventBot(store.bots, accountId, event.conversationId, event.sessionId)
       if (!bot) return
       watchdog.touch(bot.id)
@@ -126,6 +153,10 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
       store.setAccountStatus(event.accountId, event.signedIn ? "online" : "offline")
       break
     case "activity": {
+      if (event.activity.busy) {
+        touchBackgroundBoardItem(accountId, event.sessionId)
+        forwardTeamHeartbeat(accountId, event.sessionId, event.activity.text || event.activity.code || undefined)
+      }
       const targets = store.bots.filter((bot) => bot.activeAccountId === accountId &&
         (!event.sessionId || !bot.activeSessionId || bot.activeSessionId === event.sessionId))
       if (!targets.length) return
@@ -210,6 +241,10 @@ export function startAdapterBridge(): () => void {
           return eligible.filter((b) => !b.selectedAgentId)
         }
         if (event.type === "activity") {
+          if (event.busy) {
+            touchBackgroundBoardItem(event.accountId, event.sessionId)
+            forwardTeamHeartbeat(event.accountId, event.sessionId, event.activityText || event.activityCode || undefined)
+          }
           const targets = matchGrokBots(event.accountId, event.agentId, event.sessionId)
           if (!targets.length) return
           store.setActivity(
@@ -255,6 +290,44 @@ export function startAdapterBridge(): () => void {
           return
         }
         if (event.type === "stream") {
+          if (!event.done) {
+            touchBackgroundBoardItem(event.accountId, event.sessionId)
+            forwardTeamHeartbeat(event.accountId, event.sessionId)
+          }
+          const roomPayload =
+            event.media?.length || event.widgets?.length || event.richWidgets?.length
+              ? {
+                  ...(event.media?.length ? { media: event.media } : {}),
+                  ...(event.widgets?.length ? { widgets: event.widgets } : {}),
+                  ...(event.richWidgets?.length ? { richWidgets: event.richWidgets } : {})
+                }
+              : undefined
+          if (
+            event.done &&
+            (event.text || roomPayload) &&
+            forwardLateTeamAdapterMessage({
+              accountId: event.accountId,
+              sessionId: event.sessionId,
+              conversationId: event.conversationId,
+              messageId: event.messageId,
+              text: event.text || "",
+              turnLifecycle: "completed",
+              media: event.media,
+              widgets: event.widgets,
+              richWidgets: event.richWidgets,
+              tools: event.tools
+            })
+          ) {
+            return
+          }
+          if (event.conversationId?.startsWith("team-turn-")) return
+          if (
+            event.done &&
+            (event.text || roomPayload) &&
+            forwardCorrelatedRoomReply(event.accountId, event.sessionId, event.text || "", event.messageId, event.conversationId, roomPayload)
+          ) {
+            return
+          }
           // Route strictly to `(accountId, selectedAgentId)` or explicit `conversationId`
           const targets = event.conversationId
             ? store.bots.filter(

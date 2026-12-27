@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Icon
@@ -63,6 +64,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.service.LocalNotificationPoster
 import com.qybaihe.botark.service.VisibleScreen
+import com.qybaihe.botark.ui.components.ArtifactPreviewSheet
 import com.qybaihe.botark.ui.screens.AddBotPickerSheet
 import com.qybaihe.botark.ui.screens.AddHermesDialog
 import com.qybaihe.botark.ui.screens.AddStandaloneWebBotSheet
@@ -70,6 +72,7 @@ import com.qybaihe.botark.ui.screens.ApprovalsScreen
 import com.qybaihe.botark.ui.screens.BotListScreen
 import com.qybaihe.botark.ui.screens.ChatScreen
 import com.qybaihe.botark.ui.screens.CreateRoomSheet
+import com.qybaihe.botark.ui.screens.HomeScreen
 import com.qybaihe.botark.ui.screens.QRScannerSheet
 import com.qybaihe.botark.ui.screens.RoomChatScreen
 import com.qybaihe.botark.ui.screens.RoomsScreen
@@ -82,6 +85,7 @@ import com.qybaihe.botark.ui.theme.BotArkTheme
 import com.qybaihe.botark.viewmodel.BotArkViewModel
 
 enum class MainTab(val label: String, val icon: ImageVector) {
+    HOME(tr("首页"), Icons.Rounded.Home),
     CHATS(tr("对话"), Icons.Rounded.ChatBubble),
     ROOMS(tr("协作群"), Icons.Rounded.Groups),
     APPROVALS(tr("审批"), Icons.Rounded.VerifiedUser),
@@ -183,6 +187,7 @@ class MainActivity : ComponentActivity() {
 }
 
 private fun NavTab.toMainTab(): MainTab = when (this) {
+    NavTab.HOME -> MainTab.HOME
     NavTab.CHATS -> MainTab.CHATS
     NavTab.ROOMS -> MainTab.ROOMS
     NavTab.APPROVALS -> MainTab.APPROVALS
@@ -239,7 +244,7 @@ private fun BotArkRoot(
         onResult = onNotificationPermissionResult
     )
 
-    var currentTab by remember { mutableStateOf(MainTab.CHATS) }
+    var currentTab by remember { mutableStateOf(MainTab.HOME) }
     var activeBotId by remember { mutableStateOf<String?>(null) }
     var activeRoomId by remember { mutableStateOf<String?>(null) }
     var showScanner by remember { mutableStateOf(false) }
@@ -306,8 +311,26 @@ private fun BotArkRoot(
                     onStop = { bot -> viewModel.stopGeneration(bot) },
                     onNewSession = { bot -> viewModel.startNewSession(bot) },
                     onDecideApproval = { item, dec -> viewModel.decideApproval(item, dec) },
+                    onDeleteBot = { bot ->
+                        viewModel.deleteBot(bot.id) {
+                            if (activeBotId == bot.id) activeBotId = null
+                        }
+                    },
                     onExportTranscript = { id, format, onResult ->
                         viewModel.exportBotTranscript(id, format, onResult)
+                    },
+                    onOpenArtifactPreview = { provider, accountId, path, artifactId, name, mimeType, inlineText, inlineHtml, title ->
+                        viewModel.openFileArtifactPreview(
+                            provider = provider,
+                            accountId = accountId,
+                            path = path,
+                            artifactId = artifactId,
+                            name = name,
+                            mimeType = mimeType,
+                            inlineText = inlineText,
+                            inlineHtml = inlineHtml,
+                            title = title
+                        )
                     }
                 )
             }
@@ -322,12 +345,112 @@ private fun BotArkRoot(
                 onSendConclusion = { roomId, messageId, onSent ->
                     viewModel.sendConclusionToParent(roomId, messageId, onSent)
                 },
+                onContinueGoal = { viewModel.continueRoomGoal(it) },
+                onMarkGoalDone = { viewModel.markRoomGoalDone(it) },
+                onStartQuickTeamThread = { memberIds ->
+                    viewModel.startQuickTeamThread(memberBotIds = memberIds) { newRoomId ->
+                        currentTab = MainTab.ROOMS
+                        activeRoomId = newRoomId
+                    }
+                },
+                onTogglePinRoom = { roomId, pinned -> viewModel.toggleRoomPinned(roomId, pinned) },
+                onRenameRoom = { roomId, newTitle -> viewModel.renameRoom(roomId, newTitle) },
+                onDeleteRoom = { roomId ->
+                    viewModel.deleteRoom(roomId) {
+                        if (activeRoomId == roomId) activeRoomId = null
+                    }
+                },
                 onExportTranscript = { id, format, onResult ->
                     viewModel.exportRoomTranscript(id, format, onResult)
+                },
+                onOpenArtifactPreview = { provider, accountId, path, artifactId, name, mimeType, inlineText, inlineHtml, title ->
+                    viewModel.openFileArtifactPreview(
+                        provider = provider,
+                        accountId = accountId,
+                        path = path,
+                        artifactId = artifactId,
+                        name = name,
+                        mimeType = mimeType,
+                        inlineText = inlineText,
+                        inlineHtml = inlineHtml,
+                        title = title
+                    )
                 }
             )
         } else {
             when (currentTab) {
+                MainTab.HOME -> HomeScreen(
+                    state = state,
+                    onOpenBot = { botId ->
+                        activeRoomId = null
+                        currentTab = MainTab.CHATS
+                        activeBotId = botId
+                    },
+                    onOpenApprovals = {
+                        activeBotId = null
+                        activeRoomId = null
+                        currentTab = MainTab.APPROVALS
+                    },
+                    onOpenLiveRuns = {
+                        activeBotId = null
+                        activeRoomId = null
+                        currentTab = if (state.liveRuns.isNotEmpty() && state.liveRuns.all { it.isRoom }) {
+                            MainTab.ROOMS
+                        } else {
+                            MainTab.CHATS
+                        }
+                    },
+                    onOpenScanner = { showScanner = true },
+                    onOpenSync = { currentTab = MainTab.SYNC },
+                    onReconnect = { viewModel.reconnectDesktop() },
+                    onRefreshSurfaces = { section -> viewModel.refreshSurfaces(section) },
+                    onExecuteIdeaCard = { accountId, ideaCardId ->
+                        viewModel.executeIdeaCard(accountId, ideaCardId)
+                    },
+                    onHarkCardAction = { accountId, botId, cardId, kind, prompt ->
+                        viewModel.runHarkCardAction(accountId, botId, cardId, kind, prompt)
+                    },
+                    onRunHarkPanelApp = { accountId, cardId, action, input ->
+                        viewModel.runHarkPanelApp(accountId, cardId, action, input)
+                    },
+                    onFetchHarkStyleSheet = { url ->
+                        viewModel.fetchHarkStyleSheet(url)
+                    },
+                    onPreviewArtifact = { item, fallbackAccountId ->
+                        viewModel.openArtifactPreview(item, fallbackAccountId)
+                    },
+                    onMuseFeedAction = { accountId, kind, unitId, reaction, prompt, ideaId, feedback, onSuccess ->
+                        viewModel.runMuseFeedAction(
+                            accountId = accountId,
+                            kind = kind,
+                            unitId = unitId,
+                            reaction = reaction,
+                            prompt = prompt,
+                            ideaId = ideaId,
+                            feedback = feedback,
+                            onSuccess = onSuccess
+                        )
+                    },
+                    onDiscussFeedItem = { title, summary, url ->
+                        viewModel.discussFeedItemWithTeam(title = title, summary = summary, url = url) { newRoomId ->
+                            activeBotId = null
+                            currentTab = MainTab.ROOMS
+                            activeRoomId = newRoomId
+                        }
+                    },
+                    onToggleGrokSchedule = { accountId, agentId, automationId, isEnabled, isRoutine ->
+                        viewModel.toggleGrokSchedule(
+                            accountId = accountId,
+                            agentId = agentId,
+                            automationId = automationId,
+                            isEnabled = isEnabled,
+                            isRoutine = isRoutine
+                        )
+                    },
+                    onUpdateDotGoal = { accountId, goal, onSaved ->
+                        viewModel.updateDotGoal(accountId = accountId, goal = goal, onSaved = onSaved)
+                    }
+                )
                 MainTab.CHATS -> BotListScreen(
                     state = state,
                     onOpenBot = { activeBotId = it },
@@ -335,6 +458,11 @@ private fun BotArkRoot(
                     onOpenAddPicker = { showAddPicker = true },
                     onPickPlatform = handlePickPlatform,
                     onReconnect = { viewModel.reconnectDesktop() },
+                    onDeleteBot = { bot ->
+                        viewModel.deleteBot(bot.id) {
+                            if (activeBotId == bot.id) activeBotId = null
+                        }
+                    },
                     onOpenRoom = { roomId ->
                         activeBotId = null
                         currentTab = MainTab.ROOMS
@@ -348,6 +476,19 @@ private fun BotArkRoot(
                     onOpenScanner = { showScanner = true },
                     onReconnect = { viewModel.reconnectDesktop() },
                     onOpenCreateRoom = { showCreateRoom = true },
+                    onStartQuickTeamThread = { memberIds ->
+                        viewModel.startQuickTeamThread(memberBotIds = memberIds) { newRoomId ->
+                            currentTab = MainTab.ROOMS
+                            activeRoomId = newRoomId
+                        }
+                    },
+                    onTogglePinRoom = { roomId, pinned -> viewModel.toggleRoomPinned(roomId, pinned) },
+                    onRenameRoom = { roomId, newTitle -> viewModel.renameRoom(roomId, newTitle) },
+                    onDeleteRoom = { roomId ->
+                        viewModel.deleteRoom(roomId) {
+                            if (activeRoomId == roomId) activeRoomId = null
+                        }
+                    },
                     onOpenBot = { botId ->
                         activeRoomId = null
                         currentTab = MainTab.CHATS
@@ -412,7 +553,7 @@ private fun BotArkRoot(
     if (showCreateRoom) {
         CreateRoomSheet(
             state = state,
-            onCreate = { title, goal, memberIds, mode, turnLimit, clientRequestId, _, onError ->
+            onCreate = { title, goal, memberIds, mode, turnLimit, pinned, clientRequestId, _, onError ->
                 viewModel.createRoom(
                     title = title,
                     goal = goal,
@@ -420,6 +561,7 @@ private fun BotArkRoot(
                     mode = mode,
                     turnLimit = turnLimit,
                     clientRequestId = clientRequestId,
+                    pinned = pinned,
                     onSuccess = { roomId ->
                         showCreateRoom = false
                         currentTab = MainTab.ROOMS
@@ -428,6 +570,7 @@ private fun BotArkRoot(
                     onError = onError
                 )
             },
+            onSaveDefaultSquad = { botIds -> viewModel.saveDefaultSquad(botIds) },
             onDismiss = { if (!state.creatingRoom) showCreateRoom = false }
         )
     }
@@ -461,6 +604,14 @@ private fun BotArkRoot(
             onDismiss = { pendingWebPlatform = null }
         )
     }
+
+    state.artifactPreview?.let { previewState ->
+        ArtifactPreviewSheet(
+            state = previewState,
+            onDismiss = { viewModel.dismissArtifactPreview() },
+            onRetry = { viewModel.retryArtifactPreview() }
+        )
+    }
 }
 
 @Composable
@@ -472,7 +623,7 @@ private fun FloatingObsidianDock(
     val palette = ArkColors.current
 
     Row(
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .shadow(18.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.28f))
@@ -487,13 +638,13 @@ private fun FloatingObsidianDock(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier
                     .height(40.dp)
                     .clip(CircleShape)
                     .background(if (active) palette.porcelain else Color.Transparent)
                     .clickable { onSelect(tab) }
-                    .padding(horizontal = if (active) 16.dp else 14.dp)
+                    .padding(horizontal = if (active) 13.dp else 11.dp)
             ) {
                 Box(contentAlignment = Alignment.TopEnd) {
                     Icon(

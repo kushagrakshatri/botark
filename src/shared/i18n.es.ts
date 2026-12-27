@@ -3070,4 +3070,12 @@ export const ES: Record<string, string> = {
   "liveRunsOverview.jump": "Ir a",
   "liveRunsOverview.targetMissing": "Esta conversación o sala ya no existe.",
   "liveRunsOverview.refresh": "Actualizar",
+  "Local loopback auto-start (127.0.0.1)": "Inicio automático en loopback local (127.0.0.1)",
+  "Automatically start on a fixed 127.0.0.1 port when BotArk launches, running persistently with no idle disconnect for local MCP clients such as Hermes.": "Inicia automáticamente en un puerto fijo de 127.0.0.1 al abrir BotArk y se ejecuta de forma persistente sin desconexión por inactividad para clientes MCP locales como Hermes.",
+  "Loopback port": "Puerto loopback",
+  "Save port": "Guardar puerto",
+  "Valid range: 1024–65535 (default 19473).": "Rango válido: 1024–65535 (predeterminado: 19473).",
+  "Port must be an integer between 1024 and 65535.": "El puerto debe ser un número entero entre 1024 y 65535.",
+  "Configured local loopback URL — auto-starts on launch or click Enable connector now.": "URL de loopback local configurada: se inicia automáticamente al abrir la aplicación o haz clic en Activar conector ahora.",
+  "Select at least one BotArk agent below before enabling the connector.": "Selecciona al menos un agente de BotArk abajo antes de activar el conector.",
 }

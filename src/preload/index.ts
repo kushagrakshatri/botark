@@ -1,4 +1,13 @@
 import {
+  TEAM_ENGINE_CHANNELS,
+  type TeamAdapterCallbackEvent,
+  type TeamCancelTurnCommand,
+  type TeamExecuteTurnCommand,
+  type TeamMemberInfo,
+  type TeamRoomState,
+  type TeamUserIntent
+} from '@shared/teamEngine'
+import {
   CREDENTIAL_VAULT_CHANNEL,
   CREDENTIAL_VAULT_DECISIONS_CHANGED_CHANNEL,
   CREDENTIAL_VAULT_OPEN_WEB_SESSION_CHANNEL,
@@ -649,6 +658,176 @@ const bridge: BotHubBridge = {
       }
       ipcRenderer.on(MOBILE_SYNC_CHANNELS.exportTranscriptCommand, handler)
       return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.exportTranscriptCommand, handler)
+    },
+    onSurfacesCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileSurfacesCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileSurfacesResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not load agent surfaces'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.surfacesCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.surfacesCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.surfacesCommand, handler)
+    },
+    onExecuteIdeaCardCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileExecuteIdeaCardCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileExecuteIdeaCardResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not execute the idea card'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.executeIdeaCardCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.executeIdeaCardCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.executeIdeaCardCommand, handler)
+    },
+    onSurfaceFilePreviewCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileSurfaceFilePreviewCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileSurfaceFilePreviewResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not preview the file'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.surfaceFilePreviewCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.surfaceFilePreviewCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.surfaceFilePreviewCommand, handler)
+    },
+    onHarkCardActionCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileHarkCardActionCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileHarkCardActionResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not perform the Hark card action'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.harkCardActionCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.harkCardActionCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.harkCardActionCommand, handler)
+    },
+    onHarkPanelAppCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileHarkPanelAppCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileHarkPanelAppResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not invoke the Hark panel app'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.harkPanelAppCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.harkPanelAppCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.harkPanelAppCommand, handler)
+    },
+    onHarkStyleSheetCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileHarkStyleSheetCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileHarkStyleSheetResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not load the Hark stylesheet'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.harkStyleSheetCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.harkStyleSheetCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.harkStyleSheetCommand, handler)
+    },
+    onMuseFeedActionCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileMuseFeedActionCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileMuseFeedActionResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not perform the Muse feed action'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.museFeedActionCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.museFeedActionCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.museFeedActionCommand, handler)
+    },
+    onGrokScheduleToggleCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileGrokScheduleToggleCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileGrokScheduleToggleResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not toggle the Grok schedule'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.grokScheduleToggleCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.grokScheduleToggleCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.grokScheduleToggleCommand, handler)
+    },
+    onDotGoalCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileDotGoalCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileDotGoalResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not update the Dot goal'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.dotGoalCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.dotGoalCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.dotGoalCommand, handler)
+    },
+    onManageCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileManageCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileManageResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not complete the management action'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.manageCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.manageCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.manageCommand, handler)
     }
   },
   vault: {
@@ -658,6 +837,49 @@ const bridge: BotHubBridge = {
     deleteSecret: (key) => ipcRenderer.invoke(VAULT_CHANNELS.deleteSecret, key),
     clearAll: () => ipcRenderer.invoke(VAULT_CHANNELS.clearAll),
     hardenPermissions: () => ipcRenderer.invoke(VAULT_CHANNELS.hardenPermissions)
+  },
+  team: {
+    getState: (roomId: string) => ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.getState, roomId),
+    listStates: () => ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.listStates),
+    syncRoster: (roomId: string, members: TeamMemberInfo[], brief?: string) =>
+      ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.syncRoster, roomId, members, brief),
+    sendIntent: (intent: TeamUserIntent) => ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.intent, intent),
+    reportAdapterEvent: (event: TeamAdapterCallbackEvent) =>
+      ipcRenderer.send(TEAM_ENGINE_CHANNELS.adapterEvent, event),
+    ackExecuteTurn: (attemptId: string, result: { accepted: boolean; error?: string }) =>
+      ipcRenderer.send(TEAM_ENGINE_CHANNELS.executeTurnAck, attemptId, result),
+    notifyRendererReady: (mounted: boolean) =>
+      ipcRenderer.send(TEAM_ENGINE_CHANNELS.rendererReady, mounted),
+    updateAvailability: (unavailableKeys: string[]) =>
+      ipcRenderer.send(TEAM_ENGINE_CHANNELS.updateAvailability, unavailableKeys),
+    getConductorSettings: () => ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.getConductorSettings),
+    setConductorSettings: (settings) =>
+      ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.setConductorSettings, settings),
+    onStateChanged: (listener: (state: TeamRoomState) => void) => {
+      const handler = (_event: unknown, state: TeamRoomState) => listener(state)
+      ipcRenderer.on(TEAM_ENGINE_CHANNELS.stateChanged, handler)
+      return () => ipcRenderer.removeListener(TEAM_ENGINE_CHANNELS.stateChanged, handler)
+    },
+    onExecuteTurn: (listener: (cmd: TeamExecuteTurnCommand) => void) => {
+      const handler = (_event: unknown, cmd: TeamExecuteTurnCommand) => {
+        try {
+          listener(cmd)
+          ipcRenderer.send(TEAM_ENGINE_CHANNELS.executeTurnAck, cmd.attemptId, { accepted: true })
+        } catch (err) {
+          ipcRenderer.send(TEAM_ENGINE_CHANNELS.executeTurnAck, cmd.attemptId, {
+            accepted: false,
+            error: err instanceof Error ? err.message : String(err)
+          })
+        }
+      }
+      ipcRenderer.on(TEAM_ENGINE_CHANNELS.executeTurn, handler)
+      return () => ipcRenderer.removeListener(TEAM_ENGINE_CHANNELS.executeTurn, handler)
+    },
+    onCancelTurn: (listener: (cmd: TeamCancelTurnCommand) => void) => {
+      const handler = (_event: unknown, cmd: TeamCancelTurnCommand) => listener(cmd)
+      ipcRenderer.on(TEAM_ENGINE_CHANNELS.cancelTurn, handler)
+      return () => ipcRenderer.removeListener(TEAM_ENGINE_CHANNELS.cancelTurn, handler)
+    }
   },
   transcriptExport: {
     save: (request) => ipcRenderer.invoke(TRANSCRIPT_EXPORT_CHANNEL, request)

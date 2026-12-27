@@ -78,7 +78,7 @@ function fail(error: unknown): GrokRpcResponse {
 }
 
 const GROK_REPLY_SETTLE_MS = 12_000
-const GROK_ROOM_PROGRESS_GRACE_MS = 60_000
+const GROK_ROOM_PROGRESS_GRACE_MS = 600_000
 const GROK_REPLY_HISTORY_INTERVAL_MS = 4_000
 const GROK_REPLY_HISTORY_TIMEOUT_MS = 6_000
 const GROK_REPLY_HISTORY_MAX_PAGES = 8
@@ -111,11 +111,25 @@ interface GrokReplyBubble {
   media?: MuseMediaPartView[]
 }
 
-function isRoomProgressReply(bubble: GrokReplyBubble): boolean {
+const ROOM_PROGRESS_MAX_CHARS = 360
+const ROOM_PROGRESS_REJECT_RE =
+  /\[(?:FINAL|HANDOFF|TOOL|NEEDS[ _-]?YOU|DECISION|ARTIFACT|QUESTION)\]|(?:https?|grok(?:att|store|doc)):\/\/|\r?\n|已经|已完成|已生成|已整理|查到了|如下|见附件|\b(?:done|finished|confirmed|verified|sent|found|attached|here (?:is|are)|closed)\b/i
+const ROOM_PROGRESS_GERUND_VERBS =
+  '(?:working\\s+on|checking|looking(?:\\s+(?:into|at|up|for))?|searching|researching|submitting|setting\\s+up|reviewing|auditing|inspecting|tracing|verifying|investigating|pulling|gathering|analy[sz]ing|testing|building|packaging|staging|running|starting|preparing|drafting|retrying|fetching|opening|loading|reading|comparing|compiling|scheduling|creating|generating)'
+const ROOM_PROGRESS_BASE_VERBS =
+  '(?:work\\s+on|check|look(?:\\s+(?:into|at|up|for))?|search|research|submit|set\\s+up|review|audit|inspect|trace|verify|investigate|pull|gather|analy[sz]e|test|build|package|stage|run|start|prepare|draft|retry|fetch|open|load|read|compare|compile|schedule|create|generate)'
+const ROOM_PROGRESS_OPENING_RE = new RegExp(
+  `^(?:(?:ok(?:ay)?|sure|got it|copy that|roger|alright)[,.\\s—–-]+)?(?:${ROOM_PROGRESS_GERUND_VERBS}|on it|one moment|hang on|i(?:['’]m|\\s+am)\\s+(?:${ROOM_PROGRESS_GERUND_VERBS}|on it)|(?:let me|i(?:['’]ll|\\s+will))\\s+${ROOM_PROGRESS_BASE_VERBS})\\b`,
+  'i'
+)
+const ROOM_PROGRESS_ZH_RE =
+  /(?:我(?:先|来|会|将|这就|正在)|让我)[^。！？\n]{0,24}(?:查|搜|检索|整理|生成|制作|准备|撰写|导出|汇总)|稍(?:等|候)/
+
+export function isRoomProgressReply(bubble: GrokReplyBubble): boolean {
   const text = bubble.text.trim()
-  if (!text || text.length > 160 || bubble.media?.length || bubble.widgets?.length || bubble.richWidgets?.length) return false
-  if (/\[(?:FINAL|HANDOFF|TOOL)\]|(?:https?|grok(?:att|store|doc)):\/\/|\r?\n|已经|已完成|已生成|已整理|查到了|如下|见附件|\b(?:here (?:is|are)|attached|finished)\b/i.test(text)) return false
-  return /(?:我(?:先|来|会|将|这就|正在)|让我)[^。！？\n]{0,24}(?:查|搜|检索|整理|生成|制作|准备|撰写|导出|汇总)|稍(?:等|候)|\b(?:let me|i(?:['’]ll| will))\s+(?:check|look|search|prepare|gather|compile|create|generate|draft)\b/i.test(text)
+  if (!text || text.length > ROOM_PROGRESS_MAX_CHARS || bubble.media?.length || bubble.widgets?.length || bubble.richWidgets?.length) return false
+  if (ROOM_PROGRESS_REJECT_RE.test(text)) return false
+  return ROOM_PROGRESS_OPENING_RE.test(text) || ROOM_PROGRESS_ZH_RE.test(text)
 }
 
 export async function watchUntilReply(

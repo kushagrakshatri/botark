@@ -374,4 +374,81 @@ describe('RoomView round-limit continuation banner (#249)', () => {
     expect(status?.textContent).not.toContain('Members')
   })
 
+  it('renders team routing pills only in Team rooms with a board and updates placeholder per active pill', async () => {
+    const findByTestId = (node: TestNode, testId: string): TestNode | undefined => {
+      if (node.attributes?.['data-testid'] === testId) return node
+      for (const child of node.childNodes) {
+        const found = findByTestId(child, testId)
+        if (found) return found
+      }
+      return undefined
+    }
+    const findTag = (node: TestNode, tag: string): TestNode | undefined => {
+      if (node.nodeName === tag) return node
+      for (const child of node.childNodes) {
+        const found = findTag(child, tag)
+        if (found) return found
+      }
+      return undefined
+    }
+
+    // Auto room: pills must NOT render
+    root = createRoot(container as unknown as Element)
+    await act(async () => {
+      root!.render(createElement(RoomView, { id: 'room-cont' }))
+    })
+    expect(findByTestId(container, 'team-routing-pills')).toBeUndefined()
+
+    // Team room without board: pills must NOT render
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) => (r.id === 'room-cont' ? { ...r, mode: 'team' as const, board: undefined } : r))
+    }))
+    await act(async () => {
+      root!.render(createElement(RoomView, { id: 'room-cont' }))
+    })
+    expect(findByTestId(container, 'team-routing-pills')).toBeUndefined()
+
+    // Team room with board: pills render with lead short name & matching placeholder
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.id === 'room-cont'
+          ? {
+              ...r,
+              mode: 'team' as const,
+              board: {
+                taskId: 't-1',
+                brief: 'Plan launch',
+                leadBotId: 'dot',
+                phase: 'executing' as const,
+                wave: 1,
+                items: [],
+                decisions: [],
+                openQuestions: [],
+                updatedAt: 100
+              }
+            }
+          : r
+      )
+    }))
+    await act(async () => {
+      root!.render(createElement(RoomView, { id: 'room-cont' }))
+    })
+    const pills = findByTestId(container, 'team-routing-pills')
+    expect(pills).toBeDefined()
+    expect(findByTestId(container, 'team-routing-pill-continue')?.textContent).toBe('Continue · Dot')
+    expect(findByTestId(container, 'team-routing-pill-team')?.textContent).toBe('Ask Team')
+    expect(findByTestId(container, 'team-routing-pill-new-goal')?.textContent).toBe('New Goal')
+    expect(findTag(container, 'TEXTAREA')?.attributes.placeholder).toBe('Continue with Dot…')
+
+    await act(async () => {
+      findByTestId(container, 'team-routing-pill-team')!.dispatchEvent(new Event('click'))
+    })
+    expect(findTag(container, 'TEXTAREA')?.attributes.placeholder).toBe('Ask the whole team on this goal…')
+
+    await act(async () => {
+      findByTestId(container, 'team-routing-pill-new-goal')!.dispatchEvent(new Event('click'))
+    })
+    expect(findTag(container, 'TEXTAREA')?.attributes.placeholder).toBe('Start a new team goal…')
+  })
+
 })

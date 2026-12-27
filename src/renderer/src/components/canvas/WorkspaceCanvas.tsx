@@ -9,7 +9,13 @@ import { SegmentedControl, type SegmentedOption } from '@/components/ui/Segmente
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { submitCanvasBrief, openCanvasSource } from './canvasNavigation'
-import { ArtifactsGallery } from './ArtifactsGallery'
+import {
+  AgentHomeSurfaces,
+  UnifiedFeedView,
+  UnifiedFilesView,
+  UnifiedMemorySkillsView,
+  UnifiedSchedulesView
+} from './AgentSurfaces'
 import { NeedsYouCard } from './NeedsYouCard'
 import { WorkingNowCard } from './WorkingNowCard'
 import { useWorkspaceApprovals } from './useWorkspaceApprovals'
@@ -46,6 +52,7 @@ import {
   pickDefaultBriefTargetKey,
   resolveBriefTarget,
   resolveNeedsYouSourceName,
+  selectConnectedAgentSurfaces,
   type CanvasLens
 } from './canvasView'
 
@@ -294,6 +301,7 @@ export function WorkspaceCanvas() {
     [bots, accounts, messages, typing, activity, rooms, speakers, turnProgress, liveReplies, webSessionByBot]
   )
   const artifacts = useMemo(() => selectArtifacts({ bots, messages, rooms }), [bots, messages, rooms])
+  const surfaces = useMemo(() => selectConnectedAgentSurfaces(bots, accounts), [bots, accounts])
   const summary = useMemo(
     () => selectSummary({ needsYou, working, artifacts, accounts }),
     [needsYou, working, artifacts, accounts]
@@ -318,16 +326,19 @@ export function WorkspaceCanvas() {
         : desktopCopy('晚上好', 'Good evening')
 
   const lensOptions: ReadonlyArray<SegmentedOption<CanvasLens>> = [
-    { value: 'overview', label: desktopCopy('总览', 'Overview') },
+    { value: 'overview', label: desktopCopy('首页', 'Home') },
+    { value: 'feed', label: desktopCopy('资讯流', 'Feed') },
+    { value: 'schedules', label: desktopCopy('定时', 'Schedules') },
     {
       value: 'artifacts',
-      label: desktopCopy('产物', 'Artifacts'),
+      label: desktopCopy('文件', 'Files'),
       badge: (
         <span className="rounded-full bg-sunken px-1.5 py-0.5 text-[10.5px] leading-3 font-semibold text-ink-secondary tabular-nums">
           {summary.artifactCount}
         </span>
       )
-    }
+    },
+    { value: 'memory', label: desktopCopy('记忆与技能', 'Memory & Skills') }
   ]
 
   return (
@@ -351,8 +362,25 @@ export function WorkspaceCanvas() {
         </div>
       </PaneHeader>
 
-      {lens === 'artifacts' ? (
-        <ArtifactsGallery artifacts={artifacts} />
+      {lens === 'feed' ? (
+        <UnifiedFeedView muse={surfaces.muse} />
+      ) : lens === 'artifacts' ? (
+        <UnifiedFilesView
+          artifacts={artifacts}
+          hark={surfaces.hark}
+          muse={surfaces.muse}
+          grok={surfaces.grok}
+          dot={surfaces.dot}
+        />
+      ) : lens === 'schedules' ? (
+        <UnifiedSchedulesView hark={surfaces.hark} muse={surfaces.muse} grok={surfaces.grok} />
+      ) : lens === 'memory' ? (
+        <UnifiedMemorySkillsView
+          hark={surfaces.hark}
+          muse={surfaces.muse}
+          grok={surfaces.grok}
+          dot={surfaces.dot}
+        />
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
           <div className="mx-auto flex max-w-[1080px] flex-col gap-5">
@@ -364,6 +392,8 @@ export function WorkspaceCanvas() {
             <QuickBriefComposer />
 
             <WorkspaceRoomsCard />
+
+            <AgentHomeSurfaces hark={surfaces.hark} muse={surfaces.muse} dot={surfaces.dot} />
 
             <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
               <section className="flex min-w-0 flex-col gap-2.5">

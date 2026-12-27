@@ -324,7 +324,7 @@ describe('RoomMemorySection inspector UI', () => {
     }
     await renderCurrent()
     expect(container.textContent).toContain('Prompt budget')
-    expect(container.textContent).toContain('12000 total · 2200 memory · 8 recent')
+    expect(container.textContent).toContain('32000 total · 2200 memory · 8 recent')
 
     await fire(findButton(container, 'Compact')!, 'click')
     await renderCurrent()

@@ -1,12 +1,25 @@
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { adapterRegistry } from '@adapters/registry'
 import { AdapterError, type IncomingMessage, type OutgoingMessage, type PlatformAdapter, type SendReceipt } from '@adapters/types'
 import type { GrokMainEvent } from '@shared/ipc'
 import type { Bot } from '@/types'
 import { buildRoomJson } from '@/lib/conversationExport'
 import { useBotStore } from '@/store/botStore'
+import { usePrefsStore } from '@/store/prefsStore'
 import { collectLiveRuns } from '@/workspace/liveRunsModel'
-import { mentions, roomMarkdown, roomMediaPreview, splitMentionSegments, stripFinalPrefix, supportsCollabRooms, turnPrompt, type CollabRoom, type RoomMember } from './model'
+import {
+  isDefaultCollabPlatform,
+  mentions,
+  roomMarkdown,
+  roomMediaPreview,
+  selectDefaultCollabBots,
+  splitMentionSegments,
+  stripFinalPrefix,
+  supportsCollabRooms,
+  turnPrompt,
+  type CollabRoom,
+  type RoomMember
+} from './model'
 import {
   addMemberToRoom,
   clearRoomTranscript,
@@ -50,8 +63,13 @@ function fixture(
     }
   } as unknown as PlatformAdapter)
 }
+const initialLocale = usePrefsStore.getState().locale
+beforeEach(() => {
+  usePrefsStore.setState({ locale: 'zh' })
+})
 afterEach(() => {
   for (const room of useRooms.getState().rooms) stopRoom(room.id)
+  usePrefsStore.setState({ locale: initialLocale })
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -1041,4 +1059,103 @@ it('labels media-only room previews like sidebar rows', () => {
   expect(roomMediaPreview([{ kind: 'file', path: 'blob:demo', name: 'screen capture', mimeType: 'video/webm' }])).toBe('[Video] screen capture')
   expect(roomMediaPreview([{ kind: 'file', path: '/tmp/report.pdf' }])).toBe('📎 report.pdf')
   expect(roomMediaPreview([])).toBe('')
+})
+
+it('excludes Hermes from default collaboration squads while prioritizing the 5 cloud agents', () => {
+  expect(isDefaultCollabPlatform('hermes')).toBe(false)
+  expect(isDefaultCollabPlatform('hark')).toBe(true)
+  expect(isDefaultCollabPlatform('meta-muse')).toBe(true)
+  expect(isDefaultCollabPlatform('grok')).toBe(true)
+  expect(isDefaultCollabPlatform('dot')).toBe(true)
+  expect(isDefaultCollabPlatform('antigravity')).toBe(true)
+  expect(isDefaultCollabPlatform('orca')).toBe(false)
+
+  const makeBot = (id: string, platformId: Bot['platformId']): Bot =>
+    ({ id, name: id, platformId, accountIds: [`acc-${id}`], activeAccountId: `acc-${id}` }) as Bot
+  const makeAcc = (id: string, platformId: Bot['platformId'], status: 'online' | 'offline' = 'online') => ({
+    id: `acc-${id}`,
+    platformId,
+    displayName: id,
+    handle: id,
+    status
+  })
+
+  const bots: Bot[] = [
+    makeBot('hermes-1', 'hermes'),
+    makeBot('qwen-1', 'qwen'),
+    makeBot('dot-1', 'dot'),
+    makeBot('grok-1', 'grok'),
+    makeBot('muse-1', 'meta-muse'),
+    makeBot('hark-1', 'hark'),
+    makeBot('ag-1', 'antigravity'),
+    makeBot('orca-1', 'orca')
+  ]
+  const accounts = Object.fromEntries(bots.map((b) => [b.activeAccountId, makeAcc(b.id, b.platformId)]))
+
+  const defaultThree = selectDefaultCollabBots(bots, accounts, 3)
+  expect(defaultThree.map((b) => b.id)).toEqual(['hark-1', 'muse-1', 'grok-1'])
+
+  const defaultFive = selectDefaultCollabBots(bots, accounts, 5)
+  expect(defaultFive.map((b) => b.id)).toEqual(['hark-1', 'muse-1', 'grok-1', 'dot-1', 'ag-1'])
+  expect(defaultFive.some((b) => b.platformId === 'hermes')).toBe(false)
+
+  // setRoomAdministrator also excludes Hermes from the auto-populated coordinator squad.
+  fixture('auto', async () => 'ok')
+  useBotStore.setState({ bots, accounts })
+  const adminRoomId = setRoomAdministrator('muse-1', true)!
+  const adminRoom = useRooms.getState().rooms.find((r) => r.id === adminRoomId)!
+  expect(adminRoom.members.some((m) => m.platform === 'hermes')).toBe(false)
+  expect(adminRoom.members.map((m) => m.botId)).toContain('hark-1')
+  expect(adminRoom.members.map((m) => m.botId)).toContain('grok-1')
+  expect(adminRoom.members.map((m) => m.botId)).toContain('dot-1')
+  expect(adminRoom.members.map((m) => m.botId)).toContain('ag-1')
+})
+
+it('resolves unambiguous short-name @mention aliases while skipping ambiguous prefixes and preserving mention boundaries', () => {
+  const realTeamRoster: RoomMember[] = [
+    { botId: 'bot_dot', accountId: 'acc_dot', platform: 'dot', name: 'Dot · kushagrakshatri16@gmail.com', cursor: 0 },
+    { botId: 'bot_muse', accountId: 'acc_muse', platform: 'meta-muse', name: 'Muse · Muse', cursor: 0 },
+    { botId: 'bot_hark', accountId: 'acc_hark', platform: 'hark', name: 'Hark · Kush', cursor: 0 },
+    { botId: 'bot_grok', accountId: 'acc_grok', platform: 'grok', name: 'Grok Bot', cursor: 0 }
+  ]
+
+  expect(mentions('@Dot check the bill and ask @Muse, @Hark, and @Grok', realTeamRoster).map((m) => m.botId)).toEqual([
+    'bot_dot',
+    'bot_muse',
+    'bot_hark',
+    'bot_grok'
+  ])
+
+  // Longest-first still prefers exact full name over short alias.
+  const fullSegments = splitMentionSegments('@Grok Bot and @Dot · kushagrakshatri16@gmail.com', realTeamRoster)
+  expect(fullSegments.filter((s) => s.member).map((s) => ({ text: s.text, id: s.member!.botId }))).toEqual([
+    { text: '@Grok Bot', id: 'bot_grok' },
+    { text: '@Dot · kushagrakshatri16@gmail.com', id: 'bot_dot' }
+  ])
+
+  // Boundary protections remain intact for short aliases.
+  const ignoredText = [
+    '@Dot · unknown-agent @Muse · other',
+    'x@Dot.io @Dot.io @DotExtra @GrokExtra',
+    'https://example.com/@Dot `@Muse`',
+    '> @Hark',
+    '```',
+    '@Grok',
+    '```'
+  ].join('\n')
+  expect(mentions(ignoredText, realTeamRoster)).toEqual([])
+
+  // Ambiguous prefix (two members share `Muse · ...`) must NOT register `@Muse`.
+  expect(mentions('@Muse check this', issueRoster)).toEqual([])
+  expect(mentions('@Muse · Admin check this', issueRoster).map((m) => m.botId)).toEqual(['admin'])
+
+  // Exact full-name member wins over another member's derived short alias.
+  const exactVsSuffix: RoomMember[] = [
+    { botId: 'bot_grok_exact', accountId: 'a1', platform: 'grok', name: 'Grok', cursor: 0 },
+    { botId: 'bot_grok_bot', accountId: 'a2', platform: 'grok', name: 'Grok Bot', cursor: 0 }
+  ]
+  expect(mentions('@Grok and @Grok Bot', exactVsSuffix).map((m) => m.botId)).toEqual([
+    'bot_grok_exact',
+    'bot_grok_bot'
+  ])
 })

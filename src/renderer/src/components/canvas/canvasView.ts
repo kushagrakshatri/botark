@@ -13,7 +13,22 @@ import type { DisplayLocale } from '@shared/displayLocale'
 
 export { stripMarkdownForPreview }
 
-export type CanvasLens = 'overview' | 'artifacts'
+export type CanvasLens = 'overview' | 'feed' | 'schedules' | 'artifacts' | 'memory'
+
+export interface ConnectedAgentSurface {
+  botId: string
+  botName: string
+  accountId: string
+  online: boolean
+  agentId?: string
+}
+
+export interface ConnectedAgentSurfaces {
+  hark: ConnectedAgentSurface[]
+  muse: ConnectedAgentSurface[]
+  grok: ConnectedAgentSurface[]
+  dot: ConnectedAgentSurface[]
+}
 
 export type BriefTarget =
   | { kind: 'bot'; key: string; id: string; label: string; platformId: PlatformId }
@@ -230,6 +245,59 @@ export function formatRelativeTime(at: number, now: number, locale: DisplayLocal
   if (locale === 'es') return `${date.getDate()} ${month}`
   if (locale === 'ko') return `${month} ${date.getDate()}일`
   return `${month} ${date.getDate()}`
+}
+
+export function selectConnectedAgentSurfaces(
+  bots: readonly Bot[],
+  accounts: Readonly<Record<string, BotAccount>>
+): ConnectedAgentSurfaces {
+  const isOnline = (status: BotAccount['status']): boolean =>
+    status === 'online' || status === 'busy' || status === 'attention'
+
+  const collect = (platformId: 'hark' | 'meta-muse' | 'grok' | 'dot'): ConnectedAgentSurface[] => {
+    const byAccount = new Map<string, ConnectedAgentSurface>()
+    for (const bot of bots) {
+      if (bot.platformId !== platformId) continue
+      const accountId = bot.activeAccountId
+      if (!accountId) continue
+      const account = accounts[accountId]
+      if (!account) continue
+      const existing = byAccount.get(accountId)
+      const agentId = platformId === 'grok' && bot.selectedAgentId ? bot.selectedAgentId : undefined
+      if (existing) {
+        if (!existing.agentId && agentId) {
+          byAccount.set(accountId, {
+            botId: bot.id,
+            botName: bot.name,
+            accountId,
+            online: isOnline(account.status),
+            agentId
+          })
+        }
+        continue
+      }
+      byAccount.set(accountId, {
+        botId: bot.id,
+        botName: bot.name,
+        accountId,
+        online: isOnline(account.status),
+        ...(agentId ? { agentId } : {})
+      })
+    }
+    return [...byAccount.values()].sort(
+      (a, b) =>
+        Number(b.online) - Number(a.online) ||
+        a.botName.localeCompare(b.botName) ||
+        a.accountId.localeCompare(b.accountId)
+    )
+  }
+
+  return {
+    hark: collect('hark'),
+    muse: collect('meta-muse'),
+    grok: collect('grok'),
+    dot: collect('dot')
+  }
 }
 
 export function selectApprovalCapableAccounts(

@@ -13,6 +13,7 @@ import { desktopNotice } from '@/lib/desktopCopy'
 import { t } from '@/lib/i18n'
 import { buildWorkspaceNavigationItems, localRoomsSnapshot } from '@/lib/workspaceNavigation'
 import type { AccountDraft, Bot, BotAccount, BotGroup, ChatMessage, ChatReplyTarget, NewBotInput } from '@/types'
+import type { CanvasLens } from '@/components/canvas/canvasView'
 import { clearActiveTurnSessions, getEventBot, hasActiveTurnSession, trackActiveTurnSession } from '@/services/sessionEvents'
 import { usePeerSelection } from '@/services/peerSelection'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
@@ -167,7 +168,7 @@ export interface BotHubState {
   /** Open the unified Workspace Canvas (Needs you + Working now + Artifacts) in the main pane. */
   canvasOpen: boolean
   /** Active Workspace lens; notifications use it to know whether the Decision Inbox is visible. */
-  canvasLens: 'overview' | 'artifacts'
+  canvasLens: CanvasLens
   /** Open the desktop Live Runs overview panel (Active Runs Registry) in the main pane. */
   liveRunsOpen: boolean
   /** Open the dedicated Grok Bot-style Settings view in the main pane. */
@@ -236,7 +237,7 @@ export interface BotHubState {
   closeWebSession: () => void
   openCanvas: () => void
   closeCanvas: () => void
-  setCanvasLens: (lens: 'overview' | 'artifacts') => void
+  setCanvasLens: (lens: CanvasLens) => void
   openLiveRuns: () => void
   closeLiveRuns: () => void
   setSettingsOpen: (

@@ -1,11 +1,13 @@
+import { PLATFORMS } from '@adapters/platforms'
 import { adapterRegistry } from '@adapters/registry'
-import type { ConnectionStatus, PlatformId } from '@adapters/types'
+import type { ConnectionStatus, PlatformId, SendReceipt } from '@adapters/types'
 import {
   DISPATCH_ROOM_SCAN_LIMIT,
   DISPATCH_ROOMS_MAX_LIST,
   type DispatchActiveRunEventInput,
   type DispatchActiveRunKind,
   type DispatchActiveRunPhase,
+  type DispatchRendererBotSnapshot,
   type DispatchRendererRuntimeRequest,
   type DispatchRendererRuntimeResponse,
   type DispatchRoomMessageRole,
@@ -15,7 +17,7 @@ import {
   type DispatchRunLifecycleEvent
 } from '@shared/dispatchMcp'
 import { getBridge } from '@/lib/bridge'
-import { isHumanRoomMessage, type CollabRoom, type RoomMember, type RoomMessage } from '@/rooms/model'
+import { freshRoomSession, isHumanRoomMessage, type CollabRoom, type RoomMember, type RoomMessage } from '@/rooms/model'
 import {
   isRoomRunning,
   setRoomRunObserver,
@@ -23,11 +25,269 @@ import {
   useRooms,
   type RoomRunLifecycleEvent
 } from '@/rooms/roomStore'
-import { setBotDeliveryObserver, useBotStore, type BotDeliveryLifecycleEvent } from '@/store/botStore'
+import { cancelPlatformTurn, setBotDeliveryObserver, useBotStore, type BotDeliveryLifecycleEvent } from '@/store/botStore'
 import type { Bot, BotAccount } from '@/types'
 
 const MAX_ROOM_MEMBERS = 64
 const ACTIVITY_HEARTBEAT_MIN_MS = 1_000
+const MAX_BOT_DESCRIPTION_CHARS = 300
+const MAX_BOT_ACCOUNT_LABEL_CHARS = 120
+const MAX_DISPATCH_BOTS = 200
+const CREDENTIAL_SECRET_PATTERNS: readonly RegExp[] = [
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+  /\b(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|xox[baprs]|AIza)[A-Za-z0-9_-]{10,}\b/g,
+  /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|token)\s*[:=]\s*["']?[^\s"',;]{6,}["']?/gi
+]
+
+const PLATFORM_NAMES = new Map<string, string>(PLATFORMS.map((platform) => [platform.id, platform.name]))
+const inFlightBotTasks = new Map<string, AbortController>()
+
+function makeAbortError(message = 'Task was aborted.'): Error {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  return err
+}
+
+function sanitizeDescriptionFragment(raw: string | undefined): string {
+  if (!raw) return ''
+  let clean = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ')
+  for (const pattern of CREDENTIAL_SECRET_PATTERNS) {
+    clean = clean.replace(pattern, '[redacted]')
+  }
+  return clean.replace(/\s+/g, ' ').trim()
+}
+
+function isBotOnlineStatus(status: ConnectionStatus | undefined): boolean {
+  return status === 'online' || status === 'attention' || status === 'busy'
+}
+
+/**
+ * Project non-Grok, non-Hermes BotArk bots for multi-platform Dispatch MCP discovery.
+ * - Excludes `hermes` to prevent recursive MCP loops when Hermes is the caller.
+ * - Excludes `grok` because Grok bots are enumerated & dispatched natively in main.
+ */
+export function projectDispatchBots(
+  bots: readonly Bot[],
+  accounts: Record<string, BotAccount | undefined>,
+  getAdapterStatus?: (platform: PlatformId, accountId: string) => ConnectionStatus | undefined
+): DispatchRendererBotSnapshot[] {
+  const out: DispatchRendererBotSnapshot[] = []
+  for (const bot of bots) {
+    if (!bot || typeof bot.id !== 'string' || !bot.id.trim()) continue
+    if (bot.platformId === 'hermes' || bot.platformId === 'grok') continue
+    const accountId = typeof bot.activeAccountId === 'string' ? bot.activeAccountId.trim() : ''
+    if (!accountId || bot.id.includes(':') || accountId.includes(':')) continue
+    const account = accounts[accountId]
+    const adapterStatus = getAdapterStatus?.(bot.platformId, accountId)
+    const online = adapterStatus !== undefined ? isBotOnlineStatus(adapterStatus) : isBotOnlineStatus(account?.status)
+    const platformName = PLATFORM_NAMES.get(bot.platformId) ?? bot.platformId
+    const rawAccountLabel = account?.label || account?.displayName || account?.handle || accountId
+    const accountLabel = sanitizeDescriptionFragment(rawAccountLabel).slice(0, MAX_BOT_ACCOUNT_LABEL_CHARS) || accountId
+    const handlePart = sanitizeDescriptionFragment(account?.handle || account?.displayName)
+    const summaryPart = sanitizeDescriptionFragment(bot.notes || bot.description)
+    const descParts: string[] = [platformName]
+    if (handlePart && handlePart.toLowerCase() !== platformName.toLowerCase()) descParts.push(handlePart)
+    if (summaryPart) descParts.push(summaryPart)
+    const description = descParts.join(' · ').slice(0, MAX_BOT_DESCRIPTION_CHARS)
+    out.push({
+      botId: bot.id.trim(),
+      accountId,
+      name: sanitizeDescriptionFragment(bot.name) || bot.id.trim(),
+      platformId: bot.platformId,
+      online,
+      description,
+      accountLabel
+    })
+    if (out.length >= MAX_DISPATCH_BOTS) break
+  }
+  return out
+}
+
+/** Dispatch one isolated task to a renderer-managed bot using its registered PlatformAdapter. */
+export async function runRendererBotTask(params: {
+  taskId: string
+  botId: string
+  accountId: string
+  task: string
+}): Promise<DispatchRendererRuntimeResponse> {
+  const taskId = typeof params.taskId === 'string' ? params.taskId.trim() : ''
+  const botId = typeof params.botId === 'string' ? params.botId.trim() : ''
+  const task = typeof params.task === 'string' ? params.task.trim() : ''
+  if (!taskId || !botId || !task) {
+    return { op: 'run_bot_task', ok: false, error: 'invalid_request', message: 'taskId, botId, and task are required.' }
+  }
+
+  const state = useBotStore.getState()
+  const bot = state.bots.find((candidate) => candidate.id === botId)
+  if (!bot) {
+    return { op: 'run_bot_task', ok: false, error: 'bot_unavailable', message: `Bot "${botId}" was not found.` }
+  }
+  if (bot.platformId === 'hermes') {
+    return {
+      op: 'run_bot_task',
+      ok: false,
+      error: 'bot_unavailable',
+      message: 'Hermes bots cannot be invoked through Dispatch MCP.'
+    }
+  }
+  const resolvedAccountId = params.accountId?.trim() || bot.activeAccountId
+  if (
+    !resolvedAccountId ||
+    (bot.activeAccountId !== resolvedAccountId && !bot.accountIds.includes(resolvedAccountId))
+  ) {
+    return {
+      op: 'run_bot_task',
+      ok: false,
+      error: 'bot_unavailable',
+      message: `Account "${resolvedAccountId || '(missing)'}" is not attached to bot "${bot.name || bot.id}".`
+    }
+  }
+
+  const adapter = adapterRegistry.get(bot.platformId)
+  if (!adapter) {
+    return {
+      op: 'run_bot_task',
+      ok: false,
+      error: 'bot_unavailable',
+      message: `No adapter registered for platform "${bot.platformId}".`
+    }
+  }
+
+  const adapterStatus = adapter.getStatus(resolvedAccountId)
+  if (!isBotOnlineStatus(adapterStatus)) {
+    return {
+      op: 'run_bot_task',
+      ok: false,
+      error: 'bot_unavailable',
+      message: `Bot "${bot.name || bot.id}" (${bot.platformId}) is currently ${adapterStatus || 'offline'}.`
+    }
+  }
+
+  const controller = new AbortController()
+  inFlightBotTasks.set(taskId, controller)
+  const conversationId = `dispatch_${taskId}`
+  const replies = new Map<string, string>()
+  const unsubscribe = adapter.onMessage((m) => {
+    if (m.conversationId !== conversationId || m.accountId !== resolvedAccountId) return
+    if (bot.selectedAgentId && m.agentId && m.agentId !== bot.selectedAgentId) return
+    const text = (m.text ?? '').trim()
+    if (text) replies.set(m.id, text)
+  })
+
+  let sessionId: string | undefined = freshRoomSession(bot.platformId).sessionId
+  let dispatched = false
+  const onAbortCancelPlatform = (): void => {
+    if (!dispatched || bot.platformId === 'gemini') return
+    if (typeof window === 'undefined' || !window.electron) return
+    void cancelPlatformTurn({
+      ...bot,
+      activeAccountId: resolvedAccountId,
+      activeSessionId: sessionId
+    }).catch(() => undefined)
+  }
+  controller.signal.addEventListener('abort', onAbortCancelPlatform, { once: true })
+
+  try {
+    if (bot.platformId === 'hark') {
+      const harkBridge = getBridge()?.hark
+      if (harkBridge?.rpc) {
+        const res = await harkBridge.rpc({
+          accountId: resolvedAccountId,
+          op: 'createConversation',
+          title: `Dispatch: ${bot.name || bot.id}`
+        })
+        controller.signal.throwIfAborted()
+        if (!res?.ok) {
+          return {
+            op: 'run_bot_task',
+            ok: false,
+            error: 'bot_unavailable',
+            message: res?.message || 'Hark unavailable'
+          }
+        }
+        sessionId = (res.data as { conversationId?: string } | undefined)?.conversationId
+      }
+    } else if (bot.platformId === 'meta-muse') {
+      const museBridge = getBridge()?.muse
+      if (museBridge?.startSession) {
+        try {
+          const started = await museBridge.startSession(resolvedAccountId)
+          controller.signal.throwIfAborted()
+          sessionId = started?.sessionId ?? undefined
+        } catch (err) {
+          if (controller.signal.aborted) throw err
+          sessionId = undefined
+        }
+      }
+    }
+
+    controller.signal.throwIfAborted()
+    dispatched = true
+    await new Promise<SendReceipt>((resolve, reject) => {
+      if (controller.signal.aborted) {
+        reject(controller.signal.reason ?? makeAbortError())
+        return
+      }
+      const onAbort = () => reject(controller.signal.reason ?? makeAbortError())
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+      adapter
+        .sendMessage({
+          conversationId,
+          sessionId,
+          accountId: resolvedAccountId,
+          agentId: bot.selectedAgentId,
+          text: task,
+          signal: controller.signal
+        })
+        .then(
+          (receipt) => {
+            controller.signal.removeEventListener('abort', onAbort)
+            resolve(receipt)
+          },
+          (err) => {
+            controller.signal.removeEventListener('abort', onAbort)
+            reject(err)
+          }
+        )
+    })
+
+    controller.signal.throwIfAborted()
+    const reply = [...replies.values()].join('\n\n').trim()
+    if (!reply) {
+      return {
+        op: 'run_bot_task',
+        ok: false,
+        error: 'no_reply',
+        message: `${bot.name || bot.id} did not return a text reply.`
+      }
+    }
+    return { op: 'run_bot_task', ok: true, reply }
+  } catch (err) {
+    if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      return { op: 'run_bot_task', ok: false, error: 'aborted', message: 'Task was aborted.' }
+    }
+    return {
+      op: 'run_bot_task',
+      ok: false,
+      error: 'bot_task_failed',
+      message: err instanceof Error ? err.message : String(err)
+    }
+  } finally {
+    controller.signal.removeEventListener('abort', onAbortCancelPlatform)
+    unsubscribe()
+    inFlightBotTasks.delete(taskId)
+  }
+}
+
+/** Abort an in-flight renderer bot task by taskId. */
+export function abortRendererBotTask(taskId: string): DispatchRendererRuntimeResponse {
+  const id = typeof taskId === 'string' ? taskId.trim() : ''
+  const controller = id ? inFlightBotTasks.get(id) : undefined
+  if (!controller) return { op: 'abort_bot_task', ok: true, aborted: false }
+  controller.abort(makeAbortError())
+  return { op: 'abort_bot_task', ok: true, aborted: true }
+}
 
 function isOnlineStatus(status: ConnectionStatus | undefined): boolean {
   return status === 'online' || status === 'attention'
@@ -430,6 +690,24 @@ export function isBotRunActive(botId: string): boolean {
 export async function handleDispatchRuntimeRequest(
   request: DispatchRendererRuntimeRequest
 ): Promise<DispatchRendererRuntimeResponse> {
+  if (request.op === 'list_bots') {
+    const { bots, accounts } = useBotStore.getState()
+    const projected = projectDispatchBots(bots, accounts, (platform, accountId) =>
+      adapterRegistry.get(platform)?.getStatus(accountId)
+    )
+    return { op: 'list_bots', ok: true, bots: projected }
+  }
+  if (request.op === 'run_bot_task') {
+    return runRendererBotTask({
+      taskId: request.taskId,
+      botId: request.botId,
+      accountId: request.accountId,
+      task: request.task
+    })
+  }
+  if (request.op === 'abort_bot_task') {
+    return abortRendererBotTask(request.taskId)
+  }
   if (request.op === 'list_rooms') {
     const { accounts } = useBotStore.getState()
     const rooms = projectRoomSnapshots(useRooms.getState().rooms, accounts, (platform, accountId) =>
@@ -519,6 +797,8 @@ export function startDispatchRuntimeBridge(): () => void {
     setRoomRunObserver(undefined)
     setBotDeliveryObserver(undefined)
     activeDeliveryCounts.clear()
+    for (const controller of inFlightBotTasks.values()) controller.abort(makeAbortError())
+    inFlightBotTasks.clear()
     tracker.flushEnd()
   }
 }

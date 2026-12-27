@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Check, ChevronDown, ChevronUp, CircleDashed, Loader2, Target, XCircle } from 'lucide-react'
+import { Check, ChevronDown, ChevronUp, CircleDashed, ExternalLink, Loader2, OctagonX, Sparkles, Target, XCircle } from 'lucide-react'
 import { ArkConsensusSealSvg } from '@/components/ui/ArkGlyphs'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
@@ -13,9 +13,17 @@ import {
   type RoomTaskSnapshot,
   type RoomTaskState
 } from '@/workspace/roomTasks'
-import type { CollabRoom, RoomMember } from './model'
+import type { CollabRoom, RoomBoardItem, RoomBoardPhase, RoomMember } from './model'
 import { focusRoomMessage } from './roomFocus'
-import { useRooms } from './roomStore'
+import {
+  continueRoomGoal,
+  freezeRoom,
+  markRoomGoalDone,
+  resolveRoomPendingApproval,
+  retryRoomBoardMember,
+  skipRoomBoardMemberAndResume,
+  useRooms
+} from './roomStore'
 
 export const MAX_VISIBLE_ROOM_TASKS = 8
 
@@ -248,6 +256,453 @@ function RoomTaskRow({
   )
 }
 
+function teamPhaseLabel(phase: RoomBoardPhase): string {
+  switch (phase) {
+    case 'kickoff':
+      return desktopCopy('启动提案', 'Kickoff')
+    case 'executing':
+      return desktopCopy('并行执行', 'Executing')
+    case 'reviewing':
+      return desktopCopy('交叉评审', 'Reviewing')
+    case 'done':
+      return desktopCopy('已完成', 'Done')
+  }
+}
+
+function teamStatusChip(item: RoomBoardItem): { label: string; className: string } {
+  if (item.noOutput) {
+    return {
+      label: desktopCopy('无结果', 'No result'),
+      className: 'bg-status-error/10 text-status-error'
+    }
+  }
+  if (item.timedOut) {
+    return {
+      label: desktopCopy('已超时', 'Timed out'),
+      className: 'bg-status-error/10 text-status-error'
+    }
+  }
+  if (item.passed) {
+    return {
+      label: desktopCopy('已跳过', 'Passed'),
+      className: 'bg-sunken text-ink-secondary'
+    }
+  }
+  switch (item.status) {
+    case 'running':
+      return {
+        label: desktopCopy('运行中', 'running'),
+        className: 'bg-accent-50 text-accent-600'
+      }
+    case 'background':
+      return {
+        label: desktopCopy('后台中', 'bg'),
+        className: 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+      }
+    case 'done':
+      return {
+        label: desktopCopy('完成', 'done'),
+        className: 'bg-status-online/10 text-status-online-ink'
+      }
+    case 'failed':
+      return {
+        label: desktopCopy('失败', 'failed'),
+        className: 'bg-status-error/10 text-status-error'
+      }
+    case 'skipped':
+      return {
+        label: desktopCopy('跳过', 'skipped'),
+        className: 'bg-sunken text-ink-muted'
+      }
+    case 'pending':
+      return {
+        label: desktopCopy('待定', 'pending'),
+        className: 'bg-hover text-ink-secondary'
+      }
+  }
+}
+
+function TeamBoardStrip({ room }: { room: CollabRoom }) {
+  useDesktopLocale()
+  const activeSpeakers = useRooms((s) => s.activeSpeakers[room.id])
+  const board = room.board
+  const [toggle, setToggle] = useState<{ roomId: string; collapsed: boolean } | null>(null)
+  const collapsed =
+    toggle?.roomId === room.id
+      ? toggle.collapsed
+      : (stripCollapsedByRoom.get(room.id) ?? false)
+
+  if (!board && room.messages.length === 0) return null
+
+  const toggleCollapsed = () => {
+    const next = !collapsed
+    stripCollapsedByRoom.set(room.id, next)
+    setToggle({ roomId: room.id, collapsed: next })
+  }
+
+  const artifacts = (board?.items ?? [])
+    .filter((item): item is typeof item & { artifactUrl: string } => Boolean(item.artifactUrl))
+    .map((item) => ({ ownerName: item.ownerName, url: item.artifactUrl }))
+
+  return (
+    <div className="shrink-0 px-6">
+      <div
+        data-testid="team-board-strip"
+        className="mx-auto mt-2 w-full max-w-[780px] rounded-xl border border-line bg-surface/80 text-[12.5px]"
+      >
+        <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+          <button
+            type="button"
+            onClick={toggleCollapsed}
+            aria-expanded={!collapsed}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          >
+            <Target aria-hidden className="size-3.5 shrink-0 text-accent-600" />
+            <span className="shrink-0 font-medium text-ink">
+              {desktopCopy('团队看板', 'Team Board')}
+            </span>
+            {board && (
+              <span className="inline-flex shrink-0 items-center rounded-full bg-hover px-2 py-0.5 text-[11px] font-medium text-ink-secondary tabular-nums">
+                {desktopCopy('第 {0} 波 · {1}', 'Wave {0} · {1}', [
+                  board.wave,
+                  board.frozen
+                    ? desktopCopy('已冻结', 'Frozen')
+                    : board.checkpoint
+                      ? board.checkpoint.kind === 'needs_user'
+                        ? desktopCopy('等你决定', 'Waiting for you')
+                        : desktopCopy('本轮结束 · 任务继续', 'Round ended · work continues')
+                      : teamPhaseLabel(board.phase)
+                ])}
+              </span>
+            )}
+            {board && board.phase === 'done' && !board.checkpoint && board.verificationNotes && board.verificationNotes.length > 0 && (
+              <span
+                data-testid="team-board-unverified-chip"
+                title={board.verificationNotes.join('; ')}
+                className="inline-flex shrink-0 items-center rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+              >
+                {desktopCopy('待核验', 'Unverified')}
+              </span>
+            )}
+            {activeSpeakers && activeSpeakers.length >= 2 && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-accent-50 px-2 py-0.5 text-[11px] font-medium text-accent-600">
+                <span aria-hidden className="size-1.5 animate-pulse rounded-full bg-accent-600" />
+                <span className="shimmer-text">
+                  {desktopCopy('并行: {0}', 'Parallel: {0}', [activeSpeakers.join(', ')])}
+                </span>
+              </span>
+            )}
+            <span className="min-w-0 flex-1 truncate text-[12px] text-ink-muted">
+              {board?.brief || room.brief || room.title}
+            </span>
+            {collapsed ? (
+              <ChevronDown aria-hidden className="size-3.5 shrink-0 text-ink-muted" />
+            ) : (
+              <ChevronUp aria-hidden className="size-3.5 shrink-0 text-ink-muted" />
+            )}
+          </button>
+
+          {board?.checkpoint && (
+            <div
+              className="inline-flex shrink-0 items-center gap-1"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  void continueRoomGoal(room.id)
+                }}
+                className="inline-flex items-center rounded-full bg-accent-50 px-2 py-0.5 text-[11px] font-medium text-accent-600 transition-colors hover:bg-accent-100"
+              >
+                {desktopCopy('继续', 'Continue')}
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  markRoomGoalDone(room.id)
+                }}
+                className="inline-flex items-center rounded-full border border-line bg-main px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+              >
+                {desktopCopy('标记完成', 'Mark done')}
+              </button>
+            </div>
+          )}
+
+          <span
+            data-testid="team-board-conductor-badge"
+            title={board?.conductorFlag || desktopCopy('由主进程指挥官调度', 'Orchestrated by main-process Conductor')}
+            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-line bg-main px-2 py-0.5 text-[11px] text-ink-secondary"
+          >
+            <Sparkles aria-hidden className="size-3 text-accent-600" />
+            <span className="font-medium">
+              {board?.conductorFallback
+                ? desktopCopy('指挥官（兜底）', 'Conductor (fallback)')
+                : desktopCopy('指挥官', 'Conductor')}
+            </span>
+          </span>
+
+          {board && !board.frozen && board.phase !== 'done' && (
+            <button
+              type="button"
+              data-testid="freeze-room-btn"
+              onClick={(e) => {
+                e.stopPropagation()
+                void freezeRoom(room.id)
+              }}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-status-error/30 bg-status-error/10 px-2 py-0.5 text-[11px] font-medium text-status-error transition-colors hover:bg-status-error/15"
+            >
+              <OctagonX aria-hidden className="size-3" />
+              {desktopCopy('冻结房间', 'Freeze')}
+            </button>
+          )}
+        </div>
+
+        {board?.pendingApproval && (
+          <div
+            data-testid="team-board-approval-card"
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[12px]"
+          >
+            <div className="min-w-0 flex-1 text-ink">
+              <span className="font-semibold text-amber-700 dark:text-amber-300">
+                {desktopCopy('等你决定 · {0}', 'Waiting on you · {0}', [board.pendingApproval.ownerName])}:
+              </span>{' '}
+              <span className="break-words">{board.pendingApproval.summary}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {board.pendingApproval.options?.map((option, idx) => (
+                <button
+                  key={`${option}-${idx}`}
+                  type="button"
+                  onClick={() => {
+                    void resolveRoomPendingApproval(room.id, {
+                      approvalId: board.pendingApproval!.id,
+                      approved: true,
+                      option
+                    })
+                  }}
+                  className="inline-flex items-center rounded-full border border-accent-600/30 bg-accent-50 px-2.5 py-0.5 text-[11px] font-medium text-accent-600 transition-colors hover:bg-accent-100"
+                >
+                  {option}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => {
+                  void resolveRoomPendingApproval(room.id, {
+                    approvalId: board.pendingApproval!.id,
+                    approved: true
+                  })
+                }}
+                className="inline-flex items-center rounded-full bg-accent-600 px-2.5 py-0.5 text-[11px] font-medium text-white transition-colors hover:bg-accent-700"
+              >
+                {board.pendingApproval.actionLabel || desktopCopy('批准', 'Approve')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void resolveRoomPendingApproval(room.id, {
+                    approvalId: board.pendingApproval!.id,
+                    approved: false
+                  })
+                }}
+                className="inline-flex items-center rounded-full border border-line bg-main px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+              >
+                {desktopCopy('拒绝', 'Deny')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!collapsed && board && (
+          <div className="space-y-2 border-t border-line px-3 py-2">
+            {board.lastDispatch && (
+              <div
+                data-testid="team-board-dispatch-receipt"
+                className={`truncate text-[11.5px] ${
+                  board.lastDispatch.dispatched.length === 0
+                    ? 'font-medium text-amber-700 dark:text-amber-300'
+                    : 'text-ink-secondary'
+                }`}
+              >
+                {board.lastDispatch.dispatched.length > 0
+                  ? desktopCopy('第 {0} 波已调度：{1}', 'Wave {0} called: {1}', [
+                      board.lastDispatch.wave,
+                      board.lastDispatch.dispatched.map((d) => d.name).join(', ')
+                    ])
+                  : desktopCopy('第 {0} 波：未触达任何成员', 'Wave {0}: 0 peers reached', [
+                      board.lastDispatch.wave
+                    ])}
+                {board.lastDispatch.skipped.length > 0 && (
+                  <span>
+                    {' · '}
+                    {desktopCopy('已跳过：{0}', 'Skipped: {0}', [
+                      board.lastDispatch.skipped.map((s) => `${s.name} (${s.reason})`).join(', ')
+                    ])}
+                  </span>
+                )}
+                {board.lastDispatch.unresolved && board.lastDispatch.unresolved.length > 0 && (
+                  <span>
+                    {' · '}
+                    {desktopCopy('未解析：{0}', 'Unresolved: {0}', [
+                      board.lastDispatch.unresolved.join(', ')
+                    ])}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {board.items.length > 0 && (
+              <div className="flex flex-wrap gap-1.5" aria-label={desktopCopy('成员任务状态', 'Member task statuses')}>
+                {board.items.map((item) => {
+                  const chip = teamStatusChip(item)
+                  return (
+                    <span
+                      key={item.id}
+                      title={item.summary}
+                      className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-line/70 bg-main/70 px-2 py-1 text-[11.5px]"
+                    >
+                      <span className="font-medium text-ink">{item.ownerName}</span>
+                      <span className={`rounded-full px-1.5 py-0.2 text-[10.5px] font-medium ${chip.className}`}>
+                        {chip.label}
+                      </span>
+                      {item.summary && (
+                        <span className="max-w-[200px] truncate text-ink-muted">{item.summary}</span>
+                      )}
+                      {item.status === 'failed' && (
+                        <>
+                          <button
+                            type="button"
+                            data-testid="retry-peer-btn"
+                            onClick={() => {
+                              void retryRoomBoardMember(room.id, item.ownerBotId)
+                            }}
+                            className="inline-flex items-center rounded-full bg-accent-50 px-1.5 py-0.2 text-[10.5px] font-medium text-accent-600 transition-colors hover:bg-accent-100"
+                          >
+                            {desktopCopy('重试', 'Retry')}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="skip-peer-btn"
+                            onClick={() => {
+                              void skipRoomBoardMemberAndResume(room.id, item.ownerBotId)
+                            }}
+                            className="inline-flex items-center rounded-full border border-line bg-surface px-1.5 py-0.2 text-[10.5px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+                          >
+                            {desktopCopy('跳过', 'Skip')}
+                          </button>
+                        </>
+                      )}
+                      {item.status === 'background' && (
+                        <button
+                          type="button"
+                          data-testid="skip-peer-btn"
+                          onClick={() => {
+                            void skipRoomBoardMemberAndResume(room.id, item.ownerBotId)
+                          }}
+                          className="inline-flex items-center rounded-full border border-line bg-surface px-1.5 py-0.2 text-[10.5px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+                        >
+                          {desktopCopy('跳过', 'Skip')}
+                        </button>
+                      )}
+                    </span>
+                  )
+                })}
+              </div>
+            )}
+
+            {board.checkpoint && board.checkpoint.reasons.length > 0 && (
+              <div className="text-[11.5px]" data-testid="team-board-checkpoint-reasons">
+                <p className="font-medium text-amber-700 dark:text-amber-300">
+                  {board.checkpoint.kind === 'needs_user'
+                    ? desktopCopy('需要你确认', 'Needs your input')
+                    : desktopCopy('检查点说明', 'Checkpoint notes')}
+                </p>
+                <ul className="mt-0.5 space-y-0.5 pl-3 text-ink-secondary">
+                  {board.checkpoint.reasons.map((reason, i) => (
+                    <li key={i} className="list-disc break-words">
+                      {reason}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {board.phase === 'done' && !board.checkpoint && board.verificationNotes && board.verificationNotes.length > 0 && (
+              <div className="text-[11.5px]" data-testid="team-board-verification-notes">
+                <p className="font-medium text-amber-700 dark:text-amber-300">
+                  {desktopCopy('待核验说明', 'Verification notes')}
+                </p>
+                <ul className="mt-0.5 space-y-0.5 pl-3 text-ink-secondary">
+                  {board.verificationNotes.map((note, i) => (
+                    <li key={i} className="list-disc break-words">
+                      {note}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {board.decisions.length > 0 && (
+              <div className="text-[11.5px]">
+                <p className="font-medium text-ink-secondary">{desktopCopy('已达成决策', 'Decisions')}</p>
+                <ul className="mt-0.5 space-y-0.5 pl-3 text-ink">
+                  {board.decisions.slice(-5).map((d, i) => (
+                    <li key={i} className="list-disc break-words">
+                      {d}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {board.openQuestions.length > 0 && (
+              <div className="text-[11.5px]">
+                <p className="font-medium text-ink-secondary">{desktopCopy('待确认问题', 'Open questions')}</p>
+                <ul className="mt-0.5 space-y-0.5 pl-3 text-ink-secondary">
+                  {board.openQuestions.slice(-4).map((q, i) => (
+                    <li key={i} className="list-disc break-words">
+                      {q}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {artifacts.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                <span className="font-medium text-ink-secondary">{desktopCopy('产出物', 'Artifacts')}:</span>
+                {artifacts.map((art, i) =>
+                  /^https?:\/\//i.test(art.url) ? (
+                    <a
+                      key={i}
+                      href={art.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 rounded-md bg-hover px-1.5 py-0.5 font-mono text-[11px] text-accent-600 hover:underline"
+                    >
+                      <span>{art.ownerName}</span>
+                      <ExternalLink className="size-3" />
+                    </a>
+                  ) : (
+                    <span
+                      key={i}
+                      className="inline-flex items-center gap-1 rounded-md bg-hover px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary"
+                    >
+                      {art.ownerName}: {art.url}
+                    </span>
+                  )
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export function RoomGoalStrip({ room }: { room: CollabRoom }) {
   useDesktopLocale()
   const speaker = useRooms((s) => s.speakers[room.id])
@@ -268,6 +723,10 @@ export function RoomGoalStrip({ room }: { room: CollabRoom }) {
     toggle?.roomId === room.id
       ? toggle.collapsed
       : (stripCollapsedByRoom.get(room.id) ?? snapshot.tasks.length === 0)
+
+  if (room.mode === 'team' && !room.coordinatorId) {
+    return <TeamBoardStrip room={room} />
+  }
 
   if (room.messages.length === 0) return null
 

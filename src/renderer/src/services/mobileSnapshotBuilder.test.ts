@@ -20,12 +20,17 @@ import type { CollabRoom } from '@/rooms/model'
 import { advanceRoomMemory } from '@/rooms/roomMemory'
 import { clearRoomTranscript, updateRoomMemoryNotes, useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
-import type { Bot, BotAccount, ChatMessage } from '@/types'
+import type { Bot, BotAccount, ChatMessage, ChatOptionWidget, ChatRichWidget } from '@/types'
 import { deriveRoomTasks } from '@/workspace/roomTasks'
 import {
   createMobileSnapshotBuilder,
+  mapActiveSpeakersForMobile,
+  mapRoomBoardForMobile,
   mapRoomReferencesForMobile,
-  resolveMediaForMobile
+  MAX_MOBILE_WIDGET_HTML_CHARS,
+  resolveMediaForMobile,
+  sanitizeMobileOptionWidgets,
+  sanitizeMobileRichWidgets
 } from './mobileSnapshotBuilder'
 
 const MOBILE_PLATFORMS = new Set<string>(MOBILE_ALL_PLATFORM_IDS)
@@ -109,6 +114,7 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
   }
   const rooms: MobileSyncedRoom[] = roomState.rooms.map((room) => {
     const speaker = roomState.speakers[room.id]
+    const activeSpeakers = mapActiveSpeakersForMobile(roomState.activeSpeakers[room.id])
     const error = roomState.errors[room.id]
     const turnProgress = roomState.turnProgress[room.id]
     const liveReply = roomState.liveReplies[room.id]
@@ -117,16 +123,19 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
     const parentTitle = room.branchOrigin
       ? (roomsById.get(room.branchOrigin.parentRoomId)?.title || room.branchOrigin.parentRoomTitle || undefined)
       : undefined
+    const wireCoordinatorId = room.board?.leadBotId ?? room.coordinatorId
+    const board = mapRoomBoardForMobile(room.board)
     return {
       id: room.id,
       title: room.title,
       ...(room.pinned ? { pinned: true } : {}),
       mode: room.mode,
-      ...(room.coordinatorId ? { coordinatorId: room.coordinatorId } : {}),
+      ...(wireCoordinatorId ? { coordinatorId: wireCoordinatorId } : {}),
       goal: taskSnapshot.goal,
       isFinal: taskSnapshot.isFinal,
-      running: Boolean(speaker || liveReply || turnProgress),
+      running: Boolean(speaker || activeSpeakers?.length || liveReply || turnProgress),
       ...(speaker ? { speaker } : {}),
+      ...(activeSpeakers ? { activeSpeakers } : {}),
       ...(turnProgress ? { turn: turnProgress.turn } : {}),
       turnLimit: turnProgress?.limit ?? room.limit,
       ...(error ? { error } : {}),
@@ -167,6 +176,7 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
           branchedAt: room.branchOrigin.branchedAt
         }
       } : {}),
+      ...(board ? { board } : {}),
       updatedAtMs: lastMessage?.createdAt ?? room.createdAt ?? 0
     }
   })
@@ -244,7 +254,7 @@ function seedWorkspace() {
     ]
   }))
   useBotStore.setState({ accounts, bots, messages, groups: [{ id: 'grp', name: 'Group' }], collapsedGroups: {}, selectedBotId: 'bot_0' })
-  useRooms.setState({ rooms, speakers: {}, liveReplies: {}, turnProgress: {}, errors: {} })
+  useRooms.setState({ rooms, speakers: {}, activeSpeakers: {}, liveReplies: {}, turnProgress: {}, errors: {} })
 }
 
 describe('createMobileSnapshotBuilder', () => {
@@ -591,5 +601,544 @@ describe('createMobileSnapshotBuilder', () => {
     const orphaned = build(undefined, {})
     expect(orphaned.rooms?.[0]?.branchOrigin?.parentRoomTitle).toBe('Stale title')
     expect(orphaned).toEqual(buildReferenceSnapshot({}))
+  })
+
+  it('emits native team mode, activeSpeakers, and bounded Living Team Board with structural sharing and patch parity', () => {
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.id === 'room_0'
+          ? {
+              ...r,
+              mode: 'team',
+              coordinatorId: undefined,
+              board: {
+                taskId: 'task_team_1',
+                brief: 'Build Milestone 2 wire protocol and Android UI',
+                leadBotId: 'bot_1',
+                phase: 'executing',
+                wave: 2,
+                items: [
+                  {
+                    id: 'i1',
+                    ownerBotId: 'bot_0',
+                    ownerName: 'Bot 0',
+                    summary: 'Implementing desktop snapshot builder',
+                    status: 'running',
+                    updatedAt: 500
+                  },
+                  {
+                    id: 'i2',
+                    ownerBotId: 'bot_1',
+                    ownerName: 'Bot 1',
+                    summary: 'Long-running audit in background',
+                    status: 'background',
+                    artifactUrl: 'https://example.com/report',
+                    updatedAt: 501
+                  }
+                ],
+                decisions: ['Preserve mode="team" on wire'],
+                openQuestions: ['Default collapsed on Android?'],
+                updatedAt: 501
+              }
+            }
+          : r
+      ),
+      speakers: { room_0: 'Bot 0' },
+      activeSpeakers: { room_0: ['Bot 0', 'Bot 1'] }
+    }))
+
+    const build = createMobileSnapshotBuilder()
+    const first = build(undefined, {})
+    const room0 = first.rooms?.[0]
+    expect(room0?.mode).toBe('team')
+    expect(room0?.coordinatorId).toBe('bot_1')
+    expect(room0?.running).toBe(true)
+    expect(room0?.activeSpeakers).toEqual(['Bot 0', 'Bot 1'])
+    expect(room0?.board).toEqual({
+      taskId: 'task_team_1',
+      brief: 'Build Milestone 2 wire protocol and Android UI',
+      leadBotId: 'bot_1',
+      phase: 'executing',
+      wave: 2,
+      items: [
+        {
+          id: 'i1',
+          ownerBotId: 'bot_0',
+          ownerName: 'Bot 0',
+          summary: 'Implementing desktop snapshot builder',
+          status: 'running',
+          updatedAt: 500
+        },
+        {
+          id: 'i2',
+          ownerBotId: 'bot_1',
+          ownerName: 'Bot 1',
+          summary: 'Long-running audit in background',
+          status: 'background',
+          artifactUrl: 'https://example.com/report',
+          updatedAt: 501
+        }
+      ],
+      decisions: ['Preserve mode="team" on wire'],
+      openQuestions: ['Default collapsed on Android?'],
+      updatedAt: 501
+    })
+    expect(first).toEqual(buildReferenceSnapshot({}))
+
+    // Unrelated update shares exact activeSpeakers, board, and room references.
+    useBotStore.getState().toggleGroup('grp')
+    const unchanged = build(undefined, {})
+    expect(unchanged.rooms?.[0]).toBe(first.rooms?.[0])
+    expect(unchanged.rooms?.[0]?.activeSpeakers).toBe(first.rooms?.[0]?.activeSpeakers)
+    expect(unchanged.rooms?.[0]?.board).toBe(first.rooms?.[0]?.board)
+
+    // Updating board items without changing leadBotId reuses members/tasks/messages and emits compact delta patch.
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.id === 'room_0'
+          ? {
+              ...r,
+              board: {
+                ...r.board!,
+                phase: 'reviewing',
+                wave: 3,
+                updatedAt: 600
+              }
+            }
+          : r
+      )
+    }))
+    const wave3 = build(undefined, {})
+    expect(wave3.rooms?.[0]?.members).toBe(first.rooms?.[0]?.members)
+    expect(wave3.rooms?.[0]?.tasks).toBe(first.rooms?.[0]?.tasks)
+    expect(wave3.rooms?.[0]?.messages).toBe(first.rooms?.[0]?.messages)
+    expect(wave3.rooms?.[0]?.board?.wave).toBe(3)
+    expect(wave3.rooms?.[0]?.board?.phase).toBe('reviewing')
+    const patchWave = diffMobileSnapshots(first, wave3, 'epoch', 1, 2)
+    expect(patchWave?.rooms?.upsert).toEqual([{ id: 'room_0', board: wave3.rooms?.[0]?.board }])
+    expect(applyMobileSnapshotPatch(first, patchWave!)).toEqual(wave3)
+
+    // Clearing activeSpeakers and speaker stops running and clears activeSpeakers via patch.
+    useRooms.setState({ speakers: {}, activeSpeakers: {} })
+    const stopped = build(undefined, {})
+    expect(stopped.rooms?.[0]?.running).toBe(false)
+    expect(stopped.rooms?.[0]?.activeSpeakers).toBeUndefined()
+    const patchStop = diffMobileSnapshots(wave3, stopped, 'epoch', 2, 3)
+    expect(applyMobileSnapshotPatch(wave3, patchStop!)).toEqual(stopped)
+  })
+
+  it('serializes board.checkpoint and board.verificationNotes with clamping and omits them when absent', () => {
+    const longReason = 'r'.repeat(300)
+    const manyReasons = Array.from({ length: 14 }, (_, i) => (i === 0 ? longReason : `Reason ${i}`))
+    const manyNotes = Array.from({ length: 12 }, (_, i) => (i === 0 ? 'n'.repeat(280) : `Note ${i}`))
+
+    const mapped = mapRoomBoardForMobile({
+      taskId: 'task_cp',
+      brief: 'Verify release',
+      leadBotId: 'bot_1',
+      phase: 'executing',
+      wave: 2,
+      items: [],
+      decisions: [],
+      openQuestions: [],
+      checkpoint: { kind: 'needs_user', at: 12345, reasons: ['', '  ', ...manyReasons] },
+      verificationNotes: ['   ', ...manyNotes],
+      updatedAt: 12346
+    })
+
+    expect(mapped?.checkpoint).toEqual({
+      kind: 'needs_user',
+      at: 12345,
+      reasons: ['r'.repeat(240), 'Reason 1', 'Reason 2', 'Reason 3', 'Reason 4', 'Reason 5', 'Reason 6', 'Reason 7', 'Reason 8', 'Reason 9']
+    })
+    expect(mapped?.verificationNotes).toEqual([
+      'n'.repeat(240),
+      'Note 1',
+      'Note 2',
+      'Note 3',
+      'Note 4',
+      'Note 5',
+      'Note 6',
+      'Note 7',
+      'Note 8',
+      'Note 9'
+    ])
+
+    // Omitted cleanly when absent or empty.
+    const withoutExtras = mapRoomBoardForMobile({
+      taskId: 'task_plain',
+      brief: 'Done',
+      phase: 'done',
+      wave: 1,
+      items: [],
+      decisions: [],
+      openQuestions: [],
+      verificationNotes: ['   '],
+      updatedAt: 12347
+    })
+    expect(withoutExtras).toBeDefined()
+    expect('checkpoint' in withoutExtras!).toBe(false)
+    expect('verificationNotes' in withoutExtras!).toBe(false)
+
+    // Snapshot builder propagates checkpoint & verificationNotes and clears them cleanly on patch.
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.id === 'room_0'
+          ? {
+              ...r,
+              mode: 'team',
+              board: {
+                taskId: 'task_cp_2',
+                brief: 'Ship',
+                leadBotId: 'bot_1',
+                phase: 'executing',
+                wave: 1,
+                items: [],
+                decisions: [],
+                openQuestions: [],
+                checkpoint: { kind: 'checkpoint', at: 999, reasons: ['Waiting on CI'] },
+                verificationNotes: ['Unverified claim in draft'],
+                updatedAt: 1000
+              }
+            }
+          : r
+      )
+    }))
+    const build = createMobileSnapshotBuilder()
+    const snapWithCp = build(undefined, {})
+    expect(snapWithCp.rooms?.[0]?.board?.checkpoint).toEqual({
+      kind: 'checkpoint',
+      at: 999,
+      reasons: ['Waiting on CI']
+    })
+    expect(snapWithCp.rooms?.[0]?.board?.verificationNotes).toEqual(['Unverified claim in draft'])
+
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.id === 'room_0' && r.board
+          ? { ...r, board: { ...r.board, checkpoint: undefined, verificationNotes: undefined, phase: 'done', updatedAt: 1001 } }
+          : r
+      )
+    }))
+    const snapDone = build(undefined, {})
+    expect(snapDone.rooms?.[0]?.board?.checkpoint).toBeUndefined()
+    expect(snapDone.rooms?.[0]?.board?.verificationNotes).toBeUndefined()
+    const patch = diffMobileSnapshots(snapWithCp, snapDone, 'epoch', 1, 2)
+    expect(applyMobileSnapshotPatch(snapWithCp, patch!)).toEqual(snapDone)
+  })
+
+  it('sanitizes all rich widget kinds and option widgets, capping HTML and stripping unsafe URLs and credentials', () => {
+    const oversizedHtml = `<div>${'A'.repeat(MAX_MOBILE_WIDGET_HTML_CHARS + 10_000)}</div>`
+    const allKinds: ChatRichWidget[] = [
+      {
+        kind: 'shopping_results',
+        widgetId: 'shop_1',
+        products: [
+          {
+            name: 'Mechanical Keyboard',
+            url: 'https://shop.example.com/item?id=42&access_token=secret123&X-Amz-Signature=deadbeef',
+            imageUrl: 'javascript:alert(1)',
+            price: '$149',
+            retailer: 'KeyShop'
+          },
+          {
+            name: 'Unsafe Link Item',
+            url: 'data:text/html,<script>alert(1)</script>',
+            imageUrl: 'https://user:pass@cdn.example.com/kb.png?api_key=leak&size=sm'
+          }
+        ]
+      },
+      {
+        kind: 'shopping_results_v2',
+        widgetId: 'shop_2',
+        products: [{ name: 'Desk Mat', url: 'https://shop.example.com/mat?q=felt' }]
+      },
+      {
+        kind: 'shopping_cart',
+        widgetId: 'cart_1',
+        retailerName: 'KeyShop',
+        subtotal: '$149',
+        items: [{ id: 'i1', name: 'Mechanical Keyboard', quantity: 1, linePrice: '$149' }]
+      },
+      {
+        kind: 'local_map',
+        widgetId: 'map_1',
+        html: oversizedHtml,
+        places: [{ id: 'p1', name: 'Blue Bottle', latitude: 37.776, longitude: -122.423, category: 'Coffee' }]
+      },
+      {
+        kind: 'marketplace_map',
+        widgetId: 'mkt_1',
+        listings: [{ id: 'l1', name: 'Bike', price: '$300', url: 'https://mkt.example.com/l1?sig=abc&ref=nav', latitude: 37.77, longitude: -122.42 }]
+      },
+      { kind: 'html', widgetId: 'html_1', html: oversizedHtml, downloadable: true },
+      { kind: 'slides', widgetId: 'slides_1', label: 'Q4 Deck', path: 'workspace/deck.pptx', slug: 'q4-deck' },
+      {
+        kind: 'image_options',
+        widgetId: 'imgopt_1',
+        images: [
+          { path: 'workspace/img1.png', imageId: 'im1' },
+          { path: 'javascript:alert(1)' }
+        ],
+        multiSelect: true,
+        selectedIndices: [0],
+        baseVersion: 1
+      },
+      {
+        kind: 'text_with_button',
+        widgetId: 'twb_1',
+        text: 'Connect your calendar to sync meetings.',
+        buttons: [
+          { label: 'Open Docs', url: 'https://docs.example.com/cal?token=secret&hl=en' },
+          { label: 'Bad JS Link', url: 'javascript:void(0)', actionText: 'Continue' }
+        ]
+      },
+      {
+        kind: 'generic_list',
+        widgetId: 'list_1',
+        title: 'Next Steps',
+        items: [{ id: 'g1', title: 'Review PR', subtitle: '#42', sendText: 'Review PR #42' }]
+      },
+      {
+        kind: 'voice_options',
+        widgetId: 'voice_1',
+        voices: [{ id: 'v1', name: 'Nova', description: 'Warm', selected: true }]
+      },
+      { kind: 'markdown', widgetId: 'md_1', title: 'Architecture', markdown: '# System Design\nDetails here.', path: 'workspace/arch.md' },
+      {
+        kind: 'hotel_results',
+        widgetId: 'hotel_1',
+        hotels: [
+          {
+            name: 'Hotel Nikko',
+            price: '$280',
+            rating: '4.7',
+            url: 'https://hotels.example.com/nikko?checkin=2026-05-01&auth_token=xyz',
+            location: 'Union Square'
+          }
+        ]
+      },
+      {
+        kind: 'idea_cards',
+        widgetId: 'idea_1',
+        cards: [{ id: 'ic1', title: 'Audit logs', subtitle: 'Check errors', prompt: 'Audit the latest logs' }]
+      },
+      {
+        kind: 'grok_form',
+        widgetId: 'form_1',
+        formKind: 'user-form',
+        entryId: 'entry_1',
+        title: 'Deploy Config',
+        fields: [{ id: 'env', label: 'Environment', required: true, options: [{ id: 'prod', label: 'Production' }] }]
+      },
+      {
+        kind: 'session_card',
+        widgetId: 'sess_1',
+        cardType: 'browser',
+        title: 'Cloud Browser',
+        status: 'running',
+        url: 'https://browser.example.com/view?session_id=secret99&tab=1'
+      },
+      { kind: 'google_search', widgetId: 'gsearch_1', html: oversizedHtml }
+    ]
+
+    // Sanitizer handles all 17 kinds (check in two batches so MAX_MOBILE_RICH_WIDGETS_PER_MESSAGE=16 doesn't drop #17)
+    const firstBatch = sanitizeMobileRichWidgets(allKinds.slice(0, 10))!
+    const secondBatch = sanitizeMobileRichWidgets(allKinds.slice(10))!
+    const combined = [...firstBatch, ...secondBatch]
+    expect(combined.map((w) => w.kind)).toEqual(allKinds.map((w) => w.kind))
+
+    const shop1 = combined[0]!
+    expect(shop1.kind).toBe('shopping_results')
+    if (shop1.kind === 'shopping_results') {
+      expect(shop1.products[0]?.url).toBe('https://shop.example.com/item?id=42')
+      expect(shop1.products[0]?.imageUrl).toBeUndefined()
+      expect(shop1.products[1]?.url).toBeUndefined()
+      expect(shop1.products[1]?.imageUrl).toBe('https://cdn.example.com/kb.png?size=sm')
+    }
+
+    const htmlWidget = combined.find((w) => w.kind === 'html')
+    expect(htmlWidget && htmlWidget.kind === 'html' && htmlWidget.html.length).toBe(MAX_MOBILE_WIDGET_HTML_CHARS)
+
+    const gSearch = combined.find((w) => w.kind === 'google_search')
+    expect(gSearch && gSearch.kind === 'google_search' && gSearch.html.length).toBe(MAX_MOBILE_WIDGET_HTML_CHARS)
+
+    const imgOpt = combined.find((w) => w.kind === 'image_options')
+    expect(imgOpt && imgOpt.kind === 'image_options' && imgOpt.images).toEqual([{ path: 'workspace/img1.png', imageId: 'im1' }])
+
+    const twb = combined.find((w) => w.kind === 'text_with_button')
+    expect(twb && twb.kind === 'text_with_button' && twb.buttons).toEqual([
+      { label: 'Open Docs', url: 'https://docs.example.com/cal?hl=en' },
+      { label: 'Bad JS Link', actionText: 'Continue' }
+    ])
+
+    const hotel = combined.find((w) => w.kind === 'hotel_results')
+    expect(hotel && hotel.kind === 'hotel_results' && hotel.hotels[0]?.url).toBe(
+      'https://hotels.example.com/nikko?checkin=2026-05-01'
+    )
+
+    const sessionCard = combined.find((w) => w.kind === 'session_card')
+    expect(sessionCard && sessionCard.kind === 'session_card' && sessionCard.url).toBe(
+      'https://browser.example.com/view?tab=1'
+    )
+
+    const optionWidgets: ChatOptionWidget[] = [
+      {
+        kind: 'option',
+        widgetId: 'opt_1',
+        options: ['Ship it', 'Hold'],
+        optionValues: ['ship', 'hold'],
+        buttonStyle: 'center_aligned_filled',
+        baseVersion: 3
+      }
+    ]
+    expect(sanitizeMobileOptionWidgets(optionWidgets)).toEqual(optionWidgets)
+  })
+
+  it('includes sanitized richWidgets and widgets on both DM and Room messages and propagates patches', () => {
+    const dmRichWidgets: ChatRichWidget[] = [
+      {
+        kind: 'text_with_button',
+        widgetId: 'dm_twb',
+        text: 'Approve deployment?',
+        buttons: [{ label: 'Docs', url: 'https://example.com/deploy?token=leak' }]
+      },
+      { kind: 'markdown', widgetId: 'dm_md', title: 'Release Notes', markdown: '# v2.0' }
+    ]
+    const dmOptionWidgets: ChatOptionWidget[] = [
+      { kind: 'option', widgetId: 'dm_opt', options: ['Approve', 'Cancel'], buttonStyle: 'dotted_lines', baseVersion: 1 }
+    ]
+    const roomRichWidgets: ChatRichWidget[] = [
+      {
+        kind: 'idea_cards',
+        widgetId: 'rm_idea',
+        cards: [{ id: 'c1', title: 'Benchmark sync', prompt: 'Run sync benchmark' }]
+      },
+      {
+        kind: 'hotel_results',
+        widgetId: 'rm_hotel',
+        hotels: [{ name: 'Grand Hotel', price: '$199', url: 'javascript:alert(1)' }]
+      }
+    ]
+    const roomOptionWidgets: ChatOptionWidget[] = [
+      { kind: 'option', widgetId: 'rm_opt', options: ['Go', 'Wait'], buttonStyle: 'center_aligned_filled', baseVersion: 2 }
+    ]
+
+    useBotStore.setState((s) => ({
+      messages: {
+        ...s.messages,
+        bot_0: [
+          {
+            id: 'dm_rich_1',
+            botId: 'bot_0',
+            accountId: 'acc_0',
+            role: 'bot',
+            text: 'Check this card',
+            createdAt: 1000,
+            richWidgets: dmRichWidgets,
+            widgets: dmOptionWidgets
+          }
+        ]
+      }
+    }))
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.id === 'room_0'
+          ? {
+              ...r,
+              messages: [
+                ...r.messages,
+                {
+                  id: 'rm_rich_1',
+                  author: 'Bot 0',
+                  authorBotId: 'bot_0',
+                  text: '',
+                  richWidgets: roomRichWidgets,
+                  widgets: roomOptionWidgets,
+                  createdAt: 1001
+                }
+              ]
+            }
+          : r
+      ),
+      liveReplies: {
+        room_0: {
+          id: 'rm_live_rich',
+          author: 'Bot 0',
+          authorBotId: 'bot_0',
+          text: 'Streaming cards…',
+          richWidgets: [{ kind: 'html', widgetId: 'live_h', html: '<b>' + 'z'.repeat(40_000) + '</b>' }]
+        }
+      }
+    }))
+
+    const build = createMobileSnapshotBuilder()
+    const snap1 = build(undefined, {})
+
+    const dmMsg = snap1.messages.bot_0?.[0]
+    expect(dmMsg?.richWidgets).toEqual([
+      {
+        kind: 'text_with_button',
+        widgetId: 'dm_twb',
+        text: 'Approve deployment?',
+        buttons: [{ label: 'Docs', url: 'https://example.com/deploy' }]
+      },
+      { kind: 'markdown', widgetId: 'dm_md', title: 'Release Notes', markdown: '# v2.0' }
+    ])
+    expect(dmMsg?.widgets).toEqual(dmOptionWidgets)
+
+    const roomMsg = snap1.rooms?.[0]?.messages.at(-1)
+    expect(roomMsg?.richWidgets).toEqual([
+      {
+        kind: 'idea_cards',
+        widgetId: 'rm_idea',
+        cards: [{ id: 'c1', title: 'Benchmark sync', prompt: 'Run sync benchmark' }]
+      },
+      {
+        kind: 'hotel_results',
+        widgetId: 'rm_hotel',
+        hotels: [{ name: 'Grand Hotel', price: '$199' }]
+      }
+    ])
+    expect(roomMsg?.widgets).toEqual(roomOptionWidgets)
+
+    const liveHtml = snap1.rooms?.[0]?.liveReply?.richWidgets?.[0]
+    expect(liveHtml?.kind).toBe('html')
+    if (liveHtml?.kind === 'html') {
+      expect(liveHtml.html.length).toBe(MAX_MOBILE_WIDGET_HTML_CHARS)
+    }
+
+    // Mutate richWidgets on DM message and room liveReply and verify diffMobileSnapshots propagates both.
+    useBotStore.setState((s) => ({
+      messages: {
+        ...s.messages,
+        bot_0: [
+          {
+            ...s.messages.bot_0![0]!,
+            widgets: [{ kind: 'option', widgetId: 'dm_opt', options: ['Approve', 'Cancel'], selectedText: 'Approve', buttonStyle: 'dotted_lines', baseVersion: 2 }]
+          }
+        ]
+      }
+    }))
+    useRooms.setState(() => ({
+      liveReplies: {
+        room_0: {
+          id: 'rm_live_rich',
+          author: 'Bot 0',
+          authorBotId: 'bot_0',
+          text: 'Streaming cards…',
+          richWidgets: [{ kind: 'markdown', widgetId: 'live_md', title: 'Draft', markdown: 'Updated' }]
+        }
+      }
+    }))
+
+    const snap2 = build(undefined, {})
+    const patch = diffMobileSnapshots(snap1, snap2, 'epoch', 1, 2)
+    expect(patch).not.toBeNull()
+    expect(patch?.messages?.upsert.bot_0?.[0]?.widgets?.[0]?.selectedText).toBe('Approve')
+    expect(patch?.rooms?.upsert[0]?.liveReply?.richWidgets).toEqual([
+      { kind: 'markdown', widgetId: 'live_md', title: 'Draft', markdown: 'Updated' }
+    ])
+    expect(applyMobileSnapshotPatch(snap1, JSON.parse(JSON.stringify(patch)))).toEqual(snap2)
   })
 })

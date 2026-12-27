@@ -11,7 +11,8 @@ const fixture = vi.hoisted(() => ({
   directory: '',
   windows: [] as unknown[],
   on: new Map<string, (...args: unknown[]) => unknown>(),
-  handle: new Map<string, (...args: unknown[]) => unknown>()
+  handle: new Map<string, (...args: unknown[]) => unknown>(),
+  preparedSessionForAccount: vi.fn()
 }))
 vi.mock('electron', () => ({
   app: { getPath: () => fixture.directory, getVersion: () => '1.0.0' },
@@ -26,6 +27,9 @@ vi.mock('../hermes/hermesStore', () => ({
   listHermesAccountRecords: () => [],
   getHermesAccount: () => undefined
 }))
+vi.mock('../hark/harkClient', () => ({
+  preparedSessionForAccount: (...args: unknown[]) => fixture.preparedSessionForAccount(...args)
+}))
 
 let stopServer: () => Promise<void>
 
@@ -34,6 +38,7 @@ beforeEach(async () => {
   fixture.on.clear()
   fixture.handle.clear()
   fixture.windows = []
+  fixture.preparedSessionForAccount.mockReset()
   fixture.directory = mkdtempSync(join(tmpdir(), 'botark-export-test-'))
   const ipc = await import('./mobileSyncIpc')
   stopServer = ipc.stopMobileSyncServer
@@ -280,5 +285,236 @@ it('applies a renderer snapshot that arrives after the refresh timeout instead o
     expect(await readSelectedBot(await next)).toBe('late-fresh-bot')
   } finally {
     vi.useRealTimers()
+  }
+})
+
+it('dispatches mobile commands to the primary desktop renderer window instead of a secondary external auth popup', async () => {
+  class UrlRenderer extends Renderer {
+    constructor(private readonly url: string) {
+      super()
+    }
+    getURL() {
+      return this.url
+    }
+  }
+
+  const popup = new UrlRenderer('https://muse.ai/login')
+  const main = new UrlRenderer('file:///Applications/BotArk.app/Contents/Resources/app/out/renderer/index.html')
+  const popupCreateSpy = vi.fn()
+  const popupSendSpy = vi.fn()
+  popup.on(MOBILE_SYNC_CHANNELS.createRoomCommand, popupCreateSpy)
+  popup.on(MOBILE_SYNC_CHANNELS.sendRoomCommand, popupSendSpy)
+
+  // Secondary auth popup appears FIRST in BrowserWindow.getAllWindows()
+  fixture.windows = [
+    { isDestroyed: () => false, webContents: popup },
+    { isDestroyed: () => false, webContents: main }
+  ]
+
+  // Case 1: Even before any snapshot push, URL fallback prefers the local renderer over https:// auth popup.
+  const state = await fixture.handle.get(MOBILE_SYNC_CHANNELS.start)!() as MobileSyncStateView
+  const base = `http://127.0.0.1:${state.port}/api/mobile/v1`
+  const paired = await fetch(`${base}/pair`, {
+    method: 'POST',
+    body: JSON.stringify({ pairToken: parsePairingUri(state.pairUri!)?.token })
+  }).then((res) => res.json() as Promise<{ deviceId: string; deviceToken: string }>)
+
+  main.on(MOBILE_SYNC_CHANNELS.createRoomCommand, (requestId: string) => {
+    fixture.on.get(MOBILE_SYNC_CHANNELS.createRoomCommandResult)!({ sender: main }, requestId, {
+      ok: true,
+      roomId: 'room_main_win'
+    })
+  })
+  const created = await fetch(`${base}/rooms`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${paired.deviceToken}` },
+    body: JSON.stringify({ title: 'Mobile Room', memberIds: ['bot_1', 'bot_2'], clientRequestId: 'req_win_1' })
+  })
+  expect(created.status).toBe(201)
+  expect(await created.json()).toEqual({ ok: true, roomId: 'room_main_win' })
+  expect(popupCreateSpy).not.toHaveBeenCalled()
+
+  // Case 2: After main registers via pushSnapshot, room send also routes strictly to main (never popup),
+  // even when BrowserWindow.fromWebContents resolves main directly.
+  const electron = await import('electron')
+  const fromWcSpy = vi.spyOn(electron.BrowserWindow, 'fromWebContents').mockImplementation((wc) => {
+    const found = (fixture.windows as Array<{ webContents: unknown }>).find((w) => w.webContents === wc)
+    return found as ReturnType<typeof electron.BrowserWindow.fromWebContents>
+  })
+  try {
+    fixture.on.get(MOBILE_SYNC_CHANNELS.pushSnapshot)!({ sender: main }, {
+      ...snapshot,
+      rooms: [{
+        id: 'room_main_win',
+        title: 'Mobile Room',
+        mode: 'auto',
+        goal: '',
+        isFinal: false,
+        running: false,
+        turnLimit: 8,
+        taskCounts: { open: 0, working: 0, done: 0, failed: 0, total: 0 },
+        members: [],
+        tasks: [],
+        messages: [],
+        updatedAtMs: 1
+      }]
+    })
+    main.on(MOBILE_SYNC_CHANNELS.sendRoomCommand, (requestId: string) => {
+      fixture.on.get(MOBILE_SYNC_CHANNELS.sendCommandResult)!({ sender: main }, requestId, {
+        ok: true,
+        messageId: 'msg_main_1'
+      })
+    })
+    const sent = await fetch(`${base}/rooms/room_main_win/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${paired.deviceToken}` },
+      body: JSON.stringify({ text: 'hello from phone', clientMessageId: 'msg_main_1' })
+    })
+    expect(sent.status).toBe(200)
+    expect(await sent.json()).toMatchObject({ ok: true, messageId: 'msg_main_1' })
+    expect(popupSendSpy).not.toHaveBeenCalled()
+  } finally {
+    fromWcSpy.mockRestore()
+  }
+})
+
+it('relays surfaces and idea-card execute requests to the renderer window and ignores wrong senders', async () => {
+  const state = await fixture.handle.get(MOBILE_SYNC_CHANNELS.start)!() as MobileSyncStateView
+  const base = `http://127.0.0.1:${state.port}/api/mobile/v1`
+  const paired = await fetch(`${base}/pair`, {
+    method: 'POST',
+    body: JSON.stringify({ pairToken: parsePairingUri(state.pairUri!)?.token })
+  }).then((res) => res.json() as Promise<{ deviceId: string; deviceToken: string }>)
+
+  // Without a renderer window, both endpoints return 503 unavailable.
+  expect((await fetch(`${base}/surfaces`, { headers: { Authorization: `Bearer ${paired.deviceToken}` } })).status).toBe(503)
+  expect(
+    (
+      await fetch(`${base}/surfaces/idea-cards/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${paired.deviceToken}` },
+        body: JSON.stringify({ accountId: 'acc_muse', ideaCardId: 'idea_1' })
+      })
+    ).status
+  ).toBe(503)
+
+  const renderer = new Renderer()
+  fixture.windows = [{ isDestroyed: () => false, webContents: renderer }]
+
+  renderer.on(MOBILE_SYNC_CHANNELS.surfacesCommand, (requestId: string, command: unknown) => {
+    expect(command).toEqual({ section: 'memory' })
+    fixture.on.get(MOBILE_SYNC_CHANNELS.surfacesCommandResult)!({ sender: new Renderer() }, requestId, {
+      ok: false, status: 500, code: 'failed', message: 'wrong sender'
+    })
+    fixture.on.get(MOBILE_SYNC_CHANNELS.surfacesCommandResult)!({ sender: renderer }, requestId, {
+      ok: true,
+      fetchedAtMs: 123,
+      home: [],
+      schedules: [],
+      files: [],
+      memory: [{ key: 'muse_skills', title: 'Muse Skills', provider: 'muse', status: 'ok', items: [] }]
+    })
+  })
+
+  renderer.on(MOBILE_SYNC_CHANNELS.executeIdeaCardCommand, (requestId: string, command: unknown) => {
+    expect(command).toEqual({ accountId: 'acc_muse', ideaCardId: 'idea_1' })
+    fixture.on.get(MOBILE_SYNC_CHANNELS.executeIdeaCardCommandResult)!({ sender: new Renderer() }, requestId, {
+      ok: false, status: 500, code: 'failed', message: 'wrong sender'
+    })
+    fixture.on.get(MOBILE_SYNC_CHANNELS.executeIdeaCardCommandResult)!({ sender: renderer }, requestId, {
+      ok: true,
+      message: 'Suggestion started'
+    })
+  })
+
+  const surfacesRes = await fetch(`${base}/surfaces?section=memory`, {
+    headers: { Authorization: `Bearer ${paired.deviceToken}` }
+  })
+  expect(surfacesRes.status).toBe(200)
+  expect(await surfacesRes.json()).toEqual({
+    ok: true,
+    fetchedAtMs: 123,
+    home: [],
+    schedules: [],
+    files: [],
+    memory: [{ key: 'muse_skills', title: 'Muse Skills', provider: 'muse', status: 'ok', items: [] }]
+  })
+
+  const execRes = await fetch(`${base}/surfaces/idea-cards/execute`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${paired.deviceToken}` },
+    body: JSON.stringify({ accountId: 'acc_muse', ideaCardId: 'idea_1' })
+  })
+  expect(execRes.status).toBe(200)
+  expect(await execRes.json()).toEqual({ ok: true, message: 'Suggestion started' })
+})
+
+it('fetches authenticated hark.com stylesheets via the connected Hark account Electron session and falls back cleanly when none exists', async () => {
+  const { clearHarkStyleSheetCache } = await import('../hark/harkPanelFetch')
+  clearHarkStyleSheetCache()
+
+  const realFetch = globalThis.fetch
+  const sessionFetch = vi.fn(async (url: string) => {
+    return new Response(JSON.stringify({ v: 3, from: 'session', url }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    })
+  })
+  fixture.preparedSessionForAccount.mockResolvedValue({ fetch: sessionFetch })
+
+  const state = await fixture.handle.get(MOBILE_SYNC_CHANNELS.start)!() as MobileSyncStateView
+  const base = `http://127.0.0.1:${state.port}/api/mobile/v1`
+  const paired = await realFetch(`${base}/pair`, {
+    method: 'POST',
+    body: JSON.stringify({ pairToken: parsePairingUri(state.pairUri!)?.token })
+  }).then((res) => res.json() as Promise<{ deviceId: string; deviceToken: string }>)
+
+  const renderer = new Renderer()
+  fixture.on.get(MOBILE_SYNC_CHANNELS.pushSnapshot)!({ sender: renderer }, {
+    ...snapshot,
+    accounts: {
+      acc_hark_online: {
+        id: 'acc_hark_online',
+        platformId: 'hark',
+        displayName: 'Hark',
+        handle: '@kush',
+        status: 'online'
+      }
+    }
+  })
+
+  const targetUrl = 'https://hark.com/api/widget-styles/cold-start.json'
+  const res = await realFetch(
+    `${base}/surfaces/hark-stylesheet?url=${encodeURIComponent(targetUrl)}`,
+    { headers: { Authorization: `Bearer ${paired.deviceToken}` } }
+  )
+  expect(res.status).toBe(200)
+  expect(await res.json()).toEqual({
+    ok: true,
+    text: JSON.stringify({ v: 3, from: 'session', url: targetUrl })
+  })
+  expect(fixture.preparedSessionForAccount).toHaveBeenCalledWith('acc_hark_online')
+  expect(sessionFetch).toHaveBeenCalledTimes(1)
+
+  // Public assets.hark.com URL does not require Electron session and falls back to plain fetch
+  const plainFetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (u === 'https://assets.hark.com/assets/plain-fallback.css') {
+      return new Response('.plain { color: #111; }', { status: 200 })
+    }
+    return realFetch(input, init)
+  })
+  try {
+    fixture.preparedSessionForAccount.mockClear()
+    const assetsRes = await realFetch(
+      `${base}/surfaces/hark-stylesheet?url=${encodeURIComponent('https://assets.hark.com/assets/plain-fallback.css')}`,
+      { headers: { Authorization: `Bearer ${paired.deviceToken}` } }
+    )
+    expect(assetsRes.status).toBe(200)
+    expect(await assetsRes.json()).toEqual({ ok: true, text: '.plain { color: #111; }' })
+    expect(fixture.preparedSessionForAccount).not.toHaveBeenCalled()
+  } finally {
+    plainFetchSpy.mockRestore()
+    clearHarkStyleSheetCache()
   }
 })

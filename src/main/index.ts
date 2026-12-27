@@ -4,7 +4,12 @@ import { registerSlackIpc, stopSlack } from './slack/slackIpc'
 import { registerWorkspaceIpc, stopWorkspaces } from './mcp/hub'
 import { registerWorkspacePortalIpc, stopWorkspacePortals } from './mcp/workspacePortal'
 import { disposeCredentialBroker, registerCredentialVaultIpc } from './credentials/credentialIpc'
-import { maybeStartDispatchConnectorFromEnv, registerDispatchMcpIpc, stopDispatchConnector } from './mcp/dispatchIpc'
+import {
+  maybeStartDispatchConnectorFromEnv,
+  maybeStartLocalLoopbackDispatch,
+  registerDispatchMcpIpc,
+  stopDispatchConnector
+} from './mcp/dispatchIpc'
 import { join } from 'node:path'
 import { app, autoUpdater, BrowserWindow, ipcMain, Menu, shell } from 'electron'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
@@ -15,6 +20,7 @@ import { registerUpdaterIpc, startAutoUpdater } from './updater'
 import { registerGrokIpc } from './grok/grokIpc'
 import { stopGrokAccountWatch } from './grok/grokWatchManager'
 import { registerHarkIpc } from './hark/harkIpc'
+import { registerHarkPanelProtocol, registerHarkPanelScheme } from './hark/harkPanelProtocol'
 import { cancelHarkWatch } from './hark/harkClient'
 import { registerDotIpc } from './dot/dotIpc'
 import { closeCelsiusWatcher } from './dot/dotClient'
@@ -39,6 +45,11 @@ import { registerTodayIpc } from './today/todayIpc'
 import { registerTranscriptExportIpc } from './transcriptExportIpc'
 import { clearNotificationBadge, registerNotificationsIpc } from './notifications/notificationsIpc'
 import { notifyOutboxRendererUnavailable, registerOutboxIpc } from './outbox/outboxIpc'
+import {
+  disposeTeamEngine,
+  notifyTeamRendererUnavailable,
+  registerTeamEngineIpc
+} from './team/teamIpc'
 import { registerPromptTemplatesIpc } from './promptTemplates/promptTemplatesIpc'
 import {
   notifySchedulesRendererUnavailable,
@@ -58,6 +69,9 @@ try {
 } catch {
   /* ignore in test environments */
 }
+
+// Must be registered synchronously before `app.whenReady()`.
+registerHarkPanelScheme()
 
 const isMac = process.platform === 'darwin'
 let mainWindow: BrowserWindow | null = null
@@ -202,6 +216,7 @@ function createMainWindow(): BrowserWindow {
       settingsRequests.rendererUnavailable()
       notifySchedulesRendererUnavailable()
       notifyOutboxRendererUnavailable()
+      notifyTeamRendererUnavailable()
     }
   })
 
@@ -249,6 +264,7 @@ function createMainWindow(): BrowserWindow {
   // Self-heal if Chromium's renderer process crashes or runs out of memory.
   win.webContents.on('render-process-gone', (_event, details) => {
     settingsRequests.rendererUnavailable()
+    notifyTeamRendererUnavailable()
     console.error('[bothub] renderer gone:', details.reason, 'exitCode=', details.exitCode)
     if (!quitting && !win.isDestroyed() && details.reason !== 'clean-exit') {
       setTimeout(() => {
@@ -288,6 +304,7 @@ app.on('before-quit', (event) => {
   if (shutdownStarted) return
   shutdownStarted = true
   stopSchedules()
+  disposeTeamEngine()
   disposeCredentialBroker()
   stopGrokAccountWatch('*')
   closeCelsiusWatcher('*')
@@ -332,6 +349,7 @@ app.whenReady().then(async () => {
   registerUpdaterIpc()
   registerGrokIpc()
   registerHarkIpc()
+  registerHarkPanelProtocol()
   registerDotIpc()
   registerHermesIpc()
   registerAntigravityIpc()
@@ -352,7 +370,9 @@ app.whenReady().then(async () => {
   registerWorkspacePortalIpc(() => mainWindow)
   registerDispatchMcpIpc(() => mainWindow)
   registerCredentialVaultIpc(() => mainWindow)
-  void maybeStartDispatchConnectorFromEnv()
+  void maybeStartDispatchConnectorFromEnv().then((started) => {
+    if (!started) void maybeStartLocalLoopbackDispatch()
+  })
   registerSlackIpc(() => mainWindow)
   registerDisplayIpc()
   if (process.platform === 'win32') {
@@ -365,6 +385,7 @@ app.whenReady().then(async () => {
   registerNotificationsIpc(() => mainWindow)
   registerSchedulesIpc(() => mainWindow)
   registerOutboxIpc(() => mainWindow)
+  registerTeamEngineIpc(() => mainWindow)
   registerPromptTemplatesIpc(() => mainWindow)
   startSchedules()
   mainWindow = createMainWindow()

@@ -18,6 +18,13 @@ import {
   type Unsubscribe
 } from '../types'
 
+/**
+ * How long one room turn waits on Hark's reply. Hark runs browser and search work that
+ * often takes several minutes, so 90s made rooms report "no reply" while Hark was still
+ * working. Matches GrokBotAdapter and stays under the room's 12-minute hard limit.
+ */
+export const HARK_REPLY_TIMEOUT_MS = 600_000
+
 async function invokeHarkRpc(request: HarkRequest, signal?: AbortSignal): Promise<unknown> {
   const bridge = getBotHubBridge()?.hark
   if (!bridge?.rpc) {
@@ -168,7 +175,7 @@ export class HarkAdapter implements PlatformAdapter {
     if (message.text || message.tools?.length || message.media?.length || message.richWidgets?.length) {
       this.publishedReplies.add(key)
       if (this.publishedReplies.size > 512) this.publishedReplies.delete(this.publishedReplies.values().next().value!)
-      this.emit({ type: 'message', message })
+      this.emit({ type: 'message', message: { turnLifecycle: 'completed', ...message } })
     }
   }
 
@@ -309,9 +316,9 @@ export class HarkAdapter implements PlatformAdapter {
         botId: message.conversationId,
         responseMessageId: sent?.responseMessageId,
         timezone: timeZone,
-        afterMessageIds: sent?.responseMessageId ? undefined : afterIds,
+        afterMessageIds: afterIds,
         requestId: createId('hark_watch'),
-        timeoutMs: 90_000
+        timeoutMs: HARK_REPLY_TIMEOUT_MS
       }, message.signal)) as {
         outcome?: 'completed' | 'timed-out' | 'cancelled' | 'failed'
         error?: string
@@ -358,10 +365,19 @@ export class HarkAdapter implements PlatformAdapter {
             }>
           } | null
           message.signal?.throwIfAborted()
-          const fresh = (snap?.messages ?? []).filter(
+          const newAssistant = (snap?.messages ?? []).filter(
+            (m) => !afterIds.includes(m.id) && /assistant|bot|hark/i.test(m.role ?? '')
+          )
+          // While Hark's turn is still running, a finished message is only a progress line,
+          // not the answer. Leave the reply empty so the room parks the turn as background.
+          const stillRunning = newAssistant.some(
             (m) =>
-              !afterIds.includes(m.id) &&
-              /assistant|bot|hark/i.test(m.role ?? '') &&
+              m.isStreaming ||
+              (m.jobStatus !== undefined && !/^(completed|succeeded|failed|cancelled|canceled)$/i.test(m.jobStatus)) ||
+              m.toolCalls?.some((tc) => isHarkToolRunning(tc.status))
+          )
+          const fresh = stillRunning ? [] : newAssistant.filter(
+            (m) =>
               !m.isStreaming &&
               !m.error &&
               (!m.jobStatus || /^(completed|succeeded)$/i.test(m.jobStatus)) &&

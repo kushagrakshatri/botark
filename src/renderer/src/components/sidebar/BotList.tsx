@@ -24,6 +24,7 @@ import { t } from '@/lib/i18n'
 
 /** Private drag type for reordering sidebar sections (ignored by room/bot DnD). */
 const GROUP_DRAG_MIME = 'application/x-botark-group'
+const RECENT_THREADS_PREVIEW_LIMIT = 6
 
 function SectionHeader({
   group,
@@ -196,12 +197,23 @@ export function BotList() {
   const [memberOver, setMemberOver] = useState(false)
   const pinnedBots = useMemo(() => bots.filter((b) => b.pinned), [bots])
   const pinnedRooms = useMemo(() => localRooms.filter((room) => room.pinned === true), [localRooms])
+  const recentRooms = useMemo(() => {
+    const activityAt = (room: (typeof localRooms)[number]) =>
+      Math.max(room.messages.at(-1)?.createdAt ?? 0, room.createdAt ?? 0)
+    return localRooms
+      .filter((room) => room.pinned !== true)
+      .map((room, index) => ({ room, index, at: activityAt(room) }))
+      .sort((a, b) => b.at - a.at || a.index - b.index)
+      .map((entry) => entry.room)
+  }, [localRooms])
   const visiblePeerRooms = useMemo(() => peerRooms.filter((room) => !room.archived), [peerRooms])
   const archivedPeerRooms = useMemo(() => peerRooms.filter((room) => room.archived), [peerRooms])
   const pinnedPeerRooms = useMemo(
     () => peerRooms.filter((room) => peerPinned[room.roomId] === true),
     [peerRooms, peerPinned]
   )
+  const [recentCollapsed, setRecentCollapsed] = useState(false)
+  const [showAllRecent, setShowAllRecent] = useState(false)
   const [configureOpen, setConfigureOpen] = useState(false)
 
   // `beforeId === null` means "drop at the end". Ignore no-op slots and
@@ -227,14 +239,13 @@ export function BotList() {
     setGroupDrop(null)
   }
 
-  // Always-on Grok-like section chrome. Group chats and group rooms live in the
-  // first "Workspace" section with regular bots instead of separate bottom sections.
+  // Always-on Grok-like section chrome. Peer rooms live in the first
+  // "Workspace" section while unpinned local threads live under Recent threads.
   const sections = useMemo(
     () =>
       groups.map((group, index) => ({
         group,
         bots: bots.filter((b) => b.groupId === group.id && !b.pinned),
-        localRooms: index === 0 ? localRooms.filter((room) => room.pinned !== true) : [],
         peerRooms: index === 0
           ? visiblePeerRooms.filter((room) => peerPinned[room.roomId] !== true)
           : [],
@@ -242,15 +253,20 @@ export function BotList() {
           ? archivedPeerRooms.filter((room) => peerPinned[room.roomId] !== true)
           : []
       })),
-    [bots, groups, localRooms, visiblePeerRooms, archivedPeerRooms, peerPinned]
+    [bots, groups, visiblePeerRooms, archivedPeerRooms, peerPinned]
   )
-  const pinnedCount = pinnedBots.length + pinnedRooms.length + pinnedPeerRooms.length
+  const pinnedTileCount = pinnedBots.length + pinnedPeerRooms.length
+  const pinnedCount = pinnedTileCount + pinnedRooms.length
+  const visibleRecentRooms = showAllRecent
+    ? recentRooms
+    : recentRooms.slice(0, RECENT_THREADS_PREVIEW_LIMIT)
+  const hiddenRecentCount = Math.max(0, recentRooms.length - RECENT_THREADS_PREVIEW_LIMIT)
 
   // Compact Rail Mode (Grok Bot `isCollapsed`)
   if (sidebarCollapsed) {
-    const hasUnpinned = sections.some(
-      (s) => s.bots.length + s.localRooms.length + s.peerRooms.length + s.archivedPeerRooms.length > 0
-    )
+    const hasUnpinned =
+      recentRooms.length > 0 ||
+      sections.some((s) => s.bots.length + s.peerRooms.length + s.archivedPeerRooms.length > 0)
     return (
       <div className="flex min-h-0 w-full flex-1 flex-col items-center overflow-y-auto" onKeyDown={moveBetweenBotRows}>
         <div className="flex flex-col items-center gap-1.5 py-1">
@@ -271,21 +287,25 @@ export function BotList() {
           {pinnedCount > 0 && hasUnpinned && (
             <div className="my-1 h-px w-6 rounded-full bg-ink/10" aria-hidden />
           )}
+          {recentRooms.length > 0 && (
+            <div className="flex flex-col items-center gap-1">
+              {recentRooms.map((room) => (
+                <RoomSidebarItem key={`room:${room.id}`} room={room} layout="collapsed" />
+              ))}
+            </div>
+          )}
           {sections
             .filter((s) => !collapsed[s.group.id])
             .map((s, idx) => {
-              const total = s.bots.length + s.localRooms.length + s.peerRooms.length + s.archivedPeerRooms.length
+              const total = s.bots.length + s.peerRooms.length + s.archivedPeerRooms.length
               if (total === 0) return null
               return (
                 <div key={s.group.id} className="flex flex-col items-center gap-1">
-                  {idx > 0 && total > 0 && (
+                  {(idx > 0 || recentRooms.length > 0) && total > 0 && (
                     <div className="my-0.5 h-px w-5 rounded-full bg-ink/10" aria-hidden />
                   )}
                   {s.bots.map((bot) => (
                     <BotRow key={bot.id} bot={bot} layout="collapsed" />
-                  ))}
-                  {s.localRooms.map((room) => (
-                    <RoomSidebarItem key={`room:${room.id}`} room={room} layout="collapsed" />
                   ))}
                   {s.peerRooms.map((room) => (
                     <PeerRoomSidebarItem
@@ -358,49 +378,116 @@ export function BotList() {
       )}
       <div className="min-h-0 flex-1 overflow-y-auto" onKeyDown={moveBetweenBotRows}>
         <div className="flex min-h-full flex-col gap-2.5 px-0 pt-1.5">
-          {/* Grok Bot Pinned Tiles Grid (`sand-pinned-grid`) */}
+          {/* Pinned Bots + Pinned Projects */}
           {pinnedCount > 0 && (
             <section aria-label={t('Pinned')} className="px-0.5 pb-1">
-              <div
-                className={cn(
-                  'grid gap-1.5',
-                  pinnedCount <= 2 ? 'grid-cols-2' : 'grid-cols-3'
-                )}
-              >
-                {pinnedBots.map((bot) => (
-                  <div
-                    key={bot.id}
-                    draggable
-                    onDragStart={(e) => {
-                      e.dataTransfer.effectAllowed = 'copy'
-                      e.dataTransfer.setData('text/plain', bot.id)
-                      e.dataTransfer.setData(BOT_DRAG_MIME, bot.id)
-                    }}
-                  >
-                    <BotRow bot={bot} layout="pinned" />
+              {pinnedTileCount > 0 && (
+                <div
+                  className={cn(
+                    'grid gap-1.5',
+                    pinnedTileCount <= 2 ? 'grid-cols-2' : 'grid-cols-3'
+                  )}
+                >
+                  {pinnedBots.map((bot) => (
+                    <div
+                      key={bot.id}
+                      draggable
+                      onDragStart={(e) => {
+                        e.dataTransfer.effectAllowed = 'copy'
+                        e.dataTransfer.setData('text/plain', bot.id)
+                        e.dataTransfer.setData(BOT_DRAG_MIME, bot.id)
+                      }}
+                    >
+                      <BotRow bot={bot} layout="pinned" />
+                    </div>
+                  ))}
+                  {pinnedPeerRooms.map((room) => (
+                    <PeerRoomSidebarItem
+                      key={`peer:${room.roomId}`}
+                      room={room}
+                      transcript={peerState?.roomTranscripts[room.roomId]}
+                      layout="pinned"
+                    />
+                  ))}
+                </div>
+              )}
+              {pinnedRooms.length > 0 && (
+                <div data-pinned-projects className={cn(pinnedTileCount > 0 && 'mt-2')}>
+                  <div className="flex h-6 items-center px-1.5 text-[11.5px] font-medium tracking-tight text-ink-muted">
+                    {desktopCopy("置顶项目", "Projects")}
                   </div>
-                ))}
-                {pinnedRooms.map((room) => (
-                  <RoomSidebarItem key={`room:${room.id}`} room={room} layout="pinned" />
-                ))}
-                {pinnedPeerRooms.map((room) => (
-                  <PeerRoomSidebarItem
-                    key={`peer:${room.roomId}`}
-                    room={room}
-                    transcript={peerState?.roomTranscripts[room.roomId]}
-                    layout="pinned"
-                  />
-                ))}
-              </div>
+                  <ul className="mt-0.5 flex flex-col gap-0.5">
+                    {pinnedRooms.map((room) => (
+                      <li key={`room:${room.id}`}>
+                        <RoomSidebarItem room={room} layout="expanded" />
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </section>
           )}
 
-          {sections.map(({ group, bots: groupBots, localRooms: groupRooms, peerRooms: groupPeerRooms, archivedPeerRooms: groupArchivedPeerRooms }) => {
+          {/* Collapsible Recent Threads (unpinned local rooms) */}
+          {recentRooms.length > 0 && (
+            <section aria-labelledby="recent-threads-label" data-recent-threads>
+              <div className="group/section relative flex h-7 items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => setRecentCollapsed((prev) => !prev)}
+                  aria-expanded={!recentCollapsed}
+                  aria-controls="recent-threads-list"
+                  className="flex h-7 min-w-0 flex-1 items-center gap-1 rounded-md px-1.5 text-left text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
+                >
+                  <span id="recent-threads-label" className="truncate text-[12px] font-medium tracking-tight">
+                    {desktopCopy("最近话题", "Recent threads")}
+                  </span>
+                  <span className="ml-auto flex shrink-0 items-center gap-1 pr-0.5">
+                    {recentCollapsed && (
+                      <span className="text-[11px] tabular-nums opacity-70">{recentRooms.length}</span>
+                    )}
+                    <ChevronRight
+                      aria-hidden
+                      className={cn(
+                        'size-3.5 shrink-0 transition-transform duration-150',
+                        !recentCollapsed ? 'rotate-90 opacity-0 group-hover/section:opacity-80' : 'opacity-70'
+                      )}
+                    />
+                  </span>
+                </button>
+              </div>
+              {!recentCollapsed && (
+                <div id="recent-threads-list" className="mt-0.5 flex flex-col gap-0.5">
+                  <ul className="flex flex-col gap-0.5">
+                    {visibleRecentRooms.map((room) => (
+                      <li key={`room:${room.id}`}>
+                        <RoomSidebarItem room={room} layout="expanded" />
+                      </li>
+                    ))}
+                  </ul>
+                  {hiddenRecentCount > 0 && (
+                    <button
+                      type="button"
+                      data-testid="recent-threads-toggle-more"
+                      onClick={() => setShowAllRecent((prev) => !prev)}
+                      className="flex h-7 w-full items-center rounded-md px-2 text-left text-[11.5px] font-medium text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
+                    >
+                      {showAllRecent
+                        ? desktopCopy("收起", "Show fewer")
+                        : desktopCopy("显示其余 {0} 个", "Show {0} more", [hiddenRecentCount])}
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {sections.map(({ group, bots: groupBots, peerRooms: groupPeerRooms, archivedPeerRooms: groupArchivedPeerRooms }) => {
             const isCollapsed = collapsed[group.id] === true
             const listId = `group-${group.id}`
             const isGroupDragging = groupDragId === group.id
             const showTopDrop = groupDragId !== null && !isGroupDragging && groupDrop?.beforeId === group.id
-            const itemCount = groupBots.length + groupRooms.length + groupPeerRooms.length + groupArchivedPeerRooms.length
+            const itemCount = groupBots.length + groupPeerRooms.length + groupArchivedPeerRooms.length
             return (
               <section
                 key={group.id}
@@ -489,11 +576,6 @@ export function BotList() {
                         )}
                       >
                         <BotRow bot={bot} layout="expanded" />
-                      </li>
-                    ))}
-                    {groupRooms.map((room) => (
-                      <li key={`room:${room.id}`}>
-                        <RoomSidebarItem room={room} layout="expanded" />
                       </li>
                     ))}
                     {groupPeerRooms.map((room) => (

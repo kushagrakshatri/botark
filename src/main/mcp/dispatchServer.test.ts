@@ -122,16 +122,21 @@ describe('dispatch MCP HTTP server', () => {
     const tools = await client.listTools()
     expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
       'call_mini_app',
+      'claim_resource',
       'delegate_task',
       'get_room_messages',
       'get_status',
       'get_task_result',
       'list_active_runs',
       'list_agents',
+      'list_claims',
       'list_mini_apps',
       'list_rooms',
+      'release_resource',
+      'request_action_approval',
       'stop_run',
-      'submit_mini_app'
+      'submit_mini_app',
+      'use_action_approval'
     ])
   })
 
@@ -485,7 +490,12 @@ describe('dispatch MCP HTTP server', () => {
           'list_rooms',
           'get_room_messages',
           'list_active_runs',
-          'stop_run'
+          'stop_run',
+          'claim_resource',
+          'release_resource',
+          'request_action_approval',
+          'use_action_approval',
+          'list_claims'
         ])
       } else if (i % 3 === 1) {
         const content = res.json.result['content'] as Array<{ text: string }>
@@ -954,5 +964,219 @@ describe('dispatch MCP HTTP server', () => {
       expect(newTaskJson.result.isError).toBeFalsy()
       expect(parseToolJson(newTaskJson.result as never)['result']).toBe('ok:new')
     })
+  })
+
+  it('grants a resource lease to exactly one of two concurrent callers and lets only the holder release it', async () => {
+    const tokens = { dot: generateDispatchToken(), hark: generateDispatchToken() }
+    const labels: Record<string, string> = { [hashDispatchToken(tokens.dot)]: 'Dot', [hashDispatchToken(tokens.hark)]: 'Hark' }
+    server = await startDispatchMcpServer({
+      authenticate: (header) => {
+        const raw = typeof header === 'string' ? header.replace(/^Bearer\s+/i, '') : ''
+        const hash = hashDispatchToken(raw)
+        const label = labels[hash]
+        if (!label) return { status: 'invalid' } as never
+        return { status: 'ok', caller: { tokenId: label.toLowerCase(), credentialId: hash, tokenLabel: label, kind: 'scoped', allowedTargets: [] } } as never
+      },
+      getPolicy: () => 'ask',
+      listAgents: async () => [],
+      runTask: async () => 'ok'
+    })
+    const call = async (token: string, name: string, args: Record<string, unknown>) => {
+      const res = await fetch(server!.mcpUrl, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+      })
+      const json = await res.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }
+      return JSON.parse(json.result.content[0]!.text) as Record<string, unknown>
+    }
+    const swap = { kind: 'app_bundle', target: '/Applications/BotArk.app', reason: 'swap in new build', scope: 'room:r/task:t' }
+    const [a, b] = await Promise.all([call(tokens.dot, 'claim_resource', swap), call(tokens.hark, 'claim_resource', { ...swap, target: ' /applications/botark.app/ ' })])
+    const winners = [a, b].filter((r) => r['granted'] === true)
+    const losers = [a, b].filter((r) => r['granted'] === false)
+    expect(winners).toHaveLength(1)
+    expect(losers).toHaveLength(1)
+    const winnerToken = a['granted'] ? tokens.dot : tokens.hark
+    const loserToken = a['granted'] ? tokens.hark : tokens.dot
+    expect((losers[0]!['held_by'] as Record<string, unknown>)['holder']).toBe(a['granted'] ? 'Dot' : 'Hark')
+    // Claims never require an approval card, even when other categories ask.
+    const fence = winners[0]!['fencing_token'] as number
+    expect(await call(loserToken, 'release_resource', { kind: 'app_bundle', target: swap.target, fencing_token: fence })).toEqual({ released: false })
+    expect(((await call(loserToken, 'list_claims', {}))['leases'] as unknown[])).toHaveLength(1)
+    expect(await call(winnerToken, 'release_resource', { kind: 'app_bundle', target: swap.target, fencing_token: fence })).toEqual({ released: true })
+    expect((await call(loserToken, 'claim_resource', swap))['granted']).toBe(true)
+  })
+
+
+  it('authorizes an approved action exactly once, only for the lease holder and the exact action', async () => {
+    const tokens = { dot: generateDispatchToken(), hark: generateDispatchToken() }
+    const labels: Record<string, string> = { [hashDispatchToken(tokens.dot)]: 'Dot', [hashDispatchToken(tokens.hark)]: 'Hark' }
+    const cards: Array<Record<string, unknown>> = []
+    server = await startDispatchMcpServer({
+      authenticate: (header) => {
+        const raw = typeof header === 'string' ? header.replace(/^Bearer\s+/i, '') : ''
+        const hash = hashDispatchToken(raw)
+        const label = labels[hash]
+        if (!label) return { status: 'invalid' } as never
+        return { status: 'ok', caller: { tokenId: label.toLowerCase(), credentialId: hash, tokenLabel: label, kind: 'scoped', allowedTargets: [] } } as never
+      },
+      getPolicy: () => 'allow',
+      requestApproval: async (req) => {
+        cards.push(req as never)
+        return 'approved'
+      },
+      listAgents: async () => [],
+      runTask: async () => 'ok'
+    })
+    const call = async (token: string, name: string, args: Record<string, unknown>) => {
+      const res = await fetch(server!.mcpUrl, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+      })
+      const json = await res.json() as { result: { content: Array<{ text: string }> } }
+      return JSON.parse(json.result.content[0]!.text) as Record<string, unknown>
+    }
+    const res = { kind: 'app_bundle', target: '/Applications/BotArk.app', scope: 'room:r/task:t' }
+    const action = 'swap in build 9841bd0, keep backup'
+    // No lease, no approval card.
+    expect(await call(tokens.hark, 'request_action_approval', { ...res, fencing_token: 1, action })).toEqual({ approved: false, reason: 'no_current_lease' })
+    expect(cards).toHaveLength(0)
+
+    const lease = await call(tokens.hark, 'claim_resource', res)
+    const fence = lease['fencing_token'] as number
+    const approval = await call(tokens.hark, 'request_action_approval', { ...res, fencing_token: fence, action })
+    expect(approval['approved']).toBe(true)
+    expect(cards).toHaveLength(1)
+    expect(String(cards[0]!['summary'])).toContain(action)
+    const id = approval['approval_id'] as string
+
+    // Another caller, a changed action, or a stale token cannot use it.
+    expect(await call(tokens.dot, 'use_action_approval', { ...res, approval_id: id, fencing_token: fence, action })).toEqual({ authorized: false, reason: 'wrong_holder' })
+    expect(await call(tokens.hark, 'use_action_approval', { ...res, approval_id: id, fencing_token: fence, action: 'delete the app' })).toEqual({ authorized: false, reason: 'scope_mismatch' })
+    // The holder uses it once; a replay is refused.
+    expect(await call(tokens.hark, 'use_action_approval', { ...res, approval_id: id, fencing_token: fence, action })).toEqual({ authorized: true })
+    expect(await call(tokens.hark, 'use_action_approval', { ...res, approval_id: id, fencing_token: fence, action })).toEqual({ authorized: false, reason: 'already_used' })
+  })
+
+  it('supports wait_ms: 0 for immediate async fan-out and completes via get_task_result', async () => {
+    const token = generateDispatchToken()
+    const resolvers = new Map<string, (value: string) => void>()
+    server = await startDispatchMcpServer({
+      getTokenHash: () => hashDispatchToken(token),
+      getAllowlist: () => [
+        { accountId: 'acc-1', agentId: 'botark_agy' },
+        { accountId: 'acc-2', agentId: 'botark_hark' }
+      ],
+      listAgents: async () => [
+        {
+          accountId: 'acc-1',
+          agentId: 'botark_agy',
+          id: 'acc-1:botark_agy',
+          name: 'Antigravity',
+          description: 'Antigravity coder',
+          accountLabel: 'dev@example.com',
+          platformId: 'antigravity',
+          online: true
+        },
+        {
+          accountId: 'acc-2',
+          agentId: 'botark_hark',
+          id: 'acc-2:botark_hark',
+          name: 'Hark',
+          description: 'Hark browser researcher',
+          accountLabel: 'hark@example.com',
+          platformId: 'hark',
+          online: false
+        }
+      ],
+      runTask: (target, task) =>
+        new Promise<string>((resolve) => {
+          resolvers.set(`${target.agentId}:${task}`, resolve)
+        })
+    })
+
+    const client = await connectClient(server.mcpUrl, token)
+    const listed = parseToolJson(await client.callTool({ name: 'list_agents', arguments: {} }))
+    expect(listed['agents']).toEqual([
+      {
+        id: 'acc-1:botark_agy',
+        name: 'Antigravity',
+        description: 'Antigravity coder',
+        platform: 'antigravity',
+        online: true
+      },
+      {
+        id: 'acc-2:botark_hark',
+        name: 'Hark',
+        description: 'Hark browser researcher',
+        platform: 'hark',
+        online: false
+      }
+    ])
+
+    const [t1, t2] = await Promise.all([
+      client.callTool({ name: 'delegate_task', arguments: { agent_id: 'acc-1:botark_agy', task: 'fan1', wait_ms: 0 } }),
+      client.callTool({ name: 'delegate_task', arguments: { agent_id: 'acc-2:botark_hark', task: 'fan2', wait_ms: 0 } })
+    ])
+    const p1 = parseToolJson(t1)
+    const p2 = parseToolJson(t2)
+    expect(p1['status']).toBe('running')
+    expect(p2['status']).toBe('running')
+
+    await vi.waitFor(() => expect(resolvers.size).toBe(2))
+    resolvers.get('botark_agy:fan1')!('agy result')
+    resolvers.get('botark_hark:fan2')!('hark result')
+
+    await vi.waitFor(async () => {
+      const r1 = parseToolJson(await client.callTool({ name: 'get_task_result', arguments: { task_id: p1['task_id'] } }))
+      const r2 = parseToolJson(await client.callTool({ name: 'get_task_result', arguments: { task_id: p2['task_id'] } }))
+      expect(r1).toEqual({ task_id: p1['task_id'], status: 'completed', result: 'agy result' })
+      expect(r2).toEqual({ task_id: p2['task_id'], status: 'completed', result: 'hark result' })
+    })
+  })
+
+  it('decouples taskHardTimeoutMs from maxWaitMs so slow tasks complete asynchronously after the inline wait expires', async () => {
+    const token = generateDispatchToken()
+    server = await startDispatchMcpServer({
+      getTokenHash: () => hashDispatchToken(token),
+      getAllowlist: () => [{ accountId: 'acc-1', agentId: 'botark_hark' }],
+      listAgents: async () => [
+        {
+          accountId: 'acc-1',
+          agentId: 'botark_hark',
+          id: 'acc-1:botark_hark',
+          name: 'Hark',
+          description: 'Slow researcher',
+          accountLabel: 'hark@example.com',
+          platformId: 'hark',
+          online: true
+        }
+      ],
+      defaultWaitMs: 25,
+      maxWaitMs: 40,
+      taskHardTimeoutMs: 500,
+      runTask: async (_target, task, signal) => {
+        await new Promise((resolve) => setTimeout(resolve, 120))
+        expect(signal.aborted).toBe(false)
+        return `slow-ok:${task}`
+      }
+    })
+
+    const client = await connectClient(server.mcpUrl, token)
+    const started = parseToolJson(
+      await client.callTool({ name: 'delegate_task', arguments: { agent_id: 'acc-1:botark_hark', task: 'deep search' } })
+    )
+    expect(started['status']).toBe('running')
+
+    await vi.waitFor(
+      async () => {
+        const res = parseToolJson(
+          await client.callTool({ name: 'get_task_result', arguments: { task_id: started['task_id'] } })
+        )
+        expect(res).toEqual({ task_id: started['task_id'], status: 'completed', result: 'slow-ok:deep search' })
+      },
+      { timeout: 1_000 }
+    )
   })
 })

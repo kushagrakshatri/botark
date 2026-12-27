@@ -686,7 +686,8 @@ export class GrokBotAdapter implements PlatformAdapter {
             ...bubble,
             id: replyId ? (replyId.startsWith('grok_') ? replyId : `grok_${replyId}`) : createId('msg'),
             conversationId: message.conversationId, accountId: message.accountId, agentId,
-            sessionId: sessionId || undefined, createdAt: Date.now()
+            sessionId: sessionId || undefined, createdAt: Date.now(),
+            turnLifecycle: 'completed'
           }
         })
       }
