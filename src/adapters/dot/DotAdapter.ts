@@ -2,6 +2,7 @@ import { statusAfterSendFailure } from '../sendFailure'
 import { createId } from '@shared/id'
 import type { DotRpcResponse } from '@shared/ipc'
 import type { DotTurnEvent, DotTurnRequest } from '@shared/dotTarget'
+import { hasInFlightTools } from '@shared/teamEngine'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
 import {
   AdapterError,
@@ -137,7 +138,7 @@ export class DotAdapter implements PlatformAdapter {
           })
         }
       } else {
-        const keepBusy = Boolean(event.stillBusy)
+        const keepBusy = Boolean(event.stillBusy) || hasInFlightTools(event.tools)
         if (!keepBusy) {
           this.emit({
             type: 'typing',
@@ -492,7 +493,7 @@ export class DotAdapter implements PlatformAdapter {
             accountId: message.accountId,
             text: replyText,
             createdAt: Date.now(),
-            turnLifecycle: 'completed',
+            turnLifecycle: hasInFlightTools(replyTools) ? 'interim' : 'completed',
             ...(replyTools?.length ? { tools: replyTools } : {}),
             ...(replyMedia?.length ? { media: replyMedia } : {})
           }

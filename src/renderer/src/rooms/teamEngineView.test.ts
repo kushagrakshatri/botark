@@ -693,4 +693,85 @@ describe('Items 13, 14 & prose guards: post-reload late replies, roster/clear/de
     })
     expect(reported.filter((e) => e.type === 'interim')).toHaveLength(1)
   })
+
+  it('treats an adapter message with running tools as heartbeat progress (never completed) until final completion arrives', async () => {
+    const reported: TeamAdapterCallbackEvent[] = []
+    setTeamBridgeOverrideForTests({
+      getState: async () => null,
+      listStates: async () => [],
+      syncRoster: async () => createInitialTeamRoomState('room_running_tool'),
+      sendIntent: async () => createInitialTeamRoomState('room_running_tool'),
+      reportAdapterEvent: (ev) => reported.push(ev),
+      onStateChanged: () => () => undefined,
+      onExecuteTurn: () => () => undefined,
+      onCancelTurn: () => () => undefined
+    })
+
+    const harkAdapter = new TestAdapter('hark', async (msg, emit) => {
+      // Adapter prematurely emits completed while browser tool is still running
+      emit({
+        type: 'message',
+        message: {
+          id: 'hark_m1',
+          conversationId: msg.conversationId,
+          accountId: msg.accountId,
+          sessionId: msg.sessionId,
+          text: '',
+          createdAt: 1000,
+          turnLifecycle: 'completed',
+          tools: [{ id: 'b1', name: 'browser', status: 'running' }]
+        }
+      })
+      return { messageId: 'r_hark', acceptedAt: 1001, sessionId: msg.sessionId, noReply: true }
+    })
+    installAdapter(harkAdapter)
+
+    await executeRendererTeamTurn(
+      makeCmd({
+        roomId: 'room_running_tool',
+        attemptId: 'att_hark_browser',
+        member: {
+          botId: 'bot_hark',
+          accountId: 'acc_hark',
+          platform: 'hark',
+          name: 'Hark',
+          sessionId: 'proj_browser_1'
+        }
+      }),
+      (ev) => reported.push(ev)
+    )
+
+    expect(reported.filter((e) => e.type === 'completed')).toHaveLength(0)
+    expect(reported.some((e) => e.type === 'heartbeat' && e.activityLabel === 'Running browser')).toBe(true)
+
+    // Late message with running tool still stays in awaitingLateTurns as heartbeat only
+    const swallowedRunning = forwardLateTeamAdapterMessage({
+      accountId: 'acc_hark',
+      sessionId: 'proj_browser_1',
+      messageId: 'hark_m1',
+      text: '',
+      turnLifecycle: 'completed',
+      tools: [{ id: 'b1', name: 'browser', status: 'running' }]
+    })
+    expect(swallowedRunning).toBe(true)
+    expect(reported.filter((e) => e.type === 'completed')).toHaveLength(0)
+
+    // Final message with completed tool and final text -> emits one completed event
+    const swallowedFinal = forwardLateTeamAdapterMessage({
+      accountId: 'acc_hark',
+      sessionId: 'proj_browser_1',
+      messageId: 'hark_m1',
+      text: 'Browser work finished cleanly.',
+      turnLifecycle: 'completed',
+      tools: [{ id: 'b1', name: 'browser', status: 'completed' }]
+    })
+    expect(swallowedFinal).toBe(true)
+    expect(reported.filter((e) => e.type === 'completed')).toEqual([
+      expect.objectContaining({
+        type: 'completed',
+        attemptId: 'att_hark_browser',
+        text: 'Browser work finished cleanly.'
+      })
+    ])
+  })
 })

@@ -1414,15 +1414,19 @@ export async function streamNativeSessionTurn(args: {
   }, startedAtMs)
 
   signal.throwIfAborted()
-  if (!terminal && completedText === undefined) {
+  const hasRunningTools = tools.some((tool) => tool.status === 'running')
+  if (!terminal && (completedText === undefined || hasRunningTools)) {
     throw new HermesApiError('Hermes 流式连接在运行完成前关闭', 502, 'stream_incomplete')
   }
+  const finalizedTools = terminal
+    ? tools.map((tool) => (tool.status === 'running' ? { ...tool, status: 'completed' as const } : tool))
+    : tools
   const { text, media } = extractInlineDataUrlImages(completedText ?? accumulated.raw)
   const result = {
     messageId,
     sessionId: effectiveSessionId,
     text,
-    tools: tools.length ? tools : undefined,
+    tools: finalizedTools.length ? finalizedTools : undefined,
     media: media.length ? media : undefined
   }
   args.callbacks.onDelta({ ...result, done: true })

@@ -194,9 +194,11 @@ export async function watchUntilReply(
   let nextAnchorLookupAt = 0
   let turnFailed: { code: string; summary: string } | undefined
   let isAgentRunning = false
+  let hasRunningSubagents = false
   let settleTimer: ReturnType<typeof setTimeout> | undefined
   let roomProgressUntil: number | undefined
 
+  const hasRunningTools = () => [...collectedTools.values()].some((tool) => tool.status === 'running')
   const assertCurrent = () => {
     signal.throwIfAborted()
     if (revision !== grokCredentialRevision(accountId)) throw new DOMException('Grok credentials changed', 'AbortError')
@@ -207,6 +209,8 @@ export async function watchUntilReply(
   )
   const armSettle = (ms: number) => {
     clearTimeout(settleTimer)
+    settleTimer = undefined
+    if (hasRunningTools() || hasRunningSubagents) return
     if (isRoomTurn && bubbles.size && [...bubbles.values()].every(({ bubble }) => isRoomProgressReply(bubble))) {
       roomProgressUntil ??= Date.now() + GROK_ROOM_PROGRESS_GRACE_MS
       ms = Math.max(0, roomProgressUntil - Date.now())
@@ -315,6 +319,12 @@ export async function watchUntilReply(
       if (nextPrompt && !matchesRequest && !followsGrokEntry(nextPrompt.entry, entry, nextPrompt.order, order)) continue
       if (entry.role === 'tool' && entry.toolCall) {
         collectedTools.set(entry.toolCall.id, entry.toolCall)
+        if (hasRunningTools()) {
+          clearTimeout(settleTimer)
+          settleTimer = undefined
+        } else if (!hasRunningSubagents && [...bubbles.values()].some(({ entry: b }) => !b.isStreaming)) {
+          armSettle(isAgentRunning ? GROK_REPLY_SETTLE_MS : 2_200)
+        }
         continue
       }
       // Room messages retain file references so the original account can resolve them on demand.
@@ -331,10 +341,15 @@ export async function watchUntilReply(
       receivedReply = true
       if (isRoomTurn || !streamsInBackground) broadcastGrokEvent({
         type: 'stream', accountId, conversationId: args.conversationId, agentId,
-        sessionId: sessionId || undefined, ...bubble, done: !entry.isStreaming
+        sessionId: sessionId || undefined, ...bubble,
+        done: !entry.isStreaming && !hasRunningTools() && !hasRunningSubagents
       })
-      if (entry.isStreaming) clearTimeout(settleTimer)
-      else armSettle(isAgentRunning ? GROK_REPLY_SETTLE_MS : 2_200)
+      if (entry.isStreaming || hasRunningTools() || hasRunningSubagents) {
+        clearTimeout(settleTimer)
+        settleTimer = undefined
+      } else {
+        armSettle(isAgentRunning ? GROK_REPLY_SETTLE_MS : 2_200)
+      }
     }
     return receivedReply
   }
@@ -352,7 +367,9 @@ export async function watchUntilReply(
     nextPrompt = undefined
     nextAnchorLookupAt = 0
     roomProgressUntil = undefined
+    hasRunningSubagents = false
     clearTimeout(settleTimer)
+    settleTimer = undefined
   }
 
   let applied: Promise<unknown> = Promise.resolve()
@@ -409,8 +426,14 @@ export async function watchUntilReply(
     if (state && matchesScope(state)) {
       isAgentRunning = Boolean(state['isRunning'] ?? state['is_running']) ||
         Boolean(state['isComposingMessage'] ?? state['is_composing_message'])
+      if ('hasRunningSubagents' in state || 'has_running_subagents' in state) {
+        hasRunningSubagents = Boolean(state['hasRunningSubagents'] ?? state['has_running_subagents'])
+      }
       const hasCompletedBubble = [...bubbles.values()].some(({ entry }) => !entry.isStreaming)
-      if (isAgentRunning) {
+      if (hasRunningTools() || hasRunningSubagents) {
+        clearTimeout(settleTimer)
+        settleTimer = undefined
+      } else if (isAgentRunning) {
         if (roomProgressUntil === undefined) {
           // Keep the bounded settle armed once a reply is visible; isRunning heartbeats
           // on multi-message/tool turns must not leave the room in Thinking… until timeout.
@@ -418,6 +441,7 @@ export async function watchUntilReply(
             if (!settleTimer) armSettle(GROK_REPLY_SETTLE_MS)
           } else {
             clearTimeout(settleTimer)
+            settleTimer = undefined
           }
         }
       } else if (hasCompletedBubble) {

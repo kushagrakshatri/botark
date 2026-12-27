@@ -328,3 +328,102 @@ it('always passes afterMessageIds to pollReply even when responseMessageId is re
     afterMessageIds: ['old-1', 'old-2', 'user-msg-1']
   })
 })
+
+it('treats stream done: true with a running tool as progress and never emits turnLifecycle completed until tools finish', async () => {
+  const deltas: unknown[] = []
+  const fixture = setupHarkAdapter(async (req) => {
+    if (req.op === 'conversationSnapshot') return { ok: true, data: { conversationId: 'project', messages: [] } }
+    if (req.op === 'sendMessage') return { ok: true, data: { responseMessageId: 'answer', idempotencyKey: 'sent-id' } }
+    // Premature done: true while browser tool is still running must be treated as delta progress only.
+    fixture.event({
+      type: 'stream',
+      accountId: 'account',
+      conversationId: turn.conversationId,
+      sessionId: 'project',
+      messageId: 'hark_answer',
+      text: '',
+      tools: [{ id: 'b1', name: 'browser', status: 'running' }],
+      done: true
+    })
+    expect(fixture.onMessage).not.toHaveBeenCalled()
+    // Final terminal event after browser finishes
+    fixture.event({
+      type: 'stream',
+      accountId: 'account',
+      conversationId: turn.conversationId,
+      sessionId: 'project',
+      messageId: 'hark_answer',
+      text: 'Final browser result',
+      tools: [{ id: 'b1', name: 'browser', status: 'completed' }],
+      done: true
+    })
+    return {
+      ok: true,
+      data: {
+        outcome: 'completed',
+        reply: {
+          id: 'hark_answer',
+          role: 'assistant',
+          content: 'Final browser result',
+          tools: [{ id: 'b1', name: 'browser', status: 'completed' }]
+        }
+      }
+    }
+  })
+  fixture.adapter.subscribe((ev) => {
+    if (ev.type === 'message_delta') deltas.push(ev)
+  })
+
+  await expect(fixture.adapter.sendMessage(turn)).resolves.toMatchObject({ messageId: 'sent-id', sessionId: 'project' })
+  expect(deltas).toHaveLength(1)
+  expect(fixture.onMessage).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      id: 'hark_answer',
+      text: 'Final browser result',
+      turnLifecycle: 'completed'
+    })
+  )
+})
+
+it('refuses pollReply completion when reply still contains a running tool', async () => {
+  let snapshots = 0
+  const { adapter, onMessage } = setupHarkAdapter(async (req) => {
+    if (req.op === 'conversationSnapshot') {
+      snapshots += 1
+      if (snapshots === 1) return { ok: true, data: { conversationId: 'project', messages: [{ id: 'old' }] } }
+      return {
+        ok: true,
+        data: {
+          conversationId: 'project',
+          messages: [
+            { id: 'old', role: 'assistant', content: 'Old', jobStatus: 'completed' },
+            {
+              id: 'answer',
+              role: 'assistant',
+              content: '',
+              jobStatus: 'completed',
+              toolCalls: [{ dispatchId: 'b1', name: 'browser', status: 'running' }]
+            }
+          ]
+        }
+      }
+    }
+    if (req.op === 'sendMessage') return { ok: true, data: { responseMessageId: 'answer', idempotencyKey: 'sent-id' } }
+    return {
+      ok: true,
+      data: {
+        outcome: 'completed',
+        reply: {
+          id: 'hark_answer',
+          role: 'assistant',
+          content: '',
+          tools: [{ id: 'b1', name: 'browser', status: 'running' }]
+        }
+      }
+    }
+  })
+
+  const receipt = await adapter.sendMessage(turn)
+  expect(receipt.noReply).toBe(true)
+  expect(onMessage).not.toHaveBeenCalled()
+})

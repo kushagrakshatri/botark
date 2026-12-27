@@ -1,6 +1,7 @@
 import { isSupersededTurnError, statusAfterSendFailure } from '../sendFailure'
 import { createId } from '@shared/id'
 import type { MuseMainEvent } from '@shared/ipc'
+import { hasInFlightTools } from '@shared/teamEngine'
 import {
   KNOWN_APPROVAL_DECISIONS,
   MuseApprovalSnapshots,
@@ -217,7 +218,7 @@ export class MuseAdapter implements PlatformAdapter {
         const tools = event.tools as import('../types').MuseToolCall[] | undefined
         const media = event.media as import('../types').MuseMediaPart[] | undefined
         const richWidgets = (event as { richWidgets?: import('../types').MuseRichWidget[] }).richWidgets
-        if (!event.done) {
+        if (!event.done || hasInFlightTools(tools)) {
           this.emit({
             type: 'typing',
             conversationId: event.conversationId ?? event.accountId,

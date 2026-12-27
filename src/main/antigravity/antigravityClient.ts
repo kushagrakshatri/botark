@@ -871,7 +871,10 @@ async function streamCascadeUntilDone(opts: {
       waiting = false
       deadline = AbortSignal.timeout(TURN_TIMEOUT_MS)
     }
-    finished = update.fullyIdle || update.runStatus === CASCADE_RUN_STATUS.IDLE || nextUserStepIndex < Infinity
+    const hasRunningTools = progress.tools.some((tool) => tool.status === 'running')
+    finished =
+      nextUserStepIndex < Infinity ||
+      (!hasRunningTools && (update.fullyIdle || update.runStatus === CASCADE_RUN_STATUS.IDLE))
     if (!finished) {
       emitActivity(
         progress.tools.some((tool) => tool.status === 'running') ? 'tool' : 'thinking',

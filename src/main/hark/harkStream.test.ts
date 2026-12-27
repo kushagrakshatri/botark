@@ -4,6 +4,7 @@ import {
   HarkConversationSyncState,
   combineHarkContent,
   formatPresentationMarkdown,
+  isHarkMemberBusy,
   readHarkStream,
   watchHarkConversationSync
 } from './harkClient'
@@ -519,4 +520,135 @@ it('keeps media presentations (image, gallery, artifact) in artifacts without po
   expect(art?.content).toBe('Attached report')
   expect(art?.artifacts).toHaveLength(1)
   expect(art?.artifacts?.[0]).toMatchObject({ s3Key: 'files/report.pdf', name: 'report.pdf' })
+})
+
+it('does not complete when a browser tool is running even if jobStatus is completed, keeps isHarkMemberBusy true, and emits one completion on final text', async () => {
+  const sse = openStream([snapshot([
+    { id: 'old', role: 'assistant', content: 'Previous turn', jobStatus: 'completed' },
+    {
+      id: 'target',
+      role: 'assistant',
+      content: '',
+      isStreaming: false,
+      jobStatus: 'completed',
+      toolCalls: [{ dispatchId: 'b1', toolName: 'browser', status: 'running' }]
+    }
+  ])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+  const onUpdate = vi.fn()
+  const watched = watchHarkConversationSync('acc_hark_tool', 'proj_browser', {
+    responseMessageId: 'target',
+    afterMessageIds: new Set(['old']),
+    onUpdate
+  })
+
+  await vi.waitFor(() => expect(onUpdate).toHaveBeenCalled())
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(0)
+  expect(isHarkMemberBusy('acc_hark_tool', 'proj_browser')).toBe(true)
+
+  // Interim status text while browser tool is still pending must not complete the turn either.
+  sse.stream.enqueue(encodeEvent(JSON.stringify({
+    type: 'patches',
+    data: [
+      { op: 'tool_update', id: 'target', dispatchId: 'b1', fields: { status: 'pending' } },
+      { op: 'message_update', id: 'target', fields: { content: 'Still loading page…', jobStatus: 'completed' } }
+    ]
+  })))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(0)
+  expect(isHarkMemberBusy('acc_hark_tool', 'proj_browser')).toBe(true)
+
+  // Final terminal event: tool completes and final text lands -> exactly one completion.
+  sse.stream.enqueue(encodeEvent(JSON.stringify({
+    type: 'patches',
+    data: [
+      { op: 'tool_update', id: 'target', dispatchId: 'b1', fields: { status: 'completed' } },
+      { op: 'message_update', id: 'target', fields: { content: 'Browser verified: eligible.', isStreaming: false, jobStatus: 'completed' } }
+    ]
+  })))
+
+  await expect(watched).resolves.toMatchObject({
+    outcome: 'completed',
+    reply: { id: 'target', content: 'Browser verified: eligible.' }
+  })
+  const terminalCalls = onUpdate.mock.calls.filter((call) => call[2])
+  expect(terminalCalls).toHaveLength(1)
+  expect(terminalCalls[0]?.[0]).toMatchObject({ id: 'target', content: 'Browser verified: eligible.' })
+  expect(isHarkMemberBusy('acc_hark_tool', 'proj_browser')).toBe(false)
+})
+
+it('does not complete on an interim message while a subsequent turn message is running a tool, then completes once with the final message', async () => {
+  const sse = openStream([snapshot([
+    { id: 'old', role: 'assistant', content: 'Old', jobStatus: 'completed' },
+    { id: 'target', role: 'assistant', content: 'Opening browser…', isStreaming: false, jobStatus: 'completed' },
+    {
+      id: 'm2',
+      role: 'assistant',
+      content: '',
+      isStreaming: true,
+      jobStatus: 'running',
+      toolCalls: [{ dispatchId: 'b2', toolName: 'browser', status: 'running' }]
+    }
+  ])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+  const onUpdate = vi.fn()
+  const watched = watchHarkConversationSync('acc_hark_multi', 'proj_multi', {
+    responseMessageId: 'target',
+    afterMessageIds: new Set(['old']),
+    onUpdate
+  })
+
+  await vi.waitFor(() => expect(onUpdate).toHaveBeenCalled())
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(0)
+  expect(isHarkMemberBusy('acc_hark_multi', 'proj_multi')).toBe(true)
+
+  sse.stream.enqueue(encodeEvent(JSON.stringify({
+    type: 'patches',
+    data: [
+      { op: 'tool_update', id: 'm2', dispatchId: 'b2', fields: { status: 'completed' } },
+      { op: 'message_update', id: 'm2', fields: { content: 'Final browser report.', isStreaming: false, jobStatus: 'completed' } }
+    ]
+  })))
+
+  await expect(watched).resolves.toMatchObject({
+    outcome: 'completed',
+    reply: { id: 'm2', content: 'Final browser report.' }
+  })
+  const terminalCalls = onUpdate.mock.calls.filter((call) => call[2])
+  expect(terminalCalls).toHaveLength(1)
+  expect(terminalCalls[0]?.[0]).toMatchObject({ id: 'm2', content: 'Final browser report.' })
+  expect(isHarkMemberBusy('acc_hark_multi', 'proj_multi')).toBe(false)
+})
+
+it('does not emit empty completion when a tool transitions to completed without text or terminal jobStatus', async () => {
+  const sse = openStream([snapshot([
+    {
+      id: 'target',
+      role: 'assistant',
+      content: '',
+      toolCalls: [{ dispatchId: 'b3', toolName: 'browser', status: 'running' }]
+    }
+  ])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+  const onUpdate = vi.fn()
+  const watched = watchHarkConversationSync('acc_hark_toolonly', 'proj_toolonly', {
+    responseMessageId: 'target',
+    onUpdate
+  })
+
+  await vi.waitFor(() => expect(onUpdate).toHaveBeenCalled())
+  sse.stream.enqueue(encodeEvent(JSON.stringify({
+    type: 'patches',
+    data: [{ op: 'tool_update', id: 'target', dispatchId: 'b3', fields: { status: 'completed' } }]
+  })))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(0)
+  expect(isHarkMemberBusy('acc_hark_toolonly', 'proj_toolonly')).toBe(true)
+
+  sse.stream.enqueue(encodeEvent(patch('target', { content: 'Synthesized final answer.', isStreaming: false, jobStatus: 'completed' })))
+  await expect(watched).resolves.toMatchObject({
+    outcome: 'completed',
+    reply: { id: 'target', content: 'Synthesized final answer.' }
+  })
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(1)
 })

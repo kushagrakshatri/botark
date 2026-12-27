@@ -1,16 +1,18 @@
 import { createId } from '@shared/id'
-import type {
-  ConductorAction,
-  ConductorOutput,
-  TeamAdapterCallbackEvent,
-  TeamCancelTurnCommand,
-  TeamEvent,
-  TeamExecuteTurnCommand,
-  TeamMemberInfo,
-  TeamReference,
-  TeamRoomState,
-  TeamUserIntent,
-  WaveDispatchedTarget
+import {
+  hasInFlightTools,
+  runningToolActivityLabel,
+  type ConductorAction,
+  type ConductorOutput,
+  type TeamAdapterCallbackEvent,
+  type TeamCancelTurnCommand,
+  type TeamEvent,
+  type TeamExecuteTurnCommand,
+  type TeamMemberInfo,
+  type TeamReference,
+  type TeamRoomState,
+  type TeamUserIntent,
+  type WaveDispatchedTarget
 } from '@shared/teamEngine'
 import {
   fallbackConductorDecision,
@@ -815,10 +817,60 @@ export class TeamEngine {
     return false
   }
 
+  private recordHeartbeatInternal(
+    current: TeamRoomState,
+    params: {
+      roomId: string
+      taskId: string
+      epoch: number
+      attemptId: string
+      botId: string
+      activityLabel?: string
+    }
+  ): void {
+    const now = this.config.now()
+    const lastPersisted = this.lastPersistedHeartbeatAt.get(params.attemptId) ?? 0
+    const shouldPersist =
+      this.config.heartbeatPersistIntervalMs <= 0 ||
+      now - lastPersisted >= this.config.heartbeatPersistIntervalMs
+
+    if (shouldPersist) {
+      this.lastPersistedHeartbeatAt.set(params.attemptId, now)
+      this.appendAndReduce(params.roomId, (base) => ({
+        ...base,
+        type: 'PeerHeartbeat',
+        taskId: params.taskId,
+        epoch: params.epoch,
+        attemptId: params.attemptId,
+        botId: params.botId,
+        ...(params.activityLabel ? { activityLabel: params.activityLabel } : {})
+      }))
+    } else {
+      // Update in-memory heartbeat without fsyncing a PeerHeartbeat per streaming token
+      const nextItems = current.items.map((item) => {
+        if (item.attemptId !== params.attemptId || item.ownerBotId !== params.botId) return item
+        if (item.status !== 'running' && item.status !== 'background') return item
+        return {
+          ...item,
+          lastHeartbeatAt: now,
+          updatedAt: now,
+          ...(params.activityLabel ? { summary: params.activityLabel } : {})
+        }
+      })
+      const nextState: TeamRoomState = {
+        ...current,
+        items: nextItems,
+        updatedAt: Math.max(current.updatedAt, now)
+      }
+      this.states.set(params.roomId, nextState)
+      this.emit(nextState)
+    }
+  }
+
   /**
    * Handles authoritative lifecycle callbacks emitted by adapters:
    * - `interim` (or `unknown` interim): updates heartbeat & records message; NEVER completes turn.
-   * - `completed`: completes attempt (checking epoch fence, known attempt, duplicate completion, usable output) & invokes conductor.
+   * - `completed`: completes attempt (checking running tools, busy empty completion, epoch fence, known attempt, duplicate completion, usable output) & invokes conductor.
    * - `heartbeat`: updates `lastHeartbeatAt` in memory immediately and coalesces persistence to at most once per ~10s.
    * - `failed`: marks item failed (checking epoch fence, known attempt, dedupe) & invokes conductor.
    */
@@ -842,43 +894,14 @@ export class TeamEngine {
           if (!isAttemptInFlight(current, cb.attemptId, cb.botId)) {
             return structuredClone(current)
           }
-          const now = this.config.now()
-          const lastPersisted = this.lastPersistedHeartbeatAt.get(cb.attemptId) ?? 0
-          const shouldPersist =
-            this.config.heartbeatPersistIntervalMs <= 0 ||
-            now - lastPersisted >= this.config.heartbeatPersistIntervalMs
-
-          if (shouldPersist) {
-            this.lastPersistedHeartbeatAt.set(cb.attemptId, now)
-            this.appendAndReduce(cb.roomId, (base) => ({
-              ...base,
-              type: 'PeerHeartbeat',
-              taskId: cb.taskId,
-              epoch: cb.epoch,
-              attemptId: cb.attemptId,
-              botId: cb.botId,
-              ...(cb.activityLabel ? { activityLabel: cb.activityLabel } : {})
-            }))
-          } else {
-            // Update in-memory heartbeat without fsyncing a PeerHeartbeat per streaming token
-            const nextItems = current.items.map((item) => {
-              if (item.attemptId !== cb.attemptId || item.ownerBotId !== cb.botId) return item
-              if (item.status !== 'running' && item.status !== 'background') return item
-              return {
-                ...item,
-                lastHeartbeatAt: now,
-                updatedAt: now,
-                ...(cb.activityLabel ? { summary: cb.activityLabel } : {})
-              }
-            })
-            const nextState: TeamRoomState = {
-              ...current,
-              items: nextItems,
-              updatedAt: Math.max(current.updatedAt, now)
-            }
-            this.states.set(cb.roomId, nextState)
-            this.emit(nextState)
-          }
+          this.recordHeartbeatInternal(current, {
+            roomId: cb.roomId,
+            taskId: cb.taskId,
+            epoch: cb.epoch,
+            attemptId: cb.attemptId,
+            botId: cb.botId,
+            ...(cb.activityLabel ? { activityLabel: cb.activityLabel } : {})
+          })
           return structuredClone(this.ensureState(cb.roomId))
         }
 
@@ -938,8 +961,24 @@ export class TeamEngine {
         }
 
         case 'completed': {
-          this.liveAttempts.delete(cb.attemptId)
-          this.lastPersistedHeartbeatAt.delete(cb.attemptId)
+          // Defense in depth across all adapters: a completion whose structured tools array
+          // still has any running/pending tool is NOT completion; treat it as a heartbeat and
+          // keep the item in flight (per-turn TTL / heartbeat timeouts still apply).
+          if (hasInFlightTools(cb.tools)) {
+            if (cb.epoch === current.epoch && isAttemptInFlight(current, cb.attemptId, cb.botId)) {
+              const activityLabel = runningToolActivityLabel(cb.tools)
+              this.recordHeartbeatInternal(current, {
+                roomId: cb.roomId,
+                taskId: cb.taskId,
+                epoch: cb.epoch,
+                attemptId: cb.attemptId,
+                botId: cb.botId,
+                ...(activityLabel ? { activityLabel } : {})
+              })
+            }
+            return structuredClone(this.ensureState(cb.roomId))
+          }
+
           // Ignore unknown attemptIds (never dispatched by this engine)
           if (!this.isKnownAttempt(current, cb.attemptId)) {
             return structuredClone(current)
@@ -965,6 +1004,28 @@ export class TeamEngine {
             richWidgets: cb.richWidgets,
             artifacts
           })
+
+          // Defense in depth: an empty completion (hasUsableOutput false) while the bot's
+          // adapter still reports busy must NOT finalize the attempt or cause a re-dispatch.
+          if (!usable && !isStaleEpoch && wasInFlight) {
+            const member =
+              this.liveAttempts.get(cb.attemptId)?.member ??
+              current.members.find((m) => m.botId === cb.botId)
+            if (member && this.transport.isMemberBusy?.(member)) {
+              this.recordHeartbeatInternal(current, {
+                roomId: cb.roomId,
+                taskId: cb.taskId,
+                epoch: cb.epoch,
+                attemptId: cb.attemptId,
+                botId: cb.botId,
+                activityLabel: 'Working'
+              })
+              return structuredClone(this.ensureState(cb.roomId))
+            }
+          }
+
+          this.liveAttempts.delete(cb.attemptId)
+          this.lastPersistedHeartbeatAt.delete(cb.attemptId)
 
           if (isTerminatedNonDuplicate) {
             // Route late completion for an already-reaped/terminated attempt as a stale note

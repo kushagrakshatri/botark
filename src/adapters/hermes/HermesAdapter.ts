@@ -1,5 +1,6 @@
 import { createId } from '@shared/id'
 import type { HermesRpcRequest, HermesRpcResponse } from '@shared/ipc'
+import { hasInFlightTools } from '@shared/teamEngine'
 import type { HermesTurnEvent } from './events'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
 import { statusAfterSendFailure } from '../sendFailure'
@@ -134,7 +135,7 @@ export class HermesAdapter implements PlatformAdapter {
       const sessionId = send.sessionId ?? event.sessionId
       const tools = event.tools as MuseToolCall[] | undefined
       const media = event.media as MuseMediaPart[] | undefined
-      if (!event.done) {
+      if (!event.done || hasInFlightTools(tools)) {
         this.emit({
           type: 'typing',
           conversationId: convId,
@@ -173,6 +174,7 @@ export class HermesAdapter implements PlatformAdapter {
               sessionId,
               text: event.text,
               createdAt: Date.now(),
+              turnLifecycle: 'completed',
               ...(tools?.length ? { tools } : {}),
               ...(media?.length ? { media } : {})
             }

@@ -456,25 +456,27 @@ async function runHarkRpc(req: HarkRequest, signal?: AbortSignal): Promise<HarkR
             const tools = mapHarkTools(msg)
             const media = mapHarkMedia(msg)
             const richWidgets = mapHarkRichWidgets(msg)
+            const runningTool = tools?.find((t) => t.status === 'running')
+            const effectiveDone = done && !runningTool
             const activePhrase =
               msg.narration?.trim() ||
               msg.thought?.trim() ||
               syncState.narration?.trim() ||
               syncState.activeActivity?.trim() ||
-              ''
+              (runningTool ? `Running ${runningTool.name}…` : '')
 
-            if (!done && activePhrase) {
+            if (!effectiveDone && activePhrase) {
               broadcast({
                 type: 'activity',
                 accountId: req.accountId,
                 sessionId: req.conversationId,
-                activityCode: 'thinking',
+                activityCode: runningTool ? 'tool' : 'thinking',
                 activityText: activePhrase.slice(0, 120),
                 busy: true
               })
             }
 
-            if (!text && !tools?.length && !media?.length && !richWidgets?.length && !done) return
+            if (!text && !tools?.length && !media?.length && !richWidgets?.length && !effectiveDone) return
             broadcast({
               type: 'stream',
               accountId: req.accountId,
@@ -482,7 +484,7 @@ async function runHarkRpc(req: HarkRequest, signal?: AbortSignal): Promise<HarkR
               conversationId: req.botId,
               messageId: `hark_${msg.id}`,
               text,
-              done,
+              done: effectiveDone,
               ...(tools ? { tools } : {}),
               ...(media ? { media } : {}),
               ...(richWidgets ? { richWidgets } : {})

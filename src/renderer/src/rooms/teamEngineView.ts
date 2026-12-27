@@ -1,14 +1,16 @@
 import { adapterRegistry } from '@adapters/registry'
 import type { IncomingMessage, PlatformId } from '@adapters/types'
 import { createId } from '@shared/id'
-import type {
-  TeamAdapterCallbackEvent,
-  TeamCancelTurnCommand,
-  TeamEngineBridge,
-  TeamExecuteTurnCommand,
-  TeamItemStatus,
-  TeamMemberInfo,
-  TeamRoomState
+import {
+  hasInFlightTools,
+  runningToolActivityLabel,
+  type TeamAdapterCallbackEvent,
+  type TeamCancelTurnCommand,
+  type TeamEngineBridge,
+  type TeamExecuteTurnCommand,
+  type TeamItemStatus,
+  type TeamMemberInfo,
+  type TeamRoomState
 } from '@shared/teamEngine'
 import { getBridge } from '@/lib/bridge'
 import { useBotStore } from '@/store/botStore'
@@ -466,6 +468,35 @@ export function forwardLateTeamAdapterMessage(params: {
   if (matches.length === 1 && bridge) {
     const match = matches[0]!
 
+    if (hasInFlightTools(params.tools)) {
+      const activityLabel = runningToolActivityLabel(params.tools)
+      bridge.reportAdapterEvent({
+        type: 'heartbeat',
+        roomId: match.cmd.roomId,
+        taskId: match.cmd.taskId,
+        epoch: match.cmd.epoch,
+        attemptId: match.cmd.attemptId,
+        botId: match.cmd.member.botId,
+        ...(activityLabel ? { activityLabel } : {})
+      })
+      if (cleanedText) {
+        bridge.reportAdapterEvent({
+          type: 'interim',
+          roomId: match.cmd.roomId,
+          taskId: match.cmd.taskId,
+          epoch: match.cmd.epoch,
+          attemptId: match.cmd.attemptId,
+          botId: match.cmd.member.botId,
+          botName: match.cmd.member.name,
+          messageId: params.messageId,
+          text: cleanedText,
+          lifecycle: 'interim',
+          ...(match.sessionId ? { sessionId: match.sessionId } : {})
+        })
+      }
+      return true
+    }
+
     if (params.turnLifecycle === 'completed') {
       awaitingLateTurns.delete(match.attemptId)
       bridge.reportAdapterEvent({
@@ -510,6 +541,19 @@ export function forwardLateTeamAdapterMessage(params: {
     const persisted = knownTeamSessions.get(sessionLookupKey(params.accountId, params.sessionId))
     if (persisted) {
       if (bridge) {
+        if (hasInFlightTools(params.tools)) {
+          const activityLabel = runningToolActivityLabel(params.tools)
+          bridge.reportAdapterEvent({
+            type: 'heartbeat',
+            roomId: persisted.roomId,
+            taskId: persisted.taskId,
+            epoch: persisted.epoch,
+            attemptId: persisted.attemptId,
+            botId: persisted.botId,
+            ...(activityLabel ? { activityLabel } : {})
+          })
+          return true
+        }
         if (params.turnLifecycle === 'interim') {
           bridge.reportAdapterEvent({
             type: 'interim',
@@ -841,7 +885,35 @@ export async function executeRendererTeamTurn(
       if (msg.sessionId && !sessionId) syncSessionId(msg.sessionId)
       lastMessageId = msg.id
 
-      if (msg.turnLifecycle === 'interim') {
+      if (hasInFlightTools(msg.tools)) {
+        sawInterimSignal = true
+        const activityLabel = runningToolActivityLabel(msg.tools)
+        reportEvent({
+          type: 'heartbeat',
+          roomId: cmd.roomId,
+          taskId: cmd.taskId,
+          epoch: cmd.epoch,
+          attemptId: cmd.attemptId,
+          botId: cmd.member.botId,
+          ...(activityLabel ? { activityLabel } : {})
+        })
+        const cleaned = cleanRoomReplyText(msg.text)
+        if (cleaned) {
+          reportEvent({
+            type: 'interim',
+            roomId: cmd.roomId,
+            taskId: cmd.taskId,
+            epoch: cmd.epoch,
+            attemptId: cmd.attemptId,
+            botId: cmd.member.botId,
+            botName: cmd.member.name,
+            messageId: msg.id,
+            text: cleaned,
+            lifecycle: 'interim',
+            ...(sessionId ? { sessionId } : {})
+          })
+        }
+      } else if (msg.turnLifecycle === 'interim') {
         sawInterimSignal = true
         reportEvent({
           type: 'interim',
@@ -1079,6 +1151,20 @@ export async function executeRendererTeamTurn(
     onLiveReply?.(cmd.roomId, undefined)
 
     const merged = mergeTurnBubbles(replies.values())
+    if (hasInFlightTools(merged.tools)) {
+      awaitingLateTurns.set(cmd.attemptId, { cmd, conversationId, sessionId })
+      const activityLabel = runningToolActivityLabel(merged.tools)
+      reportEvent({
+        type: 'heartbeat',
+        roomId: cmd.roomId,
+        taskId: cmd.taskId,
+        epoch: cmd.epoch,
+        attemptId: cmd.attemptId,
+        botId: cmd.member.botId,
+        ...(activityLabel ? { activityLabel } : {})
+      })
+      return
+    }
     const hasOutput = Boolean(
       merged.text ||
         merged.media.length ||

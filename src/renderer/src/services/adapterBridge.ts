@@ -1,6 +1,7 @@
 import { getEventBot } from './sessionEvents'
 import { adapterRegistry } from "@adapters/registry"
 import type { AdapterEvent, IncomingMessage, PlatformId } from "@adapters/types"
+import { hasInFlightTools } from "@shared/teamEngine"
 import { useBotStore } from "@/store/botStore"
 import { useDsBotSecretsStore } from "@/store/dsBotSecretsStore"
 import { usePeerSelection } from "@/services/peerSelection"
@@ -311,7 +312,10 @@ export function startAdapterBridge(): () => void {
               conversationId: event.conversationId,
               messageId: event.messageId,
               text: event.text || "",
-              turnLifecycle: "completed",
+              turnLifecycle:
+                hasInFlightTools(event.tools) || store.activity[event.accountId]?.busy
+                  ? "interim"
+                  : "completed",
               media: event.media,
               widgets: event.widgets,
               richWidgets: event.richWidgets,

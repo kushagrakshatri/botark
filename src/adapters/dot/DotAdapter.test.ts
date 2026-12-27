@@ -76,3 +76,26 @@ describe('DotAdapter openLogin status consistency (#269)', () => {
     expect(adapter.getStatus('acc_269')).toBe('online')
   })
 })
+
+describe('DotAdapter running-tool lifecycle guard', () => {
+  it('keeps turn interim and busy when a stream done event carries a running tool', () => {
+    const { adapter, emit } = setupDot(async () => ({ ok: true, data: null }))
+    const messages: unknown[] = []
+    adapter.onMessage((msg) => messages.push(msg))
+
+    emit({
+      type: 'stream',
+      accountId: 'acc',
+      roomId: 'room_1',
+      conversationId: 'team-turn-1',
+      messageId: 'dot_m1',
+      text: 'Working on task',
+      done: true,
+      tools: [{ id: 't1', name: 'shell', status: 'running' }]
+    })
+
+    expect(messages).toEqual([
+      expect.objectContaining({ id: 'dot_m1', turnLifecycle: 'interim' })
+    ])
+  })
+})

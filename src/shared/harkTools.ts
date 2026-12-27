@@ -12,7 +12,11 @@ export interface HarkRawToolCall {
 }
 
 export function isHarkToolRunning(status: string): boolean {
-  return /^(running|pending|active|started|waiting_for_input|awaiting_input)$/i.test(status)
+  return /^(running|pending|active|started|in_progress|queued|waiting_for_input|awaiting_input)$/i.test(status.trim())
+}
+
+export function hasRunningHarkTools(toolCalls?: ReadonlyArray<{ status?: string }>): boolean {
+  return Boolean(toolCalls?.some((tc) => typeof tc.status === 'string' && isHarkToolRunning(tc.status)))
 }
 
 export function mapHarkToolCalls(toolCalls?: readonly HarkRawToolCall[]): MuseToolCallView[] | undefined {

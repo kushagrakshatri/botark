@@ -12,7 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { session as electronSession, type Cookie, type Session } from 'electron'
 import { HARK_PREVIEW_MAX_BYTES, HARK_PREVIEW_TIMEOUT_MS, harkScreenshotReference } from '@shared/harkBrowserPreview'
 import { harkProjectId } from '@shared/harkProjects'
-import { isHarkToolRunning } from '@shared/harkTools'
+import { hasRunningHarkTools } from '@shared/harkTools'
 import { createMutex } from '@shared/proxyPool'
 import { applyProxyToPartition } from '../muse/accountProxy'
 import { guessMediaMimeFromName, inferMediaMime } from '../mediaMime'
@@ -1852,22 +1852,22 @@ function isHarkMessageRunning(msg: HarkChatMessage): boolean {
   return Boolean(
     msg.isStreaming === true ||
     (msg.jobStatus && !harkJobOutcome(msg.jobStatus)) ||
-    msg.toolCalls?.some((tc) => isHarkToolRunning(tc.status))
+    hasRunningHarkTools(msg.toolCalls)
   )
 }
 
 function harkReplyOutcome(msg: HarkChatMessage): ReturnType<typeof harkJobOutcome> {
-  if (msg.jobStatus) return harkJobOutcome(msg.jobStatus)
+  const jobOutcome = msg.jobStatus ? harkJobOutcome(msg.jobStatus) : undefined
+  if (jobOutcome === 'cancelled' || jobOutcome === 'failed') return jobOutcome
+  // Never treat a message as completed while any tool call on it is still running/pending.
+  if (hasRunningHarkTools(msg.toolCalls)) return undefined
+  if (msg.jobStatus) return jobOutcome
   if (msg.isStreaming === true) return undefined
   if (msg.error) return 'failed'
   if (
     Boolean(msg.content.trim()) ||
     Boolean(msg.actions?.length) ||
-    Boolean(msg.artifacts?.length) ||
-    Boolean(
-      msg.toolCalls?.length &&
-      msg.toolCalls.every((tc) => !isHarkToolRunning(tc.status))
-    )
+    Boolean(msg.artifacts?.length)
   ) return 'completed'
   return undefined
 }
@@ -2013,6 +2013,32 @@ export async function watchHarkConversationSync(
       }
     }
     let candidate: HarkChatMessage | undefined = targetId === undefined ? undefined : syncState.messages.get(targetId)
+    let runningTurnMessage: HarkChatMessage | undefined
+    const findRunningTurnMessage = (excludeCompletedCandidateId?: string): HarkChatMessage | undefined => {
+      const claimed = activeHarkWatches.claimedByOthers(accountId, watchToken)
+      let startIdx = 0
+      if (hasAfterIds) {
+        let lastAfterIdx = -1
+        for (let i = 0; i < syncState.order.length; i++) {
+          if (afterIds.has(syncState.order[i]!)) lastAfterIdx = i
+        }
+        startIdx = lastAfterIdx + 1
+      } else if (targetId !== undefined) {
+        const targetIdx = syncState.order.indexOf(targetId)
+        startIdx = targetIdx >= 0 ? targetIdx : syncState.order.length
+      }
+      for (let i = startIdx; i < syncState.order.length; i++) {
+        const id = syncState.order[i]!
+        if (afterIds.has(id) || claimed.has(id)) continue
+        const msg = syncState.messages.get(id)
+        if (!msg || !/^(assistant|bot|hark)$/i.test(msg.role)) continue
+        if (msg.id === excludeCompletedCandidateId && !hasRunningHarkTools(msg.toolCalls) && msg.jobStatus && harkJobOutcome(msg.jobStatus) === 'completed') {
+          continue
+        }
+        if (isHarkMessageRunning(msg)) return msg
+      }
+      return undefined
+    }
     for (let guard = 0; guard < 8; guard++) {
       if (!candidate || !hasPayloadOrActivity(candidate) || !/^(assistant|bot|hark)$/i.test(candidate.role)) break
       const outcome = harkReplyOutcome(candidate)
@@ -2038,6 +2064,17 @@ export async function watchHarkConversationSync(
         }
         candidate = undefined
         break
+      }
+      if (outcome === 'completed') {
+        const stillRunning = findRunningTurnMessage(candidate.id)
+        if (stillRunning) {
+          runningTurnMessage = stillRunning
+          if (stillRunning.id !== candidate.id) {
+            targetId = stillRunning.id
+            activeHarkWatches.claim(accountId, watchToken, stillRunning.id)
+          }
+          break
+        }
       }
       result.outcome = outcome
       if (outcome === 'completed') {
@@ -2074,7 +2111,11 @@ export async function watchHarkConversationSync(
           for (let i = postAfterStartIdx; i < syncState.order.length; i++) {
             const msg = isEligibleAssistant(syncState.order[i]!)
             if (!msg) continue
-            if (msg.id === targetId && (msg.isStreaming !== true || !hasHarkReplyPayload(msg))) continue
+            if (
+              msg.id === targetId &&
+              !hasRunningHarkTools(msg.toolCalls) &&
+              (msg.isStreaming !== true || !hasHarkReplyPayload(msg))
+            ) continue
             if (isHarkMessageRunning(msg)) {
               anyRunning = true
               break
@@ -2093,14 +2134,20 @@ export async function watchHarkConversationSync(
         }
       }
     }
-    if (candidate && hasPayloadOrActivity(candidate) && /^(assistant|bot|hark)$/i.test(candidate.role)) {
+    const progressCandidate = runningTurnMessage ?? candidate
+    if (progressCandidate && hasPayloadOrActivity(progressCandidate) && /^(assistant|bot|hark)$/i.test(progressCandidate.role)) {
       // A first poll snapshot can lag behind the last SSE patch.
-      if (usingPoll && candidate.content.length < lastText.length && lastText.startsWith(candidate.content)) {
-        opts.onUpdate?.({ ...candidate, content: lastText }, syncState, false)
+      if (
+        usingPoll &&
+        progressCandidate === candidate &&
+        progressCandidate.content.length < lastText.length &&
+        lastText.startsWith(progressCandidate.content)
+      ) {
+        opts.onUpdate?.({ ...progressCandidate, content: lastText }, syncState, false)
         return
       }
-      lastText = candidate.content
-      opts.onUpdate?.(candidate, syncState, false)
+      if (progressCandidate === candidate) lastText = progressCandidate.content
+      opts.onUpdate?.(progressCandidate, syncState, false)
     } else if (syncState.narration || syncState.activeActivity) {
       opts.onUpdate?.(
         { id: targetId ?? 'hark_thinking', role: 'assistant', content: '', isStreaming: true },

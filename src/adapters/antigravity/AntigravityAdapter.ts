@@ -1,4 +1,5 @@
 import { createId } from '@shared/id'
+import { hasInFlightTools } from '@shared/teamEngine'
 import type { AntigravityTurnEvent } from '../../main/antigravity/antigravityProtocol'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
 import { statusAfterSendFailure } from '../sendFailure'
@@ -95,6 +96,8 @@ export class AntigravityAdapter implements PlatformAdapter {
       }
 
       const hasReply = Boolean(event.text || event.tools?.length)
+      const toolsRunning = hasInFlightTools(event.tools)
+      const effectiveDone = Boolean(event.done) && !toolsRunning
       const replyId = `agy_reply_${turn.id}`
       if (event.waitingForApproval) turn.waiting = true
       this.emit({
@@ -102,9 +105,9 @@ export class AntigravityAdapter implements PlatformAdapter {
         sessionId: event.sessionId,
         conversationId: turn.conversationId,
         accountId: event.accountId,
-        isTyping: !event.done && !turn.waiting
+        isTyping: !effectiveDone && !turn.waiting
       })
-      if (!event.done && !turn.waiting && hasReply) {
+      if (!effectiveDone && !turn.waiting && hasReply) {
         this.emit({
           type: 'message_delta',
           sessionId: event.sessionId,
@@ -117,14 +120,15 @@ export class AntigravityAdapter implements PlatformAdapter {
       }
       if (event.waitingForApproval) {
         this.setStatus(event.accountId, 'attention')
-        turn.resolve({ hasReply, sessionId: event.sessionId })
-      } else if (event.done) {
+        // Turn is paused waiting for user approval, not completed.
+        turn.resolve({ hasReply: false, sessionId: event.sessionId })
+      } else if (effectiveDone) {
         this.clearTurn(event.accountId, turn)
         this.emitIdle(event.accountId)
         this.setStatus(event.accountId, 'online')
         turn.resolve({ hasReply, sessionId: event.sessionId })
       }
-      if ((event.done || turn.waiting) && hasReply) {
+      if ((effectiveDone || turn.waiting) && hasReply) {
         this.emit({
           type: 'message',
           message: {
@@ -134,6 +138,7 @@ export class AntigravityAdapter implements PlatformAdapter {
             accountId: event.accountId,
             text: event.text,
             createdAt: Date.now(),
+            turnLifecycle: effectiveDone ? 'completed' : 'interim',
             tools: event.tools
           }
         })

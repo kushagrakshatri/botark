@@ -2,7 +2,7 @@ import { statusAfterSendFailure } from '../sendFailure'
 import { createId } from '@shared/id'
 import type { HarkMainEvent } from '@shared/ipc'
 import { harkProjectId } from '@shared/harkProjects'
-import { isHarkToolRunning, mapHarkToolCalls, type HarkRawToolCall } from '@shared/harkTools'
+import { hasRunningHarkTools, isHarkToolRunning, mapHarkToolCalls, type HarkRawToolCall } from '@shared/harkTools'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
 import { harkRpc, type HarkRequest } from './harkRequests'
 import {
@@ -87,7 +87,8 @@ export class HarkAdapter implements PlatformAdapter {
     }
     if (event.type === 'stream') {
       const convId = event.conversationId ?? event.accountId
-      if (!event.done) {
+      const toolsRunning = hasRunningHarkTools(event.tools)
+      if (!event.done || toolsRunning) {
         this.emit({
           type: 'typing',
           conversationId: convId,
@@ -168,6 +169,7 @@ export class HarkAdapter implements PlatformAdapter {
   }
 
   private finishReply(message: IncomingMessage): void {
+    if (hasRunningHarkTools(message.tools)) return
     const { accountId, conversationId, sessionId, id } = message
     const key = JSON.stringify([accountId, sessionId, id])
     if (this.publishedReplies.has(key)) return
@@ -336,6 +338,7 @@ export class HarkAdapter implements PlatformAdapter {
       if (polled?.outcome === 'cancelled') throw new AdapterError('no-reply', 'Hark 回复已取消')
       if (polled?.outcome === 'failed') throw new AdapterError('no-reply', polled.error || 'Hark 回复失败')
       let reply = polled?.outcome === 'timed-out' ? null : polled?.reply
+      if (reply && hasRunningHarkTools(reply.tools)) reply = null
       const hasReplyPayload = Boolean(reply && (reply.content.trim() || reply.tools?.length || reply.media?.length || reply.richWidgets?.length))
       if (!hasReplyPayload && (polled?.outcome === 'timed-out' || polled?.outcome === 'completed')) {
         if (!hasReplyPayload) reply = null

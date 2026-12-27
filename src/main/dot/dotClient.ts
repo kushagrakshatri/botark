@@ -1398,7 +1398,7 @@ export async function sendAndWatchDotRoomReply(
         lastReplyAt = Date.now()
         idleEmptyChecks = 0
         if (opts.onMessage) {
-          opts.onMessage(msg, true, isDotAckMessage(msg), target)
+          opts.onMessage(msg, true, lastBusy || isDotAckMessage(msg), target)
         } else {
           emitRealtime({
             type: 'message', accountId, botId: opts.botId ?? getStoredDotAccount(accountId)?.botId,
@@ -1902,18 +1902,21 @@ export async function streamDotNativeTurn(
               if (settled) return
               settled = true
               cleanupSession()
+              const finalizedTools = [...toolsMap.values()].map((tool) =>
+                tool.status === 'running' ? { ...tool, status: 'completed' as const } : tool
+              )
               opts.onActivity?.('idle', undefined, false)
               opts.onDelta?.({
                 messageId,
                 text: fullText,
                 done: true,
-                ...(toolsMap.size > 0 ? { tools: [...toolsMap.values()] } : {})
+                ...(finalizedTools.length > 0 ? { tools: finalizedTools } : {})
               })
               resolve({
                 messageId,
                 text: fullText,
                 threadId,
-                tools: [...toolsMap.values()]
+                tools: finalizedTools
               })
             }
           } catch {

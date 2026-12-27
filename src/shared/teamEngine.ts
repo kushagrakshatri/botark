@@ -577,3 +577,35 @@ export interface TeamEngineBridge {
   onExecuteTurn(listener: (cmd: TeamExecuteTurnCommand) => void): () => void
   onCancelTurn(listener: (cmd: TeamCancelTurnCommand) => void): () => void
 }
+
+const IN_FLIGHT_TOOL_STATUS_RE =
+  /^(running|pending|active|started|in_progress|queued|waiting_for_input|awaiting_input)$/i
+
+/**
+ * Returns true if a structured tools array contains any tool whose status
+ * indicates it is still running or pending (never inspects prose text).
+ */
+export function hasInFlightTools(tools?: readonly unknown[]): boolean {
+  if (!Array.isArray(tools) || tools.length === 0) return false
+  for (const tool of tools) {
+    if (!tool || typeof tool !== 'object') continue
+    const status = (tool as { status?: unknown }).status
+    if (typeof status === 'string' && IN_FLIGHT_TOOL_STATUS_RE.test(status.trim())) {
+      return true
+    }
+  }
+  return false
+}
+
+export function runningToolActivityLabel(tools?: readonly unknown[]): string | undefined {
+  if (!Array.isArray(tools)) return undefined
+  for (const tool of tools) {
+    if (!tool || typeof tool !== 'object') continue
+    const rec = tool as { status?: unknown; name?: unknown }
+    if (typeof rec.status === 'string' && IN_FLIGHT_TOOL_STATUS_RE.test(rec.status.trim())) {
+      const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : 'tool'
+      return `Running ${name}`
+    }
+  }
+  return undefined
+}

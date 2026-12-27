@@ -323,6 +323,7 @@ export async function streamChat(
   let pendingWidgetSeq = 0
   const order: string[] = []
   const doneIds = new Set<string>()
+  const emittedDoneIds = new Set<string>()
   const finalTextIds = new Set<string>()
   const finalSequences = new Map<string, number>()
   const richWidgetSequences = new Map<string, number>()
@@ -490,6 +491,7 @@ export async function streamChat(
 
   const pushUpdate = (id: string, done: boolean): void => {
     if (working.aborted) return
+    if (done) emittedDoneIds.add(id)
     onUpdate({
       messageId: id,
       text: texts.get(id) ?? '',
@@ -597,7 +599,7 @@ export async function streamChat(
         finalTextIds.add(id)
         if (seq > 0) finalSequences.set(id, Math.max(seq, finalSequences.get(id) ?? 0))
       }
-      if (addedMedia || nextText || changedWidgets) pushUpdate(id, true)
+      if (addedMedia || nextText || changedWidgets) pushUpdate(id, !hasRunningTools())
       return
     }
     const status = p['status']
@@ -606,7 +608,7 @@ export async function streamChat(
         doneIds.add(id)
         applyWidgets(id, p, undefined, seq)
         applyMedia(id, p)
-        pushUpdate(id, true)
+        pushUpdate(id, !hasRunningTools())
         armSettleIfIdle()
       }
       return
@@ -620,7 +622,7 @@ export async function streamChat(
     doneIds.add(id)
     applyWidgets(id, p, undefined, seq)
     applyMedia(id, p)
-    pushUpdate(id, true)
+    pushUpdate(id, !hasRunningTools())
     armSettleIfIdle()
   }
 
@@ -697,7 +699,7 @@ export async function streamChat(
         ensureBubble(target)
         const tool = parseToolCall(e.name, p, target)
         if (tool) upsertTool(target, tool)
-        pushUpdate(target, doneIds.has(target))
+        pushUpdate(target, doneIds.has(target) && !hasRunningTools())
       }
       if (target && !doneIds.has(target)) {
         clearSettle()
@@ -774,7 +776,7 @@ export async function streamChat(
             clearSettle()
             clearGrace()
           }
-          pushUpdate(targetId, doneIds.has(targetId))
+          pushUpdate(targetId, doneIds.has(targetId) && !hasRunningTools())
         } else {
           applyMedia('', p)
         }
@@ -824,7 +826,7 @@ export async function streamChat(
             clearSettle()
             clearGrace()
           }
-          pushUpdate(targetId, doneIds.has(targetId))
+          pushUpdate(targetId, doneIds.has(targetId) && !hasRunningTools())
         }
         break
       }
@@ -888,10 +890,10 @@ export async function streamChat(
       }
       if (row.completed && !doneIds.has(row.id)) {
         doneIds.add(row.id)
-        pushUpdate(row.id, true)
+        pushUpdate(row.id, !hasRunningTools())
         armSettleIfIdle()
       } else if (changed) {
-        pushUpdate(row.id, doneIds.has(row.id))
+        pushUpdate(row.id, doneIds.has(row.id) && !hasRunningTools())
       }
     }
   }
@@ -1029,7 +1031,7 @@ export async function streamChat(
     await abortable(signal, () => finished)
     releaseSendHandle(h)
     await abortable(signal, recoverHistory).catch(() => signal.throwIfAborted())
-    for (const id of order) if (!doneIds.has(id)) pushUpdate(id, true)
+    for (const id of order) if (!emittedDoneIds.has(id)) pushUpdate(id, true)
   } catch (error) {
     if (signal.reason === MUSE_STREAM_SUPERSEDED) throw new Error('Muse turn superseded')
     if (isMuseStop(signal)) throw new DOMException('Muse turn stopped', 'AbortError')

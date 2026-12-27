@@ -21,7 +21,7 @@ afterEach(() => {
   }
 })
 
-describe('Team v3 fault-injection simulator (51 scripted scenarios)', () => {
+describe('Team v3 fault-injection simulator (53 scripted scenarios)', () => {
   it('01_handoff_buried_mid_message: ignores buried [HANDOFF] prose and routes strictly by conductor', async () => {
     const w = await spawn({
       decisions: [
@@ -1729,5 +1729,165 @@ describe('Team v3 fault-injection simulator (51 scripted scenarios)', () => {
     ).toHaveLength(1)
     expect(w.conductor.calls.length).toBe(conductorCallsBeforeDot + 1)
     expect(w.engine.getState(w.roomId)?.staleNotes).toHaveLength(0)
+  })
+
+  it('52_peer_completed_with_running_tool_kept_in_flight: PeerCompleted with running/pending tool acts as heartbeat, never frees bot or triggers re-dispatch, then completes once final reply lands', async () => {
+    const w = await spawn({
+      decisions: [
+        {
+          action: 'dispatch',
+          to: ['hark'],
+          asks: { hark: 'Open the browser and verify account status' },
+          flag: 'Dispatch Hark browser task'
+        },
+        // If the premature completion mistakenly triggered conductor, this would re-dispatch Hark!
+        {
+          action: 'finish',
+          to: [],
+          asks: {},
+          flag: 'Hark completed browser verification'
+        }
+      ]
+    })
+
+    await w.engine.handleIntent({
+      type: 'user_message',
+      roomId: w.roomId,
+      text: 'Check my account in the browser'
+    })
+    await flushMicrotasks()
+
+    const harkCmd = w.transport.latestFor('hark')
+    w.transport.busyBotIds.add('hark')
+    const conductorCallsAfterDispatch = w.conductor.calls.length
+
+    // Exact live bug sequence at 20s: empty PeerCompleted with browser tool still running
+    w.clock.advance(20_000)
+    const afterRunningTool = await w.transport.emitCompleted(harkCmd, '', {
+      lifecycle: 'completed',
+      messageId: 'hark_premature_20s',
+      tools: [{ id: 'tool_browser_1', name: 'browser', status: 'running' }]
+    })
+    await flushMicrotasks()
+
+    // Must NOT be accepted as PeerCompleted, must NOT free Hark, must NOT trigger conductor re-dispatch
+    expect(
+      w.engine.getEvents(w.roomId).filter((e) => e.type === 'PeerCompleted')
+    ).toHaveLength(0)
+    expect(
+      w.engine
+        .getEvents(w.roomId)
+        .some((e) => e.type === 'PeerHeartbeat' && e.attemptId === harkCmd.attemptId && e.activityLabel === 'Running browser')
+    ).toBe(true)
+    expect(w.conductor.calls.length).toBe(conductorCallsAfterDispatch)
+    expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'hark')).toHaveLength(1)
+    expect(afterRunningTool.phase).toBe('executing')
+    expect(afterRunningTool.items.find((i) => i.attemptId === harkCmd.attemptId)).toMatchObject({
+      status: 'running',
+      summary: 'Running browser',
+      lastHeartbeatAt: w.clock.now
+    })
+
+    // Also verify pending tool status with interim text is treated as heartbeat, not completion
+    w.clock.advance(15_000)
+    const afterPendingTool = await w.transport.emitCompleted(harkCmd, 'Still loading…', {
+      lifecycle: 'completed',
+      messageId: 'hark_premature_35s',
+      tools: [{ id: 'tool_browser_1', name: 'browser', status: 'pending' }]
+    })
+    await flushMicrotasks()
+
+    expect(w.engine.getEvents(w.roomId).filter((e) => e.type === 'PeerCompleted')).toHaveLength(0)
+    expect(w.conductor.calls.length).toBe(conductorCallsAfterDispatch)
+    expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'hark')).toHaveLength(1)
+    expect(afterPendingTool.items.find((i) => i.attemptId === harkCmd.attemptId)?.status).toBe('running')
+
+    // 3 minutes later, browser tool finishes and Hark emits the real terminal reply
+    w.clock.advance(180_000)
+    w.transport.busyBotIds.delete('hark')
+    const afterFinal = await w.transport.emitCompleted(
+      harkCmd,
+      'Verified in browser: account status is active and eligible.',
+      {
+        lifecycle: 'completed',
+        messageId: 'hark_final_answer',
+        tools: [{ id: 'tool_browser_1', name: 'browser', status: 'completed' }]
+      }
+    )
+    await flushMicrotasks()
+
+    const completedEvents = w.engine
+      .getEvents(w.roomId)
+      .filter((e) => e.type === 'PeerCompleted' && e.attemptId === harkCmd.attemptId)
+    expect(completedEvents).toHaveLength(1)
+    expect(completedEvents[0]).toMatchObject({
+      hasUsableOutput: true,
+      text: 'Verified in browser: account status is active and eligible.'
+    })
+    expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'hark')).toHaveLength(1)
+    expect(afterFinal.items.find((i) => i.attemptId === harkCmd.attemptId)?.status).toBe('done')
+    expect(afterFinal.phase).toBe('done')
+  })
+
+  it('53_empty_completion_while_adapter_busy_blocks_redispatch_and_preserves_timeout: empty completion while adapter is busy keeps item in flight without re-dispatch and still respects per-turn TTL', async () => {
+    const w = await spawn({
+      decisions: [
+        {
+          action: 'dispatch',
+          to: ['hark'],
+          asks: { hark: 'Run long browser task' },
+          flag: 'Start Hark'
+        },
+        {
+          action: 'dispatch',
+          to: ['hark'],
+          asks: { hark: 'Retry Hark immediately' },
+          flag: 'Conductor tries to re-dispatch Hark'
+        },
+        {
+          action: 'ask_user',
+          to: [],
+          asks: {},
+          flag: 'Ask user after timeout'
+        }
+      ]
+    })
+
+    await w.engine.handleIntent({
+      type: 'user_message',
+      roomId: w.roomId,
+      text: 'Run long browser task'
+    })
+    await flushMicrotasks()
+
+    const harkCmd = w.transport.latestFor('hark')
+    w.transport.busyBotIds.add('hark')
+    const conductorCallsAfterDispatch = w.conductor.calls.length
+
+    // Empty completion (hasUsableOutput: false, no tools) while adapter still reports busy
+    w.clock.advance(20_000)
+    const afterEmptyWhileBusy = await w.transport.emitCompleted(harkCmd, '', {
+      lifecycle: 'completed',
+      messageId: 'hark_empty_while_busy'
+    })
+    await flushMicrotasks()
+
+    expect(w.engine.getEvents(w.roomId).filter((e) => e.type === 'PeerCompleted')).toHaveLength(0)
+    expect(w.conductor.calls.length).toBe(conductorCallsAfterDispatch)
+    expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'hark')).toHaveLength(1)
+    expect(afterEmptyWhileBusy.items.find((i) => i.attemptId === harkCmd.attemptId)?.status).toBe('running')
+
+    // Per-turn heartbeat timeout still applies if the bot subsequently goes silent
+    w.clock.advance(6 * 60_000)
+    const afterTimeout = await w.engine.checkTimeouts(w.roomId)
+    await flushMicrotasks()
+
+    expect(afterTimeout.items.find((i) => i.attemptId === harkCmd.attemptId)?.status).toBe('stuck')
+    // Even after timeout, because adapter STILL reports busy, conductor's attempted re-dispatch is blocked!
+    expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'hark')).toHaveLength(1)
+    expect(afterTimeout.lastDecision?.overriddenAction).toBe('ask_user')
+    expect(afterTimeout.lastDecision?.skippedTargets).toEqual([
+      expect.objectContaining({ botId: 'hark', code: 'adapter_busy' })
+    ])
   })
 })

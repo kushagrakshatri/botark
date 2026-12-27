@@ -1,5 +1,6 @@
 import { statusAfterSendFailure } from '../sendFailure'
 import { createId } from '@shared/id'
+import { hasInFlightTools } from '@shared/teamEngine'
 import { decodeTranscriptBody, parseGrokTranscriptEntry } from '../../main/grok/grokTranscriptDecoder'
 import { grokRpc, type GrokRequest } from './grokRequests'
 import { GrokConnectError } from './connectClient'
@@ -276,7 +277,7 @@ export class GrokBotAdapter implements PlatformAdapter {
           })
         }
       } else if (ev.type === 'stream') {
-        if (ev.done) {
+        if (ev.done && !hasInFlightTools(ev.tools)) {
           if (this.getStatus(ev.accountId) !== 'online') {
             this.setStatus(ev.accountId, 'online')
           }
@@ -687,7 +688,7 @@ export class GrokBotAdapter implements PlatformAdapter {
             id: replyId ? (replyId.startsWith('grok_') ? replyId : `grok_${replyId}`) : createId('msg'),
             conversationId: message.conversationId, accountId: message.accountId, agentId,
             sessionId: sessionId || undefined, createdAt: Date.now(),
-            turnLifecycle: 'completed'
+            turnLifecycle: hasInFlightTools(bubble.tools) ? 'interim' : 'completed'
           }
         })
       }

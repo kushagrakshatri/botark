@@ -449,6 +449,77 @@ it('settles a visible completed room reply even when agent_state keeps reporting
   }
 })
 
+it('does not settle watchUntilReply while a tool call is still running, then settles once the tool completes', async () => {
+  vi.useFakeTimers()
+  const controller = new AbortController()
+  let pushFrame!: (frame: Record<string, unknown>) => void
+  const queue: Array<Record<string, unknown>> = []
+  let wake: (() => void) | undefined
+  const watchTranscripts = async function* (_params: unknown, signal: AbortSignal) {
+    pushFrame = (frame) => {
+      queue.push(frame)
+      wake?.()
+      wake = undefined
+    }
+    const onAbort = () => {
+      wake?.()
+      wake = undefined
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      while (!signal.aborted) {
+        if (queue.length > 0) {
+          yield queue.shift()!
+          continue
+        }
+        await new Promise<void>((resolve) => { wake = resolve })
+      }
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  const delivered = vi.fn()
+  const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+    ...scope, conversationId: 'room-turn-tool', afterMessageId: 'nonce', timeoutMs: 90_000, signal: controller.signal
+  }).then(delivered, () => undefined)
+
+  try {
+    await vi.waitFor(() => expect(pushFrame).toBeTypeOf('function'))
+    pushFrame({ agent_state: { ...wireScope, is_running: true } })
+    pushFrame(rows([
+      user,
+      {
+        entryId: 'tool-1', seq: '8', updatedSeq: '8', createdAtMs: '1001',
+        body: { kind: 'tool-call', event: { type: 'browser', status: 'running', summary: 'Checking page' } }
+      },
+      reply('interim', '9', { content: 'Checking the portal now with exact details.' })
+    ]))
+
+    // Must NOT settle after 20s while browser tool is still running.
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(delivered).not.toHaveBeenCalled()
+
+    // Once tool finishes and final reply arrives, settles cleanly.
+    pushFrame(rows([
+      {
+        entryId: 'tool-1', seq: '8', updatedSeq: '10', createdAtMs: '1001',
+        body: { kind: 'tool-call', event: { type: 'browser', status: 'completed', summary: 'Done' } }
+      },
+      reply('final', '11', { content: 'Portal verified.' })
+    ]))
+    pushFrame({ agent_state: { ...wireScope, is_running: false } })
+    await vi.advanceTimersByTimeAsync(2_500)
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      text: 'Portal verified.'
+    }))
+  } finally {
+    controller.abort()
+    await pending
+    vi.useRealTimers()
+  }
+})
+
 it('recognizes real Grok progress acks up to 360 chars while rejecting short completed answers and rich payloads', () => {
   const realAcks = [
     "Submitting the unlock request for `669-340-9846` on the live AT&T page now (4-digit passcode first, 6-digit fallback only if rejected; stopping immediately if both fail). I'll report the confirmation number or exact AT&T response in a couple of minutes.",

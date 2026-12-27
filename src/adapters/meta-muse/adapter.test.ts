@@ -243,6 +243,45 @@ describe('MuseAdapter approvals', () => {
     expect(received.mock.calls.map(([message]) => message.text)).toEqual(['First answer', 'Second answer'])
   })
 
+  it('treats stream done: true with a running tool as delta progress instead of completed message', async () => {
+    const adapter = new MuseAdapter()
+    await adapter.ensureSession('acc_1')
+    const received = vi.fn()
+    const deltas: AdapterEvent[] = []
+    adapter.onMessage(received)
+    adapter.subscribe((ev) => {
+      if (ev.type === 'message_delta') deltas.push(ev)
+    })
+
+    mainEventListener?.({
+      type: 'stream',
+      accountId: 'acc_1',
+      conversationId: 'bot',
+      messageId: 'm_tool_1',
+      done: true,
+      text: 'Generating chart…',
+      tools: [{ id: 'tool_1', name: 'generate_image', status: 'running' }]
+    })
+
+    expect(received).not.toHaveBeenCalled()
+    expect(deltas).toHaveLength(1)
+    expect(adapter.getStatus('acc_1')).toBe('busy')
+
+    mainEventListener?.({
+      type: 'stream',
+      accountId: 'acc_1',
+      conversationId: 'bot',
+      messageId: 'm_tool_1',
+      done: true,
+      text: 'Chart ready.',
+      tools: [{ id: 'tool_1', name: 'generate_image', status: 'completed' }]
+    })
+
+    expect(received).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: 'm_tool_1', text: 'Chart ready.', turnLifecycle: 'completed' })
+    )
+  })
+
   it('sends Stop for the room turn that owns the abort signal', async () => {
     const adapter = new MuseAdapter()
     await adapter.ensureSession('acc_1')
