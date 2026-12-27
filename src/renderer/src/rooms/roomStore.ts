@@ -402,6 +402,9 @@ useBotStore.subscribe((state, prev) => {
   if (state.bots !== prev.bots) {
     reconcileRooms()
   }
+  if (state.accounts !== prev.accounts) {
+    for (const room of useRooms.getState().rooms) if (room.board?.checkpoint?.resumeRound !== undefined) void resumeSettledTeam(room.id)
+  }
 })
 
 interface RoomRunTimeouts {
@@ -494,6 +497,7 @@ export function appendSpontaneousBotMessage(
 ): void {
   const body = text.trim()
   if (!body) return
+  const progressOnly = checkpointMarker(body) === 'checkpoint' || /^(?:progress|status):/i.test(body)
   const state = useRooms.getState()
   const candidateRooms = state.rooms.filter((room) => {
     if (correlation?.roomId && room.id !== correlation.roomId) return false
@@ -504,6 +508,9 @@ export function appendSpontaneousBotMessage(
   for (const room of candidateRooms) {
     if (!room.board) continue
     for (const item of findBackgroundBoardItems(room.board, botId, correlation)) {
+      if (progressOnly) continue
+      if (!correlation?.sessionId && !(correlation?.roomId && correlation.itemId && correlation.attemptId)) continue
+      if (correlation.sessionId && !item.sessionId && !correlation.attemptId) continue
       backgroundMatches.push({ roomId: room.id, item })
     }
   }
@@ -554,7 +561,26 @@ export function appendSpontaneousBotMessage(
       }
       return { ...next, board: completed }
     })
+    if (completionTarget?.roomId === room.id) void resumeSettledTeam(room.id)
   }
+}
+
+/** Route late adapter events by the parked room session, not the active direct-chat bot.
+ * If more than one room/attempt matches, do not forward to any.
+ */
+export function forwardCorrelatedRoomReply(accountId: string, sessionId: string | undefined, text: string, refId: string): boolean {
+  if (!sessionId || !text.trim()) return false
+  const matches = useRooms.getState().rooms.flatMap((room) => room.board ? room.members
+    .filter((member) => member.accountId === accountId)
+    .flatMap((member) => findBackgroundBoardItems(room.board!, member.botId, { sessionId })
+      .filter((item) => item.sessionId === sessionId)
+      .map((item) => ({ roomId: room.id, botId: member.botId, item }))) : [])
+  if (matches.length !== 1) return false
+  const match = matches[0]!
+  appendSpontaneousBotMessage(match.botId, text, refId, {
+    roomId: match.roomId, sessionId, itemId: match.item.id, taskId: match.item.taskId, attemptId: match.item.attemptId
+  })
+  return true
 }
 
 export const roomRunFinished = (id: string) => runs.get(id)?.finished
@@ -659,6 +685,7 @@ function recordHandoff(roomId: string, post: RoomMessage, botId: string) {
 }
 
 export function stopRoom(id: string) {
+  update(id, (r) => r.board?.checkpoint?.resumeRound !== undefined ? { ...r, board: { ...r.board, checkpoint: { ...r.board.checkpoint, resumeRound: undefined } } } : r)
   const run = runs.get(id)
   runs.delete(id)
   run?.controller.abort()
@@ -1646,18 +1673,25 @@ async function memberReply(
     const resolvedSessionId = receipt.sessionId || sessionId
     const reply = buildReply(resolvedSessionId)
     if (!reply) throw new RoomTurnError(NO_REPLY_ERROR, true)
+    if (room.mode === 'team' && !room.coordinatorId && !reply.media.length && !reply.widgets.length && !reply.richWidgets.length && /^(?:\[STATUS\](?:\s|$)|progress:|(?:working on it|checking|looking into|searching|researching|submitting|starting|preparing|drafting)\b)/i.test(reply.text.trim()) && !/\[(?:FINAL|HANDOFF|NEEDS YOU|TOOL)\]/i.test(reply.text) && reply.text.trim().length <= 160) {
+      throw new RoomTurnError('Progress update received; awaiting result', true)
+    }
     return reply
   } catch (error) {
     if (signal.aborted || error instanceof RoomTurnError || isSupersededTurnError(error)) throw error
     if (dispatched) {
       const completed = buildReply(sessionId)
       if (completed) {
+        if (error instanceof SendTimeoutError && checkpointMarker(completed.text) === 'checkpoint') {
+          throw new RoomTurnError(SEND_TIMEOUT_TEXT, true)
+        }
         if (error instanceof SendTimeoutError) cancel()
         return completed
       }
     }
     if (error instanceof SendTimeoutError) {
-      if (dispatched) cancel()
+      // An accepted cloud turn may still complete asynchronously; don't cancel it.
+      if (dispatched && !accepted) cancel()
       throw new RoomTurnError(SEND_TIMEOUT_TEXT, accepted || dispatched)
     }
     // An adapter's 'no-reply' means the platform took the message even when onAccepted never fired.
@@ -2112,6 +2146,7 @@ async function runRoomLoop(
       }))
     }
     run.finish()
+    void resumeSettledTeam(id)
   }
 }
 
@@ -2288,12 +2323,11 @@ async function executeTeamMemberTurn(
     latest,
     hasRichPayload
   )
-  // A team lead's [FINAL] always closes the goal; evaluateFinalGate records non-blocking
-  // verification warnings on the board instead of downgrading [FINAL] to a stuck [CHECKPOINT].
+  // A terminal marker is a request to close the goal, not proof that work is complete.
   const isTeamRoom = !latest.coordinatorId && latest.mode === 'team'
-  const done = opts.isLeadTurn && classified.kind === 'final'
+  const requestedFinal = opts.isLeadTurn && classified.kind === 'final'
   const finalGate =
-    done && isTeamRoom && latest.board
+    requestedFinal && isTeamRoom && latest.board
       ? await (async () => {
           const board = latest.board!
           const finalText = stripFinalPrefix(classified.text)
@@ -2307,7 +2341,11 @@ async function executeTeamMemberTurn(
         })()
       : undefined
   signal.throwIfAborted()
-  const explicitCheckpoint = !done && opts.isLeadTurn && isTeamRoom ? checkpointMarker(finalBubble ?? reply.text) : undefined
+  const done = requestedFinal && (!finalGate || finalGate.ok)
+  if (requestedFinal && !done && classified.kind === 'final') {
+    Object.assign(classified, { kind: 'post', text: (finalGate?.kind === 'needs_user' ? '[NEEDS YOU]\n' : '[CHECKPOINT]\n') + stripFinalPrefix(classified.text), botIds: [] })
+  }
+  const explicitCheckpoint = finalGate && !finalGate.ok ? finalGate.kind : !done && opts.isLeadTurn && isTeamRoom ? checkpointMarker(finalBubble ?? reply.text) : undefined
   const toolRequest = classified.kind === 'tool'
   const targets = classified.kind === 'post' ? classified.botIds : []
   const hasHandoffTargets = targets.some((bid) => bid !== member.botId && latest.members.some((m) => m.botId === bid))
@@ -2381,7 +2419,7 @@ async function executeTeamMemberTurn(
           const open = board.items
             .filter((i) => i.ownerBotId !== member.botId && (i.status === 'running' || i.status === 'background' || i.status === 'pending' || i.status === 'failed'))
             .map((i) => `${i.ownerName}: ${i.status}`)
-          const reasons = explicitCheckpoint === 'needs_user' && board.openQuestions.length > 0
+          const reasons = finalGate && !finalGate.ok ? finalGate.reasons : explicitCheckpoint === 'needs_user' && board.openQuestions.length > 0
             ? [...open, ...board.openQuestions]
             : open
           board = { ...rest, checkpoint: { kind: explicitCheckpoint, at: Date.now(), reasons }, updatedAt: Date.now() }
@@ -2411,6 +2449,41 @@ async function executeTeamMemberTurn(
   return { ok: true, member, post, classified, reply }
 }
 
+function parkTeamContinuation(id: string, round: number): void {
+  update(id, (r) => r.board && r.board.phase !== 'done' && r.board.checkpoint?.kind !== 'needs_user'
+    ? { ...r, board: { ...r.board, checkpoint: { kind: 'checkpoint', at: Date.now(),
+      reasons: r.board.checkpoint?.reasons ?? ['Waiting for correlated background replies'], resumeRound: round } } }
+    : r)
+}
+
+/** Consume a persisted wait marker synchronously, before dispatching, to dedupe concurrent callbacks. */
+async function resumeSettledTeam(id: string): Promise<void> {
+  if (runs.has(id) || useRooms.getState().roundLimitPauses[id]) return
+  const room = roomById(id)
+  const board = room?.board
+  const round = board?.checkpoint?.resumeRound
+  const lead = room?.members.find((m) => m.botId === board?.leadBotId)
+  const trigger = room?.messages.at(-1)
+  if (!room || !board || !lead || !isMemberHealthyForTeamWave(lead) || !trigger || round === undefined || board.phase === 'done' ||
+      board.checkpoint?.kind !== 'checkpoint' || board.items.some((i) => i.taskId === board.taskId && i.status === 'background')) return
+  update(id, (r) => r.board ? { ...r, board: { ...r.board, checkpoint: undefined } } : r)
+  const run = createRoomRun(id, roomSlackDestination(room))
+  try {
+    await runTeamLeadLoop(id, run, { initialLeadBotId: lead.botId, initialTrigger: trigger, startWave: board.wave, startRound: round })
+  } catch (e) {
+    if (!run.controller.signal.aborted) setError(id, e instanceof Error ? e.message : String(e))
+  } finally {
+    if (runs.get(id) === run) {
+      runs.delete(id)
+      emitRoomRun({ type: 'end', roomId: id })
+      setRoomActiveSpeakers(id, [])
+      useRooms.setState((st) => ({ turnProgress: { ...st.turnProgress, [id]: undefined }, liveReplies: { ...st.liveReplies, [id]: undefined } }))
+    }
+    run.finish()
+    void resumeSettledTeam(id)
+  }
+}
+
 async function runTeamLeadLoop(
   id: string,
   run: RoomRun,
@@ -2430,6 +2503,7 @@ async function runTeamLeadLoop(
   let roundStep = options.startRound
   let currentTrigger = options.initialTrigger
   let consecutiveAllSkipped = 0
+  let noHandoffRetry = false
 
   while (true) {
     signal.throwIfAborted()
@@ -2477,6 +2551,8 @@ async function runTeamLeadLoop(
     if (!outcome.ok) {
       if (outcome.kind === 'failed') {
         setError(id, `@${lead.name}：${outcome.error}`)
+      } else if (outcome.kind === 'background') {
+        parkTeamContinuation(id, roundStep)
       }
       break
     }
@@ -2530,7 +2606,22 @@ async function runTeamLeadLoop(
     const targetMembers = targetIds
       .map((bid) => latest.members.find((m) => m.botId === bid))
       .filter((m): m is RoomMember => Boolean(m))
-    if (targetMembers.length === 0) break
+    if (targetMembers.length === 0) {
+      if (latest.board?.items.some((i) => i.taskId === latest.board?.taskId && i.status === 'background')) {
+        parkTeamContinuation(id, roundStep)
+        break
+      }
+      // A plain progress response or malformed dispatch is not a terminal outcome.
+      // Prompt once for an actionable continuation, then stop visibly rather than spin.
+      if (!noHandoffRetry && !latest.board?.checkpoint?.reasons.includes('done claim without recorded evidence') && !latest.board?.checkpoint?.reasons.some((reason) => reason.includes('failed a required step'))) {
+        noHandoffRetry = true
+        currentTrigger = { ...post, text: post.text + '\n\nContinue this goal now: dispatch required work, deliver verified [FINAL], or state [NEEDS YOU] if blocked on the user.' }
+        continue
+      }
+      update(id, (r) => r.board ? { ...r, board: { ...r.board, checkpoint: { kind: 'checkpoint', at: Date.now(), reasons: r.board.checkpoint?.reasons.length ? r.board.checkpoint.reasons : ['Lead returned no actionable next step'] } } } : r)
+      break
+    }
+    noHandoffRetry = false
 
     const latestLimit = effectiveLimit(latest)
     if (roundStep >= latestLimit) {
@@ -2552,6 +2643,7 @@ async function runTeamLeadLoop(
     const healthyTargets: RoomMember[] = []
     const skippedTargets: RoomMember[] = []
     for (const target of targetMembers) {
+      if (latest.board?.items.some((item) => item.status === 'background' && item.ownerBotId === target.botId && item.taskId === latest.board?.taskId)) continue
       if (isMemberHealthyForTeamWave(target)) healthyTargets.push(target)
       else skippedTargets.push(target)
     }
@@ -2583,6 +2675,7 @@ async function runTeamLeadLoop(
     })
 
     if (healthyTargets.length === 0) {
+      if (latest.board?.items.some((item) => item.status === 'background' && item.taskId === latest.board?.taskId)) { parkTeamContinuation(id, roundStep); break }
       consecutiveAllSkipped++
       if (consecutiveAllSkipped >= 2) break
       currentTrigger = post
@@ -3049,5 +3142,6 @@ export async function submitBrief(
       }))
     }
     run.finish()
+    void resumeSettledTeam(id)
   }
 }

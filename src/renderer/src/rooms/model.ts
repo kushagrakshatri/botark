@@ -169,6 +169,8 @@ export interface RoomBoardCheckpoint {
   at: number
   /** Why the goal is still open, e.g. "Grok Bot working in background". */
   reasons: string[]
+  /** Resume only after correlated background work settles; keeps the original round budget. */
+  resumeRound?: number
 }
 
 export interface CollabRoom {
@@ -664,7 +666,7 @@ export function turnPrompt(
                   'Run a parallel peer-critique wave on actual artifacts when warranted. Record key takeaways with optional [DECISION] / [QUESTION] / [ARTIFACT] lines.',
                   'When synthesizing peer replies, preserve every verified peer finding — never silently drop a peer finding (if you reject one, name it briefly under Excluded:).',
                   `Bot IDs: ${botIds}.`,
-                  'Emit [FINAL] on its own line when you are ready to deliver the final answer (Consensus · Disagreements · Artifacts with proof). ' +
+                  'Emit [FINAL] only when the goal is complete and verified (Consensus · Disagreements · Artifacts with proof). Use [CHECKPOINT] when awaiting background results; the room automatically resumes after correlated completion. ' +
                     'Emit [NEEDS YOU] on line 1 only when the team must pause for a human decision, approval, or input that only the user can provide.'
                 ].join('\n\n')
               : `Focus directly on executing or critiquing your assigned piece (no filler pleasantries). Your output returns automatically to the Elected Lead${teamLeadMember ? ` (@${teamLeadMember.name})` : ''} once this parallel wave settles. Optional board lines: [DECISION] ..., [QUESTION] ..., [ARTIFACT] <url>.`,

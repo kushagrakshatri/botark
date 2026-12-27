@@ -35,6 +35,7 @@ export function classifyTeamBrief(text: string, hasPriorBoard: boolean): TeamBri
   const trimmed = text.trim()
   if (!trimmed || WHOLE_TEAM_RE.test(trimmed)) return 'full'
   const words = wordCount(trimmed)
+  if (/^(?:so[ ,]+)?what(?:'s| is) (?:the|our) (?:decision|conclusion|next step)\b/i.test(trimmed) || /^why did (?:you|we|the team) get stu(?:ck|c)\b/i.test(trimmed)) return 'quick'
   if (words <= 8 && CONTINUE_RE.test(trimmed) && !trimmed.endsWith('?')) return 'continue'
   const asksSomething = trimmed.endsWith('?') || /^(?:where|is|are|did|has|have|was|any)\b/i.test(trimmed)
   if (words <= 10 && asksSomething && QUICK_STATUS_RE.test(trimmed)) return 'quick'

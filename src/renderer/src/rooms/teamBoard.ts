@@ -702,7 +702,7 @@ function normalizeCheckpoint(raw: unknown): RoomBoardCheckpoint | undefined {
   const reasons = Array.isArray(rec.reasons)
     ? rec.reasons.filter((r): r is string => typeof r === 'string' && Boolean(r.trim())).map((r) => cleanEntry(r, MAX_BOARD_ENTRY_CHARS)).slice(0, 8)
     : []
-  return { kind, at, reasons }
+  return { kind, at, reasons, ...(kind === 'checkpoint' && typeof rec.resumeRound === 'number' && Number.isSafeInteger(rec.resumeRound) && rec.resumeRound >= 0 ? { resumeRound: rec.resumeRound } : {}) }
 }
 
 const CHECKPOINT_MARKER_RE = /^\s*\[(CHECKPOINT|STATUS|NEEDS[ _-]?YOU|WAITING(?:[ _-]ON[ _-]YOU)?)\](?:\s|$)/i

@@ -41,6 +41,8 @@ describe('classifyTeamBrief', () => {
     ['the link is broken, fix the app', 'full'],
     ['where is the link?', 'quick'],
     ['working in background?', 'quick'],
+    ["so what's the decision here? i think I have credits I mean that's the reason I got the phone", 'quick'],
+    ['why did you get stuc', 'quick'],
     ['anything else to improve? specifically in terms of collaboration?', 'full'],
     ['what do you all think about the platform?', 'full'],
     ['yes, everyone weigh in', 'full']

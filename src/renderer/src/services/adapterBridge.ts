@@ -6,7 +6,7 @@ import { useDsBotSecretsStore } from "@/store/dsBotSecretsStore"
 import { usePeerSelection } from "@/services/peerSelection"
 import { HISTORY_POLL_INTERVAL_MS, historyRefreshCoordinator, type HistoryRefreshReason } from "@/store/historyRefresh"
 import { replyWatchdog as watchdog } from "@/store/replyWatchdog"
-import { appendSpontaneousBotMessage } from "@/rooms/roomStore"
+import { appendSpontaneousBotMessage, forwardCorrelatedRoomReply } from "@/rooms/roomStore"
 import { notifyBotReply } from "@/services/desktopNotifications"
 import type { Bot } from "@/types"
 
@@ -69,6 +69,7 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
   switch (event.type) {
     case "message": {
       const message = event.message
+      if (forwardCorrelatedRoomReply(accountId, message.sessionId, message.text, message.id)) break
       const bot = getEventBot(store.bots, accountId, message.conversationId, message.sessionId)
       if (!bot) return
       watchdog.touch(bot.id)

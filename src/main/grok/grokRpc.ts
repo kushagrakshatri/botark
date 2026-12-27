@@ -78,7 +78,7 @@ function fail(error: unknown): GrokRpcResponse {
 }
 
 const GROK_REPLY_SETTLE_MS = 12_000
-const GROK_ROOM_PROGRESS_GRACE_MS = 60_000
+const GROK_ROOM_PROGRESS_GRACE_MS = 600_000
 const GROK_REPLY_HISTORY_INTERVAL_MS = 4_000
 const GROK_REPLY_HISTORY_TIMEOUT_MS = 6_000
 const GROK_REPLY_HISTORY_MAX_PAGES = 8
@@ -114,8 +114,8 @@ interface GrokReplyBubble {
 function isRoomProgressReply(bubble: GrokReplyBubble): boolean {
   const text = bubble.text.trim()
   if (!text || text.length > 160 || bubble.media?.length || bubble.widgets?.length || bubble.richWidgets?.length) return false
-  if (/\[(?:FINAL|HANDOFF|TOOL)\]|(?:https?|grok(?:att|store|doc)):\/\/|\r?\n|已经|已完成|已生成|已整理|查到了|如下|见附件|\b(?:here (?:is|are)|attached|finished)\b/i.test(text)) return false
-  return /(?:我(?:先|来|会|将|这就|正在)|让我)[^。！？\n]{0,24}(?:查|搜|检索|整理|生成|制作|准备|撰写|导出|汇总)|稍(?:等|候)|\b(?:let me|i(?:['’]ll| will))\s+(?:check|look|search|prepare|gather|compile|create|generate|draft)\b/i.test(text)
+  if (/\[(?:FINAL|HANDOFF|TOOL|NEEDS YOU)\]|(?:https?|grok(?:att|store|doc)):\/\/|\r?\n|已经|已完成|已生成|已整理|查到了|如下|见附件|\b(?:here (?:is|are)|attached|finished)\b/i.test(text)) return false
+  return /^(?:working on it|checking|looking into|searching|researching|submitting|running|starting|preparing|drafting)\b/i.test(text) || /(?:我(?:先|来|会|将|这就|正在)|让我)[^。！？\n]{0,24}(?:查|搜|检索|整理|生成|制作|准备|撰写|导出|汇总)|稍(?:等|候)|\b(?:let me|i(?:['’]ll| will))\s+(?:check|look|search|prepare|gather|compile|create|generate|draft)\b/i.test(text)
 }
 
 export async function watchUntilReply(

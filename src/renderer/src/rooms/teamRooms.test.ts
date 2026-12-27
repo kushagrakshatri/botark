@@ -33,6 +33,7 @@ import { RoomGoalStrip } from './RoomGoalStrip'
 import {
   appendSpontaneousBotMessage,
   continueRoomGoal,
+  forwardCorrelatedRoomReply,
   markRoomGoalDone,
   setRoomTaskLead,
   stopRoom,
@@ -233,12 +234,10 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
 
     const finalRoom = useRooms.getState().rooms[0]!
     expect(finalRoom.board?.leadBotId).toBe('bot_muse')
-    // Lead's [FINAL] closes cleanly as done and records Dot's open question as non-blocking verificationNotes.
-    expect(finalRoom.board?.phase).toBe('done')
-    expect(finalRoom.board?.checkpoint).toBeUndefined()
-    expect(finalRoom.board?.verificationNotes).toEqual(['1 open question(s) for you'])
-    expect(finalRoom.messages.at(-1)?.text.startsWith('[CHECKPOINT]')).toBe(false)
-    expect(finalRoom.messages.at(-1)?.final).toBe(true)
+    expect(finalRoom.board?.phase).not.toBe('done')
+    expect(finalRoom.board?.checkpoint?.kind).toBe('needs_user')
+    expect(finalRoom.board?.checkpoint?.reasons).toEqual(['1 open question(s) for you'])
+    expect(finalRoom.messages.at(-1)?.final).toBeUndefined()
     expect(finalRoom.leadHistory).toEqual(['bot_muse'])
     expect(finalRoom.board?.decisions).toContain('Keep manual/auto modes backward compatible.')
     expect(finalRoom.board?.decisions).toContain('Adopt parallel waves.')
@@ -441,7 +440,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
             return '[HANDOFF] ["bot_muse", "bot_hark"]\n@Muse @Hark investigate in parallel.'
           }
           secondLeadPrompt = message.text
-          return '[FINAL]\nDelivered interim synthesis while Hark continues in background.'
+          return leadCalls === 2 ? '[FINAL]\nDelivered interim synthesis while Hark continues in background.' : '[FINAL]\nCollected both reports.'
         }
         if (member.botId === 'bot_hark') {
           // Simulate slow cloud agent: message delivered (`onAccepted` fired), then no-reply timeout
@@ -463,15 +462,10 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(parkedHark?.taskId).toBe(afterWave.board?.taskId)
     expect(parkedHark?.attemptId).toBeTruthy()
     expect(afterWave.board?.items.find((i) => i.ownerBotId === 'bot_muse')?.status).toBe('done')
-    // The lead's [FINAL] closes as done with non-blocking verificationNotes while Hark continues in background.
-    expect(afterWave.board?.phase).toBe('done')
-    expect(afterWave.board?.checkpoint).toBeUndefined()
-    expect(afterWave.board?.verificationNotes).toContain('Hark working in background')
-    const leadFinalMsg = afterWave.messages.find((m) => m.authorBotId === 'bot_dot' && m.text.includes('interim synthesis'))
-    expect(leadFinalMsg?.final).toBe(true)
-    expect(leadFinalMsg?.text.startsWith('[CHECKPOINT]')).toBe(false)
-    // verificationNotes survive a reload.
-    expect(normalizeRoomBoard(JSON.parse(JSON.stringify(afterWave.board)))?.verificationNotes).toContain('Hark working in background')
+    expect(afterWave.board?.phase).not.toBe('done')
+    expect(afterWave.board?.checkpoint?.resumeRound).toBeDefined()
+    expect(afterWave.board?.checkpoint?.reasons).toContain('Hark working in background')
+    expect(normalizeRoomBoard(JSON.parse(JSON.stringify(afterWave.board)))?.checkpoint?.resumeRound).toBe(afterWave.board?.checkpoint?.resumeRound)
     // No failure notice should be posted for a background continuation
     expect(afterWave.messages.some((m) => m.notice && m.text.includes('Hark'))).toBe(false)
 
@@ -483,12 +477,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     // Later, Hark's late reply arrives on the session the turn was sent on.
     const parkedSession = parkedHark?.sessionId
     expect(parkedSession).toBeTruthy()
-    appendSpontaneousBotMessage(
-      'bot_hark',
-      'Late deep-research report ready at https://github.com/org/repo/pull/202\n[DECISION] Cache cloud lookups.',
-      'hark_late_msg_1',
-      { sessionId: parkedSession }
-    )
+    expect(forwardCorrelatedRoomReply('acc_hark', parkedSession, 'Late deep-research report ready at https://github.com/org/repo/pull/202\n[DECISION] Cache cloud lookups.', 'hark_late_msg_1')).toBe(true)
 
     const afterLateReply = useRooms.getState().rooms[0]!
     const harkItem = afterLateReply.board?.items.find((i) => i.ownerBotId === 'bot_hark')
@@ -824,6 +813,15 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(afterDupes.messages.filter((m) => m.sourceMessageId === 'late_first')).toHaveLength(1)
   })
 
+  it('re-prompts a lead once when it sends only a progress update and no handoff', async () => {
+    let calls = 0
+    setupTeamRoom({ roster: makeRoster().slice(0, 2), handler: async () =>
+      ++calls === 1 ? 'I have the relevant details.' : '[FINAL]\nAnswer with the requested information.' })
+    await submitBrief('room_team', '@Dot investigate')
+    expect(calls).toBe(2)
+    expect(useRooms.getState().rooms[0]?.board?.phase).toBe('done')
+  })
+
   it('localizes room failure notices for English while preserving Chinese copy', () => {
     const prevLocale = usePrefsStore.getState().locale
     try {
@@ -838,7 +836,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     }
   })
 
-  it('closes [FINAL] with unverified claims as done with verificationNotes and renders the Unverified chip', async () => {
+  it('keeps unverified [FINAL] open and shows the evidence blocker', async () => {
     const roster = makeRoster().slice(0, 2)
     setupTeamRoom({
       roster,
@@ -849,12 +847,11 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
 
     const room = useRooms.getState().rooms[0]!
     const finalMsg = room.messages.at(-1)!
-    expect(finalMsg.final).toBe(true)
-    expect(finalMsg.text.startsWith('[CHECKPOINT]')).toBe(false)
-    expect(room.finalId).toBe(finalMsg.id)
-    expect(room.board?.phase).toBe('done')
-    expect(room.board?.checkpoint).toBeUndefined()
-    expect(room.board?.verificationNotes).toEqual(['done claim without recorded evidence'])
+    expect(finalMsg.final).toBeUndefined()
+    expect(finalMsg.text.startsWith('[CHECKPOINT]')).toBe(true)
+    expect(room.finalId).toBeUndefined()
+    expect(room.board?.phase).not.toBe('done')
+    expect(room.board?.checkpoint?.reasons).toEqual(['done claim without recorded evidence'])
 
     // evaluateFinalGate itself still reports ok: false with the exact reason.
     expect(evaluateFinalGate(room.board!, 'bot_dot', stripFinalPrefix(finalMsg.text))).toMatchObject({
@@ -866,7 +863,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     usePrefsStore.setState({ locale: 'en' })
     try {
       const html = renderToStaticMarkup(createElement(RoomGoalStrip, { room }))
-      expect(html).toContain('Unverified')
+      expect(html).toContain('done claim without recorded evidence')
       expect(html).toContain('done claim without recorded evidence')
     } finally {
       usePrefsStore.setState({ locale: prevLocale })
