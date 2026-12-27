@@ -670,6 +670,10 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
 
   const claims = normalizeClaims(rec.claims)
   const checkpoint = normalizeCheckpoint(rec.checkpoint)
+  const intent = rec.resumeDispatch as Record<string, unknown> | undefined
+  const resumeDispatch = intent && intent.taskId === taskId && typeof intent.triggerId === 'string' &&
+    typeof intent.leadBotId === 'string' && typeof intent.round === 'number' && Number.isSafeInteger(intent.round) && intent.round >= 0
+      ? { taskId, triggerId: intent.triggerId, leadBotId: intent.leadBotId, round: intent.round } : undefined
   const verificationNotes = Array.isArray(rec.verificationNotes)
     ? rec.verificationNotes
         .filter((n): n is string => typeof n === 'string' && Boolean(n.trim()))
@@ -688,6 +692,7 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
     openQuestions,
     ...(claims ? { claims } : {}),
     ...(checkpoint ? { checkpoint } : {}),
+    ...(resumeDispatch ? { resumeDispatch } : {}),
     ...(verificationNotes && verificationNotes.length > 0 ? { verificationNotes } : {}),
     updatedAt
   }

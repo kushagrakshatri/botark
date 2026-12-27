@@ -159,6 +159,8 @@ export interface RoomBoard {
   claims?: RoomBoardClaim[]
   /** Optional, additive: the round stopped but the goal is open (work continues, or waiting on the user). */
   checkpoint?: RoomBoardCheckpoint
+  /** Automatic dispatch intent: unresolved after a crash means recovery, not replay. */
+  resumeDispatch?: { taskId: string; triggerId: string; leadBotId: string; round: number }
   /** Optional, additive: non-blocking verification warnings attached when [FINAL] closed with unverified claims or open items. */
   verificationNotes?: string[]
   updatedAt: number

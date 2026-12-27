@@ -529,18 +529,21 @@ export function createShardedRoomStorage(opts: {
     for (const [roomId, shard] of nextShards) writtenShards.set(roomId, shard)
   }
 
-  const flush = (): void => {
+  const flush = (): boolean => {
     clearTimeout(timer)
     timer = undefined
-    if (!pendingValue) return
+    if (!backing()) return false
+    if (!pendingValue) return true
     const value = pendingValue
     pendingValue = undefined
     try {
       writeSnapshot(value)
+      return true
     } catch (error) {
       lastState = undefined
       lastEnvelopeJson = undefined
       onError(error)
+      return false
     }
   }
 

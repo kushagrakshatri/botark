@@ -190,7 +190,12 @@ export const useRooms = create<RoomState>()(
                 const memory = r.memory !== undefined ? normalizeRoomMemory(r.memory) : undefined
                 const promptBudget = r.promptBudget !== undefined ? normalizeRoomPromptBudget(r.promptBudget) : undefined
                 const branchOrigin = r.branchOrigin !== undefined ? normalizeRoomBranchOrigin(r.branchOrigin) : undefined
-                const board = r.board !== undefined ? normalizeRoomBoard(r.board) : undefined
+                let board = r.board !== undefined ? normalizeRoomBoard(r.board) : undefined
+                if (board?.resumeDispatch) {
+                  board = { ...board, checkpoint: { kind: 'needs_user', at: Date.now(), reasons: [
+                    'An automatic continuation was interrupted. Its remote action may still be running; check the agent before explicitly continuing.'
+                  ] } }
+                }
                 const leadHistory = r.leadHistory !== undefined ? normalizeLeadHistory(r.leadHistory) : undefined
                 return {
                   id: String(r.id),
@@ -479,6 +484,16 @@ const roomById = (id: string) => useRooms.getState().rooms.find((r) => r.id === 
 
 const forwardedSpontaneousRefs = new Set<string>()
 
+// A provider can finish an acknowledgement bubble while its actual work is ongoing.
+function isTeamProgressOnly(text: string, hasPayload = false): boolean {
+  const body = text.trim()
+  if (!body || hasPayload) return false
+  if (/^\[HANDOFF\]/im.test(body)) return false
+  if (checkpointMarker(body) === 'checkpoint' || /^\[TOOL\]|^status:/i.test(body)) return true
+  if (/^\[(?:FINAL|HANDOFF|NEEDS[ _-]?YOU|DECISION|ARTIFACT|QUESTION)\]/im.test(body)) return false
+  return /^progress:/i.test(body) || (body.length <= 240 && /^(?:working on it|checking|looking into|searching|researching|submitting|starting|preparing|drafting|running|retrying|fetching|i(?:'m| am) (?:working|checking|looking|searching|researching|submitting|starting|preparing|drafting|running|retrying|fetching)|i(?:'ll| will) (?:check|look|search|research|submit|start|prepare|draft|run|retry|fetch))\b/i.test(body))
+}
+
 export interface SpontaneousRoomCorrelation extends BoardItemCorrelation {
   roomId?: string
 }
@@ -497,7 +512,7 @@ export function appendSpontaneousBotMessage(
 ): void {
   const body = text.trim()
   if (!body) return
-  const progressOnly = checkpointMarker(body) === 'checkpoint' || /^\[TOOL\]|^(?:progress|status):/i.test(body)
+  const progressOnly = isTeamProgressOnly(body)
   const state = useRooms.getState()
   const candidateRooms = state.rooms.filter((room) => {
     if (correlation?.roomId && room.id !== correlation.roomId) return false
@@ -692,7 +707,10 @@ function recordHandoff(roomId: string, post: RoomMessage, botId: string) {
 
 export function stopRoom(id: string) {
   for (const [key, entry] of pendingLateRoomReplies) if (entry.roomId === id) pendingLateRoomReplies.delete(key)
-  update(id, (r) => r.board?.checkpoint?.resumeRound !== undefined ? { ...r, board: { ...r.board, checkpoint: { ...r.board.checkpoint, resumeRound: undefined } } } : r)
+  update(id, (r) => {
+    if (r.board?.resumeDispatch && runs.has(id)) return { ...r, board: { ...r.board, checkpoint: { kind: 'needs_user', at: Date.now(), reasons: ['Automatic continuation stopped; verify remote work before continuing.'] } } }
+    return r.board?.checkpoint?.resumeRound !== undefined ? { ...r, board: { ...r.board, checkpoint: { ...r.board.checkpoint, resumeRound: undefined } } } : r
+  })
   const run = runs.get(id)
   runs.delete(id)
   run?.controller.abort()
@@ -1552,7 +1570,7 @@ async function memberReply(
     const finalBubble = (member.platform === 'grok' || member.platform === 'meta-muse') &&
       cleanedTail && cleanedTail !== reply.text && isFinal(cleanedTail) && !/^\[FINAL\](?:\s|$)/i.test(reply.text.trimStart()) ? cleanedTail : undefined
     const sessionRotated = Boolean(requestedSessionId && finalSessionId && finalSessionId !== requestedSessionId)
-    return { ...reply, finalBubble, sessionId: finalSessionId, hermesSessionKey, sessionRotated }
+    return { ...reply, finalBubble, progressOnly: isTeamProgressOnly(cleanedTail ?? reply.text, Boolean(reply.media.length || reply.widgets.length || reply.richWidgets.length)), sessionId: finalSessionId, hermesSessionKey, sessionRotated }
   }
   const hermesSessionKey = member.platform === 'hermes'
     ? member.hermesSessionKey || `${room.id}-${member.botId}` : undefined
@@ -1685,7 +1703,8 @@ async function memberReply(
     const resolvedSessionId = receipt.sessionId || sessionId
     const reply = buildReply(resolvedSessionId)
     if (!reply) throw new RoomTurnError(NO_REPLY_ERROR, true)
-    if (room.mode === 'team' && !room.coordinatorId && !reply.media.length && !reply.widgets.length && !reply.richWidgets.length && /^(?:\[STATUS\](?:\s|$)|progress:|(?:working on it|checking|looking into|searching|researching|submitting|starting|preparing|drafting)\b)/i.test(reply.text.trim()) && !/\[(?:FINAL|HANDOFF|NEEDS YOU|TOOL)\]/i.test(reply.text) && reply.text.trim().length <= 160) {
+    if (room.mode === 'team' && !room.coordinatorId && reply.progressOnly && !/^\s*\[TOOL\]/i.test(reply.text)) {
+      if (reply.sessionId) update(room.id, (r) => ({ ...r, members: r.members.map((m) => m.botId === member.botId ? { ...m, sessionId: reply.sessionId } : m) }))
       throw new RoomTurnError('Progress update received; awaiting result', true)
     }
     pendingLateRoomReplies.delete(conversationId)
@@ -1699,16 +1718,22 @@ async function memberReply(
     if (dispatched) {
       const completed = buildReply(sessionId)
       if (completed) {
-        if (error instanceof SendTimeoutError && checkpointMarker(completed.text) === 'checkpoint') {
+        if (room.mode === 'team' && !room.coordinatorId &&
+            (completed.progressOnly || error instanceof SendTimeoutError)) {
+          if (completed.sessionId) update(room.id, (r) => ({ ...r, members: r.members.map((m) => m.botId === member.botId ? { ...m, sessionId: completed.sessionId } : m) }))
+          // A timeout cannot tell whether a partial bubble is the turn's last reply.
+          // Keep the accepted remote action alive and wait for the correlated result.
           throw new RoomTurnError(SEND_TIMEOUT_TEXT, true)
         }
+        if (error instanceof SendTimeoutError && checkpointMarker(completed.text) === 'checkpoint') throw new RoomTurnError(SEND_TIMEOUT_TEXT, true)
         if (error instanceof SendTimeoutError) cancel()
+        pendingLateRoomReplies.delete(conversationId)
         return completed
       }
     }
     if (error instanceof SendTimeoutError) {
       // An accepted cloud turn may still complete asynchronously; don't cancel it.
-      if (dispatched && !accepted) cancel()
+      if (dispatched && !accepted && !(room.mode === 'team' && !room.coordinatorId)) cancel()
       throw new RoomTurnError(SEND_TIMEOUT_TEXT, accepted || dispatched)
     }
     // An adapter's 'no-reply' means the platform took the message even when onAccepted never fired.
@@ -2292,7 +2317,7 @@ async function executeTeamMemberTurn(
         pendingLateRoomReplies.delete(key)
         if (entry.taskId !== roomById(id)?.board?.taskId || !entry.reply) continue
         const { sessionId, text, refId } = entry.reply
-        if (/^(?:\[STATUS\]|\[CHECKPOINT\]|progress:|(?:working on it|checking|looking into|searching|researching|submitting|starting|preparing|drafting)\b)/i.test(text.trim())) continue
+        if (isTeamProgressOnly(text)) continue
         forwardCorrelatedRoomReply(entry.accountId, sessionId, text, refId)
       }
       return { ok: false, member, kind: 'background', delivered: true }
@@ -2482,7 +2507,7 @@ function parkTeamContinuation(id: string, round: number): void {
     : r)
 }
 
-/** Consume a persisted wait marker synchronously, before dispatching, to dedupe concurrent callbacks. */
+/** Write a recovery intent before sending. On reload an ambiguous send is never blindly replayed. */
 async function resumeSettledTeam(id: string): Promise<void> {
   if (runs.has(id) || useRooms.getState().roundLimitPauses[id]) return
   const room = roomById(id)
@@ -2491,15 +2516,26 @@ async function resumeSettledTeam(id: string): Promise<void> {
   const lead = room?.members.find((m) => m.botId === board?.leadBotId)
   const trigger = room?.messages.find((message) => message.id === board?.checkpoint?.resumeTriggerId) ?? room?.messages.at(-1)
   if (!room || room.mode !== 'team' || room.coordinatorId || !board || !lead || !isMemberHealthyForTeamWave(lead) || !trigger || round === undefined || board.phase === 'done' ||
-      board.checkpoint?.kind !== 'checkpoint' || board.items.some((i) => i.taskId === board.taskId && i.status === 'background')) return
-  update(id, (r) => r.board ? { ...r, board: { ...r.board, checkpoint: undefined } } : r)
+      board.resumeDispatch || board.checkpoint?.kind !== 'checkpoint' || board.items.some((i) => i.taskId === board.taskId && i.status === 'background')) return
+  update(id, (r) => r.board ? { ...r, board: {
+    ...r.board, checkpoint: undefined, resumeDispatch: { taskId: board.taskId, triggerId: trigger.id, leadBotId: lead.botId, round }
+  } } : r)
+  if (!flushRoomPersistence()) {
+    update(id, (r) => r.board ? { ...r, board: { ...r.board, checkpoint: { kind: 'needs_user', at: Date.now(), reasons: ['Cannot save automatic continuation safely; no action dispatched. Check storage before continuing.'] } } } : r)
+    return
+  }
   const run = createRoomRun(id, roomSlackDestination(room))
+  let settled = false
   try {
     await runTeamLeadLoop(id, run, { initialLeadBotId: lead.botId, initialTrigger: trigger, startWave: board.wave, startRound: round })
+    settled = true
   } catch (e) {
     if (!run.controller.signal.aborted) setError(id, e instanceof Error ? e.message : String(e))
   } finally {
     if (runs.get(id) === run) {
+      if (settled) update(id, (r) => r.board?.taskId === board.taskId ? { ...r, board: { ...r.board, resumeDispatch: undefined } } : r)
+      else update(id, (r) => r.board?.taskId === board.taskId ? { ...r, board: { ...r.board, checkpoint: { kind: 'needs_user', at: Date.now(), reasons: ['Automatic continuation interrupted; verify remote work before continuing.'] } } } : r)
+      flushRoomPersistence()
       runs.delete(id)
       emitRoomRun({ type: 'end', roomId: id })
       setRoomActiveSpeakers(id, [])
@@ -2791,7 +2827,7 @@ async function runTeamModeBrief(
   const briefKind = classifyTeamBrief(directMentionPrefix, priorBoard)
   // A status question is not consent to a pending operation. Keep the human
   // checkpoint intact rather than starting another turn that might replay it.
-  if (priorBoard?.checkpoint?.kind === 'needs_user' && briefKind === 'quick') {
+  if (priorBoard?.checkpoint?.kind === 'needs_user' && (briefKind === 'quick' || (priorBoard.resumeDispatch && briefKind === 'followup'))) {
     const notice: RoomMessage = { id: createId('post'), author: 'BotArk', notice: true,
       text: 'Waiting for your decision: ' + (priorBoard.checkpoint.reasons.join('; ') || 'The previous action still needs your approval.'),
       createdAt: Date.now() }
@@ -3167,7 +3203,7 @@ export async function submitBrief(
       return
     }
     if (room.mode === 'team' && !room.coordinatorId) {
-      await runTeamModeBrief(id, run, room, message, text, timeouts, onAccepted)
+      await runTeamModeBrief(id, run, roomById(id) ?? room, message, text, timeouts, onAccepted)
       return
     }
     const coordinator = room.members.find((m) => m.botId === room.coordinatorId)

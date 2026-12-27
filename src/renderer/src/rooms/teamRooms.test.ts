@@ -35,6 +35,7 @@ import {
   continueRoomGoal,
   forwardCorrelatedRoomReply,
   markRoomGoalDone,
+  flushRoomPersistence,
   setRoomTaskLead,
   stopRoom,
   submitBrief,
@@ -78,6 +79,15 @@ interface TeamHarnessOptions {
 }
 
 function setupTeamRoom(opts: TeamHarnessOptions) {
+  const data = new Map<string, string>()
+  const storage = {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: vi.fn((key: string, value: string) => { data.set(key, value) }),
+    removeItem: (key: string) => { data.delete(key) },
+    key: (index: number) => [...data.keys()][index] ?? null,
+    get length() { return data.size }
+  }
+  vi.stubGlobal('localStorage', storage)
   const roster = opts.roster ?? makeRoster()
   const statuses = opts.statuses ?? {}
   const room: CollabRoom = {
@@ -161,11 +171,12 @@ function setupTeamRoom(opts: TeamHarnessOptions) {
 
   vi.spyOn(adapterRegistry, 'get').mockReturnValue(adapterMock)
   // Stub window.electron so Hark createConversation and Muse startSession work cleanly without hanging.
+  const harkRpc = vi.fn(async (_request: unknown) => ({ ok: true, data: { conversationId: 'hark_conv_1' } }))
   vi.stubGlobal('window', {
     electron: {
       dispatchMcp: { request: async () => ({ openWork: { pendingApprovals: [], approvedActions: [], leases: [] } }) },
       hark: {
-        rpc: async () => ({ ok: true, data: { conversationId: 'hark_conv_1' } })
+        rpc: harkRpc
       },
       muse: {
         startSession: async () => ({ sessionId: 'muse_sess_1' }),
@@ -174,7 +185,7 @@ function setupTeamRoom(opts: TeamHarnessOptions) {
     }
   })
 
-  return { room, roster }
+  return { room, roster, storage, harkRpc, emit: (m: IncomingMessage) => { for (const listener of listeners) listener(m) } }
 }
 
 afterEach(() => {
@@ -526,6 +537,9 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     // Later, Hark's late reply arrives on the session the turn was sent on.
     const parkedSession = parkedHark?.sessionId
     expect(parkedSession).toBeTruthy()
+    expect(forwardCorrelatedRoomReply('acc_hark', parkedSession, "I'm checking the account now.", 'hark_progress_2')).toBe(true)
+    expect(useRooms.getState().rooms[0]!.board?.items.find((i) => i.ownerBotId === 'bot_hark')?.status).toBe('background')
+    expect(leadCalls).toBe(2)
     expect(forwardCorrelatedRoomReply('acc_hark', parkedSession, 'Late deep-research report ready at https://github.com/org/repo/pull/202\n[DECISION] Cache cloud lookups.', 'hark_late_msg_1')).toBe(true)
 
     const afterLateReply = useRooms.getState().rooms[0]!
@@ -533,6 +547,8 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(harkItem?.status).toBe('done')
     expect(harkItem?.artifactUrl).toBe('https://github.com/org/repo/pull/202')
     expect(afterLateReply.board?.decisions).toContain('Cache cloud lookups.')
+    await vi.waitFor(() => expect(useRooms.getState().rooms[0]?.board?.phase).toBe('done'))
+    expect(leadCalls).toBe(3)
   })
 
   it('gives Hark (refusesRoomFrame) plain natural-language Team Board context with zero protocol jargon', () => {
@@ -860,6 +876,77 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(afterDupes.board?.items[0]?.status).toBe('done')
     expect(afterDupes.board?.items[0]?.summary).toBe(doneSummary)
     expect(afterDupes.messages.filter((m) => m.sourceMessageId === 'late_first')).toHaveLength(1)
+  })
+
+  it('parks an accepted partial timeout, never cancels it, and only resumes after the substantive correlated result', async () => {
+    const remote = deferred<string>()
+    const resumed = deferred<string>()
+    let leadCalls = 0
+    const h = setupTeamRoom({ roster: makeRoster().slice(0, 3), handler: async (member, message) => {
+      if (member.botId === 'bot_dot') {
+        leadCalls++
+        if (leadCalls === 1) return '[HANDOFF] ["bot_hark"]\nCheck the account.'
+        if (leadCalls === 2) return '[FINAL]\nWaiting on the account.'
+        // Intent must already be durably written BEFORE entering the provider.
+        const envelope = JSON.parse(h.storage.getItem('botark-collaboration-rooms')!)
+        expect(envelope.state.rooms[0].board.resumeDispatch.taskId).toBeTruthy()
+        return resumed.promise
+      }
+      message.onAccepted?.()
+      h.emit({ id: 'partial', conversationId: message.conversationId, accountId: message.accountId,
+        sessionId: message.sessionId, text: 'Checking the account now.', createdAt: Date.now() })
+      return remote.promise
+    } })
+    await submitBrief('room_team', '@Dot investigate', { timeouts: { turnMs: 25 } })
+    const board = useRooms.getState().rooms[0]!.board!
+    const peer = board.items.find((i) => i.ownerBotId === 'bot_hark')!
+    expect(peer.status).toBe('background')
+    expect(h.harkRpc.mock.calls.some(([request]) => (request as {op?: string}).op === 'call')).toBe(false)
+    expect(board.checkpoint?.resumeRound).toBeDefined()
+    expect(leadCalls).toBe(2)
+    expect(forwardCorrelatedRoomReply('acc_hark', peer.sessionId, '[STATUS] Still checking', 'partial2')).toBe(true)
+    expect(leadCalls).toBe(2)
+    expect(forwardCorrelatedRoomReply('acc_hark', peer.sessionId, 'Account result is ready.', 'result')).toBe(true)
+    await vi.waitFor(() => expect(leadCalls).toBe(3))
+    expect(useRooms.getState().rooms[0]!.board?.resumeDispatch).toBeDefined()
+    // Rehydration of the very same storage uses the persisted intent to display explicit recovery.
+    expect(normalizeRoomBoard(JSON.parse(JSON.stringify(useRooms.getState().rooms[0]!.board)))?.resumeDispatch).toBeDefined()
+    resumed.resolve('[FINAL]\nAccount details received.')
+    await vi.waitFor(() => expect(useRooms.getState().rooms[0]!.board?.resumeDispatch).toBeUndefined())
+    expect(useRooms.getState().rooms[0]!.board?.phase).toBe('done')
+    remote.resolve('Late duplicate')
+  })
+
+  it('fails closed when the continuation intent cannot be saved', async () => {
+    let calls = 0
+    const h = setupTeamRoom({ roster: makeRoster().slice(0, 3), handler: async (member) => {
+      if (member.botId === 'bot_dot') return ++calls === 1 ? '[HANDOFF] ["bot_hark"]\nCheck it.' : '[FINAL]\nWaiting.'
+      throw new AdapterError('no-reply', 'Timed out')
+    } })
+    await submitBrief('room_team', '@Dot investigate')
+    expect(flushRoomPersistence()).toBe(true)
+    const session = useRooms.getState().rooms[0]!.board!.items.find((i) => i.ownerBotId === 'bot_hark')!.sessionId
+    h.storage.setItem.mockImplementation(() => { throw new Error('disk write failed') })
+    expect(forwardCorrelatedRoomReply('acc_hark', session, 'Account report is ready.', 'storage_result')).toBe(true)
+    expect(calls).toBe(2)
+    await vi.waitFor(() => expect(useRooms.getState().rooms[0]!.board?.checkpoint).toMatchObject({ kind: 'needs_user' }))
+  })
+
+  it('restores an interrupted resume intent as explicit recovery, not automatic redispatch', async () => {
+    let calls = 0
+    setupTeamRoom({ roster: makeRoster().slice(0, 2), handler: async () => { calls++; return '[FINAL]\nAnswer.' } })
+    const room = useRooms.getState().rooms[0]!
+    useRooms.setState({ rooms: [{ ...room, brief: 'Investigate the account', board: {
+      taskId: 'task_recovery', brief: 'Investigate the account', leadBotId: 'bot_dot', wave: 1, phase: 'executing',
+      decisions: [], openQuestions: [], items: [], updatedAt: 1,
+      resumeDispatch: { taskId: 'task_recovery', triggerId: 'result', leadBotId: 'bot_dot', round: 2 },
+      checkpoint: { kind: 'checkpoint', at: 1, reasons: [], resumeRound: 2 }
+    } }] })
+    expect(flushRoomPersistence()).toBe(true)
+    await useRooms.persist.rehydrate()
+    expect(useRooms.getState().rooms[0]?.board?.checkpoint?.kind).toBe('needs_user')
+    await submitBrief('room_team', "What's the status?")
+    expect(calls).toBe(0)
   })
 
   it('retains a callback arriving before the timeout parks its exact conversation', async () => {
