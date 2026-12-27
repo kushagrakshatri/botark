@@ -1,0 +1,527 @@
+export type TeamPlatformId =
+  | 'meta-muse'
+  | 'grok'
+  | 'hark'
+  | 'dot'
+  | 'hermes'
+  | 'antigravity'
+  | 'cue'
+  | 'ds-bot'
+  | 'gemini'
+  | 'gemini-web'
+  | 'qwen'
+  | 'doubao'
+  | 'orca'
+  | 'today'
+  | (string & {})
+
+export const TEAM_ENGINE_CHANNELS = {
+  intent: 'bothub:team:intent',
+  getState: 'bothub:team:get-state',
+  listStates: 'bothub:team:list-states',
+  syncRoster: 'bothub:team:sync-roster',
+  stateChanged: 'bothub:team:state-changed',
+  executeTurn: 'bothub:team:execute-turn',
+  cancelTurn: 'bothub:team:cancel-turn',
+  adapterEvent: 'bothub:team:adapter-event'
+} as const
+
+export type TeamRoutingIntentMode = 'auto' | 'continue' | 'team' | 'new_goal'
+
+export type TeamItemLifecycle = 'interim' | 'completed' | 'unknown'
+
+export type TeamItemStatus =
+  | 'pending'
+  | 'running'
+  | 'background'
+  | 'done'
+  | 'failed'
+  | 'stuck'
+  | 'no_output'
+  | 'skipped'
+
+export type TeamRoomPhase = 'idle' | 'executing' | 'waiting_user' | 'done' | 'frozen'
+
+export type ConductorAction =
+  | 'dispatch'
+  | 'wait'
+  | 'finish'
+  | 'continue_task'
+  | 'new_task'
+  | 'ask_user'
+  | 'ignore'
+
+export interface ConductorOutput {
+  action: ConductorAction
+  to: string[]
+  asks: Record<string, string>
+  flag: string
+}
+
+export interface TeamMemberInfo {
+  botId: string
+  accountId: string
+  platform: TeamPlatformId
+  name: string
+  agentId?: string
+  sessionId?: string
+  /** Optional short capability description passed to the conductor. */
+  capabilities?: string
+}
+
+export interface TeamReference {
+  label: string
+  text: string
+}
+
+export interface TeamTaskItem {
+  id: string
+  taskId: string
+  epoch: number
+  wave: number
+  attemptId: string
+  ownerBotId: string
+  ownerName: string
+  ask?: string
+  summary: string
+  status: TeamItemStatus
+  lifecycle: TeamItemLifecycle
+  claimKey?: string
+  claimLabel?: string
+  sessionId?: string
+  artifactUrls: string[]
+  startedAt: number
+  lastHeartbeatAt: number
+  expiresAt: number
+  updatedAt: number
+  error?: string
+  timedOut?: boolean
+  noOutput?: boolean
+}
+
+export interface TeamLease {
+  key: string
+  label: string
+  ownerBotId: string
+  ownerName: string
+  attemptId?: string
+  taskId: string
+  epoch: number
+  acquiredAt: number
+  expiresAt: number
+}
+
+export interface TeamPendingApproval {
+  id: string
+  taskId: string
+  epoch: number
+  ownerBotId: string
+  ownerName: string
+  summary: string
+  actionLabel?: string
+  options?: string[]
+  createdAt: number
+}
+
+export interface TeamRoomMessage {
+  id: string
+  author: string
+  authorBotId?: string
+  text: string
+  createdAt: number
+  notice?: boolean
+  staleNote?: boolean
+  epoch?: number
+  attemptId?: string
+  lifecycle?: TeamItemLifecycle
+  references?: TeamReference[]
+  media?: unknown[]
+  widgets?: unknown[]
+  richWidgets?: unknown[]
+  tools?: unknown[]
+}
+
+export interface TeamDispatchReceipt {
+  wave: number
+  epoch: number
+  attemptId: string
+  at: number
+  dispatched: Array<{ botId: string; name: string; ask?: string }>
+  skipped: Array<{ botId: string; name: string; reason: string }>
+}
+
+export interface TeamBounceEntry {
+  botId: string
+  at: number
+  factCount: number
+}
+
+export interface TeamConductorRecord {
+  at: number
+  decision: ConductorOutput
+  rawDecision?: ConductorOutput
+  provider: string
+  fallbackUsed?: boolean
+  validationNotes?: string[]
+  overriddenAction?: ConductorAction
+}
+
+export interface TeamRoomState {
+  roomId: string
+  seq: number
+  epoch: number
+  frozen: boolean
+  frozenReason?: string
+  frozenAt?: number
+  phase: TeamRoomPhase
+  taskId?: string
+  brief: string
+  wave: number
+  waveStartedAt?: number
+  waveDispatchCount: number
+  members: TeamMemberInfo[]
+  items: TeamTaskItem[]
+  leases: TeamLease[]
+  messages: TeamRoomMessage[]
+  staleNotes: TeamRoomMessage[]
+  pendingApproval?: TeamPendingApproval
+  waitingUserReason?: string
+  waitingUserOptions?: string[]
+  lastDecision?: TeamConductorRecord
+  lastDispatch?: TeamDispatchReceipt
+  decisions: string[]
+  openQuestions: string[]
+  artifacts: string[]
+  facts: string[]
+  recentTurns: TeamBounceEntry[]
+  completedAttemptIds: string[]
+  updatedAt: number
+}
+
+export interface TeamEventBase {
+  eventId: string
+  roomId: string
+  seq: number
+  at: number
+}
+
+export interface TaskCreatedEvent extends TeamEventBase {
+  type: 'TaskCreated'
+  taskId: string
+  brief: string
+  epoch: number
+  members?: TeamMemberInfo[]
+  routingMode?: TeamRoutingIntentMode
+}
+
+export interface WaveDispatchedTarget {
+  botId: string
+  name: string
+  ask?: string
+  claimKey?: string
+  claimLabel?: string
+  sessionId?: string
+  itemId: string
+  attemptId: string
+  expiresAt: number
+}
+
+export interface WaveDispatchedEvent extends TeamEventBase {
+  type: 'WaveDispatched'
+  taskId: string
+  epoch: number
+  wave: number
+  attemptId: string
+  targets: WaveDispatchedTarget[]
+  skipped?: Array<{ botId: string; name: string; reason: string }>
+  reason?: string
+}
+
+export interface PeerInterimEvent extends TeamEventBase {
+  type: 'PeerInterim'
+  taskId: string
+  epoch: number
+  attemptId: string
+  botId: string
+  botName: string
+  messageId?: string
+  text: string
+  lifecycle: 'interim' | 'unknown'
+  sessionId?: string
+}
+
+export interface PeerCompletedEvent extends TeamEventBase {
+  type: 'PeerCompleted'
+  taskId: string
+  epoch: number
+  attemptId: string
+  botId: string
+  botName: string
+  messageId: string
+  text: string
+  lifecycle: 'completed' | 'unknown'
+  hasUsableOutput: boolean
+  artifacts?: string[]
+  facts?: string[]
+  sessionId?: string
+  media?: unknown[]
+  widgets?: unknown[]
+  richWidgets?: unknown[]
+  tools?: unknown[]
+}
+
+export interface PeerFailedEvent extends TeamEventBase {
+  type: 'PeerFailed'
+  taskId: string
+  epoch: number
+  attemptId: string
+  botId: string
+  botName: string
+  error: string
+  reason?: 'crash' | 'no_output' | 'unavailable' | 'cancelled' | 'error'
+}
+
+export interface PeerHeartbeatEvent extends TeamEventBase {
+  type: 'PeerHeartbeat'
+  taskId: string
+  epoch: number
+  attemptId: string
+  botId: string
+  activityLabel?: string
+}
+
+export interface PeerTimedOutEvent extends TeamEventBase {
+  type: 'PeerTimedOut'
+  taskId: string
+  epoch: number
+  attemptId: string
+  botId: string
+  botName: string
+  reason: string
+}
+
+export interface UserMessageEvent extends TeamEventBase {
+  type: 'UserMessage'
+  messageId: string
+  author: string
+  text: string
+  routingMode?: TeamRoutingIntentMode
+  references?: TeamReference[]
+}
+
+export interface ConductorDecisionEvent extends TeamEventBase {
+  type: 'ConductorDecision'
+  taskId?: string
+  epoch: number
+  decision: ConductorOutput
+  rawDecision?: ConductorOutput
+  provider: string
+  fallbackUsed?: boolean
+  validationNotes?: string[]
+  overriddenAction?: ConductorAction
+}
+
+export interface ApprovalRequestedEvent extends TeamEventBase {
+  type: 'ApprovalRequested'
+  taskId: string
+  epoch: number
+  approvalId: string
+  ownerBotId: string
+  ownerName: string
+  summary: string
+  actionLabel?: string
+  options?: string[]
+}
+
+export interface ApprovalGrantedEvent extends TeamEventBase {
+  type: 'ApprovalGranted'
+  taskId: string
+  epoch: number
+  approvalId: string
+  ownerBotId: string
+  option?: string
+  note?: string
+}
+
+export interface ApprovalDeniedEvent extends TeamEventBase {
+  type: 'ApprovalDenied'
+  taskId: string
+  epoch: number
+  approvalId: string
+  ownerBotId: string
+  note?: string
+}
+
+export interface TaskFinishedEvent extends TeamEventBase {
+  type: 'TaskFinished'
+  taskId: string
+  epoch: number
+  reason: string
+  by: 'conductor' | 'user'
+}
+
+export interface RoomFrozenEvent extends TeamEventBase {
+  type: 'RoomFrozen'
+  taskId?: string
+  epoch: number
+  nextEpoch: number
+  reason: string
+  voidedApprovalIds: string[]
+  cancelledAttemptIds: string[]
+}
+
+export interface PeerSkippedEvent extends TeamEventBase {
+  type: 'PeerSkipped'
+  taskId: string
+  epoch: number
+  botId: string
+  botName: string
+  reason?: string
+}
+
+export interface RoomRosterSyncedEvent extends TeamEventBase {
+  type: 'RoomRosterSynced'
+  members: TeamMemberInfo[]
+  brief?: string
+}
+
+export interface LeaseAcquiredEvent extends TeamEventBase {
+  type: 'LeaseAcquired'
+  taskId: string
+  epoch: number
+  key: string
+  label: string
+  ownerBotId: string
+  ownerName: string
+  attemptId?: string
+  expiresAt: number
+}
+
+export interface LeaseReleasedEvent extends TeamEventBase {
+  type: 'LeaseReleased'
+  taskId: string
+  epoch: number
+  key: string
+  ownerBotId: string
+  reason?: string
+}
+
+export type TeamEvent =
+  | TaskCreatedEvent
+  | WaveDispatchedEvent
+  | PeerInterimEvent
+  | PeerCompletedEvent
+  | PeerFailedEvent
+  | PeerHeartbeatEvent
+  | PeerTimedOutEvent
+  | UserMessageEvent
+  | ConductorDecisionEvent
+  | ApprovalRequestedEvent
+  | ApprovalGrantedEvent
+  | ApprovalDeniedEvent
+  | TaskFinishedEvent
+  | RoomFrozenEvent
+  | PeerSkippedEvent
+  | RoomRosterSyncedEvent
+  | LeaseAcquiredEvent
+  | LeaseReleasedEvent
+
+export type TeamUserIntent =
+  | {
+      type: 'user_message'
+      roomId: string
+      messageId?: string
+      author?: string
+      text: string
+      routingMode?: TeamRoutingIntentMode
+      references?: TeamReference[]
+    }
+  | { type: 'continue_goal'; roomId: string; text?: string }
+  | { type: 'ask_team'; roomId: string; text: string }
+  | { type: 'new_goal'; roomId: string; text: string }
+  | { type: 'retry_peer'; roomId: string; botId: string }
+  | { type: 'skip_peer'; roomId: string; botId: string }
+  | { type: 'approve'; roomId: string; approvalId: string; option?: string; note?: string }
+  | { type: 'deny'; roomId: string; approvalId: string; note?: string }
+  | { type: 'freeze_room'; roomId: string; reason?: string }
+  | { type: 'mark_done'; roomId: string; reason?: string }
+
+export interface TeamExecuteTurnCommand {
+  roomId: string
+  taskId: string
+  epoch: number
+  wave: number
+  attemptId: string
+  member: TeamMemberInfo
+  prompt: string
+  ask?: string
+}
+
+export interface TeamCancelTurnCommand {
+  roomId: string
+  attemptId: string
+  member: TeamMemberInfo
+}
+
+export type TeamAdapterCallbackEvent =
+  | {
+      type: 'interim'
+      roomId: string
+      taskId: string
+      epoch: number
+      attemptId: string
+      botId: string
+      botName: string
+      messageId?: string
+      text: string
+      lifecycle: 'interim' | 'unknown'
+      sessionId?: string
+    }
+  | {
+      type: 'completed'
+      roomId: string
+      taskId: string
+      epoch: number
+      attemptId: string
+      botId: string
+      botName: string
+      messageId: string
+      text: string
+      lifecycle: 'completed' | 'unknown'
+      sessionId?: string
+      media?: unknown[]
+      widgets?: unknown[]
+      richWidgets?: unknown[]
+      tools?: unknown[]
+    }
+  | {
+      type: 'heartbeat'
+      roomId: string
+      taskId: string
+      epoch: number
+      attemptId: string
+      botId: string
+      activityLabel?: string
+    }
+  | {
+      type: 'failed'
+      roomId: string
+      taskId: string
+      epoch: number
+      attemptId: string
+      botId: string
+      botName: string
+      error: string
+      reason?: 'crash' | 'no_output' | 'unavailable' | 'cancelled' | 'error'
+    }
+
+export interface TeamEngineBridge {
+  getState(roomId: string): Promise<TeamRoomState | null>
+  listStates(): Promise<TeamRoomState[]>
+  syncRoster(roomId: string, members: TeamMemberInfo[], brief?: string): Promise<TeamRoomState>
+  sendIntent(intent: TeamUserIntent): Promise<TeamRoomState>
+  reportAdapterEvent(event: TeamAdapterCallbackEvent): void
+  onStateChanged(listener: (state: TeamRoomState) => void): () => void
+  onExecuteTurn(listener: (cmd: TeamExecuteTurnCommand) => void): () => void
+  onCancelTurn(listener: (cmd: TeamCancelTurnCommand) => void): () => void
+}
