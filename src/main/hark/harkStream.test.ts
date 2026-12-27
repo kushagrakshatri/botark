@@ -652,3 +652,108 @@ it('does not emit empty completion when a tool transitions to completed without 
   })
   expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(1)
 })
+
+// --- Dec 27 real smoke regression: tool finished, final answer arrives later in a new message ---
+const addMessage = (id: string, value: Record<string, unknown>) => JSON.stringify({
+  type: 'patches', data: [{ op: 'message_add', id, value }]
+})
+
+it('real smoke repro: a terminal tool-only message never completes empty; the later final message completes once', async () => {
+  const sse = openStream([snapshot([
+    { id: 'old', role: 'assistant', content: 'Previous turn', jobStatus: 'completed' },
+    {
+      id: 'target', role: 'assistant', content: '', isStreaming: false, jobStatus: 'completed',
+      toolCalls: [{ dispatchId: 'b9', toolName: 'browser', status: 'completed' }]
+    }
+  ])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+  const onUpdate = vi.fn()
+  const watched = watchHarkConversationSync('acc_smoke', 'proj_smoke', {
+    responseMessageId: 'target', afterMessageIds: new Set(['old']),
+    settleWindowMs: 40, noTextSettleWindowMs: 400, onUpdate
+  })
+  // Well past the short window: still no completion, still busy (Hark is composing silently).
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(0)
+  expect(isHarkMemberBusy('acc_smoke', 'proj_smoke')).toBe(true)
+
+  sse.stream.enqueue(encodeEvent(addMessage('final', {
+    role: 'assistant', content: 'The page title is Example Domain.', isStreaming: false, jobStatus: 'completed'
+  })))
+  await expect(watched).resolves.toMatchObject({
+    outcome: 'completed', reply: { id: 'final', content: 'The page title is Example Domain.' }
+  })
+  const terminal = onUpdate.mock.calls.filter((call) => call[2])
+  expect(terminal).toHaveLength(1)
+  expect(terminal[0]?.[0]).toMatchObject({ id: 'final' })
+  expect(isHarkMemberBusy('acc_smoke', 'proj_smoke')).toBe(false)
+})
+
+it('a final text without a terminal jobStatus completes after the short quiet window, with the text', async () => {
+  const sse = openStream([snapshot([
+    { id: 'target', role: 'assistant', content: '', toolCalls: [{ dispatchId: 'b10', toolName: 'browser', status: 'completed' }] }
+  ])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+  const onUpdate = vi.fn()
+  const watched = watchHarkConversationSync('acc_settle', 'proj_settle', {
+    responseMessageId: 'target', settleWindowMs: 40, noTextSettleWindowMs: 5_000, onUpdate
+  })
+  await vi.waitFor(() => expect(onUpdate).toHaveBeenCalled())
+  sse.stream.enqueue(encodeEvent(addMessage('m2', { role: 'assistant', content: 'Done: Example Domain', isStreaming: false })))
+  await expect(watched).resolves.toMatchObject({ outcome: 'completed', reply: { id: 'm2', content: 'Done: Example Domain' } })
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(1)
+})
+
+it('text written before the last tool call is not treated as the final answer', async () => {
+  const sse = openStream([snapshot([
+    { id: 'target', role: 'assistant', content: 'Opening the browser now.', isStreaming: false, jobStatus: 'completed' },
+    { id: 'm2', role: 'assistant', content: '', isStreaming: false, jobStatus: 'completed',
+      toolCalls: [{ dispatchId: 'b11', toolName: 'browser', status: 'completed' }] }
+  ])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+  const onUpdate = vi.fn()
+  const watched = watchHarkConversationSync('acc_before', 'proj_before', {
+    responseMessageId: 'target', settleWindowMs: 40, noTextSettleWindowMs: 400, onUpdate
+  })
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(0)
+  sse.stream.enqueue(encodeEvent(addMessage('m3', { role: 'assistant', content: 'Title: Example Domain', isStreaming: false, jobStatus: 'completed' })))
+  await expect(watched).resolves.toMatchObject({ outcome: 'completed', reply: { id: 'm3', content: 'Title: Example Domain' } })
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(1)
+})
+
+it('an active Hark activity keeps a text reply from completing on the short window', async () => {
+  const sse = openStream([JSON.stringify({ type: 'snapshot', data: {
+    activeActivity: 'Running browser',
+    messages: [
+      { id: 'target', role: 'assistant', content: '', toolCalls: [{ dispatchId: 'b12', toolName: 'browser', status: 'completed' }] },
+      { id: 'm2', role: 'assistant', content: 'Partial note', isStreaming: false }
+    ]
+  } })])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+  const onUpdate = vi.fn()
+  const watched = watchHarkConversationSync('acc_activity', 'proj_activity', {
+    responseMessageId: 'target', settleWindowMs: 40, noTextSettleWindowMs: 5_000, onUpdate
+  })
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(0)
+  sse.stream.enqueue(encodeEvent(JSON.stringify({ type: 'patches', data: [
+    { op: 'active_activity_set', value: null },
+    { op: 'message_update', id: 'm2', fields: { content: 'Final: Example Domain', jobStatus: 'completed' } }
+  ] })))
+  await expect(watched).resolves.toMatchObject({ outcome: 'completed', reply: { id: 'm2', content: 'Final: Example Domain' } })
+})
+
+it('a tool turn where Hark never writes text ends after the long quiet window instead of hanging', async () => {
+  const sse = openStream([snapshot([
+    { id: 'target', role: 'assistant', content: '', jobStatus: 'completed', toolCalls: [{ dispatchId: 'b13', toolName: 'browser', status: 'completed' }] }
+  ])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+  const onUpdate = vi.fn()
+  const started = Date.now()
+  await expect(watchHarkConversationSync('acc_notext', 'proj_notext', {
+    responseMessageId: 'target', settleWindowMs: 20, noTextSettleWindowMs: 150, onUpdate
+  })).resolves.toMatchObject({ outcome: 'completed', reply: { id: 'target' } })
+  expect(Date.now() - started).toBeGreaterThanOrEqual(140)
+  expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(1)
+})

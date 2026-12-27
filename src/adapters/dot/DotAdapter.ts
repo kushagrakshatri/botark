@@ -40,6 +40,12 @@ async function invokeDotRpc(request: DotTurnRequest): Promise<unknown> {
  * - Native `gpt-6-astra` / `gpt-6.1-sol` App-Server WebSocket (`wss://codex-cloud-backend.chatgpt.com/`)
  * - Supports interactive ChatGPT browser login and `access_token` (AT) / `refresh_token` (RT) / JSON import.
  */
+/** A Dot reply id as the RPC returns it and as the stream emits it (`dot_` prefixed). */
+function dotReplyIdForms(id: string | undefined): string[] {
+  if (!id) return []
+  return id.startsWith('dot_') ? [id, id.slice(4)] : [id, `dot_${id}`]
+}
+
 export class DotAdapter implements PlatformAdapter {
   readonly id = 'dot' as const
   readonly name = 'Dot'
@@ -58,6 +64,8 @@ export class DotAdapter implements PlatformAdapter {
     accepted: boolean
     hasReply: boolean
     emittedReplies: Set<string>
+    /** Replies emitted as `interim` (turn still busy); re-emitted as `completed` on Dot's terminal RPC result. */
+    interimReplies: Map<string, IncomingMessage>
   }>()
   private bridgeUnsub: Unsubscribe | null = null
 
@@ -209,25 +217,25 @@ export class DotAdapter implements PlatformAdapter {
           event.richWidgets?.length ||
           event.media?.length
         ) {
+          const streamed: IncomingMessage = {
+            sessionId: event.roomId,
+            id: event.messageId,
+            conversationId: convId,
+            accountId: event.accountId,
+            text: event.text,
+            createdAt: Date.now(),
+            turnLifecycle: keepBusy ? 'interim' : 'completed',
+            tools: event.tools,
+            richWidgets: event.richWidgets,
+            media: event.media
+          }
           if (pending && pending.id === event.turnId) {
             pending.hasReply = true
             pending.emittedReplies.add(event.messageId)
+            if (keepBusy) pending.interimReplies.set(event.messageId, streamed)
+            else pending.interimReplies.delete(event.messageId)
           }
-          this.emit({
-            type: 'message',
-            message: {
-              sessionId: event.roomId,
-              id: event.messageId,
-              conversationId: convId,
-              accountId: event.accountId,
-              text: event.text,
-              createdAt: Date.now(),
-              turnLifecycle: keepBusy ? 'interim' : 'completed',
-              tools: event.tools,
-              richWidgets: event.richWidgets,
-              media: event.media
-            }
-          })
+          this.emit({ type: 'message', message: streamed })
         }
       }
       return
@@ -388,7 +396,8 @@ export class DotAdapter implements PlatformAdapter {
       accept: message.onAccepted,
       accepted: false,
       hasReply: false,
-      emittedReplies: new Set<string>()
+      emittedReplies: new Set<string>(),
+      interimReplies: new Map<string, IncomingMessage>()
     }
     this.pendingTurns.set(message.accountId, turn)
     this.turnStates.set({
@@ -407,7 +416,13 @@ export class DotAdapter implements PlatformAdapter {
 
   private async sendTracked(
     message: OutgoingMessage,
-    turn: { id: string; accepted: boolean; hasReply: boolean; emittedReplies: Set<string> }
+    turn: {
+      id: string
+      accepted: boolean
+      hasReply: boolean
+      emittedReplies: Set<string>
+      interimReplies: Map<string, IncomingMessage>
+    }
   ): Promise<SendReceipt> {
     const ownsTurn = () => this.pendingTurns.get(message.accountId) === turn
     this.emit({
@@ -507,7 +522,10 @@ export class DotAdapter implements PlatformAdapter {
           const rMedia = r.media
           if (rText || rMedia?.length) {
             const rId = r.id.startsWith('dot_') ? r.id : `dot_${r.id}`
-            if (turn.emittedReplies.has(rId)) continue
+            // Already emitted as completed: skip. Emitted as interim: fall through so the
+            // terminal RPC result completes it (same message id, final text).
+            if (turn.emittedReplies.has(rId) && !turn.interimReplies.has(rId)) continue
+            turn.interimReplies.delete(rId)
             this.emit({
               type: 'message',
               message: {
@@ -527,12 +545,15 @@ export class DotAdapter implements PlatformAdapter {
         const replyText = (res?.reply?.text ?? res?.reply?.content ?? '').trim()
         const replyTools = res?.reply?.tools
         const replyMedia = res?.reply?.media
-        if ((replyText || replyTools?.length || replyMedia?.length) && !turn.emittedReplies.has(res?.reply?.id ?? '')) {
+        const singleIds = dotReplyIdForms(res?.reply?.id)
+        const alreadyFinal = singleIds.some((id) => turn.emittedReplies.has(id)) &&
+          !singleIds.some((id) => turn.interimReplies.has(id))
+        if ((replyText || replyTools?.length || replyMedia?.length) && !alreadyFinal) {
           const incoming: IncomingMessage & {
             tools?: import('../types').MuseToolCall[]
             media?: import('@shared/ipc').MuseMediaPartView[]
           } = {
-            id: res?.reply?.id || createId('msg'),
+            id: singleIds.find((id) => turn.interimReplies.has(id)) || res?.reply?.id || createId('msg'),
             sessionId: res?.roomId,
             conversationId: message.conversationId,
             accountId: message.accountId,
@@ -547,6 +568,17 @@ export class DotAdapter implements PlatformAdapter {
       }
 
       const replyStillWorking = hasInFlightTools(res?.reply?.tools)
+      if (!replyStillWorking && turn.interimReplies.size > 0) {
+        // Dot's RPC resolving is its terminal signal for the turn. Any reply that was only
+        // ever emitted as interim (stream "done" while Dot still reported busy) is now final.
+        const singleIds = dotReplyIdForms(res?.reply?.id)
+        const singleWasEmitted = !Array.isArray(res?.replies) || res.replies.length === 0
+        for (const [id, interim] of turn.interimReplies) {
+          if (singleWasEmitted && singleIds.includes(id) && (res?.reply?.text ?? res?.reply?.content ?? '').trim()) continue
+          this.emit({ type: 'message', message: { ...interim, turnLifecycle: 'completed' } })
+        }
+        turn.interimReplies.clear()
+      }
       if (!replyStillWorking) {
         this.turnStates.set({
           accountId: message.accountId,

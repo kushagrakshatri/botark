@@ -99,3 +99,71 @@ describe('DotAdapter running-tool lifecycle guard', () => {
     ])
   })
 })
+
+describe('DotAdapter terminal completion after interim (Dec 27 smoke regression)', () => {
+  async function startTurn(conversationId: string) {
+    let resolveRpc!: (value: unknown) => void
+    const { adapter, emit } = setupDot((req) => req.op === 'sendMessage'
+      ? new Promise((resolve) => { resolveRpc = resolve })
+      : Promise.resolve({ ok: true, data: null }))
+    const messages: Array<{ id: string; text?: string; turnLifecycle?: string }> = []
+    adapter.onMessage((msg) => messages.push(msg as never))
+    const sending = adapter.sendMessage({ accountId: 'acc', conversationId, text: 'hi' })
+    await vi.waitFor(() => expect(resolveRpc).toBeTypeOf('function'))
+    const turnId = (adapter as unknown as { pendingTurns: Map<string, { id: string }> }).pendingTurns.get('acc')!.id
+    emit({ type: 'sent', accountId: 'acc', turnId })
+    return { adapter, emit, messages, sending, turnId, resolve: (data: unknown) => resolveRpc({ ok: true, data }) }
+  }
+
+  it('re-emits an interim reply as completed (same id, once) when the Dot RPC resolves with the same reply', async () => {
+    const t = await startTurn('team-turn-dot-1')
+    t.emit({ type: 'stream', accountId: 'acc', turnId: t.turnId, roomId: 'room_1', conversationId: 'team-turn-dot-1',
+      messageId: 'dot_m1', text: 'Dot here and responding', done: true, stillBusy: true } as never)
+    expect(t.messages).toEqual([expect.objectContaining({ id: 'dot_m1', turnLifecycle: 'interim' })])
+    t.resolve({ mode: 'dot', roomId: 'room_1', reply: { id: 'm1', text: 'Dot here and responding' } })
+    await t.sending
+    const completed = t.messages.filter((m) => m.turnLifecycle === 'completed')
+    expect(completed).toHaveLength(1)
+    expect(completed[0]).toMatchObject({ id: 'dot_m1', text: 'Dot here and responding' })
+  })
+
+  it('completes an interim reply when the RPC resolves without repeating it', async () => {
+    const t = await startTurn('team-turn-dot-2')
+    t.emit({ type: 'stream', accountId: 'acc', turnId: t.turnId, roomId: 'room_1', conversationId: 'team-turn-dot-2',
+      messageId: 'dot_m2', text: 'Here you go', done: true, stillBusy: true } as never)
+    t.resolve({ mode: 'dot', roomId: 'room_1', reply: null })
+    await t.sending
+    const completed = t.messages.filter((m) => m.turnLifecycle === 'completed')
+    expect(completed).toHaveLength(1)
+    expect(completed[0]).toMatchObject({ id: 'dot_m2', text: 'Here you go' })
+  })
+
+  it('completes interim replies from the replies[] form exactly once with the final text', async () => {
+    const t = await startTurn('team-turn-dot-3')
+    t.emit({ type: 'stream', accountId: 'acc', turnId: t.turnId, roomId: 'room_1', conversationId: 'team-turn-dot-3',
+      messageId: 'dot_m3', text: 'draft', done: true, stillBusy: true } as never)
+    t.resolve({ mode: 'dot', roomId: 'room_1', replies: [{ id: 'm3', text: 'final answer' }] })
+    await t.sending
+    const completed = t.messages.filter((m) => m.turnLifecycle === 'completed')
+    expect(completed).toHaveLength(1)
+    expect(completed[0]).toMatchObject({ id: 'dot_m3', text: 'final answer' })
+  })
+
+  it('does not complete while the RPC result still has a running tool', async () => {
+    const t = await startTurn('team-turn-dot-4')
+    t.emit({ type: 'stream', accountId: 'acc', turnId: t.turnId, roomId: 'room_1', conversationId: 'team-turn-dot-4',
+      messageId: 'dot_m4', text: 'checking', done: true, stillBusy: true } as never)
+    t.resolve({ mode: 'dot', roomId: 'room_1', reply: { id: 'm4', text: 'checking', tools: [{ id: 't', name: 'browser', status: 'running' }] } })
+    await t.sending
+    expect(t.messages.filter((m) => m.turnLifecycle === 'completed')).toHaveLength(0)
+  })
+
+  it('a stream reply already emitted as completed is not emitted again on RPC resolve', async () => {
+    const t = await startTurn('team-turn-dot-5')
+    t.emit({ type: 'stream', accountId: 'acc', turnId: t.turnId, roomId: 'room_1', conversationId: 'team-turn-dot-5',
+      messageId: 'dot_m5', text: 'all set', done: true } as never)
+    t.resolve({ mode: 'dot', roomId: 'room_1', replies: [{ id: 'm5', text: 'all set' }] })
+    await t.sending
+    expect(t.messages.filter((m) => m.turnLifecycle === 'completed')).toHaveLength(1)
+  })
+})

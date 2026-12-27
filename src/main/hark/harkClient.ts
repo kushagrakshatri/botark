@@ -1872,6 +1872,24 @@ function harkReplyOutcome(msg: HarkChatMessage): ReturnType<typeof harkJobOutcom
   return undefined
 }
 
+/** True only for Hark's structured terminal signal: a terminal-success jobStatus and not streaming. */
+function isHarkTerminalCompleted(msg: HarkChatMessage): boolean {
+  return harkJobOutcome(msg.jobStatus) === 'completed' && msg.isStreaming !== true
+}
+
+/**
+ * Quiet window applied to tool-using Hark turns that reached a terminal-looking state
+ * without a final assistant message (or without a terminal jobStatus). Mirrors
+ * `DEFAULT_ADAPTER_SETTLE_WINDOW_MS`: any structural progress in the turn re-arms it.
+ */
+export const HARK_TOOL_TURN_SETTLE_MS = 8_000
+/**
+ * Longer quiet window for a tool-using turn that has no assistant text after its last tool yet.
+ * Hark often thinks silently for several seconds between a tool finishing and the final answer
+ * starting to stream, so an 8 s window would emit an empty completion (seen in the Dec 27 smoke test).
+ */
+export const HARK_TOOL_TURN_NO_TEXT_SETTLE_MS = 45_000
+
 const HARK_STREAM_IDLE_MS = 15_000
 
 export async function readHarkStream(
@@ -1964,6 +1982,10 @@ export async function watchHarkConversationSync(
     timeoutMs?: number
     idleTimeoutMs?: number
     resyncAfterIdlePolls?: number
+    /** Settle window for tool-using turns without terminal signal + final text (default 8 s). */
+    settleWindowMs?: number
+    /** Settle window for tool-using turns with no assistant text after the last tool (default 45 s). */
+    noTextSettleWindowMs?: number
     signal?: AbortSignal
     onUpdate?: (msg: HarkChatMessage, state: HarkConversationSyncState, done: boolean) => void
   } = {}
@@ -1984,6 +2006,117 @@ export async function watchHarkConversationSync(
 
   const watchToken = activeHarkWatches.add(accountId, () => ac.abort(), targetId, conversationId)
 
+  // --- Tool-turn completion gate -------------------------------------------------------
+  // A Hark turn that used tools is NOT complete when its last tool reaches `completed`:
+  // tool completion is not terminal. It completes only on the structured terminal signal
+  // (terminal jobStatus, !isStreaming) AND a final assistant message with text. When the
+  // terminal signal arrives without that output, wait a settle window (re-armed by any
+  // structural progress in the turn) instead of emitting an empty completion.
+  const settleWindowMs = Math.max(0, opts.settleWindowMs ?? HARK_TOOL_TURN_SETTLE_MS)
+  const noTextSettleWindowMs = Math.max(settleWindowMs, opts.noTextSettleWindowMs ?? HARK_TOOL_TURN_NO_TEXT_SETTLE_MS)
+  let turnUsedTools = false
+  let settleTimer: ReturnType<typeof setTimeout> | undefined
+  let settleSignature: string | undefined
+  let settleExpiredSignature: string | undefined
+  const clearSettle = (): void => {
+    clearTimeout(settleTimer)
+    settleTimer = undefined
+    settleSignature = undefined
+    settleExpiredSignature = undefined
+  }
+  const ASSISTANT_ROLES = new Set(['assistant', 'bot', 'hark'])
+  const isAssistantRole = (m: HarkChatMessage): boolean => ASSISTANT_ROLES.has(String(m.role).toLowerCase())
+  const currentTurnMessages = (): HarkChatMessage[] => {
+    const claimed = activeHarkWatches.claimedByOthers(accountId, watchToken)
+    let startIdx = syncState.order.length
+    if (hasAfterIds) {
+      let lastAfterIdx = -1
+      for (let i = 0; i < syncState.order.length; i++) {
+        if (opts.afterMessageIds?.has(syncState.order[i]!)) lastAfterIdx = i
+      }
+      startIdx = lastAfterIdx + 1
+    } else if (targetId !== undefined) {
+      const idx = syncState.order.indexOf(targetId)
+      if (idx >= 0) startIdx = idx
+    }
+    const out: HarkChatMessage[] = []
+    for (let i = startIdx; i < syncState.order.length; i++) {
+      const id = syncState.order[i]!
+      if (opts.afterMessageIds?.has(id) || claimed.has(id)) continue
+      const msg = syncState.messages.get(id)
+      if (msg && isAssistantRole(msg)) out.push(msg)
+    }
+    return out
+  }
+  const turnProgressSignature = (turn: HarkChatMessage[]): string =>
+    JSON.stringify([
+      turn.map((m) => [
+        m.id,
+        m.content.length,
+        m.jobStatus ?? null,
+        m.isStreaming ?? null,
+        m.error ?? null,
+        m.toolCalls?.map((t) => [t.dispatchId, t.status]) ?? null,
+        m.artifacts?.length ?? 0,
+        m.actions?.length ?? 0
+      ]),
+      syncState.narration,
+      syncState.activeActivity
+    ])
+  /**
+   * Returns the message to publish as the completed reply, or `undefined` to keep waiting.
+   * Turns that never used tools keep the existing terminal rule unchanged.
+   */
+  const gateCompletion = (candidate: HarkChatMessage): HarkChatMessage | undefined => {
+    const turn = currentTurnMessages()
+    if (candidate.toolCalls?.length || turn.some((m) => m.toolCalls?.length)) turnUsedTools = true
+    // Turns that never used tools keep the existing terminal rule unchanged.
+    if (!turnUsedTools) {
+      clearSettle()
+      return candidate
+    }
+    // Anything in the turn still running/streaming means the turn is not over.
+    // Tool completion is not terminal.
+    if (turn.some((m) => isHarkMessageRunning(m))) {
+      clearSettle()
+      return undefined
+    }
+    // The final reply is assistant text that comes at or after the last tool call in the turn.
+    let lastToolIdx = -1
+    turn.forEach((m, i) => { if (m.toolCalls?.length) lastToolIdx = i })
+    let finalIdx = -1
+    for (let i = turn.length - 1; i >= Math.max(0, lastToolIdx); i--) {
+      if (turn[i]!.content.trim()) { finalIdx = i; break }
+    }
+    const finalMsg = finalIdx >= 0 ? turn[finalIdx] : undefined
+    if (finalMsg && isHarkTerminalCompleted(finalMsg)) {
+      clearSettle()
+      return finalMsg
+    }
+    const signature = turnProgressSignature(turn)
+    if (settleExpiredSignature === signature) {
+      // Quiet window elapsed with zero structural progress: the turn is over.
+      // Never prefer a tool-only message when any text reply exists.
+      return finalMsg ?? [...turn].reverse().find((m) => m.content.trim()) ?? candidate
+    }
+    // Short window only when a text reply after the last tool exists and Hark reports no
+    // active activity; otherwise the long window (Hark may still be composing its answer).
+    const windowMs = finalMsg && !syncState.activeActivity ? settleWindowMs : noTextSettleWindowMs
+    if (settleTimer === undefined || settleSignature !== signature) {
+      clearTimeout(settleTimer)
+      settleSignature = signature
+      settleExpiredSignature = undefined
+      settleTimer = setTimeout(() => {
+        settleTimer = undefined
+        if (signal.aborted) return
+        settleExpiredSignature = signature
+        evaluate()
+      }, windowMs)
+      settleTimer.unref?.()
+    }
+    return undefined
+  }
+
   const hasPayloadOrActivity = (m?: HarkChatMessage): m is HarkChatMessage =>
     Boolean(
       m &&
@@ -2000,6 +2133,11 @@ export async function watchHarkConversationSync(
 
   const onFrame = (frame: string): void => {
     if (signal.aborted || !syncState.applyFrame(frame)) return
+    evaluate()
+  }
+
+  function evaluate(): void {
+    if (signal.aborted) return
     if (targetId === undefined) {
       const claimed = activeHarkWatches.claimedByOthers(accountId, watchToken)
       const id = syncState.order.findLast((id) => {
@@ -2041,7 +2179,12 @@ export async function watchHarkConversationSync(
     }
     for (let guard = 0; guard < 8; guard++) {
       if (!candidate || !hasPayloadOrActivity(candidate) || !/^(assistant|bot|hark)$/i.test(candidate.role)) break
-      const outcome = harkReplyOutcome(candidate)
+      let outcome = harkReplyOutcome(candidate)
+      // A tool-only message with no jobStatus and nothing running is a tool turn that may be
+      // over; route it through the tool-turn completion gate instead of stalling on it.
+      if (!outcome && candidate.toolCalls?.length && !candidate.error && !isHarkMessageRunning(candidate)) {
+        outcome = 'completed'
+      }
       if (!outcome) break
       // Hark sometimes completes an empty placeholder assistant message first and
       // delivers the actual text in a following assistant message (same turn).
@@ -2065,6 +2208,7 @@ export async function watchHarkConversationSync(
         candidate = undefined
         break
       }
+      let completedReply: HarkChatMessage | undefined
       if (outcome === 'completed') {
         const stillRunning = findRunningTurnMessage(candidate.id)
         if (stillRunning) {
@@ -2075,11 +2219,17 @@ export async function watchHarkConversationSync(
           }
           break
         }
+        completedReply = gateCompletion(candidate)
+        if (!completedReply) break
       }
       result.outcome = outcome
-      if (outcome === 'completed') {
-        result.reply = candidate
-        opts.onUpdate?.(candidate, syncState, true)
+      if (outcome === 'completed' && completedReply) {
+        if (completedReply.id !== candidate.id) {
+          targetId = completedReply.id
+          activeHarkWatches.claim(accountId, watchToken, completedReply.id)
+        }
+        result.reply = completedReply
+        opts.onUpdate?.(completedReply, syncState, true)
       } else {
         result.error = candidate.error ?? candidate.jobStatus
       }
@@ -2123,12 +2273,15 @@ export async function watchHarkConversationSync(
           }
         }
         const latest = newer[newer.length - 1]
-        if (!anyRunning && latest && harkReplyOutcome(latest) === 'completed' && hasHarkReplyPayload(latest)) {
-          targetId = latest.id
-          activeHarkWatches.claim(accountId, watchToken, latest.id)
+        const gatedLatest = !anyRunning && latest && harkReplyOutcome(latest) === 'completed' && hasHarkReplyPayload(latest)
+          ? gateCompletion(latest)
+          : undefined
+        if (gatedLatest) {
+          targetId = gatedLatest.id
+          activeHarkWatches.claim(accountId, watchToken, gatedLatest.id)
           result.outcome = 'completed'
-          result.reply = latest
-          opts.onUpdate?.(latest, syncState, true)
+          result.reply = gatedLatest
+          opts.onUpdate?.(gatedLatest, syncState, true)
           ac.abort()
           return
         }
@@ -2222,6 +2375,7 @@ export async function watchHarkConversationSync(
     if (!signal.aborted) throw error
   } finally {
     clearTimeout(timer)
+    clearSettle()
     ac.abort()
     if (result.reply) activeHarkWatches.markTaken(accountId, result.reply.id)
     activeHarkWatches.remove(accountId, watchToken)
