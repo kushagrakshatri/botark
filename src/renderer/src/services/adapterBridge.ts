@@ -6,7 +6,7 @@ import { useDsBotSecretsStore } from "@/store/dsBotSecretsStore"
 import { usePeerSelection } from "@/services/peerSelection"
 import { HISTORY_POLL_INTERVAL_MS, historyRefreshCoordinator, type HistoryRefreshReason } from "@/store/historyRefresh"
 import { replyWatchdog as watchdog } from "@/store/replyWatchdog"
-import { appendSpontaneousBotMessage, forwardCorrelatedRoomReply } from "@/rooms/roomStore"
+import { appendSpontaneousBotMessage, forwardCorrelatedRoomReply, touchBackgroundBoardItem } from "@/rooms/roomStore"
 import { notifyBotReply } from "@/services/desktopNotifications"
 import type { Bot } from "@/types"
 
@@ -103,6 +103,7 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
       store.setAccountStatus(event.accountId, event.status, event.detail)
       break
     case "message_delta": {
+      touchBackgroundBoardItem(accountId, event.sessionId)
       const bot = getEventBot(store.bots, accountId, event.conversationId, event.sessionId)
       if (!bot) return
       watchdog.touch(bot.id)
@@ -135,6 +136,7 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
       store.setAccountStatus(event.accountId, event.signedIn ? "online" : "offline")
       break
     case "activity": {
+      if (event.activity.busy) touchBackgroundBoardItem(accountId, event.sessionId)
       const targets = store.bots.filter((bot) => bot.activeAccountId === accountId &&
         (!event.sessionId || !bot.activeSessionId || bot.activeSessionId === event.sessionId))
       if (!targets.length) return
@@ -219,6 +221,7 @@ export function startAdapterBridge(): () => void {
           return eligible.filter((b) => !b.selectedAgentId)
         }
         if (event.type === "activity") {
+          if (event.busy) touchBackgroundBoardItem(event.accountId, event.sessionId)
           const targets = matchGrokBots(event.accountId, event.agentId, event.sessionId)
           if (!targets.length) return
           store.setActivity(
@@ -264,6 +267,7 @@ export function startAdapterBridge(): () => void {
           return
         }
         if (event.type === "stream") {
+          if (!event.done) touchBackgroundBoardItem(event.accountId, event.sessionId)
           const roomPayload =
             event.media?.length || event.widgets?.length || event.richWidgets?.length
               ? {

@@ -175,7 +175,7 @@ export class HarkAdapter implements PlatformAdapter {
     if (message.text || message.tools?.length || message.media?.length || message.richWidgets?.length) {
       this.publishedReplies.add(key)
       if (this.publishedReplies.size > 512) this.publishedReplies.delete(this.publishedReplies.values().next().value!)
-      this.emit({ type: 'message', message })
+      this.emit({ type: 'message', message: { turnLifecycle: 'completed', ...message } })
     }
   }
 

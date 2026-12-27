@@ -263,6 +263,7 @@ export class MuseAdapter implements PlatformAdapter {
               sessionId: event.sessionId ?? send?.sessionId,
               text: event.text || '',
               createdAt: Date.now(),
+              turnLifecycle: 'completed',
               ...(event.spontaneous && !send ? { spontaneous: true } : {}),
               widgets,
               richWidgets,
@@ -466,7 +467,8 @@ export class MuseAdapter implements PlatformAdapter {
           type: 'message',
           message: {
             id: typeof resultObj?.['assistant_message_id'] === 'string' ? resultObj['assistant_message_id'] : createId('mm_in'),
-            conversationId, accountId, sessionId: receipt.sessionId, text, createdAt: Date.now(), replyTo: receipt.messageId
+            conversationId, accountId, sessionId: receipt.sessionId, text, createdAt: Date.now(), replyTo: receipt.messageId,
+            turnLifecycle: 'completed'
           }
         })
       }

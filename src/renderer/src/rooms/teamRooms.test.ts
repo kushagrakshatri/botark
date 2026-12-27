@@ -1,4 +1,12 @@
-import { evaluateFinalGate, normalizeRoomBoard } from './teamBoard'
+import {
+  BACKGROUND_ITEM_TTL_MS,
+  evaluateFinalGate,
+  normalizeRoomBoard,
+  reapExpiredBackgroundItems
+} from './teamBoard'
+import { DotAdapter } from '@adapters/dot/DotAdapter'
+import type { AdapterEvent, AdapterListener } from '@adapters/types'
+import type { DotTurnEvent } from '@shared/dotTarget'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -40,6 +48,7 @@ import {
   setRoomTaskLead,
   stopRoom,
   submitBrief,
+  touchBackgroundBoardItem,
   useRooms
 } from './roomStore'
 
@@ -73,10 +82,11 @@ interface TeamHarnessOptions {
   limit?: number
   leadHistory?: string[]
   statuses?: Record<string, ConnectionStatus>
+  enableSubscribe?: boolean
   handler: (
     member: RoomMember,
     message: OutgoingMessage
-  ) => Promise<string | { text: string; sessionId?: string }>
+  ) => Promise<string | { text: string; sessionId?: string; turnLifecycle?: IncomingMessage['turnLifecycle'] }>
 }
 
 function setupTeamRoom(opts: TeamHarnessOptions) {
@@ -140,10 +150,19 @@ function setupTeamRoom(opts: TeamHarnessOptions) {
   useBotStore.setState({ bots, accounts, activity: {}, typing: {} })
 
   const listeners = new Set<(msg: IncomingMessage) => void>()
+  const eventListeners = new Set<AdapterListener>()
   let msgSeq = 0
   const adapterMock: PlatformAdapter = {
     id: 'dot',
     getStatus: (accountId: string) => statuses[accountId] ?? 'online',
+    ...(opts.enableSubscribe
+      ? {
+          subscribe: (listener: AdapterListener) => {
+            eventListeners.add(listener)
+            return () => eventListeners.delete(listener)
+          }
+        }
+      : {}),
     onMessage: (listener: (msg: IncomingMessage) => void) => {
       listeners.add(listener)
       return () => listeners.delete(listener)
@@ -159,6 +178,7 @@ function setupTeamRoom(opts: TeamHarnessOptions) {
         accountId: m.accountId,
         text: data.text,
         sessionId: data.sessionId ?? m.sessionId ?? `sess_${member.botId}`,
+        ...(data.turnLifecycle ? { turnLifecycle: data.turnLifecycle } : {}),
         createdAt: Date.now()
       }
       for (const listener of [...listeners]) listener(incoming)
@@ -186,7 +206,14 @@ function setupTeamRoom(opts: TeamHarnessOptions) {
     }
   })
 
-  return { room, roster, storage, harkRpc, emit: (m: IncomingMessage) => { for (const listener of listeners) listener(m) } }
+  return {
+    room,
+    roster,
+    storage,
+    harkRpc,
+    emit: (m: IncomingMessage) => { for (const listener of listeners) listener(m) },
+    emitEvent: (ev: AdapterEvent) => { for (const listener of [...eventListeners]) listener(ev) }
+  }
 }
 
 afterEach(() => {
@@ -311,7 +338,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     const planTask = useRooms.getState().rooms[0]!.board?.taskId
     // Grok still owes a background reply on this task.
     useRooms.setState((st) => ({
-      rooms: st.rooms.map((r) => r.board ? { ...r, board: { ...r.board, items: [...r.board.items, { id: 'bg_grok', ownerBotId: 'bot_grok', ownerName: 'Grok Bot', summary: 'Long run', status: 'background', updatedAt: 1, sessionId: 'sess-g' }] } } : r)
+      rooms: st.rooms.map((r) => r.board ? { ...r, board: { ...r.board, items: [...r.board.items, { id: 'bg_grok', ownerBotId: 'bot_grok', ownerName: 'Grok Bot', summary: 'Long run', status: 'background', updatedAt: Date.now(), sessionId: 'sess-g' }] } } : r)
     }))
     called.length = 0
     await submitBrief('room_team', 'yup go ahead')
@@ -1131,7 +1158,8 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(classifyRoomReply(handoffThenFinal, 'bot_dot', roster, sampleRoom)).toEqual({
       kind: 'post',
       text: '[FINAL]\n@Muse please review.',
-      botIds: ['bot_muse']
+      botIds: ['bot_muse'],
+      explicitHandoff: true
     })
 
     // End-to-end team turn: intro line before [FINAL] closes the board as done.
@@ -1511,5 +1539,429 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     const earlyMsg = useRooms.getState().rooms[0]!.messages.find((m) => m.sourceMessageId === 'early_rich')
     expect(earlyMsg?.richWidgets).toEqual(richWidgets)
     expect(useRooms.getState().rooms[0]!.board?.phase).toBe('done')
+  })
+
+  it('trusts authoritative turnLifecycle: parks 500+ char multi-line interim updates and accepts completed replies without regex false positives', async () => {
+    const roster = makeRoster().slice(0, 3) // Dot, Muse, Hark
+    const multiLineInterim = [
+      'Line 1: Pulling the complete billing history from the remote portal for all 4 lines.',
+      'Line 2: Cross-referencing https://example.com/statement/2026-12 against the trade-in ledger.',
+      'Line 3: Inspecting installment credit cadence across months 1 through 36 in detail.',
+      'Line 4: Verifying whether payoff triggers forfeiture of remaining promotional credits.',
+      'Line 5: Still running the second verification query before posting the full breakdown — hang tight while I finish collecting every line item and number.'
+    ].join('\n')
+    expect(multiLineInterim.length).toBeGreaterThan(500)
+
+    let dotCalls = 0
+    setupTeamRoom({
+      roster,
+      handler: async (member) => {
+        if (member.botId === 'bot_dot') {
+          dotCalls++
+          if (dotCalls === 1) {
+            // Even though this is >500 chars, 5 lines, and contains a URL, turnLifecycle:'interim' parks it as background!
+            return { text: multiLineInterim, turnLifecycle: 'interim', sessionId: 'sess_dot_1' }
+          }
+          return { text: '[FINAL]\nDone.', turnLifecycle: 'completed', sessionId: 'sess_dot_1' }
+        }
+        return { text: 'Ok', turnLifecycle: 'completed' }
+      }
+    })
+
+    await submitBrief('room_team', '@Dot audit billing')
+    const afterInterim = useRooms.getState().rooms[0]!
+    expect(afterInterim.board?.phase).not.toBe('done')
+    const dotBg = afterInterim.board?.items.find((i) => i.ownerBotId === 'bot_dot')
+    expect(dotBg?.status).toBe('background')
+    expect(dotBg?.expiresAt).toBeGreaterThan(Date.now())
+    expect(afterInterim.board?.checkpoint?.resumeRound).toBeDefined()
+
+    // Completed reply starting with "Checking out..." must NOT trigger a progress-only false positive for Dot/Hark/Muse.
+    let harkReplies = 0
+    setupTeamRoom({
+      roster,
+      handler: async (member) => {
+        if (member.botId === 'bot_hark') {
+          harkReplies++
+          return {
+            text: 'Checking out the new repo layout worked — here are the 3 findings on auth, routing, and persistence.',
+            turnLifecycle: 'completed'
+          }
+        }
+        return { text: '[FINAL]\nSynthesized.', turnLifecycle: 'completed' }
+      }
+    })
+    await submitBrief('room_team', '@Hark inspect the repo layout')
+    const afterCompleted = useRooms.getState().rooms[0]!
+    expect(harkReplies).toBeGreaterThanOrEqual(1)
+    expect(afterCompleted.messages.some((m) => m.authorBotId === 'bot_hark' && m.text.includes('3 findings'))).toBe(true)
+    expect(afterCompleted.board?.items.find((i) => i.ownerBotId === 'bot_hark')?.status).toBe('done')
+  })
+
+  it('emits authoritative turnLifecycle from DotAdapter (stillBusy -> interim, settled -> completed) and forwards live adapter deltas/activity in rooms', async () => {
+    let emitDot!: (event: DotTurnEvent) => void
+    vi.stubGlobal('window', {
+      electron: {
+        dot: {
+          onEvent: (listener: (event: DotTurnEvent) => void) => {
+            emitDot = listener
+            return () => {}
+          },
+          rpc: vi.fn(),
+          authStatus: vi.fn()
+        }
+      }
+    })
+    const dotAdapter = new DotAdapter()
+    const seen: IncomingMessage[] = []
+    dotAdapter.onMessage((m) => seen.push(m))
+
+    emitDot({
+      type: 'stream',
+      accountId: 'acc_dot',
+      conversationId: 'conv_1',
+      roomId: 'dot_room_1',
+      messageId: 'm_interim',
+      text: 'Working step 1...\nStep 2...',
+      done: true,
+      stillBusy: true
+    })
+    emitDot({
+      type: 'stream',
+      accountId: 'acc_dot',
+      conversationId: 'conv_1',
+      roomId: 'dot_room_1',
+      messageId: 'm_done',
+      text: 'All steps finished.',
+      done: true,
+      stillBusy: false
+    })
+
+    expect(seen).toHaveLength(2)
+    expect(seen[0]).toMatchObject({ id: 'm_interim', turnLifecycle: 'interim' })
+    expect(seen[1]).toMatchObject({ id: 'm_done', turnLifecycle: 'completed' })
+
+    // Verify adapter.subscribe forwards message_delta and activity into liveReplies and turnProgress
+    const roster = makeRoster().slice(0, 2)
+    const gate = deferred<string>()
+    let sentConvId = ''
+    const h = setupTeamRoom({
+      roster,
+      enableSubscribe: true,
+      handler: async (_member, msg) => {
+        sentConvId = msg.conversationId
+        return { text: await gate.promise, turnLifecycle: 'completed' }
+      }
+    })
+
+    const run = submitBrief('room_team', '@Dot stream check')
+    await vi.waitFor(() => expect(sentConvId).toBeTruthy())
+
+    h.emitEvent({
+      type: 'activity',
+      accountId: 'acc_dot',
+      activity: { code: 'thinking', text: 'Searching codebase', emoji: null, agentId: null, subagents: 0, busy: true }
+    })
+    expect(useRooms.getState().turnProgress['room_team']?.activityLabel).toBe('Searching codebase')
+
+    h.emitEvent({
+      type: 'message_delta',
+      accountId: 'acc_dot',
+      conversationId: sentConvId,
+      messageId: 'delta_1',
+      text: 'Partial streamed answer'
+    })
+    expect(useRooms.getState().liveReplies['room_team']?.text).toBe('Partial streamed answer')
+
+    gate.resolve('[FINAL]\nComplete streamed answer.')
+    await run
+    expect(useRooms.getState().liveReplies['room_team']).toBeUndefined()
+    expect(useRooms.getState().rooms[0]?.board?.phase).toBe('done')
+  })
+
+  it('replays the exact ArkBot Improv 00:34/00:36 bug: reaps 1-hour-old zombie background item on Muse, dispatches all 3 peers in parallel from mid-message [HANDOFF], records lastDispatch, and finishes [FINAL]', async () => {
+    const roster: RoomMember[] = [
+      { botId: 'bot_dot', accountId: 'acc_dot', platform: 'dot', name: 'Dot · Kush', cursor: 0 },
+      { botId: 'bot_grok', accountId: 'acc_grok', platform: 'grok', name: 'Grok Bot', cursor: 0 },
+      { botId: 'bot_hark', accountId: 'acc_hark', platform: 'hark', name: 'Hark · Kush', cursor: 0 },
+      { botId: 'bot_muse', accountId: 'acc_muse', platform: 'meta-muse', name: 'Muse · Muse', cursor: 0 }
+    ]
+    const peerGates = {
+      bot_grok: deferred<string>(),
+      bot_hark: deferred<string>(),
+      bot_muse: deferred<string>()
+    }
+    const inFlight = new Set<string>()
+    let maxConcurrency = 0
+    let dotCalls = 0
+
+    setupTeamRoom({
+      roster,
+      handler: async (member) => {
+        if (member.botId === 'bot_dot') {
+          dotCalls++
+          if (dotCalls === 1) {
+            return {
+              text: [
+                'I have the AT&T thread context; dispatching parallel checks across all three peers now.',
+                '',
+                '[CHECKPOINT]',
+                '[HANDOFF] ["bot_grok","bot_hark","bot_muse"]',
+                'Grok: check payoff rules.',
+                'Hark: check email confirmations.',
+                'Muse: verify billing cycle dates.'
+              ].join('\n'),
+              turnLifecycle: 'completed'
+            }
+          }
+          return {
+            text: '[FINAL]\nAll 3 peers reported in and findings are synthesized.',
+            turnLifecycle: 'completed'
+          }
+        }
+        inFlight.add(member.botId)
+        maxConcurrency = Math.max(maxConcurrency, inFlight.size)
+        try {
+          if (member.botId === 'bot_grok') return { text: await peerGates.bot_grok.promise, turnLifecycle: 'completed' }
+          if (member.botId === 'bot_hark') return { text: await peerGates.bot_hark.promise, turnLifecycle: 'completed' }
+          return { text: await peerGates.bot_muse.promise, turnLifecycle: 'completed' }
+        } finally {
+          inFlight.delete(member.botId)
+        }
+      }
+    })
+
+    // Seed room with an ongoing task and a 1-hour-old zombie background item on Muse!
+    const oneHourAgo = Date.now() - 60 * 60 * 1000
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) => ({
+        ...r,
+        brief: 'Investigate AT&T bill',
+        board: {
+          taskId: 'task_improv',
+          brief: 'Investigate AT&T bill',
+          leadBotId: 'bot_dot',
+          phase: 'executing',
+          wave: 2,
+          items: [
+            {
+              id: 'zombie_muse',
+              ownerBotId: 'bot_muse',
+              ownerName: 'Muse · Muse',
+              summary: 'Working in background (delivered, awaiting reply)',
+              status: 'background',
+              taskId: 'task_improv',
+              attemptId: 'att_zombie',
+              sessionId: 'sess_muse_old',
+              wave: 1,
+              updatedAt: oneHourAgo
+            }
+          ],
+          decisions: [],
+          openQuestions: [],
+          updatedAt: oneHourAgo
+        }
+      }))
+    }))
+
+    const runPromise = submitBrief('room_team', '@Dot check why nothing ran and finish the plan')
+
+    // All 3 peers (including Muse whose zombie background item was reaped!) must run concurrently!
+    await vi.waitFor(() => expect(inFlight.size).toBe(3))
+    expect(maxConcurrency).toBe(3)
+
+    const midBoard = useRooms.getState().rooms[0]!.board!
+    expect(midBoard.lastDispatch).toMatchObject({
+      dispatched: [
+        { botId: 'bot_grok', name: 'Grok Bot' },
+        { botId: 'bot_hark', name: 'Hark · Kush' },
+        { botId: 'bot_muse', name: 'Muse · Muse' }
+      ],
+      skipped: []
+    })
+
+    peerGates.bot_grok.resolve('Grok: payoff rules confirmed.')
+    peerGates.bot_hark.resolve('Hark: email receipts verified.')
+    peerGates.bot_muse.resolve('Muse: billing cycle dates verified.')
+
+    await runPromise
+
+    const doneRoom = useRooms.getState().rooms[0]!
+    expect(dotCalls).toBe(2)
+    expect(doneRoom.board?.phase).toBe('done')
+    expect(doneRoom.board?.items.find((i) => i.ownerBotId === 'bot_muse')?.status).toBe('done')
+    expect(doneRoom.messages.at(-1)?.final).toBe(true)
+  })
+
+  it('auto-repairs once on unresolved [HANDOFF] target with roster IDs, then dispatches cleanly', async () => {
+    const roster = makeRoster().slice(0, 3) // Dot, Muse, Hark
+    let dotCalls = 0
+    let repairPrompt = ''
+    const peerCalled: string[] = []
+
+    setupTeamRoom({
+      roster,
+      handler: async (member, msg) => {
+        if (member.botId === 'bot_dot') {
+          dotCalls++
+          if (dotCalls === 1) return '[HANDOFF] ["nonexistent_bot"]\nPlease check.'
+          if (dotCalls === 2) {
+            repairPrompt = msg.text
+            return '[HANDOFF] ["bot_muse"]\n@Muse please check.'
+          }
+          return '[FINAL]\nMuse completed the check.'
+        }
+        peerCalled.push(member.botId)
+        return 'Muse check complete.'
+      }
+    })
+
+    await submitBrief('room_team', '@Dot run check')
+
+    expect(dotCalls).toBe(3)
+    expect(repairPrompt).toContain('nonexistent_bot')
+    expect(repairPrompt).toContain('"bot_muse"')
+    expect(peerCalled).toEqual(['bot_muse'])
+    const room = useRooms.getState().rooms[0]!
+    expect(room.board?.phase).toBe('done')
+    expect(room.board?.lastDispatch?.dispatched).toEqual([{ botId: 'bot_muse', name: 'Muse' }])
+
+    // If retry STILL fails with unresolved target, set visible checkpoint + notice
+    let failCalls = 0
+    setupTeamRoom({
+      roster,
+      handler: async () => {
+        failCalls++
+        return '[HANDOFF] ["ghost_agent"]\nTry again.'
+      }
+    })
+    await submitBrief('room_team', '@Dot run failing handoff')
+    expect(failCalls).toBe(2)
+    const failedRoom = useRooms.getState().rooms[0]!
+    expect(failedRoom.board?.checkpoint?.reasons[0]).toContain('Dispatch failed: unresolved targets ghost_agent')
+    expect(failedRoom.messages.some((m) => m.notice && m.text.includes('ghost_agent'))).toBe(true)
+  })
+
+  it('reaps expired and sessionless background items on rehydration while keeping fresh session-bound background items alive, and extends expiry via touchBackgroundBoardItem', async () => {
+    const roster = makeRoster().slice(0, 3)
+    setupTeamRoom({ roster, handler: async () => '[FINAL]\nOk' })
+    const now = Date.now()
+    const expiredAt = now - BACKGROUND_ITEM_TTL_MS - 60_000
+    const freshAt = now - 60_000
+
+    const room = useRooms.getState().rooms[0]!
+    useRooms.setState({
+      rooms: [
+        {
+          ...room,
+          board: {
+            taskId: 'task_rehydrate',
+            brief: 'Background longevity test',
+            leadBotId: 'bot_dot',
+            phase: 'executing',
+            wave: 2,
+            items: [
+              {
+                id: 'expired_item',
+                ownerBotId: 'bot_muse',
+                ownerName: 'Muse',
+                summary: 'Stale background',
+                status: 'background',
+                taskId: 'task_rehydrate',
+                sessionId: 'sess_muse',
+                updatedAt: expiredAt,
+                expiresAt: now - 10_000
+              },
+              {
+                id: 'sessionless_item',
+                ownerBotId: 'bot_dot',
+                ownerName: 'Dot',
+                summary: 'No session',
+                status: 'background',
+                taskId: 'task_rehydrate',
+                updatedAt: freshAt,
+                expiresAt: now + BACKGROUND_ITEM_TTL_MS
+              },
+              {
+                id: 'fresh_item',
+                ownerBotId: 'bot_hark',
+                ownerName: 'Hark',
+                summary: 'Active background',
+                status: 'background',
+                taskId: 'task_rehydrate',
+                sessionId: 'sess_hark_live',
+                wave: 2,
+                updatedAt: freshAt,
+                expiresAt: now + 5 * 60_000
+              }
+            ],
+            decisions: [],
+            openQuestions: [],
+            updatedAt: freshAt
+          }
+        }
+      ]
+    })
+
+    expect(flushRoomPersistence()).toBe(true)
+    await useRooms.persist.rehydrate()
+
+    const restoredBoard = useRooms.getState().rooms[0]!.board!
+    expect(restoredBoard.items.find((i) => i.id === 'expired_item')).toMatchObject({
+      status: 'failed',
+      timedOut: true,
+      summary: 'Timed out in background (no reply received)'
+    })
+    expect(restoredBoard.items.find((i) => i.id === 'sessionless_item')).toMatchObject({
+      status: 'failed',
+      timedOut: true
+    })
+    expect(restoredBoard.items.find((i) => i.id === 'fresh_item')).toMatchObject({
+      status: 'background',
+      sessionId: 'sess_hark_live'
+    })
+
+    // Live heartbeat extends expiresAt on matching background item
+    const heartbeatNow = now + 120_000
+    touchBackgroundBoardItem('acc_hark', 'sess_hark_live', heartbeatNow)
+    const afterHeartbeat = useRooms.getState().rooms[0]!.board!.items.find((i) => i.id === 'fresh_item')!
+    expect(afterHeartbeat.expiresAt).toBe(heartbeatNow + BACKGROUND_ITEM_TTL_MS)
+
+    // Reap with no expired items returns exact same board reference
+    const liveBoard = useRooms.getState().rooms[0]!.board!
+    expect(reapExpiredBackgroundItems(liveBoard, heartbeatNow + 1000)).toBe(liveBoard)
+  })
+
+  it('handles peer [PASS] cleanly by marking board item skipped with passed:true and allowing Lead [FINAL]', async () => {
+    const roster = makeRoster().slice(0, 3) // Dot, Muse, Hark
+    let dotCalls = 0
+    setupTeamRoom({
+      roster,
+      handler: async (member) => {
+        if (member.botId === 'bot_dot') {
+          dotCalls++
+          if (dotCalls === 1) return '[HANDOFF] ["bot_muse", "bot_hark"]\nCheck AT&T account and billing emails.'
+          return '[FINAL]\nHark retrieved the AT&T account details; Muse passed with no access.'
+        }
+        if (member.botId === 'bot_muse') {
+          return '[PASS] No AT&T access'
+        }
+        return 'Hark: Balance is $0 and device is eligible.'
+      }
+    })
+
+    await submitBrief('room_team', '@Dot check AT&T eligibility')
+
+    const room = useRooms.getState().rooms[0]!
+    expect(dotCalls).toBe(2)
+    const museItem = room.board?.items.find((i) => i.ownerBotId === 'bot_muse')
+    expect(museItem).toMatchObject({
+      status: 'skipped',
+      passed: true,
+      summary: 'Passed: No AT&T access'
+    })
+    expect(room.messages.some((m) => m.authorBotId === 'bot_muse' && m.text === 'Passed: No AT&T access')).toBe(true)
+    expect(room.board?.phase).toBe('done')
+    expect(room.messages.at(-1)?.final).toBe(true)
   })
 })

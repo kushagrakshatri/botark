@@ -6,6 +6,7 @@ import {
   type CollabRoom,
   type RoomBoard,
   type RoomBoardCheckpoint,
+  type RoomBoardDispatchReceipt,
   type RoomBoardItem,
   type RoomBoardItemStatus,
   type RoomBoardPhase,
@@ -16,6 +17,7 @@ import { applyClaims, normalizeClaims } from './teamCoordination'
 import { roomWorkScope } from './roomWorkScope'
 
 export const MAX_LEAD_HISTORY = 32
+export const BACKGROUND_ITEM_TTL_MS = 15 * 60 * 1000
 const MAX_BOARD_ITEMS = 32
 const MAX_BOARD_DECISIONS = 24
 const MAX_BOARD_QUESTIONS = 24
@@ -369,6 +371,37 @@ export function findBackgroundBoardItems(
   )
 }
 
+/**
+ * Transitions expired `background` items to `failed` with `timedOut: true`.
+ * When `options.requireSessionId` is true (e.g. on persistence rehydration),
+ * any `background` item missing `sessionId` is also reaped because it can never
+ * correlate after a restart. Returns the original `board` reference if nothing changed.
+ */
+export function reapExpiredBackgroundItems(
+  board: RoomBoard,
+  now = Date.now(),
+  options?: { requireSessionId?: boolean }
+): RoomBoard {
+  let changed = false
+  const nextItems = board.items.map((item) => {
+    if (item.status !== 'background') return item
+    const deadline = item.expiresAt ?? item.updatedAt + BACKGROUND_ITEM_TTL_MS
+    const missingSession = Boolean(options?.requireSessionId && !item.sessionId)
+    if (deadline > now && !missingSession) return item
+    changed = true
+    const { expiresAt: _dropExpiry, ...rest } = item
+    return {
+      ...rest,
+      status: 'failed' as const,
+      timedOut: true,
+      summary: 'Timed out in background (no reply received)',
+      updatedAt: now
+    }
+  })
+  if (!changed) return board
+  return { ...board, items: nextItems, updatedAt: now }
+}
+
 export function upsertBoardItem(
   board: RoomBoard,
   patch: {
@@ -380,8 +413,14 @@ export function upsertBoardItem(
     updatedAt?: number
     taskId?: string
     attemptId?: string
+    sessionId?: string
     itemId?: string
     required?: boolean
+    wave?: number
+    startedAt?: number
+    expiresAt?: number
+    timedOut?: boolean
+    passed?: boolean
   }
 ): RoomBoard {
   const now = patch.updatedAt ?? Date.now()
@@ -401,10 +440,35 @@ export function upsertBoardItem(
         : -1
   const existing = existingIdx >= 0 ? board.items[existingIdx] : undefined
   const ids = correlationFields(board, existing, patch)
+  const resolvedRequired =
+    patch.required === false || patch.passed === true
+      ? false
+      : Boolean(patch.required || existing?.required)
+  const resolvedSessionId = optionalId(patch.sessionId) ?? existing?.sessionId
+  const resolvedWave =
+    typeof patch.wave === 'number' && Number.isFinite(patch.wave)
+      ? Math.floor(patch.wave)
+      : existing?.wave
+  const resolvedStartedAt =
+    typeof patch.startedAt === 'number' && Number.isFinite(patch.startedAt)
+      ? patch.startedAt
+      : existing?.startedAt
+  const resolvedExpiresAt =
+    patch.status === 'background'
+      ? (typeof patch.expiresAt === 'number' && Number.isFinite(patch.expiresAt)
+          ? patch.expiresAt
+          : existing?.expiresAt)
+      : undefined
+  const resolvedTimedOut =
+    patch.timedOut === true ? true : patch.timedOut === false ? undefined : patch.status === 'failed' ? existing?.timedOut : undefined
+  const resolvedPassed =
+    patch.passed === true ? true : patch.passed === false ? undefined : patch.status === 'skipped' ? existing?.passed : undefined
+
   const nextItem: RoomBoardItem =
     existing
       ? {
-          ...existing,
+          id: existing.id,
+          ownerBotId: existing.ownerBotId,
           ownerName: patch.ownerName,
           summary: cleanEntry(patch.summary, MAX_BOARD_SUMMARY_CHARS),
           status: patch.status,
@@ -414,8 +478,14 @@ export function upsertBoardItem(
               ? { artifactUrl: existing.artifactUrl }
               : {}),
           ...(ids.taskId ? { taskId: ids.taskId } : {}),
-          ...(ids.attemptId ? { attemptId: ids.attemptId } : { attemptId: undefined }),
-          ...(patch.required || existing.required ? { required: true } : {}),
+          ...(ids.attemptId ? { attemptId: ids.attemptId } : {}),
+          ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+          ...(resolvedRequired ? { required: true } : {}),
+          ...(resolvedWave !== undefined ? { wave: resolvedWave } : {}),
+          ...(resolvedStartedAt !== undefined ? { startedAt: resolvedStartedAt } : {}),
+          ...(resolvedExpiresAt !== undefined ? { expiresAt: resolvedExpiresAt } : {}),
+          ...(resolvedTimedOut ? { timedOut: true } : {}),
+          ...(resolvedPassed ? { passed: true } : {}),
           updatedAt: now
         }
       : {
@@ -426,7 +496,13 @@ export function upsertBoardItem(
           status: patch.status,
           ...(patch.artifactUrl ? { artifactUrl: patch.artifactUrl } : {}),
           ...ids,
-          ...(patch.required ? { required: true } : {}),
+          ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+          ...(resolvedRequired ? { required: true } : {}),
+          ...(resolvedWave !== undefined ? { wave: resolvedWave } : {}),
+          ...(resolvedStartedAt !== undefined ? { startedAt: resolvedStartedAt } : {}),
+          ...(resolvedExpiresAt !== undefined ? { expiresAt: resolvedExpiresAt } : {}),
+          ...(resolvedTimedOut ? { timedOut: true } : {}),
+          ...(resolvedPassed ? { passed: true } : {}),
           updatedAt: now
         }
   const items =
@@ -556,7 +632,8 @@ export function formatTeamBoardBlock(
       lines.push('Current tasks:')
       for (const item of board.items) {
         const artifact = item.artifactUrl ? ` (${item.artifactUrl})` : ''
-        lines.push(`- ${item.ownerName} (${PLAIN_STATUS_LABELS[item.status]}): ${item.summary}${artifact}`)
+        const statusLabel = item.status === 'skipped' && item.passed ? 'passed' : PLAIN_STATUS_LABELS[item.status]
+        lines.push(`- ${item.ownerName} (${statusLabel}): ${item.summary}${artifact}`)
       }
     }
     if (board.claims?.length) {
@@ -638,6 +715,18 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
           const itemTaskId = optionalId(item.taskId)
           const attemptId = optionalId(item.attemptId)
           const itemSessionId = optionalId(item.sessionId)
+          const itemWave =
+            typeof item.wave === 'number' && Number.isFinite(item.wave) && item.wave >= 1
+              ? Math.floor(item.wave)
+              : undefined
+          const startedAt =
+            typeof item.startedAt === 'number' && Number.isFinite(item.startedAt)
+              ? item.startedAt
+              : undefined
+          const expiresAt =
+            typeof item.expiresAt === 'number' && Number.isFinite(item.expiresAt)
+              ? item.expiresAt
+              : undefined
           return {
             id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : createId('item'),
             ownerBotId,
@@ -649,6 +738,11 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
             ...(attemptId ? { attemptId } : {}),
             ...(itemSessionId ? { sessionId: itemSessionId } : {}),
             ...(item.required === true ? { required: true } : {}),
+            ...(itemWave !== undefined ? { wave: itemWave } : {}),
+            ...(startedAt !== undefined ? { startedAt } : {}),
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
+            ...(item.timedOut === true ? { timedOut: true } : {}),
+            ...(item.passed === true ? { passed: true } : {}),
             updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : updatedAt
           }
         })
@@ -680,6 +774,7 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
         .map((n) => cleanEntry(n, MAX_BOARD_ENTRY_CHARS))
         .slice(0, 8)
     : undefined
+  const lastDispatch = normalizeDispatchReceipt(rec.lastDispatch)
 
   return {
     taskId,
@@ -694,7 +789,53 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
     ...(checkpoint ? { checkpoint } : {}),
     ...(resumeDispatch ? { resumeDispatch } : {}),
     ...(verificationNotes && verificationNotes.length > 0 ? { verificationNotes } : {}),
+    ...(lastDispatch ? { lastDispatch } : {}),
     updatedAt
+  }
+}
+
+function normalizeDispatchReceipt(raw: unknown): RoomBoardDispatchReceipt | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const rec = raw as Record<string, unknown>
+  const wave =
+    typeof rec.wave === 'number' && Number.isFinite(rec.wave) && rec.wave >= 1
+      ? Math.floor(rec.wave)
+      : undefined
+  const at = typeof rec.at === 'number' && Number.isFinite(rec.at) ? rec.at : undefined
+  if (wave === undefined || at === undefined) return undefined
+  const dispatched = Array.isArray(rec.dispatched)
+    ? rec.dispatched
+        .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object' && !Array.isArray(d)))
+        .map((d) => ({
+          botId: typeof d.botId === 'string' ? d.botId.trim() : '',
+          name: typeof d.name === 'string' ? d.name.trim() : ''
+        }))
+        .filter((d) => Boolean(d.botId && d.name))
+        .slice(0, 16)
+    : []
+  const skipped = Array.isArray(rec.skipped)
+    ? rec.skipped
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object' && !Array.isArray(s)))
+        .map((s) => ({
+          botId: typeof s.botId === 'string' ? s.botId.trim() : '',
+          name: typeof s.name === 'string' ? s.name.trim() : '',
+          reason: typeof s.reason === 'string' ? cleanEntry(s.reason, MAX_BOARD_ENTRY_CHARS) : ''
+        }))
+        .filter((s) => Boolean(s.botId && s.name && s.reason))
+        .slice(0, 16)
+    : []
+  const unresolved = Array.isArray(rec.unresolved)
+    ? rec.unresolved
+        .filter((u): u is string => typeof u === 'string' && Boolean(u.trim()))
+        .map((u) => cleanEntry(u, MAX_BOARD_ENTRY_CHARS))
+        .slice(0, 16)
+    : undefined
+  return {
+    wave,
+    at,
+    dispatched,
+    skipped,
+    ...(unresolved && unresolved.length > 0 ? { unresolved } : {})
   }
 }
 
@@ -753,7 +894,7 @@ export function evaluateFinalGate(board: RoomBoard, leadBotId: string, finalText
   for (const item of board.items) {
     if (item.status === 'done') continue
     if (item.status === 'skipped') {
-      if (item.required) reasons.push(`${item.ownerName} was assigned work but was offline`)
+      if (item.required && !item.passed) reasons.push(`${item.ownerName} was assigned work but was offline`)
       continue
     }
     if (item.status === 'running' && item.ownerBotId === leadBotId) continue
