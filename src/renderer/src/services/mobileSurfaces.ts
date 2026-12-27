@@ -8,23 +8,39 @@ import {
   type HarkWeatherCard
 } from '@shared/harkHomeCards'
 import { harkProjects } from '@shared/harkProjects'
-import type { HarkRpcRequest, MuseConnectorView, MuseFileEntryView, MuseSchedule } from '@shared/ipc'
+import type {
+  DotRpcRequest,
+  GrokRpcRequest,
+  HarkRpcRequest,
+  MuseConnectorView,
+  MuseFileEntryView,
+  MuseSchedule
+} from '@shared/ipc'
 import {
   isMobileSurfaceSection,
   MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS,
   MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES,
   MOBILE_SURFACE_INLINE_TEXT_MAX_BYTES,
   MOBILE_SURFACE_WIDGET_HTML_MAX_BYTES,
+  validateMobileDotGoalInput,
   validateMobileExecuteIdeaCardInput,
+  validateMobileGrokScheduleToggleInput,
   validateMobileHarkCardActionInput,
   validateMobileHarkPanelAppInput,
+  validateMobileMuseFeedActionInput,
   validateMobileSurfaceFilePreviewInput,
+  type MobileDotGoalCommand,
+  type MobileDotGoalResult,
   type MobileExecuteIdeaCardCommand,
   type MobileExecuteIdeaCardResult,
+  type MobileGrokScheduleToggleCommand,
+  type MobileGrokScheduleToggleResult,
   type MobileHarkCardActionCommand,
   type MobileHarkCardActionResult,
   type MobileHarkPanelAppCommand,
   type MobileHarkPanelAppResult,
+  type MobileMuseFeedActionCommand,
+  type MobileMuseFeedActionResult,
   type MobileSurfaceFilePreviewCommand,
   type MobileSurfaceFilePreviewKind,
   type MobileSurfaceFilePreviewResult,
@@ -40,8 +56,10 @@ import { asObj, str } from '@shared/parse'
 import type { ScheduleItem } from '@shared/schedules'
 import { toWellFormedText } from '@shared/transcriptExport'
 import { selectConnectedAgentSurfaces, type ConnectedAgentSurface } from '@/components/canvas/canvasView'
+import { parseMuseFeedPrompt, parseMuseFeedResponse } from '@/components/muse/FeedSection'
 import { ideaCardExecuteFailure, parseIdeaCards } from '@/components/muse/IdeaCardsSection'
 import { parseMemoryMarkdownToHits } from '@/components/muse/MemorySection'
+import { extractMuseSpaceHtml, parseMuseSpacesResponse } from '@/components/muse/SpacesSection'
 import { getBridge } from '@/lib/bridge'
 import { cleanSidebarError } from '@/lib/sidebarCompat'
 import { stripFinalPrefix } from '@/rooms/model'
@@ -134,6 +152,34 @@ async function callHarkRpc(
   return res.data
 }
 
+async function callGrokRpc(
+  request: GrokRpcRequest,
+  timeoutMs: number,
+  label: string
+): Promise<unknown> {
+  const grok = getBridge()?.grok
+  if (!grok?.rpc) throw new Error('Grok IPC unavailable')
+  const res = await withTimeout(grok.rpc(request), timeoutMs, label)
+  if (!res || typeof res !== 'object' || !res.ok) {
+    throw new Error((res as { message?: string } | null)?.message || 'Grok request failed')
+  }
+  return res.data
+}
+
+async function callDotRpc(
+  request: DotRpcRequest,
+  timeoutMs: number,
+  label: string
+): Promise<unknown> {
+  const dot = getBridge()?.dot
+  if (!dot?.rpc) throw new Error('Dot IPC unavailable')
+  const res = await withTimeout(dot.rpc(request), timeoutMs, label)
+  if (!res || typeof res !== 'object' || !res.ok) {
+    throw new Error((res as { message?: string } | null)?.message || 'Dot request failed')
+  }
+  return res.data
+}
+
 function formatScheduleSpec(item: ScheduleItem): string {
   const spec = item.schedule
   switch (spec.kind) {
@@ -191,10 +237,12 @@ function resolveSurfaceTargets(
 function runProviderGroups(
   baseKey: string,
   title: string,
-  provider: 'hark' | 'muse',
+  provider: MobileSurfaceProvider,
   surfaces: readonly ConnectedAgentSurface[],
-  loader: (surface: ConnectedAgentSurface) => Promise<MobileSurfaceItem[]>
+  loader: (surface: ConnectedAgentSurface) => Promise<MobileSurfaceItem[]>,
+  options?: { omitWhenUnconfigured?: boolean }
 ): Promise<MobileSurfaceGroup>[] {
+  if (options?.omitWhenUnconfigured && surfaces.length === 0) return []
   const { online, fallbackOffline } = resolveSurfaceTargets(surfaces)
   if (online.length === 0) {
     return [
@@ -1100,6 +1148,692 @@ async function fetchHarkConnectorItems(
   return items
 }
 
+async function fetchMuseFeedItems(
+  surface: ConnectedAgentSurface,
+  timeoutMs: number
+): Promise<MobileSurfaceItem[]> {
+  const muse = getBridge()?.muse
+  if (!muse?.rpc) throw new Error('Muse IPC unavailable')
+  const [feedRaw, promptRaw] = await Promise.all([
+    withTimeout(
+      muse.rpc({ accountId: surface.accountId, method: 'feed.list', params: {} }),
+      timeoutMs,
+      'Muse feed'
+    ),
+    withTimeout(
+      muse.rpc({ accountId: surface.accountId, method: 'feed.prompt.get', params: {} }),
+      timeoutMs,
+      'Muse feed prompt'
+    ).catch(() => null)
+  ])
+
+  const units = parseMuseFeedResponse(feedRaw)
+  const feedPrompt = cleanOptionalText(parseMuseFeedPrompt(promptRaw), MAX_BODY_CHARS)
+
+  const items: MobileSurfaceItem[] = units.map((unit): MobileSurfaceItem => {
+    const title = cleanText(unit.title, MAX_TITLE_CHARS) || unit.id
+    const source = cleanOptionalText(unit.source, MAX_BADGE_CHARS)
+    const body = cleanOptionalText(unit.summary, MAX_BODY_CHARS)
+    const url = sanitizePublicUrl(unit.url)
+    const reaction = cleanOptionalText(unit.reaction, MAX_STATUS_CHARS)
+    const mediaHandle = cleanOptionalText(unit.mediaHandle, 256)
+    return {
+      id: cleanText(unit.id, 128),
+      title,
+      ...(source ? { subtitle: source, badge: source } : {}),
+      ...(body ? { body } : {}),
+      ...(reaction ? { status: reaction } : {}),
+      ...(url ? { url } : {}),
+      ...(unit.updatedAtMs !== undefined ? { updatedAt: unit.updatedAtMs } : {}),
+      cardKind: 'feed_unit',
+      provider: 'muse',
+      accountId: surface.accountId,
+      botId: surface.botId,
+      actionKind: url ? 'open_url' : 'open_bot',
+      feedMeta: {
+        unitId: cleanText(unit.id, 128),
+        ...(source ? { source } : {}),
+        ...(mediaHandle ? { mediaHandle } : {}),
+        ...(reaction ? { reaction } : {}),
+        ...(feedPrompt ? { prompt: feedPrompt } : {})
+      }
+    }
+  })
+
+  if (items.length === 0 && feedPrompt) {
+    items.push({
+      id: 'feed_prompt',
+      title: 'Feed Prompt',
+      body: feedPrompt,
+      badge: 'prompt',
+      cardKind: 'feed_unit',
+      provider: 'muse',
+      accountId: surface.accountId,
+      botId: surface.botId,
+      actionKind: 'open_bot',
+      feedMeta: {
+        unitId: 'feed_prompt',
+        prompt: feedPrompt
+      }
+    })
+  }
+
+  return items
+}
+
+async function fetchMuseSpaceItems(
+  surface: ConnectedAgentSurface,
+  timeoutMs: number
+): Promise<MobileSurfaceItem[]> {
+  const muse = getBridge()?.muse
+  if (!muse?.rpc) throw new Error('Muse IPC unavailable')
+  const raw = await withTimeout(
+    muse.rpc({ accountId: surface.accountId, method: 'spaces.list', params: {} }),
+    timeoutMs,
+    'Muse spaces'
+  )
+  const spaces = parseMuseSpacesResponse(raw)
+  return spaces.map((space): MobileSurfaceItem => {
+    const title = cleanText(space.title, MAX_TITLE_CHARS) || space.slug
+    const subtitle = cleanOptionalText(space.description, MAX_SUBTITLE_CHARS)
+    const safeFileName = title.toLowerCase().endsWith('.html') ? title : `${title}.html`
+    return {
+      id: cleanText(space.slug, 128),
+      title,
+      ...(subtitle ? { subtitle } : {}),
+      badge: 'space',
+      cardKind: 'space',
+      ...(space.updatedAtMs !== undefined ? { updatedAt: space.updatedAtMs } : {}),
+      provider: 'muse',
+      accountId: surface.accountId,
+      botId: surface.botId,
+      actionKind: 'preview_file',
+      fileRef: {
+        path: `muse-space://${encodeURIComponent(space.slug)}`,
+        name: safeFileName,
+        mimeType: 'text/html'
+      }
+    }
+  })
+}
+
+async function resolveGrokAgentId(
+  surface: ConnectedAgentSurface,
+  timeoutMs: number
+): Promise<string | undefined> {
+  if (surface.agentId) return surface.agentId
+  const botAgentId = useBotStore
+    .getState()
+    .bots.find(
+      (b) =>
+        b.platformId === 'grok' &&
+        (b.activeAccountId === surface.accountId || b.accountIds.includes(surface.accountId)) &&
+        b.selectedAgentId
+    )?.selectedAgentId
+  if (botAgentId) return botAgentId
+  try {
+    const raw = await callGrokRpc(
+      { accountId: surface.accountId, op: 'call', method: 'ListGrokBotAgents', params: {} },
+      timeoutMs,
+      'Grok agents'
+    )
+    const list = Array.isArray(asObj(raw)?.['agents']) ? (asObj(raw)!['agents'] as unknown[]) : []
+    for (const row of list) {
+      const o = asObj(row)
+      const id = str(o?.['agentId'] ?? o?.['agent_id'] ?? o?.['id']).trim()
+      if (id) return id
+    }
+  } catch {
+    /* ignore */
+  }
+  return undefined
+}
+
+async function fetchGrokScheduleItems(
+  surface: ConnectedAgentSurface,
+  timeoutMs: number
+): Promise<MobileSurfaceItem[]> {
+  const agentId = await resolveGrokAgentId(surface, timeoutMs)
+  if (!agentId) return []
+  const [autoRaw, routineRaw] = await Promise.all([
+    callGrokRpc(
+      {
+        accountId: surface.accountId,
+        op: 'call',
+        method: 'ListGrokBotAgentAutomations',
+        params: { agent_id: agentId }
+      },
+      timeoutMs,
+      'Grok automations'
+    ).catch(() => null),
+    callGrokRpc(
+      {
+        accountId: surface.accountId,
+        op: 'call',
+        method: 'ListGrokBotAgentRoutines',
+        params: { agent_id: agentId }
+      },
+      timeoutMs,
+      'Grok routines'
+    ).catch(() => null)
+  ])
+
+  const list = Array.isArray(asObj(autoRaw)?.['automations'])
+    ? (asObj(autoRaw)!['automations'] as unknown[])
+    : []
+  const routines = Array.isArray(asObj(routineRaw)?.['routines'])
+    ? (asObj(routineRaw)!['routines'] as unknown[])
+    : []
+
+  const items: MobileSurfaceItem[] = []
+  const seen = new Set<string>()
+
+  for (const item of list) {
+    const row = asObj(item) || {}
+    let rec = row
+    if (typeof row['recordJson'] === 'string' || typeof row['record_json'] === 'string') {
+      try {
+        rec = {
+          ...row,
+          ...(JSON.parse(str(row['recordJson'] ?? row['record_json'])) as Record<string, unknown>)
+        }
+      } catch {
+        /* ignore malformed recordJson */
+      }
+    }
+    const id = cleanText(str(rec['id'] ?? row['automationId'] ?? row['automation_id']), 128)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const title = cleanText(str(rec['name'] ?? rec['title'] ?? id), MAX_TITLE_CHARS) || id
+    const subtitle = cleanOptionalText(
+      str(rec['triggerDescription'] ?? rec['schedule'] ?? 'Scheduled'),
+      MAX_SUBTITLE_CHARS
+    )
+    const body = cleanOptionalText(str(rec['prompt']), MAX_BODY_CHARS)
+    const isEnabled = rec['isEnabled'] !== false && rec['is_enabled'] !== false
+    items.push({
+      id,
+      title,
+      ...(subtitle ? { subtitle } : {}),
+      ...(body ? { body } : {}),
+      status: isEnabled ? 'active' : 'paused',
+      badge: 'automation',
+      cardKind: 'schedule',
+      provider: 'grok',
+      accountId: surface.accountId,
+      botId: surface.botId,
+      actionKind: 'open_bot',
+      scheduleMeta: {
+        agentId,
+        automationId: id,
+        isRoutine: false
+      }
+    })
+  }
+
+  for (const r of routines) {
+    const row = asObj(r) || {}
+    const id = cleanText(str(row['automationId'] ?? row['automation_id'] ?? row['id']), 128)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const title = cleanText(str(row['name'] ?? row['title'] ?? id), MAX_TITLE_CHARS) || id
+    const subtitle = cleanOptionalText(
+      str(row['scheduleDescription'] ?? row['schedule'] ?? 'Routine'),
+      MAX_SUBTITLE_CHARS
+    )
+    const isEnabled = row['isEnabled'] !== false && row['is_enabled'] !== false
+    items.push({
+      id,
+      title,
+      ...(subtitle ? { subtitle } : {}),
+      status: isEnabled ? 'active' : 'paused',
+      badge: 'routine',
+      cardKind: 'schedule',
+      provider: 'grok',
+      accountId: surface.accountId,
+      botId: surface.botId,
+      actionKind: 'open_bot',
+      scheduleMeta: {
+        agentId,
+        automationId: id,
+        isRoutine: true
+      }
+    })
+  }
+
+  return items
+}
+
+async function fetchGrokFileItems(
+  surface: ConnectedAgentSurface,
+  timeoutMs: number
+): Promise<MobileSurfaceItem[]> {
+  const agentId = await resolveGrokAgentId(surface, timeoutMs)
+  if (!agentId) return []
+  const [aRaw, uRaw, dRaw] = await Promise.all([
+    callGrokRpc(
+      {
+        accountId: surface.accountId,
+        op: 'call',
+        method: 'ListGrokBotAgentFiles',
+        params: { agent_id: agentId, page_token: '' }
+      },
+      timeoutMs,
+      'Grok agent files'
+    ).catch(() => null),
+    callGrokRpc(
+      {
+        accountId: surface.accountId,
+        op: 'call',
+        method: 'ListGrokBotUserStoreFiles',
+        params: { agent_id: agentId }
+      },
+      timeoutMs,
+      'Grok user store files'
+    ).catch(() => null),
+    callGrokRpc(
+      {
+        accountId: surface.accountId,
+        op: 'call',
+        method: 'ListGrokBotLibraryDocs',
+        params: { agent_id: agentId }
+      },
+      timeoutMs,
+      'Grok library docs'
+    ).catch(() => null)
+  ])
+
+  const aList = Array.isArray(asObj(aRaw)?.['files']) ? (asObj(aRaw)!['files'] as unknown[]) : []
+  const uList = Array.isArray(asObj(uRaw)?.['files']) ? (asObj(uRaw)!['files'] as unknown[]) : []
+  const dList = Array.isArray(asObj(dRaw)?.['docs']) ? (asObj(dRaw)!['docs'] as unknown[]) : []
+
+  const items: MobileSurfaceItem[] = []
+  const seen = new Set<string>()
+
+  for (const row of [...aList, ...uList]) {
+    const r = asObj(row)
+    if (!r) continue
+    const rawName = str(r['name'] ?? r['path']).trim()
+    const rawPath = str(r['path'] ?? r['name']).trim()
+    if (!rawName || !rawPath) continue
+    const id = cleanText(`file:${rawPath}`, 128)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const sizeBytes = Number(r['sizeBytes'] ?? r['size_bytes'] ?? 0)
+    const mimeType = cleanOptionalText(str(r['mimeType'] ?? r['contentType'] ?? r['content_type']), 128)
+    const title = cleanText(rawName, MAX_TITLE_CHARS) || rawName
+    const subtitle = cleanOptionalText(
+      [sizeBytes > 0 ? formatBytes(sizeBytes) : '', mimeType, rawPath !== rawName ? rawPath : '']
+        .filter(Boolean)
+        .join(' · '),
+      MAX_SUBTITLE_CHARS
+    )
+    items.push({
+      id,
+      title,
+      ...(subtitle ? { subtitle } : {}),
+      ...(mimeType ? { badge: mimeType } : { badge: 'file' }),
+      cardKind: 'file',
+      provider: 'grok',
+      accountId: surface.accountId,
+      botId: surface.botId,
+      actionKind: 'preview_file',
+      fileRef: {
+        path: rawPath,
+        agentId,
+        name: title,
+        ...(mimeType ? { mimeType } : {})
+      }
+    })
+  }
+
+  for (const doc of dList) {
+    const r = asObj(doc)
+    if (!r) continue
+    const storeId = str(r['storeId'] ?? r['store_id']).trim()
+    const docPath = str(r['relativePath'] ?? r['relative_path'] ?? r['documentId'] ?? r['id']).trim()
+    if (!storeId || !docPath) continue
+    const storeRef = `grokstore://${storeId}/${docPath}`
+    const id = cleanText(`doc:${storeId}:${docPath}`, 128)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const title = cleanText(str(r['title'] ?? docPath), MAX_TITLE_CHARS) || docPath
+    const mimeType = docPath.toLowerCase().endsWith('.html') ? 'text/html' : 'text/markdown'
+    items.push({
+      id,
+      title,
+      subtitle: cleanOptionalText(docPath, MAX_SUBTITLE_CHARS),
+      badge: 'doc',
+      cardKind: 'artifact',
+      provider: 'grok',
+      accountId: surface.accountId,
+      botId: surface.botId,
+      actionKind: 'preview_file',
+      fileRef: {
+        path: storeRef,
+        agentId,
+        name: title,
+        mimeType
+      }
+    })
+  }
+
+  return items
+}
+
+async function fetchGrokMemoryItems(
+  surface: ConnectedAgentSurface,
+  timeoutMs: number
+): Promise<MobileSurfaceItem[]> {
+  const agentId = await resolveGrokAgentId(surface, timeoutMs)
+  if (!agentId) return []
+  const raw = await callGrokRpc(
+    {
+      accountId: surface.accountId,
+      op: 'call',
+      method: 'ListGrokBotUserBotMemories',
+      params: { agent_id: agentId }
+    },
+    timeoutMs,
+    'Grok memories'
+  )
+  const list = Array.isArray(asObj(raw)?.['memories']) ? (asObj(raw)!['memories'] as unknown[]) : []
+  const items: MobileSurfaceItem[] = []
+  for (let idx = 0; idx < list.length; idx++) {
+    const r = asObj(list[idx])
+    if (!r) continue
+    const text = cleanText(str(r['text'] ?? r['content']), MAX_BODY_CHARS)
+    if (!text) continue
+    const id = cleanText(str(r['factId'] ?? r['fact_id'] ?? idx), 128) || String(idx)
+    items.push({
+      id,
+      title: cleanText(text, MAX_TITLE_CHARS),
+      body: text,
+      cardKind: 'memory',
+      provider: 'grok',
+      accountId: surface.accountId,
+      botId: surface.botId,
+      actionKind: 'open_bot'
+    })
+  }
+  return items
+}
+
+async function fetchGrokSkillItems(
+  surface: ConnectedAgentSurface,
+  timeoutMs: number
+): Promise<MobileSurfaceItem[]> {
+  const agentId = await resolveGrokAgentId(surface, timeoutMs)
+  if (!agentId) return []
+  const raw = await callGrokRpc(
+    {
+      accountId: surface.accountId,
+      op: 'call',
+      method: 'ListGrokBotAgentSkills',
+      params: { agent_id: agentId }
+    },
+    timeoutMs,
+    'Grok skills'
+  )
+  const list = Array.isArray(asObj(raw)?.['skills']) ? (asObj(raw)!['skills'] as unknown[]) : []
+  const items: MobileSurfaceItem[] = []
+  for (let idx = 0; idx < list.length; idx++) {
+    const r = asObj(list[idx])
+    if (!r) continue
+    const name = cleanText(str(r['name'] ?? r['id']), MAX_TITLE_CHARS)
+    if (!name) continue
+    const subtitle = cleanOptionalText(str(r['description']), MAX_SUBTITLE_CHARS)
+    const body = cleanOptionalText(str(r['body'] ?? r['content']), MAX_BODY_CHARS)
+    items.push({
+      id: cleanText(str(r['id'] ?? name ?? idx), 128) || name,
+      title: name,
+      ...(subtitle ? { subtitle } : {}),
+      ...(body ? { body } : {}),
+      status: 'enabled',
+      cardKind: 'skill',
+      provider: 'grok',
+      accountId: surface.accountId,
+      botId: surface.botId,
+      actionKind: 'open_bot'
+    })
+  }
+  return items
+}
+
+async function fetchGrokConnectorItems(
+  surface: ConnectedAgentSurface,
+  timeoutMs: number
+): Promise<MobileSurfaceItem[]> {
+  const [mcpRes, mailRes] = await Promise.allSettled([
+    callGrokRpc(
+      { accountId: surface.accountId, op: 'call', method: 'GetGrokBotUserMcpSettings', params: {} },
+      timeoutMs,
+      'Grok MCP settings'
+    ),
+    callGrokRpc(
+      {
+        accountId: surface.accountId,
+        op: 'call',
+        method: 'ListGrokBotEmailThreads',
+        params: { limit: 8 }
+      },
+      timeoutMs,
+      'Grok mailbox threads'
+    )
+  ])
+
+  const items: MobileSurfaceItem[] = []
+
+  if (mcpRes.status === 'fulfilled') {
+    const topObj = asObj(mcpRes.value)
+    const settings = asObj(topObj?.['settings']) ?? topObj
+    if (settings) {
+      const entries = Object.entries(settings)
+      if (entries.length === 0) {
+        items.push({
+          id: 'grok_mcp_default',
+          title: 'Cloud MCP Settings',
+          subtitle: 'Default MCP enabled',
+          status: 'connected',
+          badge: 'MCP',
+          cardKind: 'connector',
+          provider: 'grok',
+          accountId: surface.accountId,
+          botId: surface.botId,
+          actionKind: 'open_bot'
+        })
+      } else {
+        for (const [key, val] of entries.slice(0, 12)) {
+          const title = cleanText(key, MAX_TITLE_CHARS)
+          if (!title) continue
+          const enabled =
+            typeof val === 'boolean'
+              ? val
+              : asObj(val)?.['enabled'] !== false && asObj(val)?.['disabled'] !== true
+          const detail = asObj(val)
+            ? cleanOptionalText(
+                str(asObj(val)!['url'] ?? asObj(val)!['endpoint'] ?? asObj(val)!['command']),
+                MAX_SUBTITLE_CHARS
+              )
+            : undefined
+          items.push({
+            id: cleanText(`mcp:${key}`, 128),
+            title,
+            ...(detail ? { subtitle: detail } : {}),
+            status: enabled ? 'connected' : 'disconnected',
+            badge: 'MCP',
+            cardKind: 'connector',
+            provider: 'grok',
+            accountId: surface.accountId,
+            botId: surface.botId,
+            actionKind: 'open_bot'
+          })
+        }
+      }
+    }
+  }
+
+  if (mailRes.status === 'fulfilled') {
+    const threads = Array.isArray(asObj(mailRes.value)?.['threads'])
+      ? (asObj(mailRes.value)!['threads'] as unknown[])
+      : []
+    for (let i = 0; i < threads.length; i++) {
+      const r = asObj(threads[i])
+      if (!r) continue
+      const id = cleanText(str(r['threadId'] ?? r['thread_id'] ?? i), 128)
+      const subject = cleanText(str(r['subject'] ?? r['snippet'] ?? 'Email Thread'), MAX_TITLE_CHARS)
+      if (!id || !subject) continue
+      const snippet = cleanOptionalText(str(r['snippet']), MAX_SUBTITLE_CHARS)
+      items.push({
+        id: `mail:${id}`,
+        title: subject,
+        ...(snippet && snippet !== subject ? { subtitle: snippet } : {}),
+        status: 'connected',
+        badge: 'Mailbox',
+        cardKind: 'connector',
+        provider: 'grok',
+        accountId: surface.accountId,
+        botId: surface.botId,
+        actionKind: 'open_bot'
+      })
+    }
+  }
+
+  if (items.length === 0 && mcpRes.status === 'rejected' && mailRes.status === 'rejected') {
+    throw mcpRes.reason
+  }
+
+  return items
+}
+
+async function fetchDotGoalItems(
+  surface: ConnectedAgentSurface,
+  timeoutMs: number
+): Promise<MobileSurfaceItem[]> {
+  const raw = await callDotRpc(
+    { accountId: surface.accountId, op: 'getGoal' },
+    timeoutMs,
+    'Dot goal'
+  )
+  const o = asObj(raw) || {}
+  const goal = cleanText(str(o['goal'] ?? o['text'] ?? ''), MAX_BODY_CHARS)
+  if (!goal) return []
+  return [
+    {
+      id: 'dot_goal',
+      title: cleanText(goal, MAX_TITLE_CHARS),
+      body: goal,
+      status: 'active',
+      badge: 'Goal',
+      cardKind: 'goal',
+      provider: 'dot',
+      accountId: surface.accountId,
+      botId: surface.botId,
+      actionKind: 'open_bot'
+    }
+  ]
+}
+
+async function fetchDotFileItems(
+  surface: ConnectedAgentSurface,
+  timeoutMs: number
+): Promise<MobileSurfaceItem[]> {
+  const raw = await callDotRpc(
+    { accountId: surface.accountId, op: 'listLibrary', limit: 25 },
+    timeoutMs,
+    'Dot library'
+  )
+  const o = asObj(raw) || {}
+  const list =
+    (Array.isArray(o['items']) && o['items']) ||
+    (Array.isArray(o['nodes']) && o['nodes']) ||
+    (Array.isArray(raw) ? raw : [])
+  const items: MobileSurfaceItem[] = []
+  for (let idx = 0; idx < list.length; idx++) {
+    const r = asObj(list[idx])
+    if (!r) continue
+    const id = cleanText(str(r['id'] ?? r['page_id'] ?? r['node_id'] ?? idx), 128)
+    if (!id) continue
+    const title = cleanText(str(r['title'] ?? r['name'] ?? 'Untitled Page'), MAX_TITLE_CHARS) || 'Untitled Page'
+    const kind = cleanOptionalText(str(r['node_type'] ?? r['type'] ?? r['layout'] ?? 'page'), MAX_BADGE_CHARS)
+    const mimeType = cleanOptionalText(str(r['mime_type'] ?? r['mimeType']), 128)
+    const isFile = id.startsWith('file_') || id.startsWith('libfile_') || kind === 'file'
+    const updatedStr = str(r['updated_at'] ?? r['updatedAt'])
+    const updatedAt = updatedStr ? Date.parse(updatedStr) : Number.NaN
+    items.push({
+      id,
+      title,
+      ...(kind ? { subtitle: kind, badge: kind } : {}),
+      ...(Number.isFinite(updatedAt) ? { updatedAt } : {}),
+      cardKind: isFile ? 'file' : 'page',
+      provider: 'dot',
+      accountId: surface.accountId,
+      botId: surface.botId,
+      actionKind: 'preview_file',
+      fileRef: {
+        path: id,
+        artifactId: id,
+        name: title,
+        ...(mimeType ? { mimeType } : {})
+      }
+    })
+  }
+  return items
+}
+
+async function fetchDotMemoryItems(
+  surface: ConnectedAgentSurface,
+  timeoutMs: number
+): Promise<MobileSurfaceItem[]> {
+  const raw = await callDotRpc(
+    { accountId: surface.accountId, op: 'exportMemory', mode: 'fast' },
+    timeoutMs,
+    'Dot memory'
+  )
+  const o = asObj(raw) || {}
+  const markdown = typeof o['markdown'] === 'string' ? o['markdown'] : typeof raw === 'string' ? raw : ''
+  const hits = markdown ? parseMemoryMarkdownToHits('Dot Memory', markdown) : []
+  if (hits.length > 0) {
+    return hits.slice(0, MAX_SURFACE_ITEMS_PER_GROUP).map((hit): MobileSurfaceItem => {
+      const body = cleanOptionalText(hit.snippet, MAX_BODY_CHARS)
+      return {
+        id: cleanText(hit.id, 128),
+        title: cleanText(hit.title, MAX_TITLE_CHARS) || hit.id,
+        ...(body ? { body } : {}),
+        cardKind: 'memory',
+        provider: 'dot',
+        accountId: surface.accountId,
+        botId: surface.botId,
+        actionKind: 'open_bot'
+      }
+    })
+  }
+  const arr =
+    (Array.isArray(o['memories']) && o['memories']) ||
+    (Array.isArray(o['items']) && o['items']) ||
+    []
+  const items: MobileSurfaceItem[] = []
+  for (let idx = 0; idx < arr.length; idx++) {
+    const row = asObj(arr[idx])
+    const text = cleanText(
+      typeof arr[idx] === 'string' ? arr[idx] : str(row?.['text'] ?? row?.['content'] ?? row?.['fact']),
+      MAX_BODY_CHARS
+    )
+    if (!text) continue
+    items.push({
+      id: cleanText(str(row?.['id'] ?? `dot_mem_${idx}`), 128),
+      title: cleanText(text, MAX_TITLE_CHARS),
+      body: text,
+      cardKind: 'memory',
+      provider: 'dot',
+      accountId: surface.accountId,
+      botId: surface.botId,
+      actionKind: 'open_bot'
+    })
+  }
+  return items
+}
+
 async function settleGroups(tasks: readonly Promise<MobileSurfaceGroup>[]): Promise<MobileSurfaceGroup[]> {
   const settled = await Promise.allSettled(tasks)
   const out: MobileSurfaceGroup[] = []
@@ -1115,7 +1849,7 @@ export interface FetchMobileSurfacesOptions {
 
 /**
  * Collects normalized, secret-free desktop Workspace surface data across
- * BotArk, Hark, and Muse for authenticated mobile companion clients.
+ * BotArk, Hark, Muse, Grok Bot, and Dot for authenticated mobile companion clients.
  */
 export async function fetchMobileSurfaces(
   section: MobileSurfaceSection = 'all',
@@ -1127,9 +1861,17 @@ export async function fetchMobileSurfaces(
   const surfaces = selectConnectedAgentSurfaces(bots, accounts)
 
   const wantHome = requested === 'all' || requested === 'home'
+  const wantFeed = requested === 'all' || requested === 'feed'
   const wantSchedules = requested === 'all' || requested === 'schedules'
   const wantFiles = requested === 'all' || requested === 'files'
   const wantMemory = requested === 'all' || requested === 'memory'
+
+  const sharedMuseIdeaTasks =
+    wantHome || wantFeed
+      ? runProviderGroups('muse_ideas', 'Muse Ideas', 'muse', surfaces.muse, (s) =>
+          fetchMuseIdeaItems(s, timeoutMs)
+        )
+      : []
 
   const homeTasks: Promise<MobileSurfaceGroup>[] = wantHome
     ? [
@@ -1139,12 +1881,27 @@ export async function fetchMobileSurfaces(
         ...runProviderGroups('hark_projects', 'Hark Projects', 'hark', surfaces.hark, (s) =>
           fetchHarkProjectItems(s, timeoutMs)
         ),
-        ...runProviderGroups('muse_ideas', 'Muse Ideas', 'muse', surfaces.muse, (s) =>
-          fetchMuseIdeaItems(s, timeoutMs)
-        ),
+        ...sharedMuseIdeaTasks,
         ...runProviderGroups('muse_goals', 'Muse Goals', 'muse', surfaces.muse, (s) =>
           fetchMuseGoalItems(s, timeoutMs)
+        ),
+        ...runProviderGroups(
+          'dot_goal',
+          'Dot Goal',
+          'dot',
+          surfaces.dot,
+          (s) => fetchDotGoalItems(s, timeoutMs),
+          { omitWhenUnconfigured: true }
         )
+      ]
+    : []
+
+  const feedTasks: Promise<MobileSurfaceGroup>[] = wantFeed
+    ? [
+        ...runProviderGroups('muse_feed', 'Muse Feed', 'muse', surfaces.muse, (s) =>
+          fetchMuseFeedItems(s, timeoutMs)
+        ),
+        ...sharedMuseIdeaTasks
       ]
     : []
 
@@ -1156,6 +1913,14 @@ export async function fetchMobileSurfaces(
         ),
         ...runProviderGroups('muse_schedules', 'Muse Schedules', 'muse', surfaces.muse, (s) =>
           fetchMuseScheduleItems(s, timeoutMs)
+        ),
+        ...runProviderGroups(
+          'grok_schedules',
+          'Grok Scheduled Tasks',
+          'grok',
+          surfaces.grok,
+          (s) => fetchGrokScheduleItems(s, timeoutMs),
+          { omitWhenUnconfigured: true }
         )
       ]
     : []
@@ -1168,6 +1933,25 @@ export async function fetchMobileSurfaces(
         ),
         ...runProviderGroups('muse_files', 'Muse Files', 'muse', surfaces.muse, (s) =>
           fetchMuseFileItems(s, timeoutMs)
+        ),
+        ...runProviderGroups('muse_spaces', 'Muse Spaces', 'muse', surfaces.muse, (s) =>
+          fetchMuseSpaceItems(s, timeoutMs)
+        ),
+        ...runProviderGroups(
+          'grok_files',
+          'Grok Documents & Files',
+          'grok',
+          surfaces.grok,
+          (s) => fetchGrokFileItems(s, timeoutMs),
+          { omitWhenUnconfigured: true }
+        ),
+        ...runProviderGroups(
+          'dot_files',
+          'Dot Pages & Library',
+          'dot',
+          surfaces.dot,
+          (s) => fetchDotFileItems(s, timeoutMs),
+          { omitWhenUnconfigured: true }
         )
       ]
     : []
@@ -1185,12 +1969,45 @@ export async function fetchMobileSurfaces(
         ),
         ...runProviderGroups('hark_connectors', 'Hark Connectors', 'hark', surfaces.hark, (s) =>
           fetchHarkConnectorItems(s, timeoutMs)
+        ),
+        ...runProviderGroups(
+          'grok_memory',
+          'Grok Memory',
+          'grok',
+          surfaces.grok,
+          (s) => fetchGrokMemoryItems(s, timeoutMs),
+          { omitWhenUnconfigured: true }
+        ),
+        ...runProviderGroups(
+          'grok_skills',
+          'Grok Skills',
+          'grok',
+          surfaces.grok,
+          (s) => fetchGrokSkillItems(s, timeoutMs),
+          { omitWhenUnconfigured: true }
+        ),
+        ...runProviderGroups(
+          'grok_connectors',
+          'Grok Connectors & Mailbox',
+          'grok',
+          surfaces.grok,
+          (s) => fetchGrokConnectorItems(s, timeoutMs),
+          { omitWhenUnconfigured: true }
+        ),
+        ...runProviderGroups(
+          'dot_memory',
+          'Dot Memory',
+          'dot',
+          surfaces.dot,
+          (s) => fetchDotMemoryItems(s, timeoutMs),
+          { omitWhenUnconfigured: true }
         )
       ]
     : []
 
-  const [home, schedules, files, memory] = await Promise.all([
+  const [home, feed, schedules, files, memory] = await Promise.all([
     settleGroups(homeTasks),
+    settleGroups(feedTasks),
     settleGroups(scheduleTasks),
     settleGroups(fileTasks),
     settleGroups(memoryTasks)
@@ -1200,6 +2017,7 @@ export async function fetchMobileSurfaces(
     ok: true,
     fetchedAtMs: Date.now(),
     home,
+    feed,
     schedules,
     files,
     memory
@@ -1292,6 +2110,53 @@ export async function previewMobileSurfaceFile(
     const cleanPath = req.path || ''
     const artifactId = req.artifactId
     const name = req.name || cleanPath.split('/').pop() || artifactId || 'file'
+
+    // Muse Spaces live HTML export (`muse-space://<slug>`)
+    if (cleanPath.startsWith('muse-space://')) {
+      if (!muse.rpc) {
+        return { ok: false, status: 503, code: 'unavailable', message: 'Muse RPC is unavailable' }
+      }
+      let slug = cleanPath.slice('muse-space://'.length)
+      try {
+        slug = decodeURIComponent(slug)
+      } catch {
+        return { ok: false, status: 400, code: 'invalid_request', message: 'Invalid Muse Space slug' }
+      }
+      slug = slug.replace(/^\/+|\/+$/g, '').trim()
+      if (!slug) {
+        return { ok: false, status: 400, code: 'invalid_request', message: 'Muse Space slug is required' }
+      }
+      let spaceErr: unknown
+      for (const method of ['spaces.export_html', 'spaces.cvm.render'] as const) {
+        try {
+          const raw = await withTimeout(
+            muse.rpc({ accountId, method, params: { slug } }),
+            timeoutMs,
+            `Muse ${method}`
+          )
+          const extracted = extractMuseSpaceHtml(raw)
+          if (extracted.html || extracted.dataBase64) {
+            const htmlName = name.toLowerCase().endsWith('.html') ? name : `${name}.html`
+            return buildBoundedPreviewResult({
+              name: htmlName,
+              mimeType: 'text/html',
+              html: extracted.html,
+              dataBase64: extracted.dataBase64,
+              truncated: extracted.truncated
+            })
+          }
+        } catch (err) {
+          spaceErr = err
+        }
+      }
+      return {
+        ok: false,
+        status: 502,
+        code: 'failed',
+        message: formatSurfaceError(spaceErr ?? new Error('Muse Space HTML preview unavailable'))
+      }
+    }
+
     const previewRef =
       cleanPath ||
       (artifactId
@@ -1400,6 +2265,106 @@ export async function previewMobileSurfaceFile(
     }
   }
 
+  if (req.provider === 'grok') {
+    const accountId = req.accountId!
+    const state = useBotStore.getState()
+    const account = state.accounts[accountId]
+    if (!account || account.platformId !== 'grok') {
+      return { ok: false, status: 404, code: 'not_found', message: 'Grok account not found on the desktop' }
+    }
+    if (account.status === 'offline') {
+      return { ok: false, status: 503, code: 'unavailable', message: 'Grok account is not connected' }
+    }
+    const grok = getBridge()?.grok
+    if (!grok?.rpc) {
+      return { ok: false, status: 503, code: 'unavailable', message: 'Grok IPC is unavailable' }
+    }
+    const agentId =
+      req.agentId ??
+      state.bots.find(
+        (b) =>
+          b.platformId === 'grok' &&
+          (b.activeAccountId === accountId || b.accountIds.includes(accountId)) &&
+          b.selectedAgentId
+      )?.selectedAgentId
+    const path = req.path || req.artifactId || ''
+    const isHttp = /^https?:\/\//i.test(path)
+    const name = req.name || path.split('/').pop() || 'file'
+    try {
+      const data = await callGrokRpc(
+        {
+          accountId,
+          op: 'downloadAttachment',
+          ...(agentId ? { agentId } : {}),
+          ...(isHttp ? { url: path } : { path }),
+          name
+        },
+        timeoutMs,
+        'Grok file preview'
+      )
+      const o = asObj(data) || {}
+      return buildBoundedPreviewResult({
+        name: str(o['filename']) || name,
+        mimeType: str(o['mimeType']) || req.mimeType,
+        dataBase64: typeof o['dataBase64'] === 'string' ? o['dataBase64'] : undefined,
+        text: typeof o['text'] === 'string' ? o['text'] : undefined
+      })
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'failed',
+        message: formatSurfaceError(err)
+      }
+    }
+  }
+
+  if (req.provider === 'dot') {
+    const accountId = req.accountId!
+    const account = useBotStore.getState().accounts[accountId]
+    if (!account || account.platformId !== 'dot') {
+      return { ok: false, status: 404, code: 'not_found', message: 'Dot account not found on the desktop' }
+    }
+    if (account.status === 'offline') {
+      return { ok: false, status: 503, code: 'unavailable', message: 'Dot account is not connected' }
+    }
+    const dot = getBridge()?.dot
+    if (!dot?.rpc) {
+      return { ok: false, status: 503, code: 'unavailable', message: 'Dot IPC is unavailable' }
+    }
+    const isHttp = Boolean(req.path && /^https?:\/\//i.test(req.path))
+    const url = isHttp ? req.path : undefined
+    const fileId = req.artifactId || (!isHttp ? req.path : undefined)
+    const name = req.name || req.path?.split('/').pop() || req.artifactId || 'file'
+    try {
+      const data = await callDotRpc(
+        {
+          accountId,
+          op: 'downloadFile',
+          ...(url ? { url } : {}),
+          ...(fileId ? { fileId } : {}),
+          name
+        },
+        timeoutMs,
+        'Dot file preview'
+      )
+      const o = asObj(data) || {}
+      return buildBoundedPreviewResult({
+        name: str(o['filename']) || name,
+        mimeType: str(o['mimeType']) || req.mimeType,
+        dataBase64: typeof o['dataBase64'] === 'string' ? o['dataBase64'] : undefined,
+        text: typeof o['text'] === 'string' ? o['text'] : undefined
+      })
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'failed',
+        message: formatSurfaceError(err)
+      }
+    }
+  }
+
   // provider === 'botark'
   const botState = useBotStore.getState()
   const roomState = useRooms.getState()
@@ -1450,11 +2415,18 @@ export async function previewMobileSurfaceFile(
   }
   const botId = artifact.sourceKind === 'chat' ? artifact.botId : artifact.authorBotId
   const bot = botId ? botState.bots.find((b) => b.id === botId) : undefined
-  if (bot && (bot.platformId === 'meta-muse' || bot.platformId === 'hark')) {
+  if (
+    bot &&
+    (bot.platformId === 'meta-muse' ||
+      bot.platformId === 'hark' ||
+      bot.platformId === 'grok' ||
+      bot.platformId === 'dot')
+  ) {
     return previewMobileSurfaceFile(
       {
-        provider: bot.platformId === 'meta-muse' ? 'muse' : 'hark',
+        provider: bot.platformId === 'meta-muse' ? 'muse' : bot.platformId,
         accountId: bot.activeAccountId,
+        ...(bot.selectedAgentId ? { agentId: bot.selectedAgentId } : {}),
         path: rawPath || undefined,
         artifactId: firstMedia?.imageId || undefined,
         name: firstMedia?.name || name,
@@ -1629,6 +2601,178 @@ export async function runMobileHarkPanelApp(
     return {
       ok: true,
       result: mapHarkPanelAppOutcome(raw)
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'failed',
+      message: formatSurfaceError(err)
+    }
+  }
+}
+
+/**
+ * Performs a Muse Feed or Ideas feedback action on behalf of an authenticated
+ * mobile companion client (`POST /api/mobile/v1/surfaces/muse-feed-action`).
+ */
+export async function runMobileMuseFeedAction(
+  command: MobileMuseFeedActionCommand,
+  options: FetchMobileSurfacesOptions = {}
+): Promise<MobileMuseFeedActionResult> {
+  const validated = validateMobileMuseFeedActionInput(command)
+  if (!validated.ok) {
+    return { ok: false, status: 400, code: 'invalid_request', message: validated.message }
+  }
+  const req = validated.command
+  const account = useBotStore.getState().accounts[req.accountId]
+  if (!account || account.platformId !== 'meta-muse') {
+    return { ok: false, status: 404, code: 'not_found', message: 'Muse account not found on the desktop' }
+  }
+  if (account.status === 'offline') {
+    return { ok: false, status: 503, code: 'unavailable', message: 'Muse account is not connected' }
+  }
+  const muse = getBridge()?.muse
+  if (!muse?.rpc) {
+    return { ok: false, status: 503, code: 'unavailable', message: 'Muse IPC is unavailable' }
+  }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_MOBILE_SURFACES_TIMEOUT_MS
+  try {
+    switch (req.kind) {
+      case 'react':
+        await withTimeout(
+          muse.rpc({
+            accountId: req.accountId,
+            method: 'feed.unit.reaction',
+            params: { unit_id: req.unitId!, reaction: req.reaction! }
+          }),
+          timeoutMs,
+          'Muse feed reaction'
+        )
+        return { ok: true, message: 'Reaction saved' }
+      case 'regenerate':
+        await withTimeout(
+          muse.rpc({
+            accountId: req.accountId,
+            method: 'feed.regenerate',
+            params: {}
+          }),
+          timeoutMs,
+          'Muse feed regenerate'
+        )
+        return { ok: true, message: 'Feed regeneration started' }
+      case 'update_prompt':
+        await withTimeout(
+          muse.rpc({
+            accountId: req.accountId,
+            method: 'feed.prompt.update',
+            params: { prompt: req.prompt! }
+          }),
+          timeoutMs,
+          'Muse feed prompt update'
+        )
+        return { ok: true, prompt: req.prompt!, message: 'Feed prompt updated' }
+      case 'idea_feedback':
+        await withTimeout(
+          muse.rpc({
+            accountId: req.accountId,
+            method: 'api.ideas.feedback',
+            params: { id: req.ideaId!, feedback: req.feedback! }
+          }),
+          timeoutMs,
+          'Muse idea feedback'
+        )
+        return { ok: true, message: 'Feedback sent' }
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'failed',
+      message: formatSurfaceError(err)
+    }
+  }
+}
+
+/**
+ * Toggles a Grok Bot scheduled automation or routine on behalf of an authenticated
+ * mobile companion client (`POST /api/mobile/v1/surfaces/grok-schedule-toggle`).
+ */
+export async function runMobileGrokScheduleToggle(
+  command: MobileGrokScheduleToggleCommand,
+  options: FetchMobileSurfacesOptions = {}
+): Promise<MobileGrokScheduleToggleResult> {
+  const validated = validateMobileGrokScheduleToggleInput(command)
+  if (!validated.ok) {
+    return { ok: false, status: 400, code: 'invalid_request', message: validated.message }
+  }
+  const { accountId, agentId, automationId, isEnabled, isRoutine } = validated.command
+  const account = useBotStore.getState().accounts[accountId]
+  if (!account || account.platformId !== 'grok') {
+    return { ok: false, status: 404, code: 'not_found', message: 'Grok account not found on the desktop' }
+  }
+  if (account.status === 'offline') {
+    return { ok: false, status: 503, code: 'unavailable', message: 'Grok account is not connected' }
+  }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_MOBILE_SURFACES_TIMEOUT_MS
+  try {
+    await callGrokRpc(
+      {
+        accountId,
+        op: 'call',
+        method: isRoutine ? 'SetGrokBotAgentRoutineEnabled' : 'SetGrokBotAgentAutomationEnabled',
+        params: {
+          agent_id: agentId,
+          automation_id: automationId,
+          is_enabled: isEnabled
+        }
+      },
+      timeoutMs,
+      'Grok schedule toggle'
+    )
+    return {
+      ok: true,
+      isEnabled,
+      message: isEnabled ? 'Schedule enabled' : 'Schedule paused'
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'failed',
+      message: formatSurfaceError(err)
+    }
+  }
+}
+
+/**
+ * Sets or clears Dot's Long-Term Goal on behalf of an authenticated
+ * mobile companion client (`POST /api/mobile/v1/surfaces/dot-goal`).
+ */
+export async function runMobileDotGoal(
+  command: MobileDotGoalCommand,
+  options: FetchMobileSurfacesOptions = {}
+): Promise<MobileDotGoalResult> {
+  const validated = validateMobileDotGoalInput(command)
+  if (!validated.ok) {
+    return { ok: false, status: 400, code: 'invalid_request', message: validated.message }
+  }
+  const { accountId, goal } = validated.command
+  const account = useBotStore.getState().accounts[accountId]
+  if (!account || account.platformId !== 'dot') {
+    return { ok: false, status: 404, code: 'not_found', message: 'Dot account not found on the desktop' }
+  }
+  if (account.status === 'offline') {
+    return { ok: false, status: 503, code: 'unavailable', message: 'Dot account is not connected' }
+  }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_MOBILE_SURFACES_TIMEOUT_MS
+  try {
+    if (goal) {
+      await callDotRpc({ accountId, op: 'setGoal', goal }, timeoutMs, 'Dot set goal')
+      return { ok: true, goal, message: 'Goal updated' }
+    } else {
+      await callDotRpc({ accountId, op: 'clearGoal' }, timeoutMs, 'Dot clear goal')
+      return { ok: true, goal: '', message: 'Goal cleared' }
     }
   } catch (err) {
     return {

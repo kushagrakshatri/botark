@@ -16,7 +16,7 @@ import {
   type RoomPromptBudget,
   type TurnPromptOptions
 } from './roomMemory'
-import type { ChatMediaPart, ChatOptionWidget, ChatRichWidget, ChatToolCall } from '@/types'
+import type { Bot, BotAccount, ChatMediaPart, ChatOptionWidget, ChatRichWidget, ChatToolCall } from '@/types'
 import { t, translate } from '@/lib/i18n'
 import type { Locale } from '@/store/prefsStore'
 import { formatTeamBoardBlock } from './teamBoard'
@@ -547,6 +547,52 @@ export function refusesRoomFrame(platform: PlatformId): boolean {
  */
 export function supportsCollabRooms(platform: PlatformId): boolean {
   return platform !== 'orca' && platform !== 'today'
+}
+
+/**
+ * The 5 primary cloud agents targeted for default multi-agent collaboration squads.
+ * Local gateway bots like Hermes continue to work as standalone 1-1 DM bots,
+ * while staying excluded from default collaboration room pickers / auto-squads.
+ */
+export const DEFAULT_COLLAB_CLOUD_PLATFORMS: readonly PlatformId[] = [
+  'hark',
+  'meta-muse',
+  'grok',
+  'dot',
+  'antigravity'
+]
+
+const DEFAULT_COLLAB_CLOUD_ORDER = new Map<PlatformId, number>(
+  DEFAULT_COLLAB_CLOUD_PLATFORMS.map((p, index) => [p, index])
+)
+
+export function isDefaultCollabPlatform(platform: PlatformId): boolean {
+  return supportsCollabRooms(platform) && platform !== 'hermes'
+}
+
+function isCollabReadyStatus(status?: BotAccount['status']): boolean {
+  return status === 'online' || status === 'attention' || status === 'busy'
+}
+
+/**
+ * Selects default collaboration members from connected bots:
+ * excludes `hermes` (and 1-1-only platforms), prioritizing the 5 cloud agents
+ * (`hark`, `meta-muse`, `grok`, `dot`, `antigravity`) before other eligible bots.
+ */
+export function selectDefaultCollabBots(
+  bots: readonly Bot[],
+  accounts: Readonly<Record<string, BotAccount>>,
+  maxCount = 3
+): Bot[] {
+  const ready = bots.filter(
+    (b) => isDefaultCollabPlatform(b.platformId) && isCollabReadyStatus(accounts[b.activeAccountId]?.status)
+  )
+  const prioritized = [...ready].sort((a, b) => {
+    const aOrder = DEFAULT_COLLAB_CLOUD_ORDER.get(a.platformId) ?? Number.MAX_SAFE_INTEGER
+    const bOrder = DEFAULT_COLLAB_CLOUD_ORDER.get(b.platformId) ?? Number.MAX_SAFE_INTEGER
+    return aOrder - bOrder
+  })
+  return prioritized.slice(0, Math.max(0, maxCount))
 }
 
 /** Deterministic revision key for the room's current human brief. */

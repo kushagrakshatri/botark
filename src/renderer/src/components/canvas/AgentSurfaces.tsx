@@ -1,5 +1,12 @@
 import { useMemo, useState, type ReactNode } from 'react'
-import { Brain, CalendarClock, Compass, FolderOpen, Link2, Sparkles } from 'lucide-react'
+import { Brain, CalendarClock, Compass, FolderOpen, Link2, Newspaper, Sparkles, Target } from 'lucide-react'
+import { DotGoalAndThreadsSection, DotLibrarySection } from '@/components/dot/DotInfoSections'
+import {
+  GrokAutomationsSection,
+  GrokConnectorsAndMcpSection,
+  GrokFilesSection,
+  GrokMemoriesAndSkillsSection
+} from '@/components/grok/GrokInfoSections'
 import {
   HarkConnectorsSection,
   HarkConversationsSection,
@@ -8,12 +15,14 @@ import {
   HarkScheduledTasksSection
 } from '@/components/hark/HarkInfoSections'
 import { ConnectorsSection } from '@/components/muse/ConnectorsSection'
+import { FeedSection } from '@/components/muse/FeedSection'
 import { FilesSection } from '@/components/muse/FilesSection'
 import { GoalsSection } from '@/components/muse/GoalsSection'
 import { IdeaCardsSection } from '@/components/muse/IdeaCardsSection'
 import { MemorySection } from '@/components/muse/MemorySection'
 import { SchedulesSection } from '@/components/muse/SchedulesSection'
 import { SkillsSection } from '@/components/muse/SkillsSection'
+import { SpacesSection } from '@/components/muse/SpacesSection'
 import { ScheduledPromptsCard } from '@/components/schedules/ScheduledPromptsCard'
 import { Button } from '@/components/ui/Button'
 import { ErrorBoundary } from '@/components/ui/ErrorBoundary'
@@ -158,21 +167,85 @@ function NoConnectedAgentsCard({
 export interface AgentSurfacesProps {
   hark: readonly ConnectedAgentSurface[]
   muse: readonly ConnectedAgentSurface[]
+  grok?: readonly ConnectedAgentSurface[]
+  dot?: readonly ConnectedAgentSurface[]
 }
 
-export function AgentHomeSurfaces({ hark, muse }: AgentSurfacesProps) {
+export function UnifiedFeedView({ muse }: { muse: readonly ConnectedAgentSurface[] }) {
+  useDesktopLocale()
+  const [selectedMuse, setSelectedMuse] = useSelectedSurface(muse)
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
+      <div className="mx-auto flex max-w-[1080px] flex-col gap-5">
+        <div>
+          <h2 className="text-[18px] leading-6 font-semibold tracking-tight text-ink">
+            {desktopCopy('资讯流与灵感', 'Feed & Ideas')}
+          </h2>
+          <p className="mt-0.5 text-[12.5px] text-ink-muted">
+            {desktopCopy(
+              '浏览 Muse 个性化资讯流、反馈建议，并一键发起云端智能体团队讨论。',
+              'Browse Muse Feed updates, customize your feed prompt, react to items, and discuss highlights with your team.'
+            )}
+          </p>
+        </div>
+
+        {selectedMuse ? (
+          <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+            <SurfaceCard
+              testId="muse-feed-surface"
+              title={desktopCopy('Muse 资讯流', 'Muse Feed')}
+              icon={<Newspaper className="size-4" aria-hidden />}
+              entries={muse}
+              selectedAccountId={selectedMuse.accountId}
+              onSelectAccount={setSelectedMuse}
+              boundarySurface={desktopCopy('Muse 资讯流', 'Muse Feed')}
+              resetKey={`muse-feed:${selectedMuse.accountId}`}
+            >
+              <FeedSection accountId={selectedMuse.accountId} botId={selectedMuse.botId} />
+            </SurfaceCard>
+            <SurfaceCard
+              testId="muse-feed-ideas-surface"
+              title={desktopCopy('Muse 灵感建议', 'Muse Ideas')}
+              icon={<Sparkles className="size-4" aria-hidden />}
+              entries={muse}
+              selectedAccountId={selectedMuse.accountId}
+              onSelectAccount={setSelectedMuse}
+              boundarySurface={desktopCopy('Muse 灵感建议', 'Muse Ideas')}
+              resetKey={`muse-feed-ideas:${selectedMuse.accountId}`}
+            >
+              <IdeaCardsSection accountId={selectedMuse.accountId} />
+            </SurfaceCard>
+          </div>
+        ) : (
+          <NoConnectedAgentsCard
+            icon={<Newspaper className="size-5" aria-hidden />}
+            title={desktopCopy('尚未连接 Muse 账号', 'No Muse account connected')}
+            description={desktopCopy(
+              '连接 Muse 账号后，可在这里浏览个性化资讯流与灵感卡片。',
+              'Connect a Muse account to browse your personalized Feed and Ideas here.'
+            )}
+          />
+        )}
+      </div>
+    </div>
+  )
+}
+
+export function AgentHomeSurfaces({ hark, muse, dot = [] }: AgentSurfacesProps) {
   useDesktopLocale()
   const [selectedHark, setSelectedHark] = useSelectedSurface(hark)
   const [selectedMuse, setSelectedMuse] = useSelectedSurface(muse)
+  const [selectedDot, setSelectedDot] = useSelectedSurface(dot)
 
-  if (!selectedHark && !selectedMuse) return null
+  if (!selectedHark && !selectedMuse && !selectedDot) return null
 
-  const hasBoth = Boolean(selectedHark && selectedMuse)
+  const cardCount = Number(Boolean(selectedHark)) + Number(Boolean(selectedMuse)) + Number(Boolean(selectedDot))
 
   return (
     <div
       data-testid="agent-home-surfaces"
-      className={cn('grid items-start gap-4', hasBoth ? 'lg:grid-cols-2' : 'grid-cols-1')}
+      className={cn('grid items-start gap-4', cardCount >= 2 ? 'lg:grid-cols-2' : 'grid-cols-1')}
     >
       {selectedHark && (
         <SurfaceCard
@@ -208,15 +281,31 @@ export function AgentHomeSurfaces({ hark, muse }: AgentSurfacesProps) {
           <GoalsSection accountId={selectedMuse.accountId} />
         </SurfaceCard>
       )}
+      {selectedDot && (
+        <SurfaceCard
+          testId="dot-home-surface"
+          title={desktopCopy('Dot 长期目标', 'Dot Long-Term Goal')}
+          icon={<Target className="size-4" aria-hidden />}
+          entries={dot}
+          selectedAccountId={selectedDot.accountId}
+          onSelectAccount={setSelectedDot}
+          boundarySurface={desktopCopy('Dot 长期目标', 'Dot Long-Term Goal')}
+          resetKey={`dot-home:${selectedDot.accountId}`}
+        >
+          <DotGoalAndThreadsSection accountId={selectedDot.accountId} />
+        </SurfaceCard>
+      )}
     </div>
   )
 }
 
-export function UnifiedSchedulesView({ hark, muse }: AgentSurfacesProps) {
+export function UnifiedSchedulesView({ hark, muse, grok = [] }: AgentSurfacesProps) {
   useDesktopLocale()
   const [selectedHark, setSelectedHark] = useSelectedSurface(hark)
   const [selectedMuse, setSelectedMuse] = useSelectedSurface(muse)
-  const hasBoth = Boolean(selectedHark && selectedMuse)
+  const [selectedGrok, setSelectedGrok] = useSelectedSurface(grok)
+  const providerCount =
+    Number(Boolean(selectedHark)) + Number(Boolean(selectedMuse)) + Number(Boolean(selectedGrok))
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
@@ -227,8 +316,8 @@ export function UnifiedSchedulesView({ hark, muse }: AgentSurfacesProps) {
           </h2>
           <p className="mt-0.5 text-[12.5px] text-ink-muted">
             {desktopCopy(
-              '统一查看与管理 BotArk、Hark 和 Muse 的自动化与定时任务。',
-              'Manage scheduled prompts and recurring automations across BotArk, Hark, and Muse.'
+              '统一查看与管理 BotArk、Hark、Muse 和 Grok 的自动化与定时任务。',
+              'Manage scheduled prompts and recurring automations across BotArk, Hark, Muse, and Grok.'
             )}
           </p>
         </div>
@@ -237,8 +326,8 @@ export function UnifiedSchedulesView({ hark, muse }: AgentSurfacesProps) {
           <ScheduledPromptsCard />
         </ErrorBoundary>
 
-        {selectedHark || selectedMuse ? (
-          <div className={cn('grid items-start gap-4', hasBoth ? 'lg:grid-cols-2' : 'grid-cols-1')}>
+        {providerCount > 0 ? (
+          <div className={cn('grid items-start gap-4', providerCount >= 2 ? 'lg:grid-cols-2' : 'grid-cols-1')}>
             {selectedHark && (
               <SurfaceCard
                 testId="hark-schedules-surface"
@@ -267,14 +356,28 @@ export function UnifiedSchedulesView({ hark, muse }: AgentSurfacesProps) {
                 <SchedulesSection accountId={selectedMuse.accountId} />
               </SurfaceCard>
             )}
+            {selectedGrok && (
+              <SurfaceCard
+                testId="grok-schedules-surface"
+                title={desktopCopy('Grok 定时任务与例程', 'Grok Scheduled Tasks')}
+                icon={<CalendarClock className="size-4" aria-hidden />}
+                entries={grok}
+                selectedAccountId={selectedGrok.accountId}
+                onSelectAccount={setSelectedGrok}
+                boundarySurface={desktopCopy('Grok 定时任务', 'Grok Scheduled Tasks')}
+                resetKey={`grok-schedules:${selectedGrok.accountId}:${selectedGrok.agentId ?? ''}`}
+              >
+                <GrokAutomationsSection accountId={selectedGrok.accountId} agentId={selectedGrok.agentId} />
+              </SurfaceCard>
+            )}
           </div>
         ) : (
           <NoConnectedAgentsCard
             icon={<CalendarClock className="size-5" aria-hidden />}
-            title={desktopCopy('尚未连接 Hark 或 Muse 账号', 'No Hark or Muse accounts connected')}
+            title={desktopCopy('尚未连接 Hark、Muse 或 Grok 账号', 'No Hark, Muse, or Grok accounts connected')}
             description={desktopCopy(
-              '连接 Hark 或 Muse 后，它们的原生定时任务会在这里统一展示和管理。',
-              'Connect a Hark or Muse account to view and manage their native scheduled tasks alongside BotArk schedules.'
+              '连接 Hark、Muse 或 Grok 后，它们的原生定时任务与自动化会在这里统一展示和管理。',
+              'Connect a Hark, Muse, or Grok account to view and manage their native scheduled tasks alongside BotArk schedules.'
             )}
           />
         )}
@@ -283,16 +386,20 @@ export function UnifiedSchedulesView({ hark, muse }: AgentSurfacesProps) {
   )
 }
 
-type FilesSubTab = 'artifacts' | 'hark' | 'muse'
+type FilesSubTab = 'artifacts' | 'hark' | 'muse' | 'grok' | 'dot'
 
 export function UnifiedFilesView({
   artifacts,
   hark,
-  muse
+  muse,
+  grok = [],
+  dot = []
 }: AgentSurfacesProps & { artifacts: readonly ArtifactItem[] }) {
   useDesktopLocale()
   const [selectedHark, setSelectedHark] = useSelectedSurface(hark)
   const [selectedMuse, setSelectedMuse] = useSelectedSurface(muse)
+  const [selectedGrok, setSelectedGrok] = useSelectedSurface(grok)
+  const [selectedDot, setSelectedDot] = useSelectedSurface(dot)
   const [chosenTab, setChosenTab] = useState<FilesSubTab>('artifacts')
 
   const activeTab: FilesSubTab =
@@ -300,9 +407,13 @@ export function UnifiedFilesView({
       ? 'artifacts'
       : chosenTab === 'muse' && !selectedMuse
         ? 'artifacts'
-        : chosenTab
+        : chosenTab === 'grok' && !selectedGrok
+          ? 'artifacts'
+          : chosenTab === 'dot' && !selectedDot
+            ? 'artifacts'
+            : chosenTab
 
-  const hasAgentFiles = Boolean(selectedHark || selectedMuse)
+  const hasAgentFiles = Boolean(selectedHark || selectedMuse || selectedGrok || selectedDot)
 
   const subTabOptions = useMemo<ReadonlyArray<SegmentedOption<FilesSubTab>>>(() => {
     const opts: SegmentedOption<FilesSubTab>[] = [
@@ -320,10 +431,16 @@ export function UnifiedFilesView({
       opts.push({ value: 'hark', label: desktopCopy('Hark 文件库', 'Hark Library') })
     }
     if (selectedMuse) {
-      opts.push({ value: 'muse', label: desktopCopy('Muse 文件', 'Muse Files') })
+      opts.push({ value: 'muse', label: desktopCopy('Muse 文件与 Spaces', 'Muse Files & Spaces') })
+    }
+    if (selectedGrok) {
+      opts.push({ value: 'grok', label: desktopCopy('Grok 文件', 'Grok Files') })
+    }
+    if (selectedDot) {
+      opts.push({ value: 'dot', label: desktopCopy('Dot 页面与文件', 'Dot Library') })
     }
     return opts
-  }, [artifacts.length, selectedHark, selectedMuse])
+  }, [artifacts.length, selectedHark, selectedMuse, selectedGrok, selectedDot])
 
   if (!hasAgentFiles) {
     return <ArtifactsGallery artifacts={artifacts} />
@@ -360,9 +477,9 @@ export function UnifiedFilesView({
             </SurfaceCard>
           </div>
         </div>
-      ) : selectedMuse ? (
+      ) : activeTab === 'muse' && selectedMuse ? (
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
-          <div className="mx-auto max-w-[1080px]">
+          <div className="mx-auto grid max-w-[1080px] items-start gap-4 lg:grid-cols-2">
             <SurfaceCard
               testId="muse-files-surface"
               title={desktopCopy('Muse 文件与产物', 'Muse Files')}
@@ -375,6 +492,52 @@ export function UnifiedFilesView({
             >
               <FilesSection accountId={selectedMuse.accountId} />
             </SurfaceCard>
+            <SurfaceCard
+              testId="muse-spaces-surface"
+              title={desktopCopy('Muse Spaces', 'Muse Spaces')}
+              icon={<Sparkles className="size-4" aria-hidden />}
+              entries={muse}
+              selectedAccountId={selectedMuse.accountId}
+              onSelectAccount={setSelectedMuse}
+              boundarySurface={desktopCopy('Muse Spaces', 'Muse Spaces')}
+              resetKey={`muse-spaces:${selectedMuse.accountId}`}
+            >
+              <SpacesSection accountId={selectedMuse.accountId} />
+            </SurfaceCard>
+          </div>
+        </div>
+      ) : activeTab === 'grok' && selectedGrok ? (
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
+          <div className="mx-auto max-w-[1080px]">
+            <SurfaceCard
+              testId="grok-files-surface"
+              title={desktopCopy('Grok 文档与文件', 'Grok Documents & Files')}
+              icon={<FolderOpen className="size-4" aria-hidden />}
+              entries={grok}
+              selectedAccountId={selectedGrok.accountId}
+              onSelectAccount={setSelectedGrok}
+              boundarySurface={desktopCopy('Grok 文件', 'Grok Files')}
+              resetKey={`grok-files:${selectedGrok.accountId}:${selectedGrok.agentId ?? ''}`}
+            >
+              <GrokFilesSection accountId={selectedGrok.accountId} agentId={selectedGrok.agentId} />
+            </SurfaceCard>
+          </div>
+        </div>
+      ) : activeTab === 'dot' && selectedDot ? (
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
+          <div className="mx-auto max-w-[1080px]">
+            <SurfaceCard
+              testId="dot-files-surface"
+              title={desktopCopy('Dot 页面与文件', 'Dot Pages & Library')}
+              icon={<FolderOpen className="size-4" aria-hidden />}
+              entries={dot}
+              selectedAccountId={selectedDot.accountId}
+              onSelectAccount={setSelectedDot}
+              boundarySurface={desktopCopy('Dot 文件', 'Dot Library')}
+              resetKey={`dot-files:${selectedDot.accountId}`}
+            >
+              <DotLibrarySection accountId={selectedDot.accountId} />
+            </SurfaceCard>
           </div>
         </div>
       ) : null}
@@ -382,11 +545,15 @@ export function UnifiedFilesView({
   )
 }
 
-export function UnifiedMemorySkillsView({ hark, muse }: AgentSurfacesProps) {
+export function UnifiedMemorySkillsView({ hark, muse, grok = [], dot = [] }: AgentSurfacesProps) {
   useDesktopLocale()
   const [selectedHark, setSelectedHark] = useSelectedSurface(hark)
   const [selectedMuse, setSelectedMuse] = useSelectedSurface(muse)
-  const hasBothConnectors = Boolean(selectedMuse && selectedHark)
+  const [selectedGrok, setSelectedGrok] = useSelectedSurface(grok)
+  const [selectedDot, setSelectedDot] = useSelectedSurface(dot)
+  const connectorCount =
+    Number(Boolean(selectedMuse)) + Number(Boolean(selectedHark)) + Number(Boolean(selectedGrok))
+  const hasAny = Boolean(selectedMuse || selectedHark || selectedGrok || selectedDot)
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
@@ -397,19 +564,19 @@ export function UnifiedMemorySkillsView({ hark, muse }: AgentSurfacesProps) {
           </h2>
           <p className="mt-0.5 text-[12.5px] text-ink-muted">
             {desktopCopy(
-              '集中管理 Muse 记忆、技能以及 Muse 与 Hark 的外部连接器。',
-              'Browse and manage Muse memory, skills, and connected integrations across Muse and Hark.'
+              '集中管理 Muse、Grok、Dot 与 Hark 的记忆、技能、MCP 和外部连接器。',
+              'Browse and manage memory, skills, MCP settings, and connected integrations across Muse, Grok, Dot, and Hark.'
             )}
           </p>
         </div>
 
-        {!selectedMuse && !selectedHark ? (
+        {!hasAny ? (
           <NoConnectedAgentsCard
             icon={<Brain className="size-5" aria-hidden />}
-            title={desktopCopy('尚未连接 Muse 或 Hark 账号', 'No Muse or Hark accounts connected')}
+            title={desktopCopy('尚未连接云端智能体账号', 'No cloud agent accounts connected')}
             description={desktopCopy(
-              '连接 Muse 或 Hark 账号后，可在这里统一管理长期记忆、技能开关和第三方连接器。',
-              'Connect a Muse or Hark account to inspect memory, toggle skills, and manage external connectors here.'
+              '连接 Muse、Grok、Dot 或 Hark 账号后，可在这里统一管理长期记忆、技能开关和第三方连接器。',
+              'Connect a Muse, Grok, Dot, or Hark account to inspect memory, toggle skills, and manage external connectors here.'
             )}
           />
         ) : (
@@ -443,36 +610,101 @@ export function UnifiedMemorySkillsView({ hark, muse }: AgentSurfacesProps) {
               </div>
             )}
 
-            <div className={cn('grid items-start gap-4', hasBothConnectors ? 'lg:grid-cols-2' : 'grid-cols-1')}>
-              {selectedMuse && (
-                <SurfaceCard
-                  testId="muse-connectors-surface"
-                  title={desktopCopy('Muse 连接器', 'Muse Connectors')}
-                  icon={<Link2 className="size-4" aria-hidden />}
-                  entries={muse}
-                  selectedAccountId={selectedMuse.accountId}
-                  onSelectAccount={setSelectedMuse}
-                  boundarySurface={desktopCopy('Muse 连接器', 'Muse Connectors')}
-                  resetKey={`muse-connectors:${selectedMuse.accountId}`}
-                >
-                  <ConnectorsSection accountId={selectedMuse.accountId} />
-                </SurfaceCard>
-              )}
-              {selectedHark && (
-                <SurfaceCard
-                  testId="hark-connectors-surface"
-                  title={desktopCopy('Hark 连接器', 'Hark Connectors')}
-                  icon={<Link2 className="size-4" aria-hidden />}
-                  entries={hark}
-                  selectedAccountId={selectedHark.accountId}
-                  onSelectAccount={setSelectedHark}
-                  boundarySurface={desktopCopy('Hark 连接器', 'Hark Connectors')}
-                  resetKey={`hark-connectors:${selectedHark.accountId}`}
-                >
-                  <HarkConnectorsSection accountId={selectedHark.accountId} />
-                </SurfaceCard>
-              )}
-            </div>
+            {(selectedGrok || selectedDot) && (
+              <div
+                className={cn(
+                  'grid items-start gap-4',
+                  selectedGrok && selectedDot ? 'lg:grid-cols-2' : 'grid-cols-1'
+                )}
+              >
+                {selectedGrok && (
+                  <SurfaceCard
+                    testId="grok-memory-skills-surface"
+                    title={desktopCopy('Grok 云端记忆与技能', 'Grok Memory & Skills')}
+                    icon={<Brain className="size-4" aria-hidden />}
+                    entries={grok}
+                    selectedAccountId={selectedGrok.accountId}
+                    onSelectAccount={setSelectedGrok}
+                    boundarySurface={desktopCopy('Grok 记忆与技能', 'Grok Memory & Skills')}
+                    resetKey={`grok-memory:${selectedGrok.accountId}:${selectedGrok.agentId ?? ''}`}
+                  >
+                    <GrokMemoriesAndSkillsSection
+                      accountId={selectedGrok.accountId}
+                      agentId={selectedGrok.agentId}
+                    />
+                  </SurfaceCard>
+                )}
+                {selectedDot && (
+                  <SurfaceCard
+                    testId="dot-memory-surface"
+                    title={desktopCopy('Dot 长期目标与记忆', 'Dot Goal & Memory')}
+                    icon={<Target className="size-4" aria-hidden />}
+                    entries={dot}
+                    selectedAccountId={selectedDot.accountId}
+                    onSelectAccount={setSelectedDot}
+                    boundarySurface={desktopCopy('Dot 记忆', 'Dot Goal & Memory')}
+                    resetKey={`dot-memory:${selectedDot.accountId}`}
+                  >
+                    <DotGoalAndThreadsSection accountId={selectedDot.accountId} />
+                  </SurfaceCard>
+                )}
+              </div>
+            )}
+
+            {connectorCount > 0 && (
+              <div
+                className={cn(
+                  'grid items-start gap-4',
+                  connectorCount >= 2 ? 'lg:grid-cols-2' : 'grid-cols-1'
+                )}
+              >
+                {selectedMuse && (
+                  <SurfaceCard
+                    testId="muse-connectors-surface"
+                    title={desktopCopy('Muse 连接器', 'Muse Connectors')}
+                    icon={<Link2 className="size-4" aria-hidden />}
+                    entries={muse}
+                    selectedAccountId={selectedMuse.accountId}
+                    onSelectAccount={setSelectedMuse}
+                    boundarySurface={desktopCopy('Muse 连接器', 'Muse Connectors')}
+                    resetKey={`muse-connectors:${selectedMuse.accountId}`}
+                  >
+                    <ConnectorsSection accountId={selectedMuse.accountId} />
+                  </SurfaceCard>
+                )}
+                {selectedHark && (
+                  <SurfaceCard
+                    testId="hark-connectors-surface"
+                    title={desktopCopy('Hark 连接器', 'Hark Connectors')}
+                    icon={<Link2 className="size-4" aria-hidden />}
+                    entries={hark}
+                    selectedAccountId={selectedHark.accountId}
+                    onSelectAccount={setSelectedHark}
+                    boundarySurface={desktopCopy('Hark 连接器', 'Hark Connectors')}
+                    resetKey={`hark-connectors:${selectedHark.accountId}`}
+                  >
+                    <HarkConnectorsSection accountId={selectedHark.accountId} />
+                  </SurfaceCard>
+                )}
+                {selectedGrok && (
+                  <SurfaceCard
+                    testId="grok-connectors-surface"
+                    title={desktopCopy('Grok MCP 与专属邮箱', 'Grok Connectors & Mailbox')}
+                    icon={<Link2 className="size-4" aria-hidden />}
+                    entries={grok}
+                    selectedAccountId={selectedGrok.accountId}
+                    onSelectAccount={setSelectedGrok}
+                    boundarySurface={desktopCopy('Grok 连接器', 'Grok Connectors & Mailbox')}
+                    resetKey={`grok-connectors:${selectedGrok.accountId}:${selectedGrok.agentId ?? ''}`}
+                  >
+                    <GrokConnectorsAndMcpSection
+                      accountId={selectedGrok.accountId}
+                      agentId={selectedGrok.agentId}
+                    />
+                  </SurfaceCard>
+                )}
+              </div>
+            )}
           </>
         )}
       </div>

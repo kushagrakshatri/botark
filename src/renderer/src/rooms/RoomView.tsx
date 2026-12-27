@@ -73,7 +73,8 @@ import {
   roomRecipient,
   splitMentionSegments,
   stripFinalPrefix,
-  supportsCollabRooms,
+  isDefaultCollabPlatform,
+  selectDefaultCollabBots,
   visibleRoomMessages,
   type CollabRoom,
   type RoomMember,
@@ -158,11 +159,13 @@ function CreateRoom() {
 
   const isReadyStatus = (status?: string) =>
     status === 'online' || status === 'attention' || status === 'busy'
-  const onlineBots = useMemo(
-    () => bots.filter((b) => supportsCollabRooms(b.platformId) && isReadyStatus(accounts[b.activeAccountId]?.status)),
-    [bots, accounts]
+  const collabBots = useMemo(
+    () => bots.filter((b) => b.platformId !== 'hermes'),
+    [bots]
   )
-  const [ids, setIds] = useState<string[]>(() => onlineBots.slice(0, 3).map((b) => b.id))
+  const [ids, setIds] = useState<string[]>(() =>
+    selectDefaultCollabBots(bots, accounts, 3).map((b) => b.id)
+  )
   const [title, setTitle] = useState('')
   const [mode, setMode] = useState<CollabRoom['mode']>('auto')
   const [limit, setLimit] = useState(8)
@@ -259,16 +262,16 @@ function CreateRoom() {
               <span className="tabular-nums">{ids.length} / 6</span>
             </div>
 
-            {bots.length === 0 ? (
+            {collabBots.length === 0 ? (
               <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-line-strong py-8 text-center">
                 <Button size="sm" variant="primary" onClick={() => setAddBotOpen(true)}>
                   <Plus />{desktopCopy(" 添加 Bot", " Add Bot")}</Button>
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {bots.map((b) => {
+                {collabBots.map((b) => {
                   const acc = accounts[b.activeAccountId]
-                  const roomEligible = supportsCollabRooms(b.platformId)
+                  const roomEligible = isDefaultCollabPlatform(b.platformId)
                   const isOnline = roomEligible && isReadyStatus(acc?.status)
                   const orderIndex = ids.indexOf(b.id)
                   const checked = orderIndex >= 0

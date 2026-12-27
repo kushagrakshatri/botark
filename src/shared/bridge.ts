@@ -108,8 +108,12 @@ import type {
 } from './ipc'
 import type {
   MobileBridgeLiveEvent,
+  MobileDotGoalCommand,
+  MobileDotGoalResult,
   MobileExecuteIdeaCardCommand,
   MobileExecuteIdeaCardResult,
+  MobileGrokScheduleToggleCommand,
+  MobileGrokScheduleToggleResult,
   MobileHarkCardActionCommand,
   MobileHarkCardActionResult,
   MobileHarkPanelAppCommand,
@@ -118,6 +122,8 @@ import type {
   MobileHarkStyleSheetResult,
   MobileManageCommand,
   MobileManageResult,
+  MobileMuseFeedActionCommand,
+  MobileMuseFeedActionResult,
   MobileRelayCommand,
   MobileRoomCreateCommand,
   MobileRoomCreateResult,
@@ -424,6 +430,21 @@ export interface MobileSyncBridge {
     listener: (
       command: MobileHarkStyleSheetCommand
     ) => Promise<MobileHarkStyleSheetResult> | MobileHarkStyleSheetResult
+  ): () => void
+  onMuseFeedActionCommand?(
+    listener: (
+      command: MobileMuseFeedActionCommand
+    ) => Promise<MobileMuseFeedActionResult> | MobileMuseFeedActionResult
+  ): () => void
+  onGrokScheduleToggleCommand?(
+    listener: (
+      command: MobileGrokScheduleToggleCommand
+    ) => Promise<MobileGrokScheduleToggleResult> | MobileGrokScheduleToggleResult
+  ): () => void
+  onDotGoalCommand?(
+    listener: (
+      command: MobileDotGoalCommand
+    ) => Promise<MobileDotGoalResult> | MobileDotGoalResult
   ): () => void
   onManageCommand?(
     listener: (

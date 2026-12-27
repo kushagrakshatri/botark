@@ -49,6 +49,30 @@ vi.mock('@/components/muse/ConnectorsSection', () => ({
   ConnectorsSection: ({ accountId }: { accountId: string }) =>
     createElement('div', { 'data-mock': 'muse-connectors' }, `MuseConnectors:${accountId}`)
 }))
+vi.mock('@/components/muse/FeedSection', () => ({
+  FeedSection: ({ accountId, botId }: { accountId: string; botId?: string }) =>
+    createElement('div', { 'data-mock': 'muse-feed' }, `MuseFeed:${accountId}:${botId ?? ''}`)
+}))
+vi.mock('@/components/muse/SpacesSection', () => ({
+  SpacesSection: ({ accountId }: { accountId: string }) =>
+    createElement('div', { 'data-mock': 'muse-spaces' }, `MuseSpaces:${accountId}`)
+}))
+vi.mock('@/components/grok/GrokInfoSections', () => ({
+  GrokAutomationsSection: ({ accountId, agentId }: { accountId: string; agentId?: string }) =>
+    createElement('div', { 'data-mock': 'grok-schedules' }, `GrokSchedules:${accountId}:${agentId ?? ''}`),
+  GrokFilesSection: ({ accountId, agentId }: { accountId: string; agentId?: string }) =>
+    createElement('div', { 'data-mock': 'grok-files' }, `GrokFiles:${accountId}:${agentId ?? ''}`),
+  GrokMemoriesAndSkillsSection: ({ accountId, agentId }: { accountId: string; agentId?: string }) =>
+    createElement('div', { 'data-mock': 'grok-memory' }, `GrokMemorySkills:${accountId}:${agentId ?? ''}`),
+  GrokConnectorsAndMcpSection: ({ accountId, agentId }: { accountId: string; agentId?: string }) =>
+    createElement('div', { 'data-mock': 'grok-connectors' }, `GrokConnectors:${accountId}:${agentId ?? ''}`)
+}))
+vi.mock('@/components/dot/DotInfoSections', () => ({
+  DotGoalAndThreadsSection: ({ accountId }: { accountId: string }) =>
+    createElement('div', { 'data-mock': 'dot-goal' }, `DotGoalMemory:${accountId}`),
+  DotLibrarySection: ({ accountId }: { accountId: string }) =>
+    createElement('div', { 'data-mock': 'dot-library' }, `DotLibrary:${accountId}`)
+}))
 vi.mock('@/components/schedules/ScheduledPromptsCard', () => ({
   ScheduledPromptsCard: () => createElement('div', { 'data-mock': 'botark-schedules' }, 'BotArkSchedules')
 }))
@@ -235,6 +259,7 @@ vi.hoisted(() => {
 
 import {
   AgentHomeSurfaces,
+  UnifiedFeedView,
   UnifiedFilesView,
   UnifiedMemorySkillsView,
   UnifiedSchedulesView
@@ -255,6 +280,8 @@ function allNodes(root: TestNode): TestNode[] {
 const harkOne: ConnectedAgentSurface = { botId: 'bot-h1', botName: 'Hark Main', accountId: 'acct-h1', online: true }
 const harkTwo: ConnectedAgentSurface = { botId: 'bot-h2', botName: 'Hark Lab', accountId: 'acct-h2', online: false }
 const museOne: ConnectedAgentSurface = { botId: 'bot-m1', botName: 'Muse Main', accountId: 'acct-m1', online: true }
+const grokOne: ConnectedAgentSurface = { botId: 'bot-g1', botName: 'Grok Main', accountId: 'acct-g1', online: true, agentId: 'ag-1' }
+const dotOne: ConnectedAgentSurface = { botId: 'bot-d1', botName: 'Dot Main', accountId: 'acct-d1', online: true }
 
 describe('AgentSurfaces', () => {
   const initialLocale = usePrefsStore.getState().locale
@@ -316,58 +343,93 @@ describe('AgentSurfaces', () => {
     consoleSpy.mockRestore()
   })
 
-  it('combines BotArk, Hark, and Muse schedules and shows an empty state when no provider is connected', async () => {
+  it('combines BotArk, Hark, Muse, and Grok schedules and shows an empty state when no provider is connected', async () => {
     await act(async () => {
-      root.render(createElement(UnifiedSchedulesView, { hark: [harkOne], muse: [museOne] }))
+      root.render(createElement(UnifiedSchedulesView, { hark: [harkOne], muse: [museOne], grok: [grokOne] }))
     })
     expect(container.textContent).toContain('BotArkSchedules')
     expect(container.textContent).toContain('HarkSchedules:acct-h1')
     expect(container.textContent).toContain('MuseSchedules:acct-m1')
+    expect(container.textContent).toContain('GrokSchedules:acct-g1:ag-1')
 
     await act(async () => {
-      root.render(createElement(UnifiedSchedulesView, { hark: [], muse: [] }))
+      root.render(createElement(UnifiedSchedulesView, { hark: [], muse: [], grok: [] }))
     })
     expect(container.textContent).toContain('BotArkSchedules')
-    expect(container.textContent).toContain('No Hark or Muse accounts connected')
+    expect(container.textContent).toContain('No Hark, Muse, or Grok accounts connected')
   })
 
-  it('switches between Workspace Artifacts, Hark Library, and Muse Files in UnifiedFilesView', async () => {
+  it('switches between Workspace Artifacts, Hark Library, Muse Files & Spaces, Grok Files, and Dot Library in UnifiedFilesView', async () => {
     await act(async () => {
-      root.render(createElement(UnifiedFilesView, { artifacts: [], hark: [harkOne], muse: [museOne] }))
+      root.render(
+        createElement(UnifiedFilesView, {
+          artifacts: [],
+          hark: [harkOne],
+          muse: [museOne],
+          grok: [grokOne],
+          dot: [dotOne]
+        })
+      )
     })
     expect(container.textContent).toContain('ArtifactsGallery')
 
-    const harkTab = allNodes(container).find(
-      (node) => node.nodeName === 'BUTTON' && node.attributes?.['data-tab'] === 'hark'
-    )
-    expect(harkTab).toBeDefined()
-    await act(async () => {
-      harkTab!.dispatchEvent(new Event('click', { bubbles: true }))
-    })
+    const clickTab = async (tab: string) => {
+      const btn = allNodes(container).find(
+        (node) => node.nodeName === 'BUTTON' && node.attributes?.['data-tab'] === tab
+      )
+      expect(btn).toBeDefined()
+      await act(async () => {
+        btn!.dispatchEvent(new Event('click', { bubbles: true }))
+      })
+    }
+
+    await clickTab('hark')
     expect(container.textContent).toContain('HarkLibrary:acct-h1:bot-h1')
 
-    const museTab = allNodes(container).find(
-      (node) => node.nodeName === 'BUTTON' && node.attributes?.['data-tab'] === 'muse'
-    )
-    expect(museTab).toBeDefined()
-    await act(async () => {
-      museTab!.dispatchEvent(new Event('click', { bubbles: true }))
-    })
+    await clickTab('muse')
     expect(container.textContent).toContain('MuseFiles:acct-m1')
+    expect(container.textContent).toContain('MuseSpaces:acct-m1')
+
+    await clickTab('grok')
+    expect(container.textContent).toContain('GrokFiles:acct-g1:ag-1')
+
+    await clickTab('dot')
+    expect(container.textContent).toContain('DotLibrary:acct-d1')
   })
 
-  it('renders Muse Memory, Skills, Connectors and Hark Connectors, or an empty state if disconnected', async () => {
+  it('renders Muse Feed & Ideas in UnifiedFeedView, Dot Goal in Home, and Grok/Dot Memory/Skills/Connectors', async () => {
     await act(async () => {
-      root.render(createElement(UnifiedMemorySkillsView, { hark: [harkOne], muse: [museOne] }))
+      root.render(createElement(UnifiedFeedView, { muse: [museOne] }))
+    })
+    expect(container.textContent).toContain('MuseFeed:acct-m1:bot-m1')
+    expect(container.textContent).toContain('MuseIdeas:acct-m1')
+
+    await act(async () => {
+      root.render(createElement(AgentHomeSurfaces, { hark: [], muse: [], dot: [dotOne] }))
+    })
+    expect(container.textContent).toContain('DotGoalMemory:acct-d1')
+
+    await act(async () => {
+      root.render(
+        createElement(UnifiedMemorySkillsView, {
+          hark: [harkOne],
+          muse: [museOne],
+          grok: [grokOne],
+          dot: [dotOne]
+        })
+      )
     })
     expect(container.textContent).toContain('MuseMemory:acct-m1')
     expect(container.textContent).toContain('MuseSkills:acct-m1')
     expect(container.textContent).toContain('MuseConnectors:acct-m1')
     expect(container.textContent).toContain('HarkConnectors:acct-h1')
+    expect(container.textContent).toContain('GrokMemorySkills:acct-g1:ag-1')
+    expect(container.textContent).toContain('GrokConnectors:acct-g1:ag-1')
+    expect(container.textContent).toContain('DotGoalMemory:acct-d1')
 
     await act(async () => {
-      root.render(createElement(UnifiedMemorySkillsView, { hark: [], muse: [] }))
+      root.render(createElement(UnifiedMemorySkillsView, { hark: [], muse: [], grok: [], dot: [] }))
     })
-    expect(container.textContent).toContain('No Muse or Hark accounts connected')
+    expect(container.textContent).toContain('No cloud agent accounts connected')
   })
 })

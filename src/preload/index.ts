@@ -752,6 +752,57 @@ const bridge: BotHubBridge = {
       ipcRenderer.on(MOBILE_SYNC_CHANNELS.harkStyleSheetCommand, handler)
       return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.harkStyleSheetCommand, handler)
     },
+    onMuseFeedActionCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileMuseFeedActionCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileMuseFeedActionResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not perform the Muse feed action'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.museFeedActionCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.museFeedActionCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.museFeedActionCommand, handler)
+    },
+    onGrokScheduleToggleCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileGrokScheduleToggleCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileGrokScheduleToggleResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not toggle the Grok schedule'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.grokScheduleToggleCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.grokScheduleToggleCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.grokScheduleToggleCommand, handler)
+    },
+    onDotGoalCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileDotGoalCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileDotGoalResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not update the Dot goal'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.dotGoalCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.dotGoalCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.dotGoalCommand, handler)
+    },
     onManageCommand: (listener) => {
       const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileManageCommand) => {
         Promise.resolve()

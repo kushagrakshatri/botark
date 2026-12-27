@@ -4,12 +4,15 @@ import {
   MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS,
   MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES,
   parsePairingUri,
+  type MobileDotGoalCommand,
   type MobileExecuteIdeaCardCommand,
   type MobileExecuteIdeaCardResult,
+  type MobileGrokScheduleToggleCommand,
   type MobileHarkCardActionCommand,
   type MobileHarkCardActionResult,
   type MobileHarkPanelAppCommand,
   type MobileHarkPanelAppResult,
+  type MobileMuseFeedActionCommand,
   type MobileRelayCommand,
   type MobileSurfaceFilePreviewCommand,
   type MobileSurfaceFilePreviewResult,
@@ -29,9 +32,12 @@ import {
   fetchSafePanelDataJson
 } from '../hark/harkPanelFetch'
 import {
+  validateDotGoalCommandResult,
   validateExecuteIdeaCardCommandResult,
+  validateGrokScheduleToggleCommandResult,
   validateHarkCardActionCommandResult,
   validateHarkPanelAppCommandResult,
+  validateMuseFeedActionCommandResult,
   validateSurfaceFilePreviewCommandResult,
   validateSurfacesCommandResult
 } from './mobileSyncIpc'
@@ -872,5 +878,162 @@ describe('Mobile Sync: Room goal actions + Unified Agent Surfaces endpoints', ()
           new Response(JSON.stringify({ huge: 'x'.repeat(200) }), { status: 200 })
       })
     ).rejects.toThrow(/exceeds/i)
+  })
+
+  it('supports section=feed, muse-space:// and grok/dot providers, and validates new surface action endpoints', async () => {
+    const feedActions: MobileMuseFeedActionCommand[] = []
+    const grokToggles: MobileGrokScheduleToggleCommand[] = []
+    const dotGoals: MobileDotGoalCommand[] = []
+    const previewReqs: MobileSurfaceFilePreviewCommand[] = []
+
+    const feedResponse: MobileSurfacesResponse = {
+      ok: true,
+      fetchedAtMs: 1_700_000_000_000,
+      home: [],
+      feed: [
+        {
+          key: 'muse_feed',
+          title: 'Muse Feed',
+          provider: 'muse',
+          accountId: 'acc_muse',
+          status: 'ok',
+          items: [
+            {
+              id: 'u_1',
+              title: 'Feed Headline',
+              provider: 'muse',
+              cardKind: 'feed_unit',
+              feedMeta: { unitId: 'u_1', source: 'HN', reaction: 'like' }
+            }
+          ]
+        }
+      ],
+      schedules: [],
+      files: [],
+      memory: []
+    }
+
+    server = new MobileSyncServer({
+      defaultPort: 0,
+      hostName: 'Test',
+      onGetSurfaces: async (cmd) => (cmd.section === 'feed' ? feedResponse : makeSurfacesResponse()),
+      onSurfaceFilePreview: async (cmd) => {
+        previewReqs.push(cmd)
+        return { ok: true, name: cmd.name || 'space.html', mimeType: 'text/html', kind: 'html', html: '<h1>Space</h1>' }
+      },
+      onMuseFeedAction: async (cmd) => {
+        feedActions.push(cmd)
+        return { ok: true, ...(cmd.prompt ? { prompt: cmd.prompt } : {}), message: 'Done' }
+      },
+      onGrokScheduleToggle: async (cmd) => {
+        grokToggles.push(cmd)
+        return { ok: true, isEnabled: cmd.isEnabled, message: 'Toggled' }
+      },
+      onDotGoal: async (cmd) => {
+        dotGoals.push(cmd)
+        return { ok: true, goal: cmd.goal, message: cmd.goal ? 'Saved' : 'Cleared' }
+      }
+    })
+
+    const { base, deviceToken } = await pair(server)
+
+    // 1. Unauthenticated requests rejected with 401
+    expect((await fetch(`${base}/api/mobile/v1/surfaces/muse-feed-action`, { method: 'POST' })).status).toBe(401)
+    expect((await fetch(`${base}/api/mobile/v1/surfaces/grok-schedule-toggle`, { method: 'POST' })).status).toBe(401)
+    expect((await fetch(`${base}/api/mobile/v1/surfaces/dot-goal`, { method: 'POST' })).status).toBe(401)
+
+    // 2. GET /surfaces?section=feed
+    const feedRes = await fetch(`${base}/api/mobile/v1/surfaces?section=feed`, {
+      headers: { Authorization: `Bearer ${deviceToken}` }
+    })
+    expect(feedRes.status).toBe(200)
+    expect(await feedRes.json()).toEqual(feedResponse)
+    expect(validateSurfacesCommandResult(feedResponse)).toEqual(feedResponse)
+
+    // 3. GET /surfaces/file-preview accepts muse-space://, grok (grokstore:// + agentId), and dot
+    for (const q of [
+      'provider=muse&accountId=acc_muse&path=muse-space%3A%2F%2Fmy-space&name=Space.html',
+      'provider=grok&accountId=acc_grok&agentId=ag_1&path=grokstore%3A%2F%2Fst_1%2Fdoc.md&name=doc.md',
+      'provider=dot&accountId=acc_dot&path=file_123&name=file.txt'
+    ]) {
+      const r = await fetch(`${base}/api/mobile/v1/surfaces/file-preview?${q}`, {
+        headers: { Authorization: `Bearer ${deviceToken}` }
+      })
+      expect(r.status).toBe(200)
+    }
+    expect(previewReqs[0]?.path).toBe('muse-space://my-space')
+    expect(previewReqs[1]).toMatchObject({ provider: 'grok', agentId: 'ag_1', path: 'grokstore://st_1/doc.md' })
+    expect(previewReqs[2]).toMatchObject({ provider: 'dot', accountId: 'acc_dot', path: 'file_123' })
+
+    // 4. POST /surfaces/muse-feed-action validation & dispatch
+    const badFeed = await fetch(`${base}/api/mobile/v1/surfaces/muse-feed-action`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${deviceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: 'acc_muse', kind: 'react' })
+    })
+    expect(badFeed.status).toBe(400)
+    expect(await badFeed.json()).toMatchObject({ ok: false, code: 'invalid_request' })
+
+    const okFeed = await fetch(`${base}/api/mobile/v1/surfaces/muse-feed-action`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${deviceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: 'acc_muse', kind: 'update_prompt', prompt: 'Robotics' })
+    })
+    expect(okFeed.status).toBe(200)
+    expect(await okFeed.json()).toEqual({ ok: true, prompt: 'Robotics', message: 'Done' })
+    expect(feedActions).toEqual([{ accountId: 'acc_muse', kind: 'update_prompt', prompt: 'Robotics' }])
+
+    // 5. POST /surfaces/grok-schedule-toggle validation & dispatch
+    const badGrok = await fetch(`${base}/api/mobile/v1/surfaces/grok-schedule-toggle`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${deviceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: 'acc_grok', agentId: 'ag_1', automationId: 'a1', isEnabled: 'yes' })
+    })
+    expect(badGrok.status).toBe(400)
+
+    const okGrok = await fetch(`${base}/api/mobile/v1/surfaces/grok-schedule-toggle`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${deviceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: 'acc_grok', agentId: 'ag_1', automationId: 'a1', isEnabled: false, isRoutine: true })
+    })
+    expect(okGrok.status).toBe(200)
+    expect(await okGrok.json()).toEqual({ ok: true, isEnabled: false, message: 'Toggled' })
+    expect(grokToggles).toEqual([{ accountId: 'acc_grok', agentId: 'ag_1', automationId: 'a1', isEnabled: false, isRoutine: true }])
+
+    // 6. POST /surfaces/dot-goal validation & dispatch (set and clear)
+    const badDot = await fetch(`${base}/api/mobile/v1/surfaces/dot-goal`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${deviceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: 'acc_dot', goal: 123 })
+    })
+    expect(badDot.status).toBe(400)
+
+    const setDot = await fetch(`${base}/api/mobile/v1/surfaces/dot-goal`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${deviceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: 'acc_dot', goal: 'Launch v2' })
+    })
+    expect(setDot.status).toBe(200)
+    expect(await setDot.json()).toEqual({ ok: true, goal: 'Launch v2', message: 'Saved' })
+
+    const clearDot = await fetch(`${base}/api/mobile/v1/surfaces/dot-goal`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${deviceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: 'acc_dot', goal: '' })
+    })
+    expect(clearDot.status).toBe(200)
+    expect(await clearDot.json()).toEqual({ ok: true, goal: '', message: 'Cleared' })
+    expect(dotGoals).toEqual([
+      { accountId: 'acc_dot', goal: 'Launch v2' },
+      { accountId: 'acc_dot', goal: '' }
+    ])
+
+    // 7. IPC result validators
+    expect(validateMuseFeedActionCommandResult({ ok: true, prompt: 'AI' })).toEqual({ ok: true, prompt: 'AI' })
+    expect(validateMuseFeedActionCommandResult({ ok: true, prompt: 123 })).toBeNull()
+    expect(validateGrokScheduleToggleCommandResult({ ok: true, isEnabled: true })).toEqual({ ok: true, isEnabled: true })
+    expect(validateGrokScheduleToggleCommandResult({ ok: true })).toBeNull()
+    expect(validateDotGoalCommandResult({ ok: true, goal: '' })).toEqual({ ok: true, goal: '' })
+    expect(validateDotGoalCommandResult({ ok: true })).toBeNull()
   })
 })

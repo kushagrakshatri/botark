@@ -11,6 +11,7 @@ import { shortcutLabel } from '@/lib/shortcuts'
 import { submitCanvasBrief, openCanvasSource } from './canvasNavigation'
 import {
   AgentHomeSurfaces,
+  UnifiedFeedView,
   UnifiedFilesView,
   UnifiedMemorySkillsView,
   UnifiedSchedulesView
@@ -326,6 +327,7 @@ export function WorkspaceCanvas() {
 
   const lensOptions: ReadonlyArray<SegmentedOption<CanvasLens>> = [
     { value: 'overview', label: desktopCopy('首页', 'Home') },
+    { value: 'feed', label: desktopCopy('资讯流', 'Feed') },
     { value: 'schedules', label: desktopCopy('定时', 'Schedules') },
     {
       value: 'artifacts',
@@ -360,12 +362,25 @@ export function WorkspaceCanvas() {
         </div>
       </PaneHeader>
 
-      {lens === 'artifacts' ? (
-        <UnifiedFilesView artifacts={artifacts} hark={surfaces.hark} muse={surfaces.muse} />
+      {lens === 'feed' ? (
+        <UnifiedFeedView muse={surfaces.muse} />
+      ) : lens === 'artifacts' ? (
+        <UnifiedFilesView
+          artifacts={artifacts}
+          hark={surfaces.hark}
+          muse={surfaces.muse}
+          grok={surfaces.grok}
+          dot={surfaces.dot}
+        />
       ) : lens === 'schedules' ? (
-        <UnifiedSchedulesView hark={surfaces.hark} muse={surfaces.muse} />
+        <UnifiedSchedulesView hark={surfaces.hark} muse={surfaces.muse} grok={surfaces.grok} />
       ) : lens === 'memory' ? (
-        <UnifiedMemorySkillsView hark={surfaces.hark} muse={surfaces.muse} />
+        <UnifiedMemorySkillsView
+          hark={surfaces.hark}
+          muse={surfaces.muse}
+          grok={surfaces.grok}
+          dot={surfaces.dot}
+        />
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
           <div className="mx-auto flex max-w-[1080px] flex-col gap-5">
@@ -378,7 +393,7 @@ export function WorkspaceCanvas() {
 
             <WorkspaceRoomsCard />
 
-            <AgentHomeSurfaces hark={surfaces.hark} muse={surfaces.muse} />
+            <AgentHomeSurfaces hark={surfaces.hark} muse={surfaces.muse} dot={surfaces.dot} />
 
             <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
               <section className="flex min-w-0 flex-col gap-2.5">

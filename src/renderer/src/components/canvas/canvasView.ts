@@ -13,18 +13,21 @@ import type { DisplayLocale } from '@shared/displayLocale'
 
 export { stripMarkdownForPreview }
 
-export type CanvasLens = 'overview' | 'schedules' | 'artifacts' | 'memory'
+export type CanvasLens = 'overview' | 'feed' | 'schedules' | 'artifacts' | 'memory'
 
 export interface ConnectedAgentSurface {
   botId: string
   botName: string
   accountId: string
   online: boolean
+  agentId?: string
 }
 
 export interface ConnectedAgentSurfaces {
   hark: ConnectedAgentSurface[]
   muse: ConnectedAgentSurface[]
+  grok: ConnectedAgentSurface[]
+  dot: ConnectedAgentSurface[]
 }
 
 export type BriefTarget =
@@ -251,24 +254,37 @@ export function selectConnectedAgentSurfaces(
   const isOnline = (status: BotAccount['status']): boolean =>
     status === 'online' || status === 'busy' || status === 'attention'
 
-  const collect = (platformId: 'hark' | 'meta-muse'): ConnectedAgentSurface[] => {
-    const seen = new Set<string>()
-    const list: ConnectedAgentSurface[] = []
+  const collect = (platformId: 'hark' | 'meta-muse' | 'grok' | 'dot'): ConnectedAgentSurface[] => {
+    const byAccount = new Map<string, ConnectedAgentSurface>()
     for (const bot of bots) {
       if (bot.platformId !== platformId) continue
       const accountId = bot.activeAccountId
-      if (!accountId || seen.has(accountId)) continue
+      if (!accountId) continue
       const account = accounts[accountId]
       if (!account) continue
-      seen.add(accountId)
-      list.push({
+      const existing = byAccount.get(accountId)
+      const agentId = platformId === 'grok' && bot.selectedAgentId ? bot.selectedAgentId : undefined
+      if (existing) {
+        if (!existing.agentId && agentId) {
+          byAccount.set(accountId, {
+            botId: bot.id,
+            botName: bot.name,
+            accountId,
+            online: isOnline(account.status),
+            agentId
+          })
+        }
+        continue
+      }
+      byAccount.set(accountId, {
         botId: bot.id,
         botName: bot.name,
         accountId,
-        online: isOnline(account.status)
+        online: isOnline(account.status),
+        ...(agentId ? { agentId } : {})
       })
     }
-    return list.sort(
+    return [...byAccount.values()].sort(
       (a, b) =>
         Number(b.online) - Number(a.online) ||
         a.botName.localeCompare(b.botName) ||
@@ -278,7 +294,9 @@ export function selectConnectedAgentSurfaces(
 
   return {
     hark: collect('hark'),
-    muse: collect('meta-muse')
+    muse: collect('meta-muse'),
+    grok: collect('grok'),
+    dot: collect('dot')
   }
 }
 

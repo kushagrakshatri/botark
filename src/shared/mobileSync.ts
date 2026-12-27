@@ -124,6 +124,12 @@ export const MOBILE_SYNC_CHANNELS = {
   harkPanelAppCommandResult: 'bothub:mobile-sync:hark-panel-app-command-result',
   harkStyleSheetCommand: 'bothub:mobile-sync:hark-stylesheet-command',
   harkStyleSheetCommandResult: 'bothub:mobile-sync:hark-stylesheet-command-result',
+  museFeedActionCommand: 'bothub:mobile-sync:muse-feed-action-command',
+  museFeedActionCommandResult: 'bothub:mobile-sync:muse-feed-action-command-result',
+  grokScheduleToggleCommand: 'bothub:mobile-sync:grok-schedule-toggle-command',
+  grokScheduleToggleCommandResult: 'bothub:mobile-sync:grok-schedule-toggle-command-result',
+  dotGoalCommand: 'bothub:mobile-sync:dot-goal-command',
+  dotGoalCommandResult: 'bothub:mobile-sync:dot-goal-command-result',
   manageCommand: 'bothub:mobile-sync:manage-command',
   manageCommandResult: 'bothub:mobile-sync:manage-command-result'
 } as const
@@ -1683,17 +1689,20 @@ export type MobileRelayCommand =
     }
 
 /* -------------------------------------------------------------------------- */
-/* Unified Agent Surfaces (Home, Schedules, Files, Memory/Skills/Connectors)  */
+/* Unified Agent Surfaces (Home, Feed, Schedules, Files, Memory/Skills)       */
 /* -------------------------------------------------------------------------- */
 
-export const MOBILE_SURFACE_SECTIONS = ['all', 'home', 'schedules', 'files', 'memory'] as const
+export const MOBILE_SURFACE_TABS = ['home', 'feed', 'schedules', 'files', 'memory'] as const
+export type MobileSurfaceTab = (typeof MOBILE_SURFACE_TABS)[number]
+
+export const MOBILE_SURFACE_SECTIONS = ['all', 'home', 'feed', 'schedules', 'files', 'memory'] as const
 export type MobileSurfaceSection = (typeof MOBILE_SURFACE_SECTIONS)[number]
 
 export function isMobileSurfaceSection(value: unknown): value is MobileSurfaceSection {
   return typeof value === 'string' && (MOBILE_SURFACE_SECTIONS as readonly string[]).includes(value)
 }
 
-export type MobileSurfaceProvider = 'hark' | 'muse' | 'botark'
+export type MobileSurfaceProvider = 'hark' | 'muse' | 'grok' | 'dot' | 'antigravity' | 'botark'
 export type MobileSurfaceActionKind = 'execute_idea_card' | 'open_bot' | 'open_url' | 'preview_file'
 export type MobileSurfaceGroupStatus = 'ok' | 'error' | 'not_connected'
 export type MobileSurfaceCardKind =
@@ -1708,6 +1717,37 @@ export type MobileSurfaceCardKind =
   | 'memory'
   | 'skill'
   | 'connector'
+  | 'feed_unit'
+  | 'space'
+  | 'page'
+
+export const MOBILE_SURFACE_GROUP_KEYS = [
+  'hark_home',
+  'hark_projects',
+  'muse_ideas',
+  'muse_goals',
+  'dot_goal',
+  'muse_feed',
+  'botark_schedules',
+  'hark_schedules',
+  'muse_schedules',
+  'grok_schedules',
+  'botark_artifacts',
+  'hark_files',
+  'muse_files',
+  'muse_spaces',
+  'grok_files',
+  'dot_files',
+  'muse_memory',
+  'muse_skills',
+  'muse_connectors',
+  'hark_connectors',
+  'grok_memory',
+  'grok_skills',
+  'grok_connectors',
+  'dot_memory'
+] as const
+export type MobileSurfaceGroupKey = (typeof MOBILE_SURFACE_GROUP_KEYS)[number]
 
 export type MobileHarkPanelStyleSheet = HarkWidgetStyleSheet
 export type MobileHarkPanelPayload = HarkPanelPayload
@@ -1721,9 +1761,24 @@ export interface MobileSurfaceItemAction {
   url?: string
 }
 
+export interface MobileSurfaceFeedMeta {
+  unitId: string
+  source?: string
+  mediaHandle?: string
+  reaction?: string
+  prompt?: string
+}
+
+export interface MobileSurfaceScheduleMeta {
+  agentId?: string
+  automationId?: string
+  isRoutine?: boolean
+}
+
 export interface MobileSurfaceFileRef {
   path?: string
   artifactId?: string
+  agentId?: string
   mimeType?: string
   name?: string
   inlineText?: string
@@ -1757,6 +1812,8 @@ export interface MobileSurfaceItem {
   refreshable?: boolean
   actions?: MobileSurfaceItemAction[]
   fileRef?: MobileSurfaceFileRef
+  feedMeta?: MobileSurfaceFeedMeta
+  scheduleMeta?: MobileSurfaceScheduleMeta
 }
 
 export interface MobileSurfaceGroup {
@@ -1775,6 +1832,7 @@ export interface MobileSurfacesResponse {
   ok: true
   fetchedAtMs: number
   home: MobileSurfaceGroup[]
+  feed?: MobileSurfaceGroup[]
   schedules: MobileSurfaceGroup[]
   files: MobileSurfaceGroup[]
   memory: MobileSurfaceGroup[]
@@ -1841,6 +1899,7 @@ export type MobileSurfaceFilePreviewKind = 'html' | 'markdown' | 'text' | 'image
 export interface MobileSurfaceFilePreviewCommand {
   provider: MobileSurfaceProvider
   accountId?: string
+  agentId?: string
   path?: string
   artifactId?: string
   name?: string
@@ -1875,8 +1934,11 @@ const ALLOWED_PREVIEW_URI_SCHEMES = new Set([
   'https:',
   'http:',
   'muse-artifact:',
+  'muse-space:',
   'harkatt:',
-  'harkfile:'
+  'harkfile:',
+  'grokstore:',
+  'grokatt:'
 ])
 const PREVIEW_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/
 const PATH_TRAVERSAL_SEGMENT_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/
@@ -1923,11 +1985,17 @@ export function validateMobileSurfaceFilePreviewInput(
   }
   const input = raw as Record<string, unknown>
   const provider = input['provider']
-  if (provider !== 'muse' && provider !== 'hark' && provider !== 'botark') {
+  if (
+    provider !== 'muse' &&
+    provider !== 'hark' &&
+    provider !== 'grok' &&
+    provider !== 'dot' &&
+    provider !== 'botark'
+  ) {
     return {
       ok: false,
       code: 'invalid_request',
-      message: 'provider must be "muse", "hark", or "botark"'
+      message: 'provider must be "muse", "hark", "grok", "dot", or "botark"'
     }
   }
 
@@ -1942,6 +2010,7 @@ export function validateMobileSurfaceFilePreviewInput(
   }
 
   const accountId = readOptional('accountId', 128)
+  const agentId = readOptional('agentId', 256)
   const path = readOptional('path', 2_048)
   const artifactId = readOptional('artifactId', 512)
   const name = readOptional('name', 256)
@@ -1949,6 +2018,7 @@ export function validateMobileSurfaceFilePreviewInput(
 
   if (
     accountId === null ||
+    agentId === null ||
     path === null ||
     artifactId === null ||
     name === null ||
@@ -1964,15 +2034,15 @@ export function validateMobileSurfaceFilePreviewInput(
     return { ok: false, code: 'invalid_request', message: 'Unsafe artifactId' }
   }
 
-  if (provider === 'muse' || provider === 'hark') {
+  if (provider === 'muse' || provider === 'hark' || provider === 'grok' || provider === 'dot') {
     if (!accountId) {
       return {
         ok: false,
         code: 'invalid_request',
-        message: 'accountId is required for muse and hark previews'
+        message: 'accountId is required for agent file previews'
       }
     }
-    if (!path && !artifactId && (provider === 'hark' || !name)) {
+    if (!path && !artifactId && (provider !== 'muse' || !name)) {
       return {
         ok: false,
         code: 'invalid_request',
@@ -1992,6 +2062,7 @@ export function validateMobileSurfaceFilePreviewInput(
     command: {
       provider,
       ...(accountId ? { accountId } : {}),
+      ...(agentId ? { agentId } : {}),
       ...(path ? { path } : {}),
       ...(artifactId ? { artifactId } : {}),
       ...(name ? { name } : {}),
@@ -2217,6 +2288,233 @@ export function validateMobileHarkStyleSheetInput(
     }
   }
   return { ok: true, command: { url } }
+}
+
+export type MobileMuseFeedActionKind = 'react' | 'regenerate' | 'update_prompt' | 'idea_feedback'
+
+export interface MobileMuseFeedActionCommand {
+  accountId: string
+  kind: MobileMuseFeedActionKind
+  unitId?: string
+  reaction?: string
+  prompt?: string
+  ideaId?: string
+  feedback?: string
+}
+
+export type MobileMuseFeedActionErrorCode =
+  | 'invalid_request'
+  | 'not_found'
+  | 'unavailable'
+  | 'failed'
+
+export type MobileMuseFeedActionResult =
+  | {
+      ok: true
+      message?: string
+      prompt?: string
+    }
+  | {
+      ok: false
+      status: 400 | 404 | 500 | 502 | 503
+      code: MobileMuseFeedActionErrorCode
+      message: string
+    }
+
+const MOBILE_MUSE_FEED_PROMPT_MAX_CHARS = 4_000
+
+export function validateMobileMuseFeedActionInput(
+  raw: unknown
+):
+  | { ok: true; command: MobileMuseFeedActionCommand }
+  | { ok: false; code: 'invalid_request'; message: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'invalid_request', message: 'JSON object expected' }
+  }
+  const body = raw as Record<string, unknown>
+  const rawAccountId = body['accountId']
+  const accountId = typeof rawAccountId === 'string' ? rawAccountId.trim() : ''
+  if (!accountId || accountId.length > 128 || accountId !== rawAccountId) {
+    return { ok: false, code: 'invalid_request', message: 'accountId must be a non-empty string' }
+  }
+  const kind = body['kind']
+  if (
+    kind !== 'react' &&
+    kind !== 'regenerate' &&
+    kind !== 'update_prompt' &&
+    kind !== 'idea_feedback'
+  ) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      message: 'kind must be "react", "regenerate", "update_prompt", or "idea_feedback"'
+    }
+  }
+
+  if (kind === 'react') {
+    const rawUnitId = body['unitId']
+    const unitId = typeof rawUnitId === 'string' ? rawUnitId.trim() : ''
+    if (!unitId || unitId.length > 256 || unitId !== rawUnitId) {
+      return { ok: false, code: 'invalid_request', message: 'unitId must be a non-empty string' }
+    }
+    const rawReaction = body['reaction']
+    const reaction = typeof rawReaction === 'string' ? rawReaction.trim() : ''
+    if (!reaction || reaction.length > 64) {
+      return { ok: false, code: 'invalid_request', message: 'reaction must be a non-empty string' }
+    }
+    return { ok: true, command: { accountId, kind, unitId, reaction } }
+  }
+
+  if (kind === 'update_prompt') {
+    const rawPrompt = body['prompt']
+    if (typeof rawPrompt !== 'string') {
+      return { ok: false, code: 'invalid_request', message: 'prompt must be a string' }
+    }
+    const prompt = rawPrompt.trim()
+    if (!prompt || prompt.length > MOBILE_MUSE_FEED_PROMPT_MAX_CHARS) {
+      return {
+        ok: false,
+        code: 'invalid_request',
+        message: 'prompt must be a non-empty string within length limits'
+      }
+    }
+    return { ok: true, command: { accountId, kind, prompt } }
+  }
+
+  if (kind === 'idea_feedback') {
+    const rawIdeaId = body['ideaId']
+    const ideaId = typeof rawIdeaId === 'string' ? rawIdeaId.trim() : ''
+    if (!ideaId || ideaId.length > 256 || ideaId !== rawIdeaId) {
+      return { ok: false, code: 'invalid_request', message: 'ideaId must be a non-empty string' }
+    }
+    const rawFeedback = body['feedback']
+    const feedback = typeof rawFeedback === 'string' ? rawFeedback.trim() : ''
+    if (!feedback || feedback.length > 512) {
+      return { ok: false, code: 'invalid_request', message: 'feedback must be a non-empty string' }
+    }
+    return { ok: true, command: { accountId, kind, ideaId, feedback } }
+  }
+
+  return { ok: true, command: { accountId, kind } }
+}
+
+export interface MobileGrokScheduleToggleCommand {
+  accountId: string
+  agentId: string
+  automationId: string
+  isEnabled: boolean
+  isRoutine?: boolean
+}
+
+export type MobileGrokScheduleToggleErrorCode =
+  | 'invalid_request'
+  | 'not_found'
+  | 'unavailable'
+  | 'failed'
+
+export type MobileGrokScheduleToggleResult =
+  | {
+      ok: true
+      isEnabled: boolean
+      message?: string
+    }
+  | {
+      ok: false
+      status: 400 | 404 | 500 | 502 | 503
+      code: MobileGrokScheduleToggleErrorCode
+      message: string
+    }
+
+export function validateMobileGrokScheduleToggleInput(
+  raw: unknown
+):
+  | { ok: true; command: MobileGrokScheduleToggleCommand }
+  | { ok: false; code: 'invalid_request'; message: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'invalid_request', message: 'JSON object expected' }
+  }
+  const body = raw as Record<string, unknown>
+  const rawAccountId = body['accountId']
+  const accountId = typeof rawAccountId === 'string' ? rawAccountId.trim() : ''
+  if (!accountId || accountId.length > 128 || accountId !== rawAccountId) {
+    return { ok: false, code: 'invalid_request', message: 'accountId must be a non-empty string' }
+  }
+  const rawAgentId = body['agentId']
+  const agentId = typeof rawAgentId === 'string' ? rawAgentId.trim() : ''
+  if (!agentId || agentId.length > 256 || agentId !== rawAgentId) {
+    return { ok: false, code: 'invalid_request', message: 'agentId must be a non-empty string' }
+  }
+  const rawAutomationId = body['automationId']
+  const automationId = typeof rawAutomationId === 'string' ? rawAutomationId.trim() : ''
+  if (!automationId || automationId.length > 256 || automationId !== rawAutomationId) {
+    return { ok: false, code: 'invalid_request', message: 'automationId must be a non-empty string' }
+  }
+  if (typeof body['isEnabled'] !== 'boolean') {
+    return { ok: false, code: 'invalid_request', message: 'isEnabled must be a boolean' }
+  }
+  if (body['isRoutine'] !== undefined && typeof body['isRoutine'] !== 'boolean') {
+    return { ok: false, code: 'invalid_request', message: 'isRoutine must be a boolean' }
+  }
+  return {
+    ok: true,
+    command: {
+      accountId,
+      agentId,
+      automationId,
+      isEnabled: body['isEnabled'],
+      ...(body['isRoutine'] !== undefined ? { isRoutine: body['isRoutine'] } : {})
+    }
+  }
+}
+
+export interface MobileDotGoalCommand {
+  accountId: string
+  goal: string
+}
+
+export type MobileDotGoalErrorCode = 'invalid_request' | 'not_found' | 'unavailable' | 'failed'
+
+export type MobileDotGoalResult =
+  | {
+      ok: true
+      goal: string
+      message?: string
+    }
+  | {
+      ok: false
+      status: 400 | 404 | 500 | 502 | 503
+      code: MobileDotGoalErrorCode
+      message: string
+    }
+
+const MOBILE_DOT_GOAL_MAX_CHARS = 4_000
+
+export function validateMobileDotGoalInput(
+  raw: unknown
+):
+  | { ok: true; command: MobileDotGoalCommand }
+  | { ok: false; code: 'invalid_request'; message: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'invalid_request', message: 'JSON object expected' }
+  }
+  const body = raw as Record<string, unknown>
+  const rawAccountId = body['accountId']
+  const accountId = typeof rawAccountId === 'string' ? rawAccountId.trim() : ''
+  if (!accountId || accountId.length > 128 || accountId !== rawAccountId) {
+    return { ok: false, code: 'invalid_request', message: 'accountId must be a non-empty string' }
+  }
+  if (typeof body['goal'] !== 'string') {
+    return { ok: false, code: 'invalid_request', message: 'goal must be a string' }
+  }
+  const goal = body['goal'].trim()
+  if (goal.length > MOBILE_DOT_GOAL_MAX_CHARS) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      message: `goal can have at most ${MOBILE_DOT_GOAL_MAX_CHARS} characters`
+    }
+  }
+  return { ok: true, command: { accountId, goal } }
 }
 
 export interface PairingUriParts {

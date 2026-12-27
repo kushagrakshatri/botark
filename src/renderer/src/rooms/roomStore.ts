@@ -32,6 +32,7 @@ import {
   roomNoticeMember,
   roomRecipient,
   stripFinalPrefix,
+  isDefaultCollabPlatform,
   supportsCollabRooms,
   turnPrompt,
   upsertBoardItem,
@@ -352,7 +353,7 @@ export function setRoomAdministrator(botId: string, enabled: boolean) {
   const { bots, accounts } = useBotStore.getState()
   const owner = bots.find((b) => b.id === botId)
   if (!enabled || !owner || !supportsCollabRooms(owner.platformId)) return
-  const members = [owner, ...bots.filter((b) => b !== owner && supportsCollabRooms(b.platformId))].map(initialMember)
+  const members = [owner, ...bots.filter((b) => b !== owner && isDefaultCollabPlatform(b.platformId))].map(initialMember)
   const room: CollabRoom = {
     id: createId('room'), title: owner.name + COORDINATOR_ROOM_SUFFIX, coordinatorId: owner.id,
     members: reconcileRoomMemberList(members, bots, accounts).members,
@@ -376,7 +377,7 @@ function reconcileRooms(targetRoomId?: string) {
         anyChanged = true
         return revokeCoordination(room)
       }
-      const roster = [owner, ...bots.filter((b) => b !== owner && supportsCollabRooms(b.platformId))].map((b) =>
+      const roster = [owner, ...bots.filter((b) => b !== owner && isDefaultCollabPlatform(b.platformId))].map((b) =>
         members.find((m) => m.botId === b.id) ?? initialMember(b)
       )
       if (roster.length !== members.length || roster.some((m, i) => m !== members[i])) {

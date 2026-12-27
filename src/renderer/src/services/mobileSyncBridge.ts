@@ -78,8 +78,11 @@ import {
   executeMobileIdeaCard,
   fetchMobileSurfaces,
   previewMobileSurfaceFile,
+  runMobileDotGoal,
+  runMobileGrokScheduleToggle,
   runMobileHarkCardAction,
-  runMobileHarkPanelApp
+  runMobileHarkPanelApp,
+  runMobileMuseFeedAction
 } from './mobileSurfaces'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
@@ -850,6 +853,15 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
   const unsubscribeHarkPanelApp = mobileSync.onHarkPanelAppCommand?.((command) =>
     runMobileHarkPanelApp(command)
   )
+  const unsubscribeMuseFeedAction = mobileSync.onMuseFeedActionCommand?.((command) =>
+    runMobileMuseFeedAction(command)
+  )
+  const unsubscribeGrokScheduleToggle = mobileSync.onGrokScheduleToggleCommand?.((command) =>
+    runMobileGrokScheduleToggle(command)
+  )
+  const unsubscribeDotGoal = mobileSync.onDotGoalCommand?.((command) =>
+    runMobileDotGoal(command)
+  )
   const unsubscribeManage = mobileSync.onManageCommand?.((command) =>
     handleCompanionManageCommand(command, () => {
       cancelSnapshotPush()
@@ -991,6 +1003,9 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     unsubscribeSurfaceFilePreview?.()
     unsubscribeHarkCardAction?.()
     unsubscribeHarkPanelApp?.()
+    unsubscribeMuseFeedAction?.()
+    unsubscribeGrokScheduleToggle?.()
+    unsubscribeDotGoal?.()
     unsubscribeManage?.()
     unsubCommands()
     unsubState()

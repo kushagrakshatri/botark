@@ -626,7 +626,7 @@ describe('overview summary, formatting, and memoized selectors with live store u
 })
 
 describe('selectConnectedAgentSurfaces', () => {
-  it('selects Hark and Meta Muse bots, deduplicates by accountId, sorts online first then by name, and excludes missing accounts', () => {
+  it('selects Hark, Meta Muse, Grok, and Dot bots, deduplicates by accountId, sorts online first then by name, and excludes missing accounts', () => {
     const accounts: Record<string, BotAccount> = {
       'acct-hark-off': makeAccount('acct-hark-off', { platformId: 'hark', status: 'offline' }),
       'acct-hark-busy': makeAccount('acct-hark-busy', { platformId: 'hark', status: 'busy' }),
@@ -634,7 +634,8 @@ describe('selectConnectedAgentSurfaces', () => {
       'acct-muse-err': makeAccount('acct-muse-err', { platformId: 'meta-muse', status: 'error' }),
       'acct-muse-attn': makeAccount('acct-muse-attn', { platformId: 'meta-muse', status: 'attention' }),
       'acct-muse-on': makeAccount('acct-muse-on', { platformId: 'meta-muse', status: 'online' }),
-      'acct-grok': makeAccount('acct-grok', { platformId: 'grok', status: 'online' })
+      'acct-grok': makeAccount('acct-grok', { platformId: 'grok', status: 'online' }),
+      'acct-dot': makeAccount('acct-dot', { platformId: 'dot', status: 'online' })
     }
     const bots: Bot[] = [
       makeBot('hark-off', { name: 'Alpha Hark', platformId: 'hark', activeAccountId: 'acct-hark-off', accountIds: ['acct-hark-off'] }),
@@ -647,7 +648,8 @@ describe('selectConnectedAgentSurfaces', () => {
       makeBot('muse-attn', { name: 'Zeta Muse', platformId: 'meta-muse', activeAccountId: 'acct-muse-attn', accountIds: ['acct-muse-attn'] }),
       makeBot('muse-on', { name: 'Beta Muse', platformId: 'meta-muse', activeAccountId: 'acct-muse-on', accountIds: ['acct-muse-on'] }),
       makeBot('muse-dup', { name: 'Dup Muse', platformId: 'meta-muse', activeAccountId: 'acct-muse-on', accountIds: ['acct-muse-on'] }),
-      makeBot('grok-bot', { name: 'Grok', platformId: 'grok', activeAccountId: 'acct-grok', accountIds: ['acct-grok'] })
+      makeBot('grok-bot', { name: 'Grok', platformId: 'grok', activeAccountId: 'acct-grok', accountIds: ['acct-grok'], selectedAgentId: 'agent_1' }),
+      makeBot('dot-bot', { name: 'Dot', platformId: 'dot', activeAccountId: 'acct-dot', accountIds: ['acct-dot'] })
     ]
 
     expect(selectConnectedAgentSurfaces(bots, accounts)).toEqual({
@@ -660,6 +662,12 @@ describe('selectConnectedAgentSurfaces', () => {
         { botId: 'muse-on', botName: 'Beta Muse', accountId: 'acct-muse-on', online: true },
         { botId: 'muse-attn', botName: 'Zeta Muse', accountId: 'acct-muse-attn', online: true },
         { botId: 'muse-err', botName: 'Alpha Muse', accountId: 'acct-muse-err', online: false }
+      ],
+      grok: [
+        { botId: 'grok-bot', botName: 'Grok', accountId: 'acct-grok', online: true, agentId: 'agent_1' }
+      ],
+      dot: [
+        { botId: 'dot-bot', botName: 'Dot', accountId: 'acct-dot', online: true }
       ]
     })
   })

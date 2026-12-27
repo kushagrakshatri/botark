@@ -7,7 +7,19 @@ import { buildRoomJson } from '@/lib/conversationExport'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import { collectLiveRuns } from '@/workspace/liveRunsModel'
-import { mentions, roomMarkdown, roomMediaPreview, splitMentionSegments, stripFinalPrefix, supportsCollabRooms, turnPrompt, type CollabRoom, type RoomMember } from './model'
+import {
+  isDefaultCollabPlatform,
+  mentions,
+  roomMarkdown,
+  roomMediaPreview,
+  selectDefaultCollabBots,
+  splitMentionSegments,
+  stripFinalPrefix,
+  supportsCollabRooms,
+  turnPrompt,
+  type CollabRoom,
+  type RoomMember
+} from './model'
 import {
   addMemberToRoom,
   clearRoomTranscript,
@@ -1047,4 +1059,54 @@ it('labels media-only room previews like sidebar rows', () => {
   expect(roomMediaPreview([{ kind: 'file', path: 'blob:demo', name: 'screen capture', mimeType: 'video/webm' }])).toBe('[Video] screen capture')
   expect(roomMediaPreview([{ kind: 'file', path: '/tmp/report.pdf' }])).toBe('📎 report.pdf')
   expect(roomMediaPreview([])).toBe('')
+})
+
+it('excludes Hermes from default collaboration squads while prioritizing the 5 cloud agents', () => {
+  expect(isDefaultCollabPlatform('hermes')).toBe(false)
+  expect(isDefaultCollabPlatform('hark')).toBe(true)
+  expect(isDefaultCollabPlatform('meta-muse')).toBe(true)
+  expect(isDefaultCollabPlatform('grok')).toBe(true)
+  expect(isDefaultCollabPlatform('dot')).toBe(true)
+  expect(isDefaultCollabPlatform('antigravity')).toBe(true)
+  expect(isDefaultCollabPlatform('orca')).toBe(false)
+
+  const makeBot = (id: string, platformId: Bot['platformId']): Bot =>
+    ({ id, name: id, platformId, accountIds: [`acc-${id}`], activeAccountId: `acc-${id}` }) as Bot
+  const makeAcc = (id: string, platformId: Bot['platformId'], status: 'online' | 'offline' = 'online') => ({
+    id: `acc-${id}`,
+    platformId,
+    displayName: id,
+    handle: id,
+    status
+  })
+
+  const bots: Bot[] = [
+    makeBot('hermes-1', 'hermes'),
+    makeBot('qwen-1', 'qwen'),
+    makeBot('dot-1', 'dot'),
+    makeBot('grok-1', 'grok'),
+    makeBot('muse-1', 'meta-muse'),
+    makeBot('hark-1', 'hark'),
+    makeBot('ag-1', 'antigravity'),
+    makeBot('orca-1', 'orca')
+  ]
+  const accounts = Object.fromEntries(bots.map((b) => [b.activeAccountId, makeAcc(b.id, b.platformId)]))
+
+  const defaultThree = selectDefaultCollabBots(bots, accounts, 3)
+  expect(defaultThree.map((b) => b.id)).toEqual(['hark-1', 'muse-1', 'grok-1'])
+
+  const defaultFive = selectDefaultCollabBots(bots, accounts, 5)
+  expect(defaultFive.map((b) => b.id)).toEqual(['hark-1', 'muse-1', 'grok-1', 'dot-1', 'ag-1'])
+  expect(defaultFive.some((b) => b.platformId === 'hermes')).toBe(false)
+
+  // setRoomAdministrator also excludes Hermes from the auto-populated coordinator squad.
+  fixture('auto', async () => 'ok')
+  useBotStore.setState({ bots, accounts })
+  const adminRoomId = setRoomAdministrator('muse-1', true)!
+  const adminRoom = useRooms.getState().rooms.find((r) => r.id === adminRoomId)!
+  expect(adminRoom.members.some((m) => m.platform === 'hermes')).toBe(false)
+  expect(adminRoom.members.map((m) => m.botId)).toContain('hark-1')
+  expect(adminRoom.members.map((m) => m.botId)).toContain('grok-1')
+  expect(adminRoom.members.map((m) => m.botId)).toContain('dot-1')
+  expect(adminRoom.members.map((m) => m.botId)).toContain('ag-1')
 })

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HARK_PANEL_FRAME_SCRIPT_URL } from '@shared/harkHomeCards'
-import type { HarkRpcRequest, MuseRpcRequest } from '@shared/ipc'
+import type { DotRpcRequest, GrokRpcRequest, HarkRpcRequest, MuseRpcRequest } from '@shared/ipc'
 import type { ScheduleItem } from '@shared/schedules'
 import type {
   MobileExecuteIdeaCardCommand,
@@ -23,8 +23,11 @@ import {
   executeMobileIdeaCard,
   fetchMobileSurfaces,
   previewMobileSurfaceFile,
+  runMobileDotGoal,
+  runMobileGrokScheduleToggle,
   runMobileHarkCardAction,
-  runMobileHarkPanelApp
+  runMobileHarkPanelApp,
+  runMobileMuseFeedAction
 } from './mobileSurfaces'
 import { startMobileSyncBridge } from './mobileSyncBridge'
 
@@ -120,6 +123,8 @@ describe('mobileSurfaces', () => {
   function installBridge(overrides: {
     harkRpc?: (req: HarkRpcRequest) => Promise<unknown>
     museRpc?: (req: MuseRpcRequest) => Promise<unknown>
+    grokRpc?: (req: GrokRpcRequest) => Promise<unknown>
+    dotRpc?: (req: DotRpcRequest) => Promise<unknown>
     museListSchedules?: (accountId: string) => Promise<unknown>
     museListFiles?: (accountId: string) => Promise<unknown>
     museListConnectors?: (accountId: string) => Promise<unknown>
@@ -361,10 +366,21 @@ describe('mobileSurfaces', () => {
         }))
     )
 
+    const grokRpc = vi.fn(
+      overrides.grokRpc ??
+        (async (_req: GrokRpcRequest) => ({ ok: true, data: {} }))
+    )
+    const dotRpc = vi.fn(
+      overrides.dotRpc ??
+        (async (_req: DotRpcRequest) => ({ ok: true, data: {} }))
+    )
+
     ;(globalThis as unknown as { window: Record<string, unknown> }).window = {
       ...(typeof window !== 'undefined' ? window : {}),
       electron: {
         hark: { rpc: harkRpc },
+        grok: { rpc: grokRpc },
+        dot: { rpc: dotRpc },
         muse: {
           rpc: museRpc,
           listSchedules: museListSchedules,
@@ -378,6 +394,8 @@ describe('mobileSurfaces', () => {
     return {
       harkRpc,
       museRpc,
+      grokRpc,
+      dotRpc,
       museListSchedules,
       museListFiles,
       museListConnectors,
@@ -391,8 +409,9 @@ describe('mobileSurfaces', () => {
 
     expect(res.ok).toBe(true)
     expect(res.home.map((g) => g.key)).toEqual(['hark_home', 'hark_projects', 'muse_ideas', 'muse_goals'])
+    expect(res.feed?.map((g) => g.key)).toEqual(['muse_feed', 'muse_ideas'])
     expect(res.schedules.map((g) => g.key)).toEqual(['botark_schedules', 'hark_schedules', 'muse_schedules'])
-    expect(res.files.map((g) => g.key)).toEqual(['botark_artifacts', 'hark_files', 'muse_files'])
+    expect(res.files.map((g) => g.key)).toEqual(['botark_artifacts', 'hark_files', 'muse_files', 'muse_spaces'])
     expect(res.memory.map((g) => g.key)).toEqual(['muse_memory', 'muse_skills', 'muse_connectors', 'hark_connectors'])
 
     // Verify Hark home cards prepended native weather, decoded widget v1 + panel cleanly, and filtered out chrome/raw stubs.
@@ -1103,5 +1122,441 @@ describe('mobileSurfaces', () => {
     } finally {
       dispose()
     }
+  })
+
+  it('fetches Muse Feed & Muse Spaces and previews muse-space:// via spaces.export_html with cvm.render fallback', async () => {
+    installBridge({
+      museRpc: async (req) => {
+        if (req.method === 'feed.list') {
+          return {
+            units: [
+              {
+                id: 'u_1',
+                title: 'AI Agent Benchmarks',
+                summary: 'New evaluations show multi-agent teams outperform single models.',
+                source: 'ArXiv',
+                url: 'https://arxiv.org/abs/2601.00001',
+                media_handle: 'mh_1',
+                reaction: 'like',
+                updated_at: AT
+              }
+            ]
+          }
+        }
+        if (req.method === 'feed.prompt.get') {
+          return { prompt: 'Focus on AI systems and developer tools' }
+        }
+        if (req.method === 'api.idea-cards.list') {
+          return { cards: [{ id: 'idea_f1', title: 'Draft benchmark report' }] }
+        }
+        if (req.method === 'spaces.list') {
+          return {
+            spaces: [
+              {
+                slug: 'launch-dashboard',
+                title: 'Launch Dashboard',
+                description: 'Interactive KPI tracker',
+                updated_at: AT
+              }
+            ]
+          }
+        }
+        if (req.method === 'spaces.export_html') {
+          if ((req.params as { slug?: string })?.slug === 'fallback-space') {
+            throw new Error('export unavailable')
+          }
+          return {
+            contentType: 'text/html',
+            dataBase64: Buffer.from('<html><body><h1>Launch Space</h1></body></html>', 'utf8').toString('base64')
+          }
+        }
+        if (req.method === 'spaces.cvm.render') {
+          return { html: '<html><body><p>CVM Rendered</p></body></html>' }
+        }
+        return {}
+      }
+    })
+
+    const feedRes = await fetchMobileSurfaces('feed')
+    expect(feedRes.feed?.map((g) => g.key)).toEqual(['muse_feed', 'muse_ideas'])
+    const feedGroup = feedRes.feed!.find((g) => g.key === 'muse_feed')!
+    expect(feedGroup.status).toBe('ok')
+    expect(feedGroup.items).toEqual([
+      expect.objectContaining({
+        id: 'u_1',
+        title: 'AI Agent Benchmarks',
+        subtitle: 'ArXiv',
+        badge: 'ArXiv',
+        body: 'New evaluations show multi-agent teams outperform single models.',
+        url: 'https://arxiv.org/abs/2601.00001',
+        cardKind: 'feed_unit',
+        provider: 'muse',
+        actionKind: 'open_url',
+        feedMeta: {
+          unitId: 'u_1',
+          source: 'ArXiv',
+          mediaHandle: 'mh_1',
+          reaction: 'like',
+          prompt: 'Focus on AI systems and developer tools'
+        }
+      })
+    ])
+
+    const filesRes = await fetchMobileSurfaces('files')
+    const spacesGroup = filesRes.files.find((g) => g.key === 'muse_spaces')!
+    expect(spacesGroup.status).toBe('ok')
+    expect(spacesGroup.items).toEqual([
+      expect.objectContaining({
+        id: 'launch-dashboard',
+        title: 'Launch Dashboard',
+        subtitle: 'Interactive KPI tracker',
+        cardKind: 'space',
+        provider: 'muse',
+        actionKind: 'preview_file',
+        fileRef: {
+          path: 'muse-space://launch-dashboard',
+          name: 'Launch Dashboard.html',
+          mimeType: 'text/html'
+        }
+      })
+    ])
+
+    const htmlPreview = await previewMobileSurfaceFile({
+      provider: 'muse',
+      accountId: 'acc_muse',
+      path: 'muse-space://launch-dashboard',
+      name: 'Launch Dashboard.html',
+      mimeType: 'text/html'
+    })
+    expect(htmlPreview).toEqual({
+      ok: true,
+      name: 'Launch Dashboard.html',
+      mimeType: 'text/html',
+      kind: 'html',
+      html: '<html><body><h1>Launch Space</h1></body></html>'
+    })
+
+    const fallbackPreview = await previewMobileSurfaceFile({
+      provider: 'muse',
+      accountId: 'acc_muse',
+      path: 'muse-space://fallback-space',
+      name: 'Fallback'
+    })
+    expect(fallbackPreview).toEqual({
+      ok: true,
+      name: 'Fallback.html',
+      mimeType: 'text/html',
+      kind: 'html',
+      html: '<html><body><p>CVM Rendered</p></body></html>'
+    })
+  })
+
+  it('collects Grok and Dot unified surfaces and previews their files via downloadAttachment / downloadFile', async () => {
+    const grokBot: Bot = {
+      ...makeBot('bot_grok', 'grok', 'Grok', 'acc_grok'),
+      selectedAgentId: 'agent_g1'
+    }
+    const dotBot = makeBot('bot_dot', 'dot', 'Dot', 'acc_dot')
+    useBotStore.setState((s) => ({
+      bots: [...s.bots, grokBot, dotBot],
+      accounts: {
+        ...s.accounts,
+        acc_grok: makeAccount('acc_grok', 'grok', 'online'),
+        acc_dot: makeAccount('acc_dot', 'dot', 'online')
+      }
+    }))
+
+    installBridge({
+      grokRpc: async (req) => {
+        if (req.op === 'downloadAttachment') {
+          return {
+            ok: true,
+            data: {
+              filename: req.name || 'spec.md',
+              mimeType: 'text/markdown',
+              text: '# Grok Spec\nReady to ship'
+            }
+          }
+        }
+        if (req.op === 'call') {
+          switch (req.method) {
+            case 'ListGrokBotAgentAutomations':
+              return {
+                ok: true,
+                data: {
+                  automations: [
+                    {
+                      automationId: 'auto_1',
+                      recordJson: JSON.stringify({
+                        id: 'auto_1',
+                        name: 'Daily Digest',
+                        triggerDescription: 'Every day at 8am',
+                        isEnabled: true,
+                        prompt: 'Summarize AI news'
+                      })
+                    }
+                  ]
+                }
+              }
+            case 'ListGrokBotAgentRoutines':
+              return {
+                ok: true,
+                data: {
+                  routines: [
+                    {
+                      automationId: 'rout_1',
+                      name: 'Nightly Check',
+                      scheduleDescription: '0 23 * * *',
+                      isEnabled: false
+                    }
+                  ]
+                }
+              }
+            case 'ListGrokBotAgentFiles':
+              return { ok: true, data: { files: [{ name: 'notes.txt', path: '/workspace/notes.txt', sizeBytes: 256 }] } }
+            case 'ListGrokBotUserStoreFiles':
+              return { ok: true, data: { files: [] } }
+            case 'ListGrokBotLibraryDocs':
+              return {
+                ok: true,
+                data: {
+                  docs: [{ storeId: 'st_1', relativePath: 'plans/spec.md', title: 'Launch Spec' }]
+                }
+              }
+            case 'ListGrokBotUserBotMemories':
+              return { ok: true, data: { memories: [{ factId: 'mem_1', text: 'Prefers concise bullet summaries' }] } }
+            case 'ListGrokBotAgentSkills':
+              return { ok: true, data: { skills: [{ name: 'deep-research', description: 'Multi-source synthesis' }] } }
+            case 'GetGrokBotUserMcpSettings':
+              return { ok: true, data: { settings: { github: { enabled: true, url: 'https://mcp.github.example' } } } }
+            case 'ListGrokBotEmailThreads':
+              return { ok: true, data: { threads: [{ threadId: 'th_1', subject: 'Weekly Report', snippet: 'All green' }] } }
+          }
+        }
+        return { ok: true, data: {} }
+      },
+      dotRpc: async (req) => {
+        if (req.op === 'getGoal') return { ok: true, data: { goal: 'Ship BotArk v2 cleanly' } }
+        if (req.op === 'listLibrary') {
+          return {
+            ok: true,
+            data: {
+              items: [
+                { id: 'page_1', title: 'Roadmap', node_type: 'page' },
+                { id: 'file_1', title: 'metrics.csv', node_type: 'file', mime_type: 'text/csv' }
+              ]
+            }
+          }
+        }
+        if (req.op === 'exportMemory') {
+          return { ok: true, data: { markdown: '## Preferences\n- Uses TypeScript and Kotlin' } }
+        }
+        if (req.op === 'downloadFile') {
+          return {
+            ok: true,
+            data: {
+              filename: 'metrics.csv',
+              mimeType: 'text/csv',
+              dataBase64: Buffer.from('day,users\n1,42', 'utf8').toString('base64')
+            }
+          }
+        }
+        return { ok: true, data: {} }
+      }
+    })
+
+    const res = await fetchMobileSurfaces('all')
+    expect(res.home.find((g) => g.key === 'dot_goal')?.items).toEqual([
+      expect.objectContaining({
+        id: 'dot_goal',
+        title: 'Ship BotArk v2 cleanly',
+        cardKind: 'goal',
+        provider: 'dot'
+      })
+    ])
+
+    const grokSchedules = res.schedules.find((g) => g.key === 'grok_schedules')!
+    expect(grokSchedules.items).toEqual([
+      expect.objectContaining({
+        id: 'auto_1',
+        title: 'Daily Digest',
+        status: 'active',
+        badge: 'automation',
+        provider: 'grok',
+        scheduleMeta: { agentId: 'agent_g1', automationId: 'auto_1', isRoutine: false }
+      }),
+      expect.objectContaining({
+        id: 'rout_1',
+        title: 'Nightly Check',
+        status: 'paused',
+        badge: 'routine',
+        provider: 'grok',
+        scheduleMeta: { agentId: 'agent_g1', automationId: 'rout_1', isRoutine: true }
+      })
+    ])
+
+    const grokFiles = res.files.find((g) => g.key === 'grok_files')!
+    expect(grokFiles.items).toHaveLength(2)
+    expect(grokFiles.items[1]).toMatchObject({
+      title: 'Launch Spec',
+      provider: 'grok',
+      actionKind: 'preview_file',
+      fileRef: { path: 'grokstore://st_1/plans/spec.md', agentId: 'agent_g1', mimeType: 'text/markdown' }
+    })
+
+    const dotFiles = res.files.find((g) => g.key === 'dot_files')!
+    expect(dotFiles.items.map((i) => ({ id: i.id, cardKind: i.cardKind }))).toEqual([
+      { id: 'page_1', cardKind: 'page' },
+      { id: 'file_1', cardKind: 'file' }
+    ])
+
+    expect(res.memory.find((g) => g.key === 'grok_memory')?.items[0]).toMatchObject({
+      title: 'Prefers concise bullet summaries',
+      provider: 'grok',
+      cardKind: 'memory'
+    })
+    expect(res.memory.find((g) => g.key === 'grok_skills')?.items[0]).toMatchObject({
+      title: 'deep-research',
+      provider: 'grok',
+      cardKind: 'skill'
+    })
+    expect(res.memory.find((g) => g.key === 'grok_connectors')?.items.map((i) => i.badge)).toEqual([
+      'MCP',
+      'Mailbox'
+    ])
+    expect(res.memory.find((g) => g.key === 'dot_memory')?.items[0]).toMatchObject({
+      provider: 'dot',
+      cardKind: 'memory'
+    })
+
+    const grokPreview = await previewMobileSurfaceFile({
+      provider: 'grok',
+      accountId: 'acc_grok',
+      path: 'grokstore://st_1/plans/spec.md',
+      name: 'Launch Spec.md'
+    })
+    expect(grokPreview).toEqual({
+      ok: true,
+      name: 'Launch Spec.md',
+      mimeType: 'text/markdown',
+      kind: 'markdown',
+      text: '# Grok Spec\nReady to ship'
+    })
+
+    const dotPreview = await previewMobileSurfaceFile({
+      provider: 'dot',
+      accountId: 'acc_dot',
+      path: 'file_1',
+      name: 'metrics.csv',
+      mimeType: 'text/csv'
+    })
+    expect(dotPreview).toEqual({
+      ok: true,
+      name: 'metrics.csv',
+      mimeType: 'text/csv',
+      kind: 'text',
+      text: 'day,users\n1,42'
+    })
+  })
+
+  it('executes Muse Feed actions, Grok schedule toggle, and Dot goal set/clear with strict validation', async () => {
+    useBotStore.setState((s) => ({
+      bots: [
+        ...s.bots,
+        { ...makeBot('bot_grok', 'grok', 'Grok', 'acc_grok'), selectedAgentId: 'agent_g1' },
+        makeBot('bot_dot', 'dot', 'Dot', 'acc_dot')
+      ],
+      accounts: {
+        ...s.accounts,
+        acc_grok: makeAccount('acc_grok', 'grok', 'online'),
+        acc_dot: makeAccount('acc_dot', 'dot', 'online')
+      }
+    }))
+
+    const mocks = installBridge({
+      museRpc: async () => ({ ok: true }),
+      grokRpc: async () => ({ ok: true, data: {} }),
+      dotRpc: async () => ({ ok: true, data: {} })
+    })
+
+    // Muse feed actions
+    expect(await runMobileMuseFeedAction({ accountId: 'acc_muse', kind: 'react', unitId: 'u1', reaction: 'like' })).toEqual({
+      ok: true,
+      message: 'Reaction saved'
+    })
+    expect(await runMobileMuseFeedAction({ accountId: 'acc_muse', kind: 'regenerate' })).toEqual({
+      ok: true,
+      message: 'Feed regeneration started'
+    })
+    expect(await runMobileMuseFeedAction({ accountId: 'acc_muse', kind: 'update_prompt', prompt: 'AI news' })).toEqual({
+      ok: true,
+      prompt: 'AI news',
+      message: 'Feed prompt updated'
+    })
+    expect(await runMobileMuseFeedAction({ accountId: 'acc_muse', kind: 'idea_feedback', ideaId: 'i1', feedback: 'helpful' })).toEqual({
+      ok: true,
+      message: 'Feedback sent'
+    })
+    expect(mocks.museRpc).toHaveBeenCalledWith({
+      accountId: 'acc_muse',
+      method: 'feed.unit.reaction',
+      params: { unit_id: 'u1', reaction: 'like' }
+    })
+    expect(mocks.museRpc).toHaveBeenCalledWith({
+      accountId: 'acc_muse',
+      method: 'api.ideas.feedback',
+      params: { id: 'i1', feedback: 'helpful' }
+    })
+    expect(await runMobileMuseFeedAction({ accountId: 'acc_muse', kind: 'react' })).toMatchObject({
+      ok: false,
+      status: 400,
+      code: 'invalid_request'
+    })
+
+    // Grok schedule toggle (automation & routine)
+    expect(
+      await runMobileGrokScheduleToggle({
+        accountId: 'acc_grok',
+        agentId: 'agent_g1',
+        automationId: 'auto_1',
+        isEnabled: false,
+        isRoutine: false
+      })
+    ).toEqual({ ok: true, isEnabled: false, message: 'Schedule paused' })
+    expect(
+      await runMobileGrokScheduleToggle({
+        accountId: 'acc_grok',
+        agentId: 'agent_g1',
+        automationId: 'rout_1',
+        isEnabled: true,
+        isRoutine: true
+      })
+    ).toEqual({ ok: true, isEnabled: true, message: 'Schedule enabled' })
+    expect(mocks.grokRpc).toHaveBeenCalledWith({
+      accountId: 'acc_grok',
+      op: 'call',
+      method: 'SetGrokBotAgentAutomationEnabled',
+      params: { agent_id: 'agent_g1', automation_id: 'auto_1', is_enabled: false }
+    })
+    expect(mocks.grokRpc).toHaveBeenCalledWith({
+      accountId: 'acc_grok',
+      op: 'call',
+      method: 'SetGrokBotAgentRoutineEnabled',
+      params: { agent_id: 'agent_g1', automation_id: 'rout_1', is_enabled: true }
+    })
+
+    // Dot goal set & clear
+    expect(await runMobileDotGoal({ accountId: 'acc_dot', goal: 'Build v2' })).toEqual({
+      ok: true,
+      goal: 'Build v2',
+      message: 'Goal updated'
+    })
+    expect(await runMobileDotGoal({ accountId: 'acc_dot', goal: '' })).toEqual({
+      ok: true,
+      goal: '',
+      message: 'Goal cleared'
+    })
+    expect(mocks.dotRpc).toHaveBeenCalledWith({ accountId: 'acc_dot', op: 'setGoal', goal: 'Build v2' })
+    expect(mocks.dotRpc).toHaveBeenCalledWith({ accountId: 'acc_dot', op: 'clearGoal' })
   })
 })

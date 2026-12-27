@@ -14,8 +14,12 @@ import {
   type MobileBridgeLiveEvent,
   type MobileDecisionDecideCommand,
   type MobileDecisionDecideResult,
+  type MobileDotGoalCommand,
+  type MobileDotGoalResult,
   type MobileExecuteIdeaCardCommand,
   type MobileExecuteIdeaCardResult,
+  type MobileGrokScheduleToggleCommand,
+  type MobileGrokScheduleToggleResult,
   type MobileHarkCardActionCommand,
   type MobileHarkCardActionResult,
   type MobileHarkPanelAppCommand,
@@ -24,6 +28,8 @@ import {
   type MobileHarkWeather,
   type MobileManageCommand,
   type MobileManageResult,
+  type MobileMuseFeedActionCommand,
+  type MobileMuseFeedActionResult,
   type MobileRelayCommand,
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
@@ -32,6 +38,7 @@ import {
   type MobileRoomSendConclusionResult,
   type MobileSendCommand,
   type MobileSendResult,
+  type MobileSurfaceFeedMeta,
   type MobileSurfaceFilePreviewCommand,
   type MobileSurfaceFilePreviewKind,
   type MobileSurfaceFilePreviewResult,
@@ -39,6 +46,7 @@ import {
   type MobileSurfaceGroup,
   type MobileSurfaceItem,
   type MobileSurfaceItemAction,
+  type MobileSurfaceScheduleMeta,
   type MobileSurfacesCommand,
   type MobileSurfacesResult,
   type MobileSyncStateView,
@@ -56,10 +64,13 @@ import { toMobilePromptTemplates } from './mobilePromptTemplates'
 import {
   defaultMobileSyncDevicesPath,
   MOBILE_DECISION_DECIDE_UNCONFIRMED,
+  MOBILE_DOT_GOAL_UNCONFIRMED,
   MOBILE_EXECUTE_IDEA_CARD_UNCONFIRMED,
+  MOBILE_GROK_SCHEDULE_TOGGLE_UNCONFIRMED,
   MOBILE_HARK_CARD_ACTION_UNCONFIRMED,
   MOBILE_HARK_PANEL_APP_UNCONFIRMED,
   MOBILE_MANAGE_UNCONFIRMED,
+  MOBILE_MUSE_FEED_ACTION_UNCONFIRMED,
   MOBILE_ROOM_CREATE_UNCONFIRMED,
   MOBILE_SEND_UNCONFIRMED,
   MOBILE_SURFACE_FILE_PREVIEW_UNCONFIRMED,
@@ -102,6 +113,18 @@ const pendingHarkCardActions = new Map<
 const pendingHarkPanelApps = new Map<
   string,
   { contents: WebContents; finish: (result: MobileHarkPanelAppResult) => void }
+>()
+const pendingMuseFeedActions = new Map<
+  string,
+  { contents: WebContents; finish: (result: MobileMuseFeedActionResult) => void }
+>()
+const pendingGrokScheduleToggles = new Map<
+  string,
+  { contents: WebContents; finish: (result: MobileGrokScheduleToggleResult) => void }
+>()
+const pendingDotGoals = new Map<
+  string,
+  { contents: WebContents; finish: (result: MobileDotGoalResult) => void }
 >()
 const pendingManages = new Map<
   string,
@@ -214,7 +237,7 @@ export function validateTranscriptExportCommandResult(
   }
 }
 
-const ALLOWED_SURFACE_PROVIDERS = new Set(['hark', 'muse', 'botark'])
+const ALLOWED_SURFACE_PROVIDERS = new Set(['hark', 'muse', 'grok', 'dot', 'antigravity', 'botark'])
 const ALLOWED_SURFACE_GROUP_STATUSES = new Set(['ok', 'error', 'not_connected'])
 const ALLOWED_SURFACE_ACTION_KINDS = new Set(['execute_idea_card', 'open_bot', 'open_url', 'preview_file'])
 const ALLOWED_SURFACE_CARD_KINDS = new Set([
@@ -228,7 +251,10 @@ const ALLOWED_SURFACE_CARD_KINDS = new Set([
   'schedule',
   'memory',
   'skill',
-  'connector'
+  'connector',
+  'feed_unit',
+  'space',
+  'page'
 ])
 const ALLOWED_FILE_PREVIEW_KINDS = new Set(['html', 'markdown', 'text', 'image', 'binary'])
 const ALLOWED_SURFACES_ERROR_STATUSES = new Set([400, 500, 503])
@@ -265,6 +291,7 @@ function validateSurfaceFileRef(raw: unknown): MobileSurfaceFileRef | undefined 
   const out: MobileSurfaceFileRef = {}
   if (typeof r['path'] === 'string' && r['path']) out.path = r['path']
   if (typeof r['artifactId'] === 'string' && r['artifactId']) out.artifactId = r['artifactId']
+  if (typeof r['agentId'] === 'string' && r['agentId']) out.agentId = r['agentId']
   if (typeof r['mimeType'] === 'string' && r['mimeType']) out.mimeType = r['mimeType']
   if (typeof r['name'] === 'string' && r['name']) out.name = r['name']
   if (typeof r['inlineText'] === 'string' && r['inlineText']) {
@@ -273,6 +300,29 @@ function validateSurfaceFileRef(raw: unknown): MobileSurfaceFileRef | undefined 
   if (typeof r['inlineHtml'] === 'string' && r['inlineHtml']) {
     out.inlineHtml = capUtf8String(r['inlineHtml'], MOBILE_SURFACE_INLINE_TEXT_MAX_BYTES).value
   }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function validateSurfaceFeedMeta(raw: unknown): MobileSurfaceFeedMeta | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const r = raw as Record<string, unknown>
+  const unitId = typeof r['unitId'] === 'string' ? r['unitId'].trim() : ''
+  if (!unitId) return undefined
+  const out: MobileSurfaceFeedMeta = { unitId }
+  if (typeof r['source'] === 'string' && r['source']) out.source = r['source']
+  if (typeof r['mediaHandle'] === 'string' && r['mediaHandle']) out.mediaHandle = r['mediaHandle']
+  if (typeof r['reaction'] === 'string' && r['reaction']) out.reaction = r['reaction']
+  if (typeof r['prompt'] === 'string' && r['prompt']) out.prompt = r['prompt']
+  return out
+}
+
+function validateSurfaceScheduleMeta(raw: unknown): MobileSurfaceScheduleMeta | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const r = raw as Record<string, unknown>
+  const out: MobileSurfaceScheduleMeta = {}
+  if (typeof r['agentId'] === 'string' && r['agentId']) out.agentId = r['agentId']
+  if (typeof r['automationId'] === 'string' && r['automationId']) out.automationId = r['automationId']
+  if (typeof r['isRoutine'] === 'boolean') out.isRoutine = r['isRoutine']
   return Object.keys(out).length > 0 ? out : undefined
 }
 
@@ -376,6 +426,10 @@ function validateSurfaceItem(raw: unknown): MobileSurfaceItem | null {
   if (actions) out.actions = actions
   const fileRef = validateSurfaceFileRef(r['fileRef'])
   if (fileRef) out.fileRef = fileRef
+  const feedMeta = validateSurfaceFeedMeta(r['feedMeta'])
+  if (feedMeta) out.feedMeta = feedMeta
+  const scheduleMeta = validateSurfaceScheduleMeta(r['scheduleMeta'])
+  if (scheduleMeta) out.scheduleMeta = scheduleMeta
   return out
 }
 
@@ -426,6 +480,7 @@ export function validateSurfacesCommandResult(raw: unknown): MobileSurfacesResul
   if (rec['ok'] === true) {
     const fetchedAtMs = rec['fetchedAtMs']
     const home = validateSurfaceGroupList(rec['home'])
+    const feed = rec['feed'] === undefined ? undefined : validateSurfaceGroupList(rec['feed'])
     const schedules = validateSurfaceGroupList(rec['schedules'])
     const files = validateSurfaceGroupList(rec['files'])
     const memory = validateSurfaceGroupList(rec['memory'])
@@ -433,13 +488,14 @@ export function validateSurfacesCommandResult(raw: unknown): MobileSurfacesResul
       typeof fetchedAtMs !== 'number' ||
       !Number.isFinite(fetchedAtMs) ||
       !home ||
+      (rec['feed'] !== undefined && !feed) ||
       !schedules ||
       !files ||
       !memory
     ) {
       return null
     }
-    return { ok: true, fetchedAtMs, home, schedules, files, memory }
+    return { ok: true, fetchedAtMs, home, ...(feed ? { feed } : {}), schedules, files, memory }
   }
   const status = rec['status']
   const code = rec['code']
@@ -655,6 +711,114 @@ export function validateHarkPanelAppCommandResult(
     ok: false,
     status: status as 400 | 404 | 500 | 502 | 503,
     code: code as Extract<MobileHarkPanelAppResult, { ok: false }>['code'],
+    message
+  }
+}
+
+/** Strict validator for untrusted renderer replies to a Muse feed action request. */
+export function validateMuseFeedActionCommandResult(
+  raw: unknown
+): MobileMuseFeedActionResult | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  if (typeof rec['ok'] !== 'boolean') return null
+  if (rec['ok'] === true) {
+    if (rec['message'] !== undefined && typeof rec['message'] !== 'string') return null
+    if (rec['prompt'] !== undefined && typeof rec['prompt'] !== 'string') return null
+    return {
+      ok: true,
+      ...(typeof rec['prompt'] === 'string' ? { prompt: rec['prompt'] } : {}),
+      ...(typeof rec['message'] === 'string' ? { message: rec['message'] } : {})
+    }
+  }
+  const status = rec['status']
+  const code = rec['code']
+  const message = rec['message']
+  if (
+    typeof status !== 'number' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_STATUSES.has(status) ||
+    typeof code !== 'string' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_CODES.has(code) ||
+    typeof message !== 'string'
+  ) {
+    return null
+  }
+  return {
+    ok: false,
+    status: status as 400 | 404 | 500 | 502 | 503,
+    code: code as Extract<MobileMuseFeedActionResult, { ok: false }>['code'],
+    message
+  }
+}
+
+/** Strict validator for untrusted renderer replies to a Grok schedule toggle request. */
+export function validateGrokScheduleToggleCommandResult(
+  raw: unknown
+): MobileGrokScheduleToggleResult | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  if (typeof rec['ok'] !== 'boolean') return null
+  if (rec['ok'] === true) {
+    if (typeof rec['isEnabled'] !== 'boolean') return null
+    if (rec['message'] !== undefined && typeof rec['message'] !== 'string') return null
+    return {
+      ok: true,
+      isEnabled: rec['isEnabled'],
+      ...(typeof rec['message'] === 'string' ? { message: rec['message'] } : {})
+    }
+  }
+  const status = rec['status']
+  const code = rec['code']
+  const message = rec['message']
+  if (
+    typeof status !== 'number' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_STATUSES.has(status) ||
+    typeof code !== 'string' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_CODES.has(code) ||
+    typeof message !== 'string'
+  ) {
+    return null
+  }
+  return {
+    ok: false,
+    status: status as 400 | 404 | 500 | 502 | 503,
+    code: code as Extract<MobileGrokScheduleToggleResult, { ok: false }>['code'],
+    message
+  }
+}
+
+/** Strict validator for untrusted renderer replies to a Dot goal request. */
+export function validateDotGoalCommandResult(
+  raw: unknown
+): MobileDotGoalResult | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  if (typeof rec['ok'] !== 'boolean') return null
+  if (rec['ok'] === true) {
+    if (typeof rec['goal'] !== 'string') return null
+    if (rec['message'] !== undefined && typeof rec['message'] !== 'string') return null
+    return {
+      ok: true,
+      goal: rec['goal'],
+      ...(typeof rec['message'] === 'string' ? { message: rec['message'] } : {})
+    }
+  }
+  const status = rec['status']
+  const code = rec['code']
+  const message = rec['message']
+  if (
+    typeof status !== 'number' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_STATUSES.has(status) ||
+    typeof code !== 'string' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_CODES.has(code) ||
+    typeof message !== 'string'
+  ) {
+    return null
+  }
+  return {
+    ok: false,
+    status: status as 400 | 404 | 500 | 502 | 503,
+    code: code as Extract<MobileDotGoalResult, { ok: false }>['code'],
     message
   }
 }
@@ -1094,6 +1258,102 @@ function dispatchHarkPanelAppToRenderer(
   })
 }
 
+function dispatchMuseFeedActionToRenderer(
+  command: MobileMuseFeedActionCommand
+): Promise<MobileMuseFeedActionResult> {
+  const win = getPrimaryRendererWindow()
+  const unavailable: MobileMuseFeedActionResult = {
+    ok: false,
+    status: 503,
+    code: 'unavailable',
+    message: 'Desktop renderer is unavailable'
+  }
+  if (!win) return Promise.resolve(unavailable)
+  const contents = win.webContents
+  const id = randomUUID()
+  return new Promise((resolve) => {
+    const onDestroyed = () => finish(MOBILE_MUSE_FEED_ACTION_UNCONFIRMED)
+    const timer = setTimeout(onDestroyed, SEND_RETRY_TTL_MS).unref()
+    const finish = (result: MobileMuseFeedActionResult) => {
+      clearTimeout(timer)
+      pendingMuseFeedActions.delete(id)
+      contents.removeListener('destroyed', onDestroyed)
+      resolve(result)
+    }
+    pendingMuseFeedActions.set(id, { contents, finish })
+    contents.once('destroyed', onDestroyed)
+    try {
+      contents.send(MOBILE_SYNC_CHANNELS.museFeedActionCommand, id, command)
+    } catch {
+      finish(unavailable)
+    }
+  })
+}
+
+function dispatchGrokScheduleToggleToRenderer(
+  command: MobileGrokScheduleToggleCommand
+): Promise<MobileGrokScheduleToggleResult> {
+  const win = getPrimaryRendererWindow()
+  const unavailable: MobileGrokScheduleToggleResult = {
+    ok: false,
+    status: 503,
+    code: 'unavailable',
+    message: 'Desktop renderer is unavailable'
+  }
+  if (!win) return Promise.resolve(unavailable)
+  const contents = win.webContents
+  const id = randomUUID()
+  return new Promise((resolve) => {
+    const onDestroyed = () => finish(MOBILE_GROK_SCHEDULE_TOGGLE_UNCONFIRMED)
+    const timer = setTimeout(onDestroyed, SEND_RETRY_TTL_MS).unref()
+    const finish = (result: MobileGrokScheduleToggleResult) => {
+      clearTimeout(timer)
+      pendingGrokScheduleToggles.delete(id)
+      contents.removeListener('destroyed', onDestroyed)
+      resolve(result)
+    }
+    pendingGrokScheduleToggles.set(id, { contents, finish })
+    contents.once('destroyed', onDestroyed)
+    try {
+      contents.send(MOBILE_SYNC_CHANNELS.grokScheduleToggleCommand, id, command)
+    } catch {
+      finish(unavailable)
+    }
+  })
+}
+
+function dispatchDotGoalToRenderer(
+  command: MobileDotGoalCommand
+): Promise<MobileDotGoalResult> {
+  const win = getPrimaryRendererWindow()
+  const unavailable: MobileDotGoalResult = {
+    ok: false,
+    status: 503,
+    code: 'unavailable',
+    message: 'Desktop renderer is unavailable'
+  }
+  if (!win) return Promise.resolve(unavailable)
+  const contents = win.webContents
+  const id = randomUUID()
+  return new Promise((resolve) => {
+    const onDestroyed = () => finish(MOBILE_DOT_GOAL_UNCONFIRMED)
+    const timer = setTimeout(onDestroyed, SEND_RETRY_TTL_MS).unref()
+    const finish = (result: MobileDotGoalResult) => {
+      clearTimeout(timer)
+      pendingDotGoals.delete(id)
+      contents.removeListener('destroyed', onDestroyed)
+      resolve(result)
+    }
+    pendingDotGoals.set(id, { contents, finish })
+    contents.once('destroyed', onDestroyed)
+    try {
+      contents.send(MOBILE_SYNC_CHANNELS.dotGoalCommand, id, command)
+    } catch {
+      finish(unavailable)
+    }
+  })
+}
+
 function dispatchManageToRenderer(command: MobileManageCommand): Promise<MobileManageResult> {
   const win = getPrimaryRendererWindow()
   const unavailable: MobileManageResult = {
@@ -1200,6 +1460,9 @@ function ensureServer(): MobileSyncServer {
       onSurfaceFilePreview: dispatchSurfaceFilePreviewToRenderer,
       onHarkCardAction: dispatchHarkCardActionToRenderer,
       onHarkPanelApp: dispatchHarkPanelAppToRenderer,
+      onMuseFeedAction: dispatchMuseFeedActionToRenderer,
+      onGrokScheduleToggle: dispatchGrokScheduleToggleToRenderer,
+      onDotGoal: dispatchDotGoalToRenderer,
       onManage: dispatchManageToRenderer,
       refreshSnapshot: requestRendererSnapshot,
       onStateChange: broadcastState
@@ -1323,6 +1586,30 @@ export function registerMobileSyncIpc(): void {
     if (pending?.contents !== event.sender) return
     const validated = validateHarkPanelAppCommandResult(result)
     pending.finish(validated ?? MOBILE_HARK_PANEL_APP_UNCONFIRMED)
+  })
+
+  ipcMain.on(MOBILE_SYNC_CHANNELS.museFeedActionCommandResult, (event, requestId: string, result: unknown) => {
+    if (typeof requestId !== 'string') return
+    const pending = pendingMuseFeedActions.get(requestId)
+    if (pending?.contents !== event.sender) return
+    const validated = validateMuseFeedActionCommandResult(result)
+    pending.finish(validated ?? MOBILE_MUSE_FEED_ACTION_UNCONFIRMED)
+  })
+
+  ipcMain.on(MOBILE_SYNC_CHANNELS.grokScheduleToggleCommandResult, (event, requestId: string, result: unknown) => {
+    if (typeof requestId !== 'string') return
+    const pending = pendingGrokScheduleToggles.get(requestId)
+    if (pending?.contents !== event.sender) return
+    const validated = validateGrokScheduleToggleCommandResult(result)
+    pending.finish(validated ?? MOBILE_GROK_SCHEDULE_TOGGLE_UNCONFIRMED)
+  })
+
+  ipcMain.on(MOBILE_SYNC_CHANNELS.dotGoalCommandResult, (event, requestId: string, result: unknown) => {
+    if (typeof requestId !== 'string') return
+    const pending = pendingDotGoals.get(requestId)
+    if (pending?.contents !== event.sender) return
+    const validated = validateDotGoalCommandResult(result)
+    pending.finish(validated ?? MOBILE_DOT_GOAL_UNCONFIRMED)
   })
 
   ipcMain.on(MOBILE_SYNC_CHANNELS.manageCommandResult, (event, requestId: string, result: unknown) => {

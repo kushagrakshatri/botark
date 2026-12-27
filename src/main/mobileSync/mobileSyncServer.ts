@@ -47,11 +47,14 @@ import {
   stripSecretInputFromMobileSnapshotPatch,
   stripUnsupportedPlatformsFromMobileSnapshot,
   validateMobileDecisionDecideInput,
+  validateMobileDotGoalInput,
   validateMobileExecuteIdeaCardInput,
+  validateMobileGrokScheduleToggleInput,
   validateMobileHarkCardActionInput,
   validateMobileHarkPanelAppInput,
   validateMobileHarkStyleSheetInput,
   validateMobileManageId,
+  validateMobileMuseFeedActionInput,
   validateMobileRoomCreateInput,
   validateMobileRoomPinInput,
   validateMobileRoomRenameInput,
@@ -60,8 +63,12 @@ import {
   type MobileBridgeLiveEvent,
   type MobileDecisionDecideCommand,
   type MobileDecisionDecideResult,
+  type MobileDotGoalCommand,
+  type MobileDotGoalResult,
   type MobileExecuteIdeaCardCommand,
   type MobileExecuteIdeaCardResult,
+  type MobileGrokScheduleToggleCommand,
+  type MobileGrokScheduleToggleResult,
   type MobileHarkCardActionCommand,
   type MobileHarkCardActionResult,
   type MobileHarkPanelAppCommand,
@@ -71,6 +78,8 @@ import {
   type MobileLiveRunStopResult,
   type MobileManageCommand,
   type MobileManageResult,
+  type MobileMuseFeedActionCommand,
+  type MobileMuseFeedActionResult,
   type MobilePlatformId,
   type MobilePromptTemplate,
   type MobileRelayCommand,
@@ -282,6 +291,12 @@ export interface MobileSyncServerOptions {
   onHarkPanelApp?: (command: MobileHarkPanelAppCommand) => Promise<MobileHarkPanelAppResult>
   /** Optional override for fetching a Hark widget stylesheet (`GET /api/mobile/v1/surfaces/hark-stylesheet`). */
   onHarkStyleSheet?: (command: MobileHarkStyleSheetCommand) => Promise<MobileHarkStyleSheetResult>
+  /** Perform a Muse Feed or Ideas feedback action (`POST /api/mobile/v1/surfaces/muse-feed-action`). */
+  onMuseFeedAction?: (command: MobileMuseFeedActionCommand) => Promise<MobileMuseFeedActionResult>
+  /** Toggle a Grok automation or routine (`POST /api/mobile/v1/surfaces/grok-schedule-toggle`). */
+  onGrokScheduleToggle?: (command: MobileGrokScheduleToggleCommand) => Promise<MobileGrokScheduleToggleResult>
+  /** Set or clear Dot's Long-Term Goal (`POST /api/mobile/v1/surfaces/dot-goal`). */
+  onDotGoal?: (command: MobileDotGoalCommand) => Promise<MobileDotGoalResult>
   /** Manage room/bot lifecycle (pin/rename/delete room, delete bot). */
   onManage?: (command: MobileManageCommand) => Promise<MobileManageResult>
   sendAckTimeoutMs?: number
@@ -365,6 +380,27 @@ export const MOBILE_HARK_STYLESHEET_UNCONFIRMED = {
   status: 503,
   code: 'unavailable',
   message: 'Desktop did not confirm the Hark stylesheet request'
+} as const
+
+export const MOBILE_MUSE_FEED_ACTION_UNCONFIRMED = {
+  ok: false,
+  status: 503,
+  code: 'unavailable',
+  message: 'Desktop did not confirm the Muse feed action'
+} as const
+
+export const MOBILE_GROK_SCHEDULE_TOGGLE_UNCONFIRMED = {
+  ok: false,
+  status: 503,
+  code: 'unavailable',
+  message: 'Desktop did not confirm the Grok schedule toggle'
+} as const
+
+export const MOBILE_DOT_GOAL_UNCONFIRMED = {
+  ok: false,
+  status: 503,
+  code: 'unavailable',
+  message: 'Desktop did not confirm the Dot goal update'
 } as const
 
 export const MOBILE_MANAGE_UNCONFIRMED = {
@@ -1891,7 +1927,7 @@ export class MobileSyncServer {
           sendJson(res, 400, {
             ok: false,
             code: 'invalid_request',
-            message: 'section must be "all", "home", "schedules", "files", or "memory"'
+            message: 'section must be "all", "home", "feed", "schedules", "files", or "memory"'
           })
           return
         }
@@ -1942,6 +1978,7 @@ export class MobileSyncServer {
         const parsed = validateMobileSurfaceFilePreviewInput({
           provider: searchParams.get('provider'),
           accountId: searchParams.get('accountId'),
+          agentId: searchParams.get('agentId'),
           path: searchParams.get('path'),
           artifactId: searchParams.get('artifactId'),
           name: searchParams.get('name'),
@@ -2035,6 +2072,108 @@ export class MobileSyncServer {
           sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
         } else {
           sendJson(res, 200, { ok: true, text: result.text })
+        }
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/mobile/v1/surfaces/muse-feed-action') {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        let body: Record<string, unknown>
+        try {
+          body = await readJsonBody(req)
+        } catch (error) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'invalid_request',
+            message: error instanceof Error ? error.message : 'Invalid JSON body'
+          })
+          return
+        }
+        const parsed = validateMobileMuseFeedActionInput(body)
+        if (!parsed.ok) {
+          sendJson(res, 400, { ok: false, code: parsed.code, message: parsed.message })
+          return
+        }
+        const result = await this.runMuseFeedAction(parsed.command)
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else {
+          sendJson(res, 200, {
+            ok: true,
+            ...(result.prompt !== undefined ? { prompt: result.prompt } : {}),
+            ...(result.message ? { message: result.message } : {})
+          })
+        }
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/mobile/v1/surfaces/grok-schedule-toggle') {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        let body: Record<string, unknown>
+        try {
+          body = await readJsonBody(req)
+        } catch (error) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'invalid_request',
+            message: error instanceof Error ? error.message : 'Invalid JSON body'
+          })
+          return
+        }
+        const parsed = validateMobileGrokScheduleToggleInput(body)
+        if (!parsed.ok) {
+          sendJson(res, 400, { ok: false, code: parsed.code, message: parsed.message })
+          return
+        }
+        const result = await this.runGrokScheduleToggle(parsed.command)
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else {
+          sendJson(res, 200, {
+            ok: true,
+            isEnabled: result.isEnabled,
+            ...(result.message ? { message: result.message } : {})
+          })
+        }
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/mobile/v1/surfaces/dot-goal') {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        let body: Record<string, unknown>
+        try {
+          body = await readJsonBody(req)
+        } catch (error) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'invalid_request',
+            message: error instanceof Error ? error.message : 'Invalid JSON body'
+          })
+          return
+        }
+        const parsed = validateMobileDotGoalInput(body)
+        if (!parsed.ok) {
+          sendJson(res, 400, { ok: false, code: parsed.code, message: parsed.message })
+          return
+        }
+        const result = await this.runDotGoal(parsed.command)
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else {
+          sendJson(res, 200, {
+            ok: true,
+            goal: result.goal,
+            ...(result.message ? { message: result.message } : {})
+          })
         }
         return
       }
@@ -2656,6 +2795,7 @@ export class MobileSyncServer {
       ok: true,
       fetchedAtMs: typeof raw.fetchedAtMs === 'number' && Number.isFinite(raw.fetchedAtMs) ? raw.fetchedAtMs : Date.now(),
       home: Array.isArray(raw.home) ? raw.home : [],
+      ...(Array.isArray(raw.feed) ? { feed: raw.feed } : {}),
       schedules: Array.isArray(raw.schedules) ? raw.schedules : [],
       files: Array.isArray(raw.files) ? raw.files : [],
       memory: Array.isArray(raw.memory) ? raw.memory : []
@@ -2957,6 +3097,162 @@ export class MobileSyncServer {
         code: 'failed',
         message: error instanceof Error ? error.message : 'Failed to fetch Hark stylesheet'
       }
+    }
+  }
+
+  private async runMuseFeedAction(
+    command: MobileMuseFeedActionCommand
+  ): Promise<MobileMuseFeedActionResult> {
+    const dispatch = this.options.onMuseFeedAction
+    if (!dispatch) return { ok: false, status: 503, code: 'unavailable', message: 'Desktop is unavailable' }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<MobileMuseFeedActionResult>((resolve) => {
+      timer = setTimeout(
+        () => resolve(MOBILE_MUSE_FEED_ACTION_UNCONFIRMED),
+        this.options.surfacesTimeoutMs ?? SURFACES_TIMEOUT_MS
+      )
+      timer.unref?.()
+    })
+    let raw: MobileMuseFeedActionResult
+    try {
+      raw = await Promise.race([
+        Promise.resolve()
+          .then(() => dispatch(command))
+          .catch((): MobileMuseFeedActionResult => MOBILE_MUSE_FEED_ACTION_UNCONFIRMED),
+        timeout
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    if (!raw || typeof raw !== 'object') return MOBILE_MUSE_FEED_ACTION_UNCONFIRMED
+    if (!raw.ok) {
+      const status =
+        raw.status === 400 || raw.status === 404 || raw.status === 500 || raw.status === 502
+          ? raw.status
+          : 503
+      const code =
+        status === 400
+          ? 'invalid_request'
+          : status === 404
+            ? 'not_found'
+            : status === 500 || status === 502
+              ? 'failed'
+              : 'unavailable'
+      return {
+        ok: false,
+        status,
+        code,
+        message: typeof raw.message === 'string' ? raw.message : 'Failed to execute Muse feed action'
+      }
+    }
+    return {
+      ok: true,
+      ...(typeof raw.prompt === 'string' ? { prompt: raw.prompt } : {}),
+      ...(typeof raw.message === 'string' && raw.message.trim() ? { message: raw.message.trim() } : {})
+    }
+  }
+
+  private async runGrokScheduleToggle(
+    command: MobileGrokScheduleToggleCommand
+  ): Promise<MobileGrokScheduleToggleResult> {
+    const dispatch = this.options.onGrokScheduleToggle
+    if (!dispatch) return { ok: false, status: 503, code: 'unavailable', message: 'Desktop is unavailable' }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<MobileGrokScheduleToggleResult>((resolve) => {
+      timer = setTimeout(
+        () => resolve(MOBILE_GROK_SCHEDULE_TOGGLE_UNCONFIRMED),
+        this.options.surfacesTimeoutMs ?? SURFACES_TIMEOUT_MS
+      )
+      timer.unref?.()
+    })
+    let raw: MobileGrokScheduleToggleResult
+    try {
+      raw = await Promise.race([
+        Promise.resolve()
+          .then(() => dispatch(command))
+          .catch((): MobileGrokScheduleToggleResult => MOBILE_GROK_SCHEDULE_TOGGLE_UNCONFIRMED),
+        timeout
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    if (!raw || typeof raw !== 'object') return MOBILE_GROK_SCHEDULE_TOGGLE_UNCONFIRMED
+    if (!raw.ok) {
+      const status =
+        raw.status === 400 || raw.status === 404 || raw.status === 500 || raw.status === 502
+          ? raw.status
+          : 503
+      const code =
+        status === 400
+          ? 'invalid_request'
+          : status === 404
+            ? 'not_found'
+            : status === 500 || status === 502
+              ? 'failed'
+              : 'unavailable'
+      return {
+        ok: false,
+        status,
+        code,
+        message: typeof raw.message === 'string' ? raw.message : 'Failed to toggle Grok schedule'
+      }
+    }
+    return {
+      ok: true,
+      isEnabled: typeof raw.isEnabled === 'boolean' ? raw.isEnabled : command.isEnabled,
+      ...(typeof raw.message === 'string' && raw.message.trim() ? { message: raw.message.trim() } : {})
+    }
+  }
+
+  private async runDotGoal(
+    command: MobileDotGoalCommand
+  ): Promise<MobileDotGoalResult> {
+    const dispatch = this.options.onDotGoal
+    if (!dispatch) return { ok: false, status: 503, code: 'unavailable', message: 'Desktop is unavailable' }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<MobileDotGoalResult>((resolve) => {
+      timer = setTimeout(
+        () => resolve(MOBILE_DOT_GOAL_UNCONFIRMED),
+        this.options.surfacesTimeoutMs ?? SURFACES_TIMEOUT_MS
+      )
+      timer.unref?.()
+    })
+    let raw: MobileDotGoalResult
+    try {
+      raw = await Promise.race([
+        Promise.resolve()
+          .then(() => dispatch(command))
+          .catch((): MobileDotGoalResult => MOBILE_DOT_GOAL_UNCONFIRMED),
+        timeout
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    if (!raw || typeof raw !== 'object') return MOBILE_DOT_GOAL_UNCONFIRMED
+    if (!raw.ok) {
+      const status =
+        raw.status === 400 || raw.status === 404 || raw.status === 500 || raw.status === 502
+          ? raw.status
+          : 503
+      const code =
+        status === 400
+          ? 'invalid_request'
+          : status === 404
+            ? 'not_found'
+            : status === 500 || status === 502
+              ? 'failed'
+              : 'unavailable'
+      return {
+        ok: false,
+        status,
+        code,
+        message: typeof raw.message === 'string' ? raw.message : 'Failed to update Dot goal'
+      }
+    }
+    return {
+      ok: true,
+      goal: typeof raw.goal === 'string' ? raw.goal : command.goal,
+      ...(typeof raw.message === 'string' && raw.message.trim() ? { message: raw.message.trim() } : {})
     }
   }
 
