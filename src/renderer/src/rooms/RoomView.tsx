@@ -1509,7 +1509,9 @@ export function RoomView({ id }: { id: string }) {
                 placeholder={
                   !room.coordinatorId && room.mode === 'manual'
                     ? desktopCopy("当前为手动 @ 模式，输入 @ 成员名点名回复…", "Manual mode: @mention a member to get a reply…")
-                    : desktopCopy("发消息，或输入 @ 点名接力…", "Send a message or @mention a member…")
+                    : !room.coordinatorId && room.mode === 'team' && room.board
+                      ? desktopCopy("继续讨论；输入 [NEW TASK] 开始新任务…", "Continue discussion; start with [NEW TASK] for a new goal…")
+                      : desktopCopy("发消息，或输入 @ 点名接力…", "Send a message or @mention a member…")
                 }
                 aria-label={desktopCopy("发消息到 {0}", "Message {0}", [(roomDisplayTitle(room))])}
                 className="block max-h-[200px] min-h-8 flex-1 resize-none bg-transparent px-1.5 py-[5px] text-[14px] leading-[22px] text-ink outline-none placeholder:text-ink-muted"

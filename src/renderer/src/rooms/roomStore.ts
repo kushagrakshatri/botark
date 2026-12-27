@@ -2789,6 +2789,15 @@ async function runTeamModeBrief(
     ? text.trimStart().slice(mentionedHealthy[0]!.name.length + 1).replace(/^[\s,:]+/, '')
     : text
   const briefKind = classifyTeamBrief(directMentionPrefix, priorBoard)
+  // A status question is not consent to a pending operation. Keep the human
+  // checkpoint intact rather than starting another turn that might replay it.
+  if (priorBoard?.checkpoint?.kind === 'needs_user' && briefKind === 'quick') {
+    const notice: RoomMessage = { id: createId('post'), author: 'BotArk', notice: true,
+      text: 'Waiting for your decision: ' + (priorBoard.checkpoint.reasons.join('; ') || 'The previous action still needs your approval.'),
+      createdAt: Date.now() }
+    update(id, (r) => ({ ...r, messages: [...r.messages, notice], board: priorBoard }))
+    return
+  }
   const routed = briefKind === 'full'
     ? undefined
     : pickRoutedResponder(
@@ -2815,7 +2824,7 @@ async function runTeamModeBrief(
     const lead = directLead
     if (briefKind !== 'full' && priorBoard?.items.some((item) => item.ownerBotId === lead.botId && item.status === 'background')) {
       update(id, (r) => ({ ...r, board: { ...priorBoard, leadBotId: lead.botId,
-        checkpoint: { kind: 'checkpoint', at: Date.now(), reasons: ['The lead is still working; your follow-up will be included when it returns.'], resumeRound: 0 } } }))
+        checkpoint: priorBoard.checkpoint?.kind === 'needs_user' && briefKind !== 'continue' ? priorBoard.checkpoint : { kind: 'checkpoint', at: Date.now(), reasons: ['The lead is still working; your follow-up will be included when it returns.'], resumeRound: 0 } } }))
       return
     }
     // A routed follow-up continues the same goal: keep its task id (so its artifacts stay in scope),

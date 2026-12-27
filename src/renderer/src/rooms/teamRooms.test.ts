@@ -352,6 +352,26 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(useRooms.getState().rooms[0]!.board!.taskId).not.toBe(lunchTaskId)
   })
 
+  it('does not dispatch status checks or late completions while a human decision is pending', async () => {
+    const called: string[] = []
+    setupTeamRoom({ roster: makeRoster().slice(0, 3), handler: async (member) => {
+      called.push(member.botId)
+      return '[NEEDS YOU]\n[QUESTION] Approve the purchase?'
+    } })
+    await submitBrief('room_team', '@Dot prepare purchase')
+    const prior = useRooms.getState().rooms[0]!.board!
+    expect(prior.checkpoint?.kind).toBe('needs_user')
+    called.length = 0
+    await submitBrief('room_team', 'done yet?')
+    expect(called).toEqual([])
+    expect(useRooms.getState().rooms[0]!.board!.checkpoint).toEqual(prior.checkpoint)
+    // Explicit approval goes only to the lead, never to a different named peer.
+    await submitBrief('room_team', '@Muse yes go ahead')
+    expect(called).toEqual([])
+    await submitBrief('room_team', 'yes go ahead')
+    expect(called).toEqual(['bot_dot'])
+  })
+
   it('dispatches 3 peers concurrently from Elected Lead and returns control to Lead ONLY ONCE after all 3 settle', async () => {
     const roster = makeRoster() // Dot, Muse, Hark, Hermes
     const peerGates = {
