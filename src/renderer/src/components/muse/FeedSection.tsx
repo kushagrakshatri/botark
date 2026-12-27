@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ExternalLink, RefreshCw, Sparkles, ThumbsDown, ThumbsUp, UsersRound } from 'lucide-react'
-import { asObj, str } from '@shared/parse'
+import { asObj } from '@shared/parse'
 import { EmptyLine, Section } from '@/components/info/Section'
 import { RefreshButton } from '@/components/muse/RefreshButton'
 import { Button } from '@/components/ui/Button'
@@ -40,56 +40,420 @@ function parseTimestampMs(raw: unknown): number | undefined {
   return undefined
 }
 
-function extractFeedArray(raw: unknown): unknown[] {
-  if (Array.isArray(raw)) return raw
-  const root = asObj(raw)
-  if (!root) return []
-  for (const key of ['units', 'items', 'feed', 'entries', 'results']) {
-    if (Array.isArray(root[key])) return root[key] as unknown[]
+const PROMPT_KEYS = [
+  'prompt',
+  'text',
+  'content',
+  'instructions',
+  'body',
+  'value',
+  'description',
+  'custom_prompt',
+  'customPrompt',
+  'active_prompt',
+  'activePrompt',
+  'prompts',
+  'data',
+  'result'
+] as const
+
+const DIRECT_UNIT_ARRAY_KEYS = [
+  'units',
+  'items',
+  'feed',
+  'entries',
+  'results',
+  'cards',
+  'posts',
+  'feed_units',
+  'feedUnits'
+] as const
+
+const GROUPED_COLLECTION_KEYS = ['sections', 'groups', 'batches', 'days', 'buckets'] as const
+const ALL_COLLECTION_KEYS = [...DIRECT_UNIT_ARRAY_KEYS, ...GROUPED_COLLECTION_KEYS] as const
+const WRAPPER_OBJECT_KEYS = ['data', 'result', 'feed', 'payload', 'response'] as const
+const UNIT_SUB_OBJECT_KEYS = ['content', 'payload', 'card', 'data', 'unit'] as const
+const TEXT_SPAN_KEYS = [
+  'text',
+  'value',
+  'content',
+  'markdown',
+  'plain_text',
+  'plainText',
+  'label',
+  'name',
+  'title'
+] as const
+const URL_FIELD_KEYS = [
+  'url',
+  'href',
+  'link',
+  'canonical_url',
+  'canonicalUrl',
+  'source_url',
+  'sourceUrl'
+] as const
+
+function safeText(val: unknown, depth = 0): string {
+  if (typeof val === 'string') return val.trim()
+  if (typeof val === 'number' && Number.isFinite(val)) return String(val)
+  if (depth >= 4 || val == null) return ''
+  if (Array.isArray(val)) {
+    const parts: string[] = []
+    for (const item of val) {
+      const piece = safeText(item, depth + 1)
+      if (piece) parts.push(piece)
+    }
+    return parts.join(' ').trim()
   }
-  const nested = asObj(root['data'] ?? root['result'])
-  if (nested) {
-    for (const key of ['units', 'items', 'feed', 'entries', 'results']) {
-      if (Array.isArray(nested[key])) return nested[key] as unknown[]
+  const obj = asObj(val)
+  if (!obj) return ''
+  for (const key of TEXT_SPAN_KEYS) {
+    if (key in obj) {
+      const piece = safeText(obj[key], depth + 1)
+      if (piece) return piece
     }
   }
-  return []
+  return ''
 }
 
-/** Defensively parses Muse `feed.list` payloads across `{ units | items | feed | entries }` shapes. */
+function safeId(val: unknown): string {
+  if (typeof val === 'string') return val.trim()
+  if (typeof val === 'number' && Number.isFinite(val)) return String(val)
+  return ''
+}
+
+function safeUrl(val: unknown, depth = 0): string {
+  if (typeof val === 'string') {
+    const trimmed = val.trim()
+    return /^https?:\/\//i.test(trimmed) ? trimmed : ''
+  }
+  if (depth >= 3 || val == null) return ''
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      const found = safeUrl(item, depth + 1)
+      if (found) return found
+    }
+    return ''
+  }
+  const obj = asObj(val)
+  if (!obj) return ''
+  for (const key of URL_FIELD_KEYS) {
+    if (key in obj) {
+      const found = safeUrl(obj[key], depth + 1)
+      if (found) return found
+    }
+  }
+  return ''
+}
+
+function extractPromptText(val: unknown, depth = 0): string {
+  if (typeof val === 'string') return val.trim()
+  if (depth >= 5 || val == null) return ''
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      const found = extractPromptText(item, depth + 1)
+      if (found) return found
+    }
+    return ''
+  }
+  const obj = asObj(val)
+  if (!obj) return ''
+  for (const key of PROMPT_KEYS) {
+    if (key in obj) {
+      const found = extractPromptText(obj[key], depth + 1)
+      if (found) return found
+    }
+  }
+  return ''
+}
+
+function collectFeedUnitObjects(raw: unknown): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = []
+  const visited = new WeakSet<object>()
+
+  const walk = (node: unknown, depth: number): void => {
+    if (depth >= 6 || node == null || typeof node !== 'object') return
+    if (visited.has(node)) return
+    visited.add(node)
+
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (Array.isArray(item)) {
+          walk(item, depth + 1)
+          continue
+        }
+        const obj = asObj(item)
+        if (!obj) continue
+        let isContainer = false
+        for (const key of ALL_COLLECTION_KEYS) {
+          if (Array.isArray(obj[key])) {
+            isContainer = true
+            walk(obj[key], depth + 1)
+          }
+        }
+        if (!isContainer) {
+          out.push(obj)
+        }
+      }
+      return
+    }
+
+    const obj = asObj(node)
+    if (!obj) return
+    let foundCollection = false
+    for (const key of ALL_COLLECTION_KEYS) {
+      if (Array.isArray(obj[key])) {
+        foundCollection = true
+        walk(obj[key], depth + 1)
+      }
+    }
+    if (!foundCollection) {
+      for (const key of WRAPPER_OBJECT_KEYS) {
+        if (asObj(obj[key])) {
+          walk(obj[key], depth + 1)
+        }
+      }
+    }
+  }
+
+  walk(raw, 0)
+  return out
+}
+
+function collectUnitSources(o: Record<string, unknown>): Record<string, unknown>[] {
+  const sources: Record<string, unknown>[] = [o]
+  const seen = new Set<Record<string, unknown>>([o])
+  for (const key of UNIT_SUB_OBJECT_KEYS) {
+    const sub = asObj(o[key])
+    if (sub && !seen.has(sub)) {
+      seen.add(sub)
+      sources.push(sub)
+      for (const innerKey of UNIT_SUB_OBJECT_KEYS) {
+        const deeper = asObj(sub[innerKey])
+        if (deeper && !seen.has(deeper)) {
+          seen.add(deeper)
+          sources.push(deeper)
+        }
+      }
+    }
+  }
+  return sources
+}
+
+function pickId(sources: readonly Record<string, unknown>[], keys: readonly string[]): string {
+  for (const key of keys) {
+    for (const src of sources) {
+      if (key in src) {
+        const value = safeId(src[key])
+        if (value) return value
+      }
+    }
+  }
+  return ''
+}
+
+function pickText(sources: readonly Record<string, unknown>[], keys: readonly string[]): string {
+  for (const key of keys) {
+    for (const src of sources) {
+      if (key in src) {
+        const value = safeText(src[key])
+        if (value) return value
+      }
+    }
+  }
+  return ''
+}
+
+function pickUrl(sources: readonly Record<string, unknown>[], keys: readonly string[]): string {
+  for (const key of keys) {
+    for (const src of sources) {
+      if (key in src) {
+        const value = safeUrl(src[key])
+        if (value) return value
+      }
+    }
+  }
+  return ''
+}
+
+function extractMediaHandle(sources: readonly Record<string, unknown>[]): string {
+  const direct = pickId(sources, ['media_handle', 'mediaHandle'])
+  if (direct) return direct
+  for (const key of ['media', 'images'] as const) {
+    for (const src of sources) {
+      const arr = src[key]
+      if (!Array.isArray(arr) || arr.length === 0) continue
+      for (const entry of arr) {
+        const obj = asObj(entry)
+        if (!obj) continue
+        const handle = safeId(
+          obj['handle'] ?? obj['media_handle'] ?? obj['mediaHandle'] ?? obj['id']
+        )
+        if (handle) return handle
+      }
+    }
+  }
+  return ''
+}
+
+function extractReaction(sources: readonly Record<string, unknown>[]): string {
+  const raw = pickText(sources, ['reaction', 'user_reaction', 'userReaction']).toLowerCase()
+  if (raw) {
+    if (raw === 'none' || raw === 'neutral') return ''
+    if (raw === 'like' || raw === 'liked' || raw === 'love' || raw === 'loved' || raw === 'thumbs_up') {
+      return 'like'
+    }
+    if (raw === 'dislike' || raw === 'disliked' || raw === 'thumbs_down') {
+      return 'dislike'
+    }
+    return raw
+  }
+  for (const src of sources) {
+    if (src['loved'] === true || src['liked'] === true) return 'like'
+    if (src['disliked'] === true) return 'dislike'
+  }
+  return ''
+}
+
+function extractSourceLabel(sources: readonly Record<string, unknown>[]): string {
+  const direct = pickText(sources, [
+    'source',
+    'publisher',
+    'author',
+    'domain',
+    'topic',
+    'category',
+    'provider'
+  ])
+  if (direct) return direct
+  for (const src of sources) {
+    const arr = src['sources']
+    if (!Array.isArray(arr) || arr.length === 0) continue
+    for (const entry of arr) {
+      const obj = asObj(entry)
+      if (!obj) continue
+      const label = safeText(
+        obj['name'] ?? obj['publisher'] ?? obj['source'] ?? obj['domain'] ?? obj['title']
+      )
+      if (label) return label
+    }
+  }
+  return ''
+}
+
+function extractTimestampMs(sources: readonly Record<string, unknown>[]): number | undefined {
+  for (const key of [
+    'updated_at',
+    'updatedAt',
+    'created_at',
+    'createdAt',
+    'published_at',
+    'publishedAt',
+    'timestamp',
+    'timestamp_ms',
+    'timestampMs'
+  ] as const) {
+    for (const src of sources) {
+      if (key in src) {
+        const ts = parseTimestampMs(src[key])
+        if (ts !== undefined) return ts
+      }
+    }
+  }
+  return undefined
+}
+
+function museRpcFailure(raw: unknown): string | undefined {
+  const seen = new Set<Record<string, unknown>>()
+  const inspect = (value: unknown): string | undefined => {
+    const root = asObj(value)
+    if (!root || seen.has(root)) return undefined
+    seen.add(root)
+    if (root['ok'] === false || root['success'] === false || Boolean(root['error'])) {
+      const detail =
+        safeText(root['error']) ||
+        safeText(root['message']) ||
+        safeText(root['detail']) ||
+        safeText(root['reason'])
+      return detail || 'Request failed'
+    }
+    if ('result' in root) return inspect(root['result'])
+    return undefined
+  }
+  return inspect(raw)
+}
+
+/**
+ * Defensively parses Muse `feed.list` payloads across flat, nested (`data`/`result`/`feed`),
+ * and grouped (`sections`/`groups`/`batches`/`days`/`buckets`) shapes without ever coercing
+ * objects to `[object Object]`.
+ */
 export function parseMuseFeedResponse(raw: unknown): MuseFeedUnit[] {
-  const list = extractFeedArray(raw)
+  const list = collectFeedUnitObjects(raw)
   const out: MuseFeedUnit[] = []
   const seen = new Set<string>()
   for (let i = 0; i < list.length; i++) {
-    const o = asObj(list[i])
-    if (!o) continue
-    const id = str(o['id'] ?? o['unit_id'] ?? o['unitId'] ?? o['uuid'] ?? '').trim()
-    const title = str(
-      o['title'] ?? o['headline'] ?? o['name'] ?? o['topic'] ?? o['summary'] ?? ''
-    ).trim()
-    const summary = str(
-      o['summary'] ?? o['body'] ?? o['text'] ?? o['description'] ?? o['snippet'] ?? ''
-    ).trim()
+    const o = list[i]!
+    const sources = collectUnitSources(o)
+
+    const id = pickId(sources, ['id', 'unit_id', 'unitId', 'uuid', 'card_id', 'cardId'])
+    const title = pickText(sources, ['title', 'headline', 'heading', 'name', 'subject'])
+    let summary = pickText(sources, [
+      'summary',
+      'body',
+      'text',
+      'markdown',
+      'description',
+      'snippet',
+      'copy',
+      'preview'
+    ])
+    if (!summary) {
+      for (const src of sources) {
+        const rawContent = src['content']
+        if (typeof rawContent === 'string' || Array.isArray(rawContent)) {
+          const text = safeText(rawContent)
+          if (text) {
+            summary = text
+            break
+          }
+        }
+      }
+    }
+
     const resolvedId = id || `feed_${i}`
     const resolvedTitle = title || summary.slice(0, 120)
     if (!resolvedTitle || seen.has(resolvedId)) continue
     seen.add(resolvedId)
 
-    const source = str(o['source'] ?? o['topic'] ?? o['category'] ?? o['provider'] ?? o['domain'] ?? '').trim()
-    const url = str(o['url'] ?? o['link'] ?? o['source_url'] ?? o['sourceUrl'] ?? '').trim()
-    const imageUrl = str(
-      o['image_url'] ?? o['imageUrl'] ?? o['thumbnail_url'] ?? o['thumbnailUrl'] ?? ''
-    ).trim()
-    let mediaHandle = str(o['media_handle'] ?? o['mediaHandle'] ?? '').trim()
-    if (!mediaHandle && Array.isArray(o['media']) && o['media'].length > 0) {
-      const firstMedia = asObj(o['media'][0])
-      mediaHandle = str(firstMedia?.['handle'] ?? firstMedia?.['id'] ?? '').trim()
-    }
-    const reaction = str(o['reaction'] ?? o['user_reaction'] ?? o['userReaction'] ?? '').trim()
-    const updatedAtMs = parseTimestampMs(
-      o['updated_at'] ?? o['updatedAt'] ?? o['created_at'] ?? o['createdAt'] ?? o['published_at'] ?? o['publishedAt']
-    )
+    const source = extractSourceLabel(sources)
+    const url = pickUrl(sources, [
+      'url',
+      'link',
+      'source_url',
+      'sourceUrl',
+      'canonical_url',
+      'canonicalUrl',
+      'href',
+      'links',
+      'sources'
+    ])
+    const imageUrl = pickUrl(sources, [
+      'image_url',
+      'imageUrl',
+      'thumbnail_url',
+      'thumbnailUrl',
+      'cover_url',
+      'coverUrl',
+      'image',
+      'thumbnail',
+      'images',
+      'media'
+    ])
+    const mediaHandle = extractMediaHandle(sources)
+    const reaction = extractReaction(sources)
+    const updatedAtMs = extractTimestampMs(sources)
 
     out.push({
       id: resolvedId,
@@ -106,16 +470,9 @@ export function parseMuseFeedResponse(raw: unknown): MuseFeedUnit[] {
   return out
 }
 
-/** Extracts the active feed prompt from Muse `feed.prompt.get`. */
+/** Extracts the active feed prompt from Muse `feed.prompt.get` without ever returning `[object Object]`. */
 export function parseMuseFeedPrompt(raw: unknown): string {
-  if (typeof raw === 'string') return raw.trim()
-  const root = asObj(raw)
-  if (!root) return ''
-  const direct = str(root['prompt'] ?? root['text'] ?? root['instructions'] ?? root['value'] ?? '').trim()
-  if (direct) return direct
-  const nested = asObj(root['data'] ?? root['result'])
-  if (!nested) return ''
-  return str(nested['prompt'] ?? nested['text'] ?? nested['instructions'] ?? nested['value'] ?? '').trim()
+  return extractPromptText(raw, 0)
 }
 
 export function FeedSection({ accountId, botId }: { accountId: string; botId?: string }) {
@@ -139,7 +496,12 @@ export function FeedSection({ accountId, botId }: { accountId: string; botId?: s
         muse.rpc({ accountId, method: 'feed.list', params: {} }),
         muse.rpc({ accountId, method: 'feed.prompt.get', params: {} }).catch(() => null)
       ])
-      setUnits(parseMuseFeedResponse(feedRaw))
+      const parsedUnits = parseMuseFeedResponse(feedRaw)
+      setUnits(parsedUnits)
+      const feedFailure = museRpcFailure(feedRaw)
+      if (feedFailure && parsedUnits.length === 0) {
+        setError(cleanSidebarError(feedFailure))
+      }
       const fetchedPrompt = parseMuseFeedPrompt(promptRaw)
       setPrompt(fetchedPrompt)
       setPromptDraft(fetchedPrompt)
@@ -161,11 +523,16 @@ export function FeedSection({ accountId, botId }: { accountId: string; botId?: s
     setBusyKey(`react:${unit.id}`)
     setError(undefined)
     try {
-      await muse.rpc({
+      const res = await muse.rpc({
         accountId,
         method: 'feed.unit.reaction',
         params: { unit_id: unit.id, reaction: nextReaction }
       })
+      const failure = museRpcFailure(res)
+      if (failure) {
+        setError(cleanSidebarError(failure))
+        return
+      }
       setUnits((prev) =>
         prev.map((item) =>
           item.id === unit.id
@@ -182,12 +549,17 @@ export function FeedSection({ accountId, botId }: { accountId: string; botId?: s
 
   const handleRegenerate = async () => {
     const muse = getBridge()?.muse
-    if (!muse?.rpc) return
+    if (!muse?.rpc || busyKey !== null) return
     setBusyKey('regenerate')
     setError(undefined)
     setHint(undefined)
     try {
-      await muse.rpc({ accountId, method: 'feed.regenerate', params: {} })
+      const res = await muse.rpc({ accountId, method: 'feed.regenerate', params: {} })
+      const failure = museRpcFailure(res)
+      if (failure) {
+        setError(cleanSidebarError(failure))
+        return
+      }
       setHint(desktopCopy('已请求重新生成 Feed', 'Requested feed regeneration'))
       await refresh()
     } catch (err) {
@@ -200,17 +572,23 @@ export function FeedSection({ accountId, botId }: { accountId: string; botId?: s
   const handleSavePrompt = async () => {
     const muse = getBridge()?.muse
     const nextPrompt = promptDraft.trim()
-    if (!muse?.rpc || !nextPrompt) return
+    if (!muse?.rpc || busyKey !== null || !nextPrompt || nextPrompt === prompt) return
     setBusyKey('prompt')
     setError(undefined)
     setHint(undefined)
     try {
-      await muse.rpc({
+      const res = await muse.rpc({
         accountId,
         method: 'feed.prompt.update',
         params: { prompt: nextPrompt }
       })
+      const failure = museRpcFailure(res)
+      if (failure) {
+        setError(cleanSidebarError(failure))
+        return
+      }
       setPrompt(nextPrompt)
+      setPromptDraft(nextPrompt)
       setHint(desktopCopy('已更新 Feed 关注主题', 'Updated feed prompt'))
     } catch (err) {
       setError(cleanSidebarError(err))

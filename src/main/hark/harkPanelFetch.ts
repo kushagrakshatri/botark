@@ -200,10 +200,16 @@ export function clearHarkStyleSheetCache(): void {
   styleSheetCache.clear()
 }
 
+export const HARK_STYLESHEET_ACCEPT_HEADER =
+  'application/json, text/css;q=0.9, text/plain;q=0.8, */*;q=0.1'
+const MAX_STYLESHEET_REDIRECTS = 3
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
 /**
- * Fetches and caches a Hark widget stylesheet from allowlisted Hark hosts
- * (`assets.hark.com`, `app.hark.com`, `api.hark.com`; relative `/` paths resolve
- * against `https://app.hark.com`). Enforces 512KB max size, 15s timeout, and no redirects.
+ * Fetches and caches a Hark widget stylesheet (JSON manifest or CSS) from
+ * `https://hark.com` or any `https://*.hark.com` subdomain (relative `/` paths
+ * resolve against `https://app.hark.com`). Enforces 512KB max size, 15s timeout,
+ * and allows up to 3 validated redirects within `https://*.hark.com`.
  */
 export async function fetchHarkStyleSheet(
   rawUrl: string,
@@ -213,7 +219,7 @@ export async function fetchHarkStyleSheet(
   if (!validUrl) {
     throw new HarkPanelFetchError(
       'invalid_url',
-      'Stylesheet URL must be on https://assets.hark.com, https://app.hark.com, or https://api.hark.com'
+      'Stylesheet URL must be an HTTPS URL on hark.com'
     )
   }
   if (!options.bypassCache) {
@@ -224,19 +230,55 @@ export async function fetchHarkStyleSheet(
   const timeoutMs = options.timeoutMs ?? HARK_STYLESHEET_TIMEOUT_MS
   const maxBytes = options.maxBytes ?? HARK_STYLESHEET_MAX_BYTES
   const doFetch = options.fetchImpl ?? globalThis.fetch
-  const host = new URL(validUrl).hostname.toLowerCase()
-  const isAuthenticatedHost = host === 'app.hark.com' || host === 'api.hark.com'
 
-  const res = await doFetch(validUrl, {
-    method: 'GET',
-    redirect: 'error',
-    ...(isAuthenticatedHost ? { credentials: 'include' as const } : {}),
-    headers: { Accept: 'text/css, text/plain;q=0.9, */*;q=0.1' },
-    signal: AbortSignal.timeout(timeoutMs)
-  })
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => undefined)
-    throw new HarkPanelFetchError('upstream_error', `Stylesheet fetch failed (HTTP ${res.status})`)
+  let currentUrl = validUrl
+  let res: Response | undefined
+  for (let hop = 0; hop <= MAX_STYLESHEET_REDIRECTS; hop++) {
+    const host = new URL(currentUrl).hostname.toLowerCase()
+    const isAuthenticatedHost = host === 'app.hark.com' || host === 'api.hark.com'
+
+    res = await doFetch(currentUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      ...(isAuthenticatedHost ? { credentials: 'include' as const } : {}),
+      headers: { Accept: HARK_STYLESHEET_ACCEPT_HEADER },
+      signal: AbortSignal.timeout(timeoutMs)
+    })
+
+    if (REDIRECT_STATUSES.has(res.status)) {
+      const location = res.headers.get('location')?.trim() ?? ''
+      await res.body?.cancel().catch(() => undefined)
+      if (!location || hop === MAX_STYLESHEET_REDIRECTS) {
+        throw new HarkPanelFetchError(
+          'upstream_error',
+          `Stylesheet fetch redirect failed (HTTP ${res.status})`
+        )
+      }
+      if (location.startsWith('//') || location.startsWith('/\\')) {
+        throw new HarkPanelFetchError('invalid_url', 'Stylesheet redirect target is not allowed')
+      }
+      let resolved: string
+      try {
+        resolved = location.startsWith('/') ? new URL(location, currentUrl).toString() : location
+      } catch {
+        throw new HarkPanelFetchError('invalid_url', 'Stylesheet redirect target is invalid')
+      }
+      const nextValidUrl = validateHarkAssetUrl(resolved)
+      if (!nextValidUrl) {
+        throw new HarkPanelFetchError('invalid_url', 'Stylesheet redirect target must stay on hark.com')
+      }
+      currentUrl = nextValidUrl
+      continue
+    }
+    break
+  }
+
+  if (!res || !res.ok) {
+    await res?.body?.cancel().catch(() => undefined)
+    throw new HarkPanelFetchError(
+      'upstream_error',
+      `Stylesheet fetch failed (HTTP ${res?.status ?? 0})`
+    )
   }
   const text = await readBoundedText(res, maxBytes)
   if (styleSheetCache.size >= MAX_STYLESHEET_CACHE_ENTRIES) {

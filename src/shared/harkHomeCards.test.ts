@@ -609,11 +609,14 @@ describe('parseHarkHomeCards', () => {
 })
 
 describe('validateHarkAssetUrl', () => {
-  it('accepts relative Hark paths and https URLs on assets/app/api.hark.com while rejecting unsafe URLs', () => {
+  it('accepts relative Hark paths and https URLs on hark.com or any *.hark.com subdomain while rejecting unsafe URLs', () => {
     expect(validateHarkAssetUrl('/api/widget-styles/abc.css')).toBe(
       'https://app.hark.com/api/widget-styles/abc.css'
     )
     expect(validateHarkAssetUrl('/assets/panel.css')).toBe('https://app.hark.com/assets/panel.css')
+    expect(validateHarkAssetUrl('https://hark.com/assets/panel.json')).toBe(
+      'https://hark.com/assets/panel.json'
+    )
     expect(validateHarkAssetUrl('https://assets.hark.com/assets/panel.css')).toBe(
       'https://assets.hark.com/assets/panel.css'
     )
@@ -623,16 +626,27 @@ describe('validateHarkAssetUrl', () => {
     expect(validateHarkAssetUrl('https://api.hark.com/v1/widget-styles/abc.css')).toBe(
       'https://api.hark.com/v1/widget-styles/abc.css'
     )
+    expect(validateHarkAssetUrl('https://cdn.hark.com/styles/v3.json')).toBe(
+      'https://cdn.hark.com/styles/v3.json'
+    )
+    expect(validateHarkAssetUrl('https://static.us-west.hark.com/widget/theme.json')).toBe(
+      'https://static.us-west.hark.com/widget/theme.json'
+    )
 
     for (const bad of [
       '',
       '/',
+      'https://hark.com/',
       'https://app.hark.com/',
       'https://assets.hark.com/',
       'https://evil.com/assets/panel.css',
+      'https://evil-hark.com/assets/panel.css',
+      'https://notahark.com/assets/panel.css',
+      'https://.hark.com/assets/panel.css',
       '//evil.com/assets/panel.css',
       '//assets.hark.com/assets/panel.css',
       '/\\evil.com/assets/panel.css',
+      'http://hark.com/assets/panel.css',
       'http://assets.hark.com/assets/panel.css',
       'http://app.hark.com/api/widget-styles/abc.css',
       'https://assets.hark.com.evil.com/assets/panel.css',

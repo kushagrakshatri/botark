@@ -53,6 +53,7 @@ import { harkCreateProjectBody, harkProjectId } from '@shared/harkProjects'
 import { validateHarkAssetUrl } from '@shared/harkHomeCards'
 import { mapHarkToolCalls } from '@shared/harkTools'
 import { fetchHarkStyleSheet, fetchSafePanelDataJson, type HarkFetchImpl } from './harkPanelFetch'
+import { logSurfaceShape } from '../surfacesDebugLog'
 
 function mapHarkTools(msg: HarkChatMessage): MuseToolCallView[] | undefined {
   return mapHarkToolCalls(msg.toolCalls)
@@ -400,6 +401,9 @@ async function runHarkRpc(req: HarkRequest, signal?: AbortSignal): Promise<HarkR
           query: req.query,
           body: req.body
         })
+        if (/^\/?home\/cards\/?$/i.test(req.path.trim())) {
+          logSurfaceShape('hark:/home/cards', data, { method: req.method ?? 'GET' })
+        }
         return { ok: true, data }
       }
       case 'fetchStyleSheet': {
@@ -408,11 +412,11 @@ async function runHarkRpc(req: HarkRequest, signal?: AbortSignal): Promise<HarkR
         }
         const validUrl = validateHarkAssetUrl(req.url)
         if (!validUrl) {
+          logSurfaceShape('hark:fetchStyleSheet', { ok: false }, { status: 400, reason: 'invalid_url' })
           return {
             ok: false,
             status: 400,
-            message:
-              'Stylesheet URL must be on https://assets.hark.com, https://app.hark.com, or https://api.hark.com'
+            message: 'Stylesheet URL must be an HTTPS URL on hark.com'
           }
         }
         const host = new URL(validUrl).hostname.toLowerCase()
@@ -421,8 +425,30 @@ async function runHarkRpc(req: HarkRequest, signal?: AbortSignal): Promise<HarkR
           const ses = await preparedSessionForAccount(req.accountId)
           fetchImpl = ses.fetch.bind(ses)
         }
-        const text = await fetchHarkStyleSheet(validUrl, fetchImpl ? { fetchImpl } : undefined)
-        return { ok: true, data: { text } }
+        try {
+          const text = await fetchHarkStyleSheet(validUrl, fetchImpl ? { fetchImpl } : undefined)
+          const trimmed = text.trimStart()
+          let parsedPayload: unknown = { format: 'text' }
+          if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            try {
+              parsedPayload = JSON.parse(trimmed) as unknown
+            } catch {
+              parsedPayload = { format: 'text' }
+            }
+          }
+          logSurfaceShape('hark:fetchStyleSheet', parsedPayload, {
+            host,
+            bytes: text.length,
+            kind: trimmed.startsWith('{') || trimmed.startsWith('[') ? 'json' : 'text'
+          })
+          return { ok: true, data: { text } }
+        } catch (err) {
+          logSurfaceShape('hark:fetchStyleSheet', { ok: false }, {
+            host,
+            error: err instanceof Error ? err.name : 'error'
+          })
+          throw err
+        }
       }
       case 'fetchPanelData': {
         if (typeof req.url !== 'string' || !req.url.trim()) {

@@ -109,6 +109,7 @@ import type {
 import { driveEmailOtpLogin } from './museAutoLogin'
 import type { MuseAutoLoginRequest, MuseAutoLoginResult } from '@shared/museBatch'
 import { applyMuseKeepAlive, MUSE_HEALTH_SCRIPT, museWakeScript } from './museKeepAlive'
+import { logSurfaceShape } from '../surfacesDebugLog'
 
 const MUSE_ORIGIN = 'https://muse.ai'
 const QUOTA_POLL_MS = 60_000
@@ -1485,6 +1486,9 @@ export class MuseSessionManager {
     const viaNative = await this.rpcNative(accountId, method, params)
     signal.throwIfAborted()
     const result = viaNative ? viaNative.value : await abortable(signal, () => this.rpcRaw(accountId, method, params, signal))
+    if (method === 'feed.list' || method === 'feed.prompt.get') {
+      logSurfaceShape(`muse:${method}`, result, { transport: viaNative ? 'native' : 'hook' })
+    }
     if (method === 'egress.approval.decide' && session && params && typeof params === 'object') {
       validateApprovalResponse(result)
       const id = (params as Record<string, unknown>)['approval_id']

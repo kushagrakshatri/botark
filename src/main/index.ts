@@ -20,6 +20,7 @@ import { registerUpdaterIpc, startAutoUpdater } from './updater'
 import { registerGrokIpc } from './grok/grokIpc'
 import { stopGrokAccountWatch } from './grok/grokWatchManager'
 import { registerHarkIpc } from './hark/harkIpc'
+import { registerHarkPanelProtocol, registerHarkPanelScheme } from './hark/harkPanelProtocol'
 import { cancelHarkWatch } from './hark/harkClient'
 import { registerDotIpc } from './dot/dotIpc'
 import { closeCelsiusWatcher } from './dot/dotClient'
@@ -63,6 +64,9 @@ try {
 } catch {
   /* ignore in test environments */
 }
+
+// Must be registered synchronously before `app.whenReady()`.
+registerHarkPanelScheme()
 
 const isMac = process.platform === 'darwin'
 let mainWindow: BrowserWindow | null = null
@@ -337,6 +341,7 @@ app.whenReady().then(async () => {
   registerUpdaterIpc()
   registerGrokIpc()
   registerHarkIpc()
+  registerHarkPanelProtocol()
   registerDotIpc()
   registerHermesIpc()
   registerAntigravityIpc()

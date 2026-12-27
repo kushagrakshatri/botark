@@ -192,6 +192,18 @@ function buildHarkWidgetSrcDoc(widgetHtml: string): string {
   return `<!doctype html><html><head><meta charset="utf-8"/><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;"><style>html,body{margin:0;padding:8px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:12px;line-height:1.4;color:#111827;background:#ffffff;overflow-x:hidden;overflow-y:auto;}@media (prefers-color-scheme: dark){html,body{color:#f3f4f6;background:#18181b;}}img{max-width:100%;height:auto;}</style></head><body>${widgetHtml}</body></html>`
 }
 
+function isFixPanelAction(action: { id: string; label: string }): boolean {
+  const id = action.id.trim().toLowerCase()
+  const label = action.label.trim().toLowerCase()
+  return (
+    id === 'fix' ||
+    id === 'fix_panel' ||
+    id === 'fix-panel' ||
+    label === 'fix panel' ||
+    label.startsWith('fix panel ')
+  )
+}
+
 /**
  * 2. Hark Home Cards, Live Native Weather & Interactive Panels
  * (`/home/cards`, `/home/weather`, `/panel/:cardId`, `/dismiss`, `/refresh`)
@@ -344,6 +356,9 @@ export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; 
             const canRenderPanel = Boolean(
               c.panel?.body && c.panel?.styleSheet && !failedPanels[panelKey]
             )
+            const visibleActions = canRenderPanel
+              ? c.actions.filter((act) => !isFixPanelAction(act))
+              : c.actions
             return (
               <div key={c.id} className="rounded-lg border border-line bg-surface p-2.5">
                 <div className="flex items-start justify-between gap-2">
@@ -409,9 +424,9 @@ export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; 
                   </>
                 )}
 
-                {c.actions.length > 0 && (
+                {visibleActions.length > 0 && (
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    {c.actions.map((act) =>
+                    {visibleActions.map((act) =>
                       act.type === 'prompt' && act.prompt ? (
                         <Button
                           key={act.id}

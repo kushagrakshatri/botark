@@ -12,9 +12,16 @@ import { getBridge } from '@/lib/bridge'
 import { usePrefsStore } from '@/store/prefsStore'
 
 const PANEL_FRAME_KIND = 'hark.panelFrame'
+export const HARK_PANEL_FRAME_URL = 'hark-panel://frame'
+export const PANEL_READY_TIMEOUT_MS = 12_000
 const MIN_PANEL_HEIGHT_PX = 72
 const MAX_PANEL_HEIGHT_PX = 520
 const DEFAULT_PANEL_HEIGHT_PX = 140
+
+export function shouldUseProtocolFrame(): boolean {
+  if (typeof window === 'undefined') return false
+  return window.location?.protocol === 'file:' || Boolean(getBridge()?.hark)
+}
 
 const rendererStyleSheetCache = new Map<string, string>()
 
@@ -139,6 +146,7 @@ export function HarkPanelFrame({
 }: HarkPanelFrameProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const readyRef = useRef(false)
+  const readyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mountedRef = useRef(true)
   const onActionRef = useRef(onAction)
   const onFailedRef = useRef(onFailed)
@@ -149,10 +157,12 @@ export function HarkPanelFrame({
   const [height, setHeight] = useState(DEFAULT_PANEL_HEIGHT_PX)
   const [failed, setFailed] = useState(false)
 
+  const useProtocolFrame = shouldUseProtocolFrame()
   const srcDoc = useMemo(
-    () => buildPanelFrameSrcDoc(panel.frameScriptUrl),
-    [panel.frameScriptUrl]
+    () => (useProtocolFrame ? undefined : buildPanelFrameSrcDoc(panel.frameScriptUrl)),
+    [useProtocolFrame, panel.frameScriptUrl]
   )
+  const frameKey = useProtocolFrame ? HARK_PANEL_FRAME_URL : (srcDoc ?? '')
 
   useEffect(() => {
     mountedRef.current = true
@@ -163,7 +173,21 @@ export function HarkPanelFrame({
 
   useEffect(() => {
     readyRef.current = false
-  }, [srcDoc])
+  }, [frameKey])
+
+  useEffect(() => {
+    if (failed || readyRef.current) return
+    const timer = setTimeout(() => {
+      if (!mountedRef.current || readyRef.current) return
+      setFailed(true)
+      onFailedRef.current?.('timeout')
+    }, PANEL_READY_TIMEOUT_MS)
+    readyTimerRef.current = timer
+    return () => {
+      clearTimeout(timer)
+      if (readyTimerRef.current === timer) readyTimerRef.current = null
+    }
+  }, [frameKey, failed])
 
   const postToFrame = useCallback((payload: Record<string, unknown>) => {
     const target = iframeRef.current?.contentWindow
@@ -204,6 +228,10 @@ export function HarkPanelFrame({
       const type = msg['type']
       if (type === 'ready') {
         readyRef.current = true
+        if (readyTimerRef.current !== null) {
+          clearTimeout(readyTimerRef.current)
+          readyTimerRef.current = null
+        }
         sendRender()
         return
       }
@@ -282,7 +310,7 @@ export function HarkPanelFrame({
       title={title}
       sandbox="allow-scripts"
       referrerPolicy="no-referrer"
-      srcDoc={srcDoc}
+      {...(useProtocolFrame ? { src: HARK_PANEL_FRAME_URL } : { srcDoc })}
       style={{ height: `${height}px` }}
       className="mt-1.5 w-full rounded-md border-0 bg-transparent"
     />

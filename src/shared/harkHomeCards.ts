@@ -11,7 +11,12 @@ const MAX_ACTION_PROMPT_CHARS = 4_000
 const MAX_ACTION_LABEL_CHARS = 120
 const MAX_ASSET_URL_CHARS = 2_048
 const HARK_APP_ORIGIN = 'https://app.hark.com'
-const HARK_ASSET_HOSTS = new Set(['assets.hark.com', 'app.hark.com', 'api.hark.com'])
+const HARK_SUBDOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+hark\.com$/
+
+function isAllowedHarkHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase()
+  return lower === 'hark.com' || HARK_SUBDOMAIN_RE.test(lower)
+}
 
 const CHROME_CARD_KINDS = new Set(['create_panel', 'invite_friends', 'setup'])
 const CHROME_TITLES = new Set(['create a new panel'])
@@ -102,9 +107,9 @@ export interface ParsedHarkHomeCardsResponse {
 }
 
 /**
- * Validates that a URL points to an allowlisted Hark host (`assets.hark.com`,
- * `app.hark.com`, or `api.hark.com`) over HTTPS. Single-leading-slash relative
- * paths (e.g. `/api/...`, `/assets/...`) are resolved against `https://app.hark.com`.
+ * Validates that a URL points strictly to `hark.com` or any `*.hark.com`
+ * subdomain over HTTPS. Single-leading-slash relative paths (e.g. `/api/...`,
+ * `/assets/...`) are resolved against `https://app.hark.com`.
  */
 export function validateHarkAssetUrl(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
@@ -118,7 +123,7 @@ export function validateHarkAssetUrl(raw: unknown): string | undefined {
   try {
     const parsed = trimmed.startsWith('/') ? new URL(trimmed, HARK_APP_ORIGIN) : new URL(trimmed)
     if (parsed.protocol !== 'https:') return undefined
-    if (!HARK_ASSET_HOSTS.has(parsed.hostname.toLowerCase())) return undefined
+    if (!isAllowedHarkHost(parsed.hostname)) return undefined
     if (parsed.port && parsed.port !== '443') return undefined
     if (parsed.username || parsed.password) return undefined
     if (!parsed.pathname || parsed.pathname === '/') return undefined
