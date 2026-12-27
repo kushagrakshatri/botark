@@ -311,6 +311,11 @@ private fun BotArkRoot(
                     onStop = { bot -> viewModel.stopGeneration(bot) },
                     onNewSession = { bot -> viewModel.startNewSession(bot) },
                     onDecideApproval = { item, dec -> viewModel.decideApproval(item, dec) },
+                    onDeleteBot = { bot ->
+                        viewModel.deleteBot(bot.id) {
+                            if (activeBotId == bot.id) activeBotId = null
+                        }
+                    },
                     onExportTranscript = { id, format, onResult ->
                         viewModel.exportBotTranscript(id, format, onResult)
                     },
@@ -342,6 +347,19 @@ private fun BotArkRoot(
                 },
                 onContinueGoal = { viewModel.continueRoomGoal(it) },
                 onMarkGoalDone = { viewModel.markRoomGoalDone(it) },
+                onStartQuickTeamThread = { memberIds ->
+                    viewModel.startQuickTeamThread(memberBotIds = memberIds) { newRoomId ->
+                        currentTab = MainTab.ROOMS
+                        activeRoomId = newRoomId
+                    }
+                },
+                onTogglePinRoom = { roomId, pinned -> viewModel.toggleRoomPinned(roomId, pinned) },
+                onRenameRoom = { roomId, newTitle -> viewModel.renameRoom(roomId, newTitle) },
+                onDeleteRoom = { roomId ->
+                    viewModel.deleteRoom(roomId) {
+                        if (activeRoomId == roomId) activeRoomId = null
+                    }
+                },
                 onExportTranscript = { id, format, onResult ->
                     viewModel.exportRoomTranscript(id, format, onResult)
                 },
@@ -403,6 +421,11 @@ private fun BotArkRoot(
                     onOpenAddPicker = { showAddPicker = true },
                     onPickPlatform = handlePickPlatform,
                     onReconnect = { viewModel.reconnectDesktop() },
+                    onDeleteBot = { bot ->
+                        viewModel.deleteBot(bot.id) {
+                            if (activeBotId == bot.id) activeBotId = null
+                        }
+                    },
                     onOpenRoom = { roomId ->
                         activeBotId = null
                         currentTab = MainTab.ROOMS
@@ -416,6 +439,19 @@ private fun BotArkRoot(
                     onOpenScanner = { showScanner = true },
                     onReconnect = { viewModel.reconnectDesktop() },
                     onOpenCreateRoom = { showCreateRoom = true },
+                    onStartQuickTeamThread = { memberIds ->
+                        viewModel.startQuickTeamThread(memberBotIds = memberIds) { newRoomId ->
+                            currentTab = MainTab.ROOMS
+                            activeRoomId = newRoomId
+                        }
+                    },
+                    onTogglePinRoom = { roomId, pinned -> viewModel.toggleRoomPinned(roomId, pinned) },
+                    onRenameRoom = { roomId, newTitle -> viewModel.renameRoom(roomId, newTitle) },
+                    onDeleteRoom = { roomId ->
+                        viewModel.deleteRoom(roomId) {
+                            if (activeRoomId == roomId) activeRoomId = null
+                        }
+                    },
                     onOpenBot = { botId ->
                         activeRoomId = null
                         currentTab = MainTab.CHATS
@@ -480,7 +516,7 @@ private fun BotArkRoot(
     if (showCreateRoom) {
         CreateRoomSheet(
             state = state,
-            onCreate = { title, goal, memberIds, mode, turnLimit, clientRequestId, _, onError ->
+            onCreate = { title, goal, memberIds, mode, turnLimit, pinned, clientRequestId, _, onError ->
                 viewModel.createRoom(
                     title = title,
                     goal = goal,
@@ -488,6 +524,7 @@ private fun BotArkRoot(
                     mode = mode,
                     turnLimit = turnLimit,
                     clientRequestId = clientRequestId,
+                    pinned = pinned,
                     onSuccess = { roomId ->
                         showCreateRoom = false
                         currentTab = MainTab.ROOMS
@@ -496,6 +533,7 @@ private fun BotArkRoot(
                     onError = onError
                 )
             },
+            onSaveDefaultSquad = { botIds -> viewModel.saveDefaultSquad(botIds) },
             onDismiss = { if (!state.creatingRoom) showCreateRoom = false }
         )
     }

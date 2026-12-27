@@ -29,11 +29,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -80,11 +86,13 @@ fun BotListScreen(
     onOpenAddPicker: () -> Unit,
     onPickPlatform: (PlatformId) -> Unit,
     onReconnect: () -> Unit,
+    onDeleteBot: (SyncedBot) -> Unit = {},
     onOpenRoom: (String) -> Unit = {},
     onStopLiveRun: (String) -> Unit = {}
 ) {
     val palette = ArkColors.current
     var selectedPlatform by remember { mutableStateOf<PlatformId?>(null) }
+    var pendingDeleteBot by remember { mutableStateOf<SyncedBot?>(null) }
 
     Box(modifier = Modifier.fillMaxSize().background(palette.canvas)) {
         // Subtle top prismatic atmosphere
@@ -244,7 +252,8 @@ fun BotListScreen(
                                         PinnedBentoCard(
                                             bot = bot,
                                             state = state,
-                                            onClick = { onOpenBot(bot.id) }
+                                            onClick = { onOpenBot(bot.id) },
+                                            onRequestDelete = { pendingDeleteBot = bot }
                                         )
                                     }
                                 }
@@ -256,7 +265,13 @@ fun BotListScreen(
                         if (unpinned.isNotEmpty()) {
                             item {
                                 Box(Modifier.padding(horizontal = 18.dp)) {
-                                    EditorialBotGroupCard(tr("全部"), unpinned, state, onOpenBot)
+                                    EditorialBotGroupCard(
+                                        title = tr("全部"),
+                                        bots = unpinned,
+                                        state = state,
+                                        onOpenBot = onOpenBot,
+                                        onRequestDelete = { pendingDeleteBot = it }
+                                    )
                                 }
                             }
                         }
@@ -266,7 +281,13 @@ fun BotListScreen(
                             if (members.isNotEmpty()) {
                                 item(key = "grp_${group.id}") {
                                     Box(Modifier.padding(horizontal = 18.dp)) {
-                                        EditorialBotGroupCard(group.name, members, state, onOpenBot)
+                                        EditorialBotGroupCard(
+                                            title = group.name,
+                                            bots = members,
+                                            state = state,
+                                            onOpenBot = onOpenBot,
+                                            onRequestDelete = { pendingDeleteBot = it }
+                                        )
                                     }
                                 }
                             }
@@ -276,7 +297,13 @@ fun BotListScreen(
                         if (ungrouped.isNotEmpty()) {
                             item(key = "grp_other") {
                                 Box(Modifier.padding(horizontal = 18.dp)) {
-                                    EditorialBotGroupCard(tr("其他"), ungrouped, state, onOpenBot)
+                                    EditorialBotGroupCard(
+                                        title = tr("其他"),
+                                        bots = ungrouped,
+                                        state = state,
+                                        onOpenBot = onOpenBot,
+                                        onRequestDelete = { pendingDeleteBot = it }
+                                    )
                                 }
                             }
                         }
@@ -284,6 +311,18 @@ fun BotListScreen(
                 }
             }
         }
+    }
+
+    pendingDeleteBot?.let { bot ->
+        RemoveBotConfirmDialog(
+            bot = bot,
+            hostName = state.pairedDesktop?.hostName,
+            onConfirm = {
+                pendingDeleteBot = null
+                onDeleteBot(bot)
+            },
+            onDismiss = { pendingDeleteBot = null }
+        )
     }
 }
 
@@ -553,13 +592,17 @@ private fun FilterChipPill(
 private fun PinnedBentoCard(
     bot: SyncedBot,
     state: BotArkUiState,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onRequestDelete: () -> Unit
 ) {
     val palette = ArkColors.current
     val status = state.status(bot)
     val lastMsg = state.snapshot.messages[bot.id]?.lastOrNull()
     val pendingCount = state.snapshot.approvals[bot.activeAccountId].orEmpty().count { it.status == "pending" }
     val shape = RoundedCornerShape(18.dp)
+    val isLocalBot = bot.isStandaloneWeb || bot.id.startsWith("bot_and_")
+    val canRemove = isLocalBot || state.connectionState.isDesktopReachable
+    var menuExpanded by remember(bot.id) { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -604,6 +647,51 @@ private fun PinnedBentoCard(
                 } else {
                     PlatformBadgePill(bot.platformId)
                 }
+                Spacer(Modifier.width(2.dp))
+                Box {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .clickable { menuExpanded = true }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MoreHoriz,
+                            contentDescription = tr("更多操作"),
+                            tint = palette.textTertiary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = tr("移除智能体…"),
+                                    fontSize = 13.5.sp,
+                                    fontFamily = ArkSansFamily,
+                                    color = palette.rose
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = null,
+                                    tint = palette.rose,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            },
+                            enabled = canRemove,
+                            onClick = {
+                                menuExpanded = false
+                                onRequestDelete()
+                            }
+                        )
+                    }
+                }
             }
 
             Spacer(Modifier.weight(1f))
@@ -635,7 +723,8 @@ private fun EditorialBotGroupCard(
     title: String,
     bots: List<SyncedBot>,
     state: BotArkUiState,
-    onOpenBot: (String) -> Unit
+    onOpenBot: (String) -> Unit,
+    onRequestDelete: (SyncedBot) -> Unit
 ) {
     val palette = ArkColors.current
     val cardShape = RoundedCornerShape(18.dp)
@@ -657,7 +746,12 @@ private fun EditorialBotGroupCard(
                 .border(0.8.dp, palette.hairline, cardShape)
         ) {
             bots.forEachIndexed { idx, bot ->
-                EditorialBotRow(bot = bot, state = state, onClick = { onOpenBot(bot.id) })
+                EditorialBotRow(
+                    bot = bot,
+                    state = state,
+                    onClick = { onOpenBot(bot.id) },
+                    onRequestDelete = { onRequestDelete(bot) }
+                )
                 if (idx < bots.lastIndex) {
                     HorizontalDivider(
                         thickness = 0.6.dp,
@@ -674,7 +768,8 @@ private fun EditorialBotGroupCard(
 private fun EditorialBotRow(
     bot: SyncedBot,
     state: BotArkUiState,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onRequestDelete: () -> Unit
 ) {
     val palette = ArkColors.current
     val status = state.status(bot)
@@ -683,13 +778,16 @@ private fun EditorialBotRow(
     val pendingCount = state.snapshot.approvals[bot.activeAccountId]
         .orEmpty()
         .count { it.status == "pending" }
+    val isLocalBot = bot.isStandaloneWeb || bot.id.startsWith("bot_and_")
+    val canRemove = isLocalBot || state.connectionState.isDesktopReachable
+    var menuExpanded by remember(bot.id) { mutableStateOf(false) }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 13.dp, vertical = 11.dp)
+            .padding(start = 13.dp, end = 6.dp, top = 11.dp, bottom = 11.dp)
     ) {
         BotAvatar(bot = bot, status = status, size = 40.dp)
         Spacer(Modifier.width(11.dp))
@@ -751,7 +849,103 @@ private fun EditorialBotRow(
                 }
             }
         }
+        Spacer(Modifier.width(2.dp))
+        Box {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .clickable { menuExpanded = true }
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreHoriz,
+                    contentDescription = tr("更多操作"),
+                    tint = palette.textTertiary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false }
+            ) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = tr("移除智能体…"),
+                            fontSize = 13.5.sp,
+                            fontFamily = ArkSansFamily,
+                            color = palette.rose
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = null,
+                            tint = palette.rose,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    },
+                    enabled = canRemove,
+                    onClick = {
+                        menuExpanded = false
+                        onRequestDelete()
+                    }
+                )
+            }
+        }
     }
+}
+
+@Composable
+internal fun RemoveBotConfirmDialog(
+    bot: SyncedBot,
+    hostName: String?,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = ArkColors.current
+    val isLocalBot = bot.isStandaloneWeb || bot.id.startsWith("bot_and_")
+    val bodyText = when {
+        isLocalBot -> tr("仅移除手机端此独立 Bot，不会影响电脑端账号。")
+        !hostName.isNullOrBlank() -> tr("这将同时从 $hostName 移除。")
+        else -> tr("这将同时从电脑端移除。")
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = tr("移除 ${bot.name}？"),
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 17.sp
+            )
+        },
+        text = {
+            Text(
+                text = bodyText,
+                fontFamily = ArkSansFamily,
+                fontSize = 13.5.sp,
+                color = palette.textSecondary
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text(
+                    text = tr("移除"),
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.rose
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(tr("取消"), fontFamily = ArkSansFamily, color = palette.textSecondary)
+            }
+        }
+    )
 }
 
 private fun cleanPreview(raw: String?): String? {

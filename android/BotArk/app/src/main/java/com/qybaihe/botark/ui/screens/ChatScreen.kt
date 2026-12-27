@@ -47,14 +47,19 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -115,7 +120,6 @@ import com.qybaihe.botark.ui.components.PromptTemplateFillDialog
 import com.qybaihe.botark.ui.components.PromptTemplateSlashPopup
 import com.qybaihe.botark.ui.components.RichArtifactPreviewRequest
 import com.qybaihe.botark.ui.components.RichWidgetsSection
-import com.qybaihe.botark.ui.components.TranscriptExportMenu
 import com.qybaihe.botark.ui.components.buildTemplateInsertion
 import com.qybaihe.botark.ui.components.BotAvatar
 import com.qybaihe.botark.ui.components.PlatformBadgePill
@@ -152,6 +156,7 @@ fun ChatScreen(
     onStop: (SyncedBot) -> Unit,
     onNewSession: (SyncedBot) -> Unit,
     onDecideApproval: (PendingApprovalItem, String) -> Unit,
+    onDeleteBot: (SyncedBot) -> Unit = {},
     onExportTranscript: (String, String, (Result<TranscriptExportApiResponse>) -> Unit) -> Unit = { _, _, _ -> },
     onOpenArtifactPreview: (
         provider: String,
@@ -195,6 +200,8 @@ fun ChatScreen(
     var previewImage by remember { mutableStateOf<ImageBitmap?>(null) }
     var previewVideoFile by remember { mutableStateOf<File?>(null) }
     var pendingTemplateFill by remember(botId) { mutableStateOf<PendingTemplateFill?>(null) }
+    var showHeaderMenu by remember(botId) { mutableStateOf(false) }
+    var showDeleteDialog by remember(botId) { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     // IME composition safe: never open or filter the slash popup while a CJK composition is active.
@@ -379,13 +386,88 @@ fun ChatScreen(
                 }
                 Spacer(Modifier.width(8.dp))
             }
-            if (isDesktopBot) {
-                TranscriptExportMenu(
-                    enabled = canExport,
-                    busy = state.exportingTranscript,
-                    onExport = { format -> handleExport(format, false) },
-                    onCopyMarkdown = { handleExport("md", true) }
-                )
+            val isLocalBot = bot.isStandaloneWeb || bot.id.startsWith("bot_and_")
+            val canRemoveBot = isLocalBot || state.connectionState.isDesktopReachable
+            Box {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(palette.surface)
+                        .border(0.8.dp, palette.hairline, CircleShape)
+                        .clickable(enabled = !state.exportingTranscript) { showHeaderMenu = true }
+                ) {
+                    if (state.exportingTranscript) {
+                        CircularProgressIndicator(
+                            strokeWidth = 1.8.dp,
+                            color = palette.textSecondary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.MoreHoriz,
+                            contentDescription = tr("更多操作"),
+                            tint = if (canExport || canRemoveBot) palette.textPrimary else palette.textTertiary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                DropdownMenu(
+                    expanded = showHeaderMenu,
+                    onDismissRequest = { showHeaderMenu = false }
+                ) {
+                    if (isDesktopBot) {
+                        DropdownMenuItem(
+                            text = { Text(tr("导出 Markdown…"), fontSize = 13.5.sp, fontFamily = ArkSansFamily) },
+                            enabled = canExport,
+                            onClick = {
+                                showHeaderMenu = false
+                                handleExport("md", false)
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(tr("导出 JSON…"), fontSize = 13.5.sp, fontFamily = ArkSansFamily) },
+                            enabled = canExport,
+                            onClick = {
+                                showHeaderMenu = false
+                                handleExport("json", false)
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(tr("复制为 Markdown"), fontSize = 13.5.sp, fontFamily = ArkSansFamily) },
+                            enabled = canExport,
+                            onClick = {
+                                showHeaderMenu = false
+                                handleExport("md", true)
+                            }
+                        )
+                        HorizontalDivider()
+                    }
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = tr("移除智能体…"),
+                                fontSize = 13.5.sp,
+                                fontFamily = ArkSansFamily,
+                                color = palette.rose
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = palette.rose,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        },
+                        enabled = canRemoveBot,
+                        onClick = {
+                            showHeaderMenu = false
+                            showDeleteDialog = true
+                        }
+                    )
+                }
             }
         }
 
@@ -705,6 +787,18 @@ fun ChatScreen(
             .align(Alignment.BottomCenter)
             .padding(bottom = 72.dp)
     )
+    }
+
+    if (showDeleteDialog) {
+        RemoveBotConfirmDialog(
+            bot = bot,
+            hostName = state.pairedDesktop?.hostName,
+            onConfirm = {
+                showDeleteDialog = false
+                onDeleteBot(bot)
+            },
+            onDismiss = { showDeleteDialog = false }
+        )
     }
 
     pendingTemplateFill?.let { fill ->

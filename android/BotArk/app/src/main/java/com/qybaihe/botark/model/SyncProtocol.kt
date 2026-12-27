@@ -867,8 +867,9 @@ data class CreateRoomRequest(
     val clientRequestId: String,
     val mode: String,
     val turnLimit: Int,
-    val title: String? = null,
-    val goal: String? = null
+    val title: String = "",
+    val goal: String? = null,
+    val pinned: Boolean? = null
 ) {
     companion object {
         const val MODE_AUTO = "auto"
@@ -892,7 +893,8 @@ class RoomCreateRequestTracker {
         val goal: String,
         val memberIds: List<String>,
         val mode: String,
-        val turnLimit: Int
+        val turnLimit: Int,
+        val pinned: Boolean? = null
     )
 
     private val idsBySignature = mutableMapOf<FormSignature, String>()
@@ -902,14 +904,16 @@ class RoomCreateRequestTracker {
         goal: String,
         memberIds: List<String>,
         mode: String,
-        turnLimit: Int
+        turnLimit: Int,
+        pinned: Boolean? = null
     ): String {
         val signature = FormSignature(
             title = title.trim(),
             goal = goal.trim(),
             memberIds = memberIds.toList(),
             mode = mode,
-            turnLimit = turnLimit
+            turnLimit = turnLimit,
+            pinned = pinned
         )
         return idsBySignature.getOrPut(signature) { newClientRequestId() }
     }
@@ -925,6 +929,40 @@ data class CreateRoomApiResponse(
     val ok: Boolean = false,
     val roomId: String? = null,
     val room: SyncedRoom? = null,
+    val code: String? = null,
+    val message: String? = null
+)
+
+@Serializable
+data class RoomPinResponse(
+    val ok: Boolean = false,
+    val roomId: String = "",
+    val pinned: Boolean = false,
+    val code: String? = null,
+    val message: String? = null
+)
+
+@Serializable
+data class RoomRenameResponse(
+    val ok: Boolean = false,
+    val roomId: String = "",
+    val title: String = "",
+    val code: String? = null,
+    val message: String? = null
+)
+
+@Serializable
+data class RoomDeleteResponse(
+    val ok: Boolean = false,
+    val roomId: String = "",
+    val code: String? = null,
+    val message: String? = null
+)
+
+@Serializable
+data class BotDeleteResponse(
+    val ok: Boolean = false,
+    val botId: String = "",
     val code: String? = null,
     val message: String? = null
 )

@@ -403,4 +403,37 @@ class UiTextTest {
         assertEquals("Couldn't load file preview (HTTP 502)", en("加载文件预览失败（HTTP 502）"))
         assertEquals("Couldn't run card action (HTTP 400)", en("执行卡片操作失败（HTTP 400）"))
     }
+
+    @Test
+    fun teamThreadsAndManagementStringsTranslateAcrossLocales() {
+        val plainSamples = listOf(
+            "更新置顶状态失败", "重命名会话失败", "删除会话失败", "移除智能体失败",
+            "请先连接至少两位支持协作群的智能体", "名称不能为空",
+            "新团队会话", "新项目", "项目", "最近会话", "更多操作",
+            "用此团队开新会话", "固定为项目", "取消固定", "重命名",
+            "删除会话", "重命名会话", "删除会话？", "删除",
+            "置顶显示在协作群顶部「项目」区", "保存为默认团队",
+            "下次点击「新团队会话」直接启用此阵容", "移除智能体…",
+            "这将同时从电脑端移除。"
+        )
+        for (zh in plainSamples) {
+            val e = en(zh)
+            val j = ja(zh)
+            val k = ko(zh)
+            assertTrue("EN should translate $zh", e != zh)
+            assertTrue("JA should translate $zh", j != zh)
+            assertTrue("KO should translate $zh", k != zh)
+            assertTrue("KO should not equal JA for $zh", k != j)
+        }
+        assertEquals("Projects", en("项目"))
+        assertEquals("Recent Threads", en("最近会话"))
+        assertEquals("New Team Thread · 4 agents", en("新团队会话 · 4 位智能体"))
+        assertEquals("新しいチームスレッド · 4 体", ja("新团队会话 · 4 位智能体"))
+        assertEquals("새 팀 스레드 · 에이전트 4개", ko("新团队会话 · 4 位智能体"))
+        assertEquals("Show all 12", en("显示全部 12 个"))
+        assertEquals("Remove Grok?", en("移除 Grok？"))
+        assertEquals("This removes it from your Mac mini too.", en("这将同时从 Mac mini 移除。"))
+        assertEquals("Couldn't delete thread (HTTP 500)", en("删除会话失败（HTTP 500）"))
+        assertEquals("Couldn't remove bot (HTTP 404)", en("移除智能体失败（HTTP 404）"))
+    }
 }

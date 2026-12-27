@@ -40,18 +40,24 @@ import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -59,7 +65,9 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -115,7 +123,6 @@ import com.qybaihe.botark.ui.components.PromptTemplateFillDialog
 import com.qybaihe.botark.ui.components.PromptTemplateSlashPopup
 import com.qybaihe.botark.ui.components.RichArtifactPreviewRequest
 import com.qybaihe.botark.ui.components.RichWidgetsSection
-import com.qybaihe.botark.ui.components.TranscriptExportMenu
 import com.qybaihe.botark.ui.components.buildTemplateInsertion
 import com.qybaihe.botark.ui.components.PlatformBadgePill
 import com.qybaihe.botark.ui.components.PlatformIcon
@@ -163,6 +170,8 @@ object RoomMentionAutocomplete {
     }
 }
 
+private const val RECENT_THREADS_COLLAPSED_LIMIT = 5
+
 @Composable
 fun RoomsScreen(
     state: BotArkUiState,
@@ -170,6 +179,10 @@ fun RoomsScreen(
     onOpenScanner: () -> Unit,
     onReconnect: () -> Unit,
     onOpenCreateRoom: () -> Unit,
+    onStartQuickTeamThread: (memberBotIds: List<String>?) -> Unit = {},
+    onTogglePinRoom: (roomId: String, pinned: Boolean) -> Unit = { _, _ -> },
+    onRenameRoom: (roomId: String, newTitle: String) -> Unit = { _, _ -> },
+    onDeleteRoom: (roomId: String) -> Unit = {},
     onOpenBot: (String) -> Unit = {},
     onStopLiveRun: (String) -> Unit = {}
 ) {
@@ -178,6 +191,15 @@ fun RoomsScreen(
         state.snapshot.rooms.sortedWith(
             compareByDescending<SyncedRoom> { it.pinned == true }.thenByDescending { it.updatedAtMs }
         )
+    }
+    val projectRooms = remember(rooms) { rooms.filter { it.pinned == true } }
+    val recentRooms = remember(rooms) { rooms.filter { it.pinned != true } }
+    var showAllRecent by remember { mutableStateOf(false) }
+    var renamingRoom by remember { mutableStateOf<SyncedRoom?>(null) }
+    var deletingRoom by remember { mutableStateOf<SyncedRoom?>(null) }
+    val canManageRooms = state.connectionState.isDesktopReachable
+    val visibleRecentRooms = remember(recentRooms, showAllRecent) {
+        if (showAllRecent) recentRooms else recentRooms.take(RECENT_THREADS_COLLAPSED_LIMIT)
     }
 
     Box(modifier = Modifier.fillMaxSize().background(palette.canvas)) {
@@ -259,18 +281,27 @@ fun RoomsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 32.dp)
-                        .padding(top = if (state.liveRuns.isEmpty()) 64.dp else 8.dp, bottom = 96.dp)
+                        .padding(horizontal = 18.dp)
+                        .padding(top = if (state.liveRuns.isEmpty() && !state.canCreateRooms) 64.dp else 6.dp, bottom = 96.dp)
                 ) {
+                    if (state.canCreateRooms) {
+                        QuickLaunchTeamStrip(
+                            state = state,
+                            onStartQuickThread = { onStartQuickTeamThread(null) },
+                            onOpenCustom = onOpenCreateRoom,
+                            modifier = Modifier.padding(bottom = 22.dp)
+                        )
+                    }
                     if (state.liveRuns.isNotEmpty()) {
                         LiveRunsSection(
                             state = state,
                             onOpenBot = onOpenBot,
                             onOpenRoom = onOpenRoom,
                             onStopRun = onStopLiveRun,
-                            modifier = Modifier.padding(bottom = 28.dp)
+                            modifier = Modifier.padding(bottom = 24.dp)
                         )
                     }
+                    Spacer(Modifier.height(16.dp))
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -299,36 +330,11 @@ fun RoomsScreen(
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                         fontFamily = ArkSansFamily,
-                        color = palette.textSecondary
+                        color = palette.textSecondary,
+                        modifier = Modifier.padding(horizontal = 14.dp)
                     )
-                    if (state.canCreateRooms) {
-                        Spacer(Modifier.height(14.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(palette.ink)
-                                .clickable { onOpenCreateRoom() }
-                                .padding(horizontal = 18.dp, vertical = 10.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Add,
-                                contentDescription = null,
-                                tint = palette.onInk,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Text(
-                                text = tr("新建协作群"),
-                                fontSize = 13.sp,
-                                fontFamily = ArkSansFamily,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.onInk
-                            )
-                        }
-                    }
                     if (!state.connectionState.isBridgeConnected && state.pairedDesktop != null) {
-                        Spacer(Modifier.height(14.dp))
+                        Spacer(Modifier.height(16.dp))
                         Text(
                             text = tr("重新连接电脑端"),
                             fontSize = 13.sp,
@@ -350,6 +356,16 @@ fun RoomsScreen(
                         .fillMaxSize()
                         .padding(horizontal = 18.dp)
                 ) {
+                    if (state.canCreateRooms) {
+                        item(key = "quick_launch_strip") {
+                            QuickLaunchTeamStrip(
+                                state = state,
+                                onStartQuickThread = { onStartQuickTeamThread(null) },
+                                onOpenCustom = onOpenCreateRoom,
+                                modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
+                            )
+                        }
+                    }
                     if (state.liveRuns.isNotEmpty()) {
                         item(key = "live_runs") {
                             LiveRunsSection(
@@ -357,23 +373,309 @@ fun RoomsScreen(
                                 onOpenBot = onOpenBot,
                                 onOpenRoom = onOpenRoom,
                                 onStopRun = onStopLiveRun,
-                                modifier = Modifier.padding(bottom = 4.dp)
+                                modifier = Modifier.padding(bottom = 2.dp)
                             )
                         }
                     }
-                    items(rooms, key = { it.id }) { room ->
-                        RoomListCard(room = room, onClick = { onOpenRoom(room.id) })
+                    if (projectRooms.isNotEmpty()) {
+                        item(key = "header_projects") {
+                            RoomsSectionHeader(
+                                title = tr("项目"),
+                                count = projectRooms.size,
+                                showPin = true
+                            )
+                        }
+                        items(projectRooms, key = { "proj_${it.id}" }) { room ->
+                            RoomListCard(
+                                room = room,
+                                canCreateRooms = state.canCreateRooms,
+                                canManage = canManageRooms,
+                                onClick = { onOpenRoom(room.id) },
+                                onNewThreadWithTeam = {
+                                    onStartQuickTeamThread(room.members.map { it.botId })
+                                },
+                                onTogglePin = { onTogglePinRoom(room.id, !(room.pinned == true)) },
+                                onRename = { renamingRoom = room },
+                                onDelete = { deletingRoom = room }
+                            )
+                        }
+                    }
+                    if (recentRooms.isNotEmpty()) {
+                        item(key = "header_recent") {
+                            RoomsSectionHeader(
+                                title = tr("最近会话"),
+                                count = recentRooms.size,
+                                showPin = false,
+                                modifier = Modifier.padding(top = if (projectRooms.isNotEmpty()) 6.dp else 0.dp)
+                            )
+                        }
+                        items(visibleRecentRooms, key = { "recent_${it.id}" }) { room ->
+                            RoomListCard(
+                                room = room,
+                                canCreateRooms = state.canCreateRooms,
+                                canManage = canManageRooms,
+                                onClick = { onOpenRoom(room.id) },
+                                onNewThreadWithTeam = {
+                                    onStartQuickTeamThread(room.members.map { it.botId })
+                                },
+                                onTogglePin = { onTogglePinRoom(room.id, !(room.pinned == true)) },
+                                onRename = { renamingRoom = room },
+                                onDelete = { deletingRoom = room }
+                            )
+                        }
+                        if (recentRooms.size > RECENT_THREADS_COLLAPSED_LIMIT) {
+                            item(key = "recent_toggle") {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 2.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(palette.surface)
+                                            .border(0.8.dp, palette.hairline, CircleShape)
+                                            .clickable { showAllRecent = !showAllRecent }
+                                            .padding(horizontal = 14.dp, vertical = 7.dp)
+                                    ) {
+                                        Text(
+                                            text = if (showAllRecent) tr("收起") else tr("显示全部 ${recentRooms.size} 个"),
+                                            fontSize = 12.sp,
+                                            fontFamily = ArkSansFamily,
+                                            fontWeight = FontWeight.Medium,
+                                            color = palette.textSecondary
+                                        )
+                                        Icon(
+                                            imageVector = if (showAllRecent) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = null,
+                                            tint = palette.textSecondary,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                     item { Spacer(Modifier.height(88.dp)) }
                 }
             }
         }
     }
+
+    renamingRoom?.let { target ->
+        RenameRoomDialog(
+            room = target,
+            onConfirm = { newTitle ->
+                renamingRoom = null
+                onRenameRoom(target.id, newTitle)
+            },
+            onDismiss = { renamingRoom = null }
+        )
+    }
+
+    deletingRoom?.let { target ->
+        DeleteRoomDialog(
+            room = target,
+            onConfirm = {
+                deletingRoom = null
+                onDeleteRoom(target.id)
+            },
+            onDismiss = { deletingRoom = null }
+        )
+    }
 }
 
 @Composable
-private fun RoomListCard(room: SyncedRoom, onClick: () -> Unit) {
+private fun QuickLaunchTeamStrip(
+    state: BotArkUiState,
+    onStartQuickThread: () -> Unit,
+    onOpenCustom: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     val palette = ArkColors.current
+    val squadBots = state.resolvedDefaultSquadBots
+    val squadReady = !state.creatingRoom && squadBots.size >= CreateRoomRequest.MIN_MEMBERS
+    val primaryShape = RoundedCornerShape(18.dp)
+
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .weight(1f)
+                .shadow(6.dp, primaryShape, ambientColor = Color.Black.copy(alpha = 0.12f))
+                .clip(primaryShape)
+                .background(if (squadReady || state.creatingRoom) palette.ink else palette.subtleFill)
+                .clickable(enabled = squadReady) { onStartQuickThread() }
+                .padding(horizontal = 13.dp, vertical = 11.dp)
+        ) {
+            if (squadBots.isNotEmpty()) {
+                val visible = squadBots.take(4)
+                Box(modifier = Modifier.width(24.dp + ((visible.size - 1) * 14).dp).height(24.dp)) {
+                    visible.forEachIndexed { idx, bot ->
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .offset(x = (idx * 14).dp)
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(palette.surface)
+                                .border(1.2.dp, if (squadReady || state.creatingRoom) palette.ink else palette.canvas, CircleShape)
+                        ) {
+                            PlatformIcon(platform = bot.platformId, size = 15.dp)
+                        }
+                    }
+                }
+            } else {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(palette.surface.copy(alpha = 0.16f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Groups,
+                        contentDescription = null,
+                        tint = if (squadReady) palette.onInk else palette.textSecondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = if (squadBots.size >= CreateRoomRequest.MIN_MEMBERS) {
+                        tr("新团队会话 · ${squadBots.size} 位智能体")
+                    } else {
+                        tr("新团队会话")
+                    },
+                    fontSize = 13.sp,
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (squadReady || state.creatingRoom) palette.onInk else palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (squadBots.size >= CreateRoomRequest.MIN_MEMBERS) {
+                        squadBots.joinToString(" · ") { it.name }
+                    } else {
+                        tr("请先连接至少两位支持协作群的智能体")
+                    },
+                    fontSize = 10.5.sp,
+                    fontFamily = ArkSansFamily,
+                    color = if (squadReady || state.creatingRoom) palette.onInk.copy(alpha = 0.72f) else palette.textTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (state.creatingRoom) {
+                CircularProgressIndicator(
+                    strokeWidth = 2.dp,
+                    color = palette.onInk,
+                    modifier = Modifier.size(16.dp)
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = tr("新团队会话"),
+                    tint = if (squadReady) palette.onInk else palette.textTertiary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .height(54.dp)
+                .clip(primaryShape)
+                .background(palette.surface)
+                .border(0.8.dp, palette.hairline, primaryShape)
+                .clickable(enabled = !state.creatingRoom) { onOpenCustom() }
+                .padding(horizontal = 12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = tr("新项目"),
+                tint = palette.textPrimary,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = tr("新项目"),
+                fontSize = 10.5.sp,
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun RoomsSectionHeader(
+    title: String,
+    count: Int,
+    showPin: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val palette = ArkColors.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp, vertical = 2.dp)
+    ) {
+        if (showPin) {
+            Icon(
+                imageVector = Icons.Rounded.PushPin,
+                contentDescription = null,
+                tint = palette.accent,
+                modifier = Modifier.size(12.dp)
+            )
+        }
+        Text(
+            text = title,
+            fontSize = 11.5.sp,
+            fontFamily = ArkSansFamily,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.textSecondary
+        )
+        Text(
+            text = count.toString(),
+            fontSize = 10.5.sp,
+            fontFamily = ArkMonoFamily,
+            color = palette.textTertiary
+        )
+    }
+}
+
+@Composable
+private fun RoomListCard(
+    room: SyncedRoom,
+    canCreateRooms: Boolean,
+    canManage: Boolean,
+    onClick: () -> Unit,
+    onNewThreadWithTeam: () -> Unit,
+    onTogglePin: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val palette = ArkColors.current
+    var menuExpanded by remember(room.id) { mutableStateOf(false) }
+
     Column(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier
@@ -393,7 +695,7 @@ private fun RoomListCard(room: SyncedRoom, onClick: () -> Unit) {
                         Icon(
                             imageVector = Icons.Rounded.PushPin,
                             contentDescription = null,
-                            tint = palette.textTertiary,
+                            tint = palette.accent,
                             modifier = Modifier.size(11.dp)
                         )
                         Spacer(Modifier.width(4.dp))
@@ -415,6 +717,91 @@ private fun RoomListCard(room: SyncedRoom, onClick: () -> Unit) {
                             fontFamily = ArkMonoFamily,
                             color = palette.textTertiary
                         )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Box {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .clickable { menuExpanded = true }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreHoriz,
+                                contentDescription = tr("更多操作"),
+                                tint = palette.textTertiary,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(tr("用此团队开新会话"), fontSize = 13.5.sp, fontFamily = ArkSansFamily) },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(17.dp))
+                                },
+                                enabled = canCreateRooms && room.members.size >= CreateRoomRequest.MIN_MEMBERS,
+                                onClick = {
+                                    menuExpanded = false
+                                    onNewThreadWithTeam()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (room.pinned == true) tr("取消固定") else tr("固定为项目"),
+                                        fontSize = 13.5.sp,
+                                        fontFamily = ArkSansFamily
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.PushPin, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                enabled = canManage,
+                                onClick = {
+                                    menuExpanded = false
+                                    onTogglePin()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(tr("重命名"), fontSize = 13.5.sp, fontFamily = ArkSansFamily) },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                enabled = canManage,
+                                onClick = {
+                                    menuExpanded = false
+                                    onRename()
+                                }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = tr("删除会话"),
+                                        fontSize = 13.5.sp,
+                                        fontFamily = ArkSansFamily,
+                                        color = palette.rose
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.DeleteOutline,
+                                        contentDescription = null,
+                                        tint = palette.rose,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                },
+                                enabled = canManage,
+                                onClick = {
+                                    menuExpanded = false
+                                    onDelete()
+                                }
+                            )
+                        }
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -499,6 +886,101 @@ private fun RoomListCard(room: SyncedRoom, onClick: () -> Unit) {
 }
 
 @Composable
+private fun RenameRoomDialog(
+    room: SyncedRoom,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = ArkColors.current
+    var draft by remember(room.id) { mutableStateOf(room.title) }
+    val trimmed = draft.trim()
+    val valid = trimmed.isNotEmpty() && trimmed.length <= CreateRoomRequest.TITLE_MAX_CHARS
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = tr("重命名会话"),
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 17.sp
+            )
+        },
+        text = {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                singleLine = true,
+                placeholder = { Text(tr("名称"), fontFamily = ArkSansFamily) },
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            TextButton(
+                enabled = valid,
+                onClick = { onConfirm(trimmed) }
+            ) {
+                Text(
+                    text = tr("保存"),
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (valid) palette.accent else palette.textTertiary
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(tr("取消"), fontFamily = ArkSansFamily, color = palette.textSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun DeleteRoomDialog(
+    room: SyncedRoom,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = ArkColors.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = tr("删除会话？"),
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 17.sp
+            )
+        },
+        text = {
+            Text(
+                text = tr("确定删除「${room.title}」？此操作也会从电脑端移除该会话。"),
+                fontFamily = ArkSansFamily,
+                fontSize = 13.5.sp,
+                color = palette.textSecondary
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text(
+                    text = tr("删除"),
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.rose
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(tr("取消"), fontFamily = ArkSansFamily, color = palette.textSecondary)
+            }
+        }
+    )
+}
+
+@Composable
 fun RoomChatScreen(
     state: BotArkUiState,
     roomId: String,
@@ -509,6 +991,10 @@ fun RoomChatScreen(
     onSendConclusion: (roomId: String, messageId: String, onSent: () -> Unit) -> Unit = { _, _, _ -> },
     onContinueGoal: (String) -> Unit = {},
     onMarkGoalDone: (String) -> Unit = {},
+    onStartQuickTeamThread: (memberBotIds: List<String>?) -> Unit = {},
+    onTogglePinRoom: (roomId: String, pinned: Boolean) -> Unit = { _, _ -> },
+    onRenameRoom: (roomId: String, newTitle: String) -> Unit = { _, _ -> },
+    onDeleteRoom: (roomId: String) -> Unit = {},
     onExportTranscript: (String, String, (Result<TranscriptExportApiResponse>) -> Unit) -> Unit = { _, _, _ -> },
     onOpenArtifactPreview: (
         provider: String,
@@ -547,6 +1033,9 @@ fun RoomChatScreen(
     var showInspector by remember(roomId) { mutableStateOf(false) }
     var showTasks by remember(roomId) { mutableStateOf(false) }
     var showTeamBoard by remember(roomId) { mutableStateOf(false) }
+    var showHeaderMenu by remember(roomId) { mutableStateOf(false) }
+    var showRenameDialog by remember(roomId) { mutableStateOf(false) }
+    var showDeleteDialog by remember(roomId) { mutableStateOf(false) }
     var sentConclusionIds by remember(roomId) { mutableStateOf(setOf<String>()) }
     var pendingTemplateFill by remember(roomId) { mutableStateOf<PendingTemplateFill?>(null) }
     val listState = rememberLazyListState()
@@ -693,12 +1182,125 @@ fun RoomChatScreen(
             ) {
                 Icon(Icons.Rounded.People, contentDescription = tr("成员与任务"), tint = palette.textPrimary, modifier = Modifier.size(16.dp))
             }
-            TranscriptExportMenu(
-                enabled = canSend,
-                busy = state.exportingTranscript,
-                onExport = { format -> handleExport(format, false) },
-                onCopyMarkdown = { handleExport("md", true) }
-            )
+            Box {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(palette.surface)
+                        .border(0.8.dp, palette.hairline, CircleShape)
+                        .clickable(enabled = !state.exportingTranscript) { showHeaderMenu = true }
+                ) {
+                    if (state.exportingTranscript) {
+                        CircularProgressIndicator(
+                            strokeWidth = 1.8.dp,
+                            color = palette.textSecondary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.MoreHoriz,
+                            contentDescription = tr("更多操作"),
+                            tint = if (canSend) palette.textPrimary else palette.textTertiary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                DropdownMenu(
+                    expanded = showHeaderMenu,
+                    onDismissRequest = { showHeaderMenu = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(tr("用此团队开新会话"), fontSize = 13.5.sp, fontFamily = ArkSansFamily) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(17.dp))
+                        },
+                        enabled = state.canCreateRooms && room.members.size >= CreateRoomRequest.MIN_MEMBERS,
+                        onClick = {
+                            showHeaderMenu = false
+                            onStartQuickTeamThread(room.members.map { it.botId })
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (room.pinned == true) tr("取消固定") else tr("固定为项目"),
+                                fontSize = 13.5.sp,
+                                fontFamily = ArkSansFamily
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.PushPin, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        enabled = canSend,
+                        onClick = {
+                            showHeaderMenu = false
+                            onTogglePinRoom(room.id, !(room.pinned == true))
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(tr("重命名"), fontSize = 13.5.sp, fontFamily = ArkSansFamily) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        enabled = canSend,
+                        onClick = {
+                            showHeaderMenu = false
+                            showRenameDialog = true
+                        }
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text(tr("导出 Markdown…"), fontSize = 13.5.sp, fontFamily = ArkSansFamily) },
+                        enabled = canSend,
+                        onClick = {
+                            showHeaderMenu = false
+                            handleExport("md", false)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(tr("导出 JSON…"), fontSize = 13.5.sp, fontFamily = ArkSansFamily) },
+                        enabled = canSend,
+                        onClick = {
+                            showHeaderMenu = false
+                            handleExport("json", false)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(tr("复制为 Markdown"), fontSize = 13.5.sp, fontFamily = ArkSansFamily) },
+                        enabled = canSend,
+                        onClick = {
+                            showHeaderMenu = false
+                            handleExport("md", true)
+                        }
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = tr("删除会话"),
+                                fontSize = 13.5.sp,
+                                fontFamily = ArkSansFamily,
+                                color = palette.rose
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = palette.rose,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        },
+                        enabled = canSend,
+                        onClick = {
+                            showHeaderMenu = false
+                            showDeleteDialog = true
+                        }
+                    )
+                }
+            }
         }
 
         if (branchOrigin != null) {
@@ -1190,6 +1792,28 @@ fun RoomChatScreen(
                     draft = TextFieldValue(text = insertion.text, selection = TextRange(insertion.caret))
                 }
             }
+        )
+    }
+
+    if (showRenameDialog) {
+        RenameRoomDialog(
+            room = room,
+            onConfirm = { newTitle ->
+                showRenameDialog = false
+                onRenameRoom(room.id, newTitle)
+            },
+            onDismiss = { showRenameDialog = false }
+        )
+    }
+
+    if (showDeleteDialog) {
+        DeleteRoomDialog(
+            room = room,
+            onConfirm = {
+                showDeleteDialog = false
+                onDeleteRoom(room.id)
+            },
+            onDismiss = { showDeleteDialog = false }
         )
     }
 
@@ -2167,10 +2791,12 @@ fun CreateRoomSheet(
         memberIds: List<String>,
         mode: String,
         turnLimit: Int,
+        pinned: Boolean,
         clientRequestId: String,
         onSuccess: (String) -> Unit,
         onError: (String) -> Unit
     ) -> Unit,
+    onSaveDefaultSquad: (List<String>) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val palette = ArkColors.current
@@ -2180,9 +2806,14 @@ fun CreateRoomSheet(
 
     var title by remember { mutableStateOf("") }
     var goal by remember { mutableStateOf("") }
-    var selectedIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var selectedIds by remember {
+        val eligibleIdSet = eligibleBots.mapTo(hashSetOf()) { it.id }
+        mutableStateOf(state.resolvedDefaultSquadIds.filter { it in eligibleIdSet })
+    }
     var mode by remember { mutableStateOf(CreateRoomRequest.MODE_TEAM) }
     var turnLimit by remember { mutableStateOf(CreateRoomRequest.DEFAULT_TURN_LIMIT) }
+    var pinAsProject by remember { mutableStateOf(false) }
+    var saveAsMyTeam by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     val requestTracker = remember { RoomCreateRequestTracker() }
 
@@ -2465,6 +3096,54 @@ fun CreateRoomSheet(
                         )
                     }
                 }
+
+                HorizontalDivider(thickness = 0.6.dp, color = palette.hairline)
+
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = tr("固定为项目"),
+                            fontSize = 13.sp,
+                            fontFamily = ArkSansFamily,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = tr("置顶显示在协作群顶部「项目」区"),
+                            fontSize = 11.sp,
+                            fontFamily = ArkSansFamily,
+                            color = palette.textSecondary
+                        )
+                    }
+                    Switch(
+                        checked = pinAsProject,
+                        onCheckedChange = { pinAsProject = it },
+                        enabled = !creating
+                    )
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = tr("保存为默认团队"),
+                            fontSize = 13.sp,
+                            fontFamily = ArkSansFamily,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = tr("下次点击「新团队会话」直接启用此阵容"),
+                            fontSize = 11.sp,
+                            fontFamily = ArkSansFamily,
+                            color = palette.textSecondary
+                        )
+                    }
+                    Switch(
+                        checked = saveAsMyTeam,
+                        onCheckedChange = { saveAsMyTeam = it },
+                        enabled = !creating
+                    )
+                }
             }
 
             errorMessage?.takeIf { it.isNotEmpty() }?.let { message ->
@@ -2487,12 +3166,16 @@ fun CreateRoomSheet(
                     .background(if (canSubmit) palette.ink else palette.subtleFill)
                     .clickable(enabled = canSubmit) {
                         errorMessage = null
+                        if (saveAsMyTeam && selectedIds.size >= CreateRoomRequest.MIN_MEMBERS) {
+                            onSaveDefaultSquad(selectedIds)
+                        }
                         val clientRequestId = requestTracker.clientRequestId(
                             title = title,
                             goal = goal,
                             memberIds = selectedIds,
                             mode = mode,
-                            turnLimit = turnLimit
+                            turnLimit = turnLimit,
+                            pinned = pinAsProject
                         )
                         onCreate(
                             title,
@@ -2500,6 +3183,7 @@ fun CreateRoomSheet(
                             selectedIds,
                             mode,
                             turnLimit,
+                            pinAsProject,
                             clientRequestId,
                             { _ -> },
                             { message -> errorMessage = message }

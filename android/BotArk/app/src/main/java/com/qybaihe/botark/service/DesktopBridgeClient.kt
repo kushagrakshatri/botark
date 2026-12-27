@@ -2,6 +2,7 @@ package com.qybaihe.botark.service
 
 import com.qybaihe.botark.tr
 import android.os.Build
+import com.qybaihe.botark.model.BotDeleteResponse
 import com.qybaihe.botark.model.CreateRoomApiResponse
 import com.qybaihe.botark.model.CreateRoomRequest
 import com.qybaihe.botark.model.DecideDecisionApiResponse
@@ -17,6 +18,9 @@ import com.qybaihe.botark.model.PairedDesktopInfo
 import com.qybaihe.botark.model.PairingPayload
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.PromptTemplatesApiResponse
+import com.qybaihe.botark.model.RoomDeleteResponse
+import com.qybaihe.botark.model.RoomPinResponse
+import com.qybaihe.botark.model.RoomRenameResponse
 import com.qybaihe.botark.model.SnapshotFetchResult
 import com.qybaihe.botark.model.StopLiveRunApiResponse
 import com.qybaihe.botark.model.SyncedFilePreviewResponse
@@ -83,6 +87,12 @@ private data class SnapshotApiResponse(
 
 @Serializable
 private data class SendConclusionBody(val messageId: String)
+
+@Serializable
+private data class RoomPinBody(val pinned: Boolean? = null)
+
+@Serializable
+private data class RoomRenameBody(val title: String)
 
 @Serializable
 private data class ExecuteIdeaCardBody(
@@ -305,6 +315,48 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .build()
             .toString()
 
+    internal fun roomPinUrl(desktop: PairedDesktopInfo, roomId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/rooms")
+            .addPathSegment(roomId)
+            .addPathSegment("pin")
+            .build()
+            .toString()
+
+    internal fun roomRenameUrl(desktop: PairedDesktopInfo, roomId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/rooms")
+            .addPathSegment(roomId)
+            .addPathSegment("rename")
+            .build()
+            .toString()
+
+    internal fun roomDeleteUrl(desktop: PairedDesktopInfo, roomId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/rooms")
+            .addPathSegment(roomId)
+            .build()
+            .toString()
+
+    internal fun botDeleteUrl(desktop: PairedDesktopInfo, botId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/bots")
+            .addPathSegment(botId)
+            .build()
+            .toString()
+
     internal fun surfacesUrl(desktop: PairedDesktopInfo, section: String = "all"): String =
         HttpUrl.Builder()
             .scheme("http")
@@ -509,6 +561,110 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             if (!resp.isSuccessful) {
                 throw DesktopBridgeException(payload?.message?.let { tr(it) } ?: tr("继续协作失败（HTTP ${resp.code}）"))
             }
+        }
+    }
+
+    /** Pins or unpins a room (`POST /api/mobile/v1/rooms/{roomId}/pin`). */
+    suspend fun setRoomPinned(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        pinned: Boolean? = null
+    ): RoomPinResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(RoomPinBody(pinned = pinned)).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(roomPinUrl(desktop, roomId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<RoomPinResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("更新置顶状态失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Renames a room (`POST /api/mobile/v1/rooms/{roomId}/rename`). */
+    suspend fun renameRoom(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        title: String
+    ): RoomRenameResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(RoomRenameBody(title = title.trim())).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(roomRenameUrl(desktop, roomId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<RoomRenameResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("重命名会话失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Deletes a room (`DELETE /api/mobile/v1/rooms/{roomId}`). */
+    suspend fun deleteRoom(
+        desktop: PairedDesktopInfo,
+        roomId: String
+    ): RoomDeleteResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(roomDeleteUrl(desktop, roomId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .delete()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<RoomDeleteResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("删除会话失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Deletes a desktop-synced bot (`DELETE /api/mobile/v1/bots/{botId}`). */
+    suspend fun deleteBot(
+        desktop: PairedDesktopInfo,
+        botId: String
+    ): BotDeleteResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(botDeleteUrl(desktop, botId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .delete()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<BotDeleteResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("移除智能体失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
         }
     }
 

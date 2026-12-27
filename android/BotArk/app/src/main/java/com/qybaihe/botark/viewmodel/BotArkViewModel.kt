@@ -2,6 +2,7 @@ package com.qybaihe.botark.viewmodel
 
 import com.qybaihe.botark.tr
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.qybaihe.botark.model.BridgeConnectionState
@@ -21,6 +22,7 @@ import com.qybaihe.botark.model.PairedDesktopInfo
 import com.qybaihe.botark.model.PairingPayload
 import com.qybaihe.botark.model.PendingApprovalItem
 import com.qybaihe.botark.model.PlatformId
+import com.qybaihe.botark.model.RoomCreateRequestTracker
 import com.qybaihe.botark.model.SnapshotPatchOutcome
 import com.qybaihe.botark.model.SnapshotPatchTracker
 import com.qybaihe.botark.model.SyncedAccount
@@ -33,6 +35,7 @@ import com.qybaihe.botark.model.SyncedLiveRun
 import com.qybaihe.botark.model.SyncedMediaPart
 import com.qybaihe.botark.model.SyncedMessage
 import com.qybaihe.botark.model.SyncedPromptTemplate
+import com.qybaihe.botark.model.SyncedRoom
 import com.qybaihe.botark.model.SyncedRoomMessage
 import com.qybaihe.botark.model.SyncedSurfaceItem
 import com.qybaihe.botark.model.SyncedSurfacesResponse
@@ -61,8 +64,69 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.util.UUID
+
+/**
+ * Resolves the default squad of bot IDs for 1-tap Team Thread creation:
+ * 1. Filters [savedIds] to currently existing collab-eligible bots (preferring online bots,
+ *    falling back to all existing saved bots if at least 2 exist);
+ * 2. If no usable saved squad exists, auto-infers from the most recent `team`-mode room's
+ *    still-existing online members;
+ * 3. Otherwise falls back to all currently online collab-eligible bots (up to [maxMembers]).
+ */
+fun resolveDefaultSquad(
+    savedIds: List<String>,
+    bots: List<SyncedBot>,
+    rooms: List<SyncedRoom>,
+    accounts: Map<String, SyncedAccount> = emptyMap(),
+    maxMembers: Int = CreateRoomRequest.MAX_MEMBERS
+): List<String> {
+    val eligibleBots = bots.filter { bot ->
+        bot.platformId.supportsCollabRooms &&
+            !bot.isStandaloneWeb &&
+            !bot.id.startsWith("bot_and_")
+    }
+    val eligibleIds = eligibleBots.mapTo(linkedSetOf()) { it.id }
+    val onlineIds = eligibleBots
+        .filter { bot ->
+            if (accounts.isEmpty()) true else accounts[bot.activeAccountId]?.status?.isLive == true
+        }
+        .mapTo(linkedSetOf()) { it.id }
+
+    val existingSaved = savedIds
+        .asSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() && it in eligibleIds }
+        .distinct()
+        .toList()
+    val savedOnline = existingSaved.filter { it in onlineIds }.take(maxMembers)
+    if (savedOnline.size >= CreateRoomRequest.MIN_MEMBERS) {
+        return savedOnline
+    }
+    if (existingSaved.size >= CreateRoomRequest.MIN_MEMBERS) {
+        return existingSaved.take(maxMembers)
+    }
+
+    val teamRooms = rooms
+        .filter { it.isTeamMode }
+        .sortedByDescending { it.updatedAtMs }
+    for (room in teamRooms) {
+        val recentTeamOnline = room.members
+            .asSequence()
+            .map { it.botId }
+            .filter { it in onlineIds }
+            .distinct()
+            .take(maxMembers)
+            .toList()
+        if (recentTeamOnline.size >= CreateRoomRequest.MIN_MEMBERS) {
+            return recentTeamOnline
+        }
+    }
+
+    return onlineIds.take(maxMembers)
+}
 
 data class ArtifactPreviewState(
     val title: String,
@@ -98,6 +162,7 @@ data class BotArkUiState(
     val executingIdeaCardId: String? = null,
     val busyHarkCardId: String? = null,
     val artifactPreview: ArtifactPreviewState? = null,
+    val defaultSquadBotIds: List<String> = emptyList(),
     val lastError: String? = null,
     val lastDisconnectDiagnostic: String? = null
 ) {
@@ -227,6 +292,20 @@ data class BotArkUiState(
                 status(bot).isLive
         }
 
+    val resolvedDefaultSquadIds: List<String>
+        get() = resolveDefaultSquad(
+            savedIds = defaultSquadBotIds,
+            bots = snapshot.bots.filter { directCredential(it) == null },
+            rooms = snapshot.rooms,
+            accounts = snapshot.accounts
+        )
+
+    val resolvedDefaultSquadBots: List<SyncedBot>
+        get() {
+            val byId = snapshot.bots.associateBy { it.id }
+            return resolvedDefaultSquadIds.mapNotNull { byId[it] }
+        }
+
     companion object {
         fun validateRoomCreation(
             title: String,
@@ -261,6 +340,7 @@ data class BotArkUiState(
 
 class BotArkViewModel(application: Application) : AndroidViewModel(application) {
     private val vault = SecureVault(application)
+    private val teamPrefs = application.getSharedPreferences(TEAM_PREFS_NAME, Context.MODE_PRIVATE)
     private val bridge = DesktopBridgeClient()
     private val directHermes = DirectHermesClient()
     private val json = Json {
@@ -313,10 +393,12 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         val desktop = vault.loadPairedDesktop()
         val creds = vault.loadDirectHermesCredentials()
         val cached = vault.loadSnapshotCache()
+        val savedSquad = loadDefaultSquadBotIds()
         _uiState.value = BotArkUiState(
             snapshot = cached,
             pairedDesktop = desktop,
             directHermesCredentials = creds,
+            defaultSquadBotIds = savedSquad,
             connectionState = if (desktop != null) {
                 BridgeConnectionState.Offline(desktop.hostName)
             } else {
@@ -326,6 +408,32 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         if (desktop != null) {
             reconnectDesktop()
         }
+    }
+
+    private fun loadDefaultSquadBotIds(): List<String> {
+        val raw = teamPrefs.getString(KEY_DEFAULT_SQUAD_BOT_IDS, null)?.trim()
+        if (raw.isNullOrEmpty()) return emptyList()
+        return runCatching {
+            json.decodeFromString<List<String>>(raw)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(CreateRoomRequest.MAX_MEMBERS)
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveDefaultSquad(botIds: List<String>) {
+        val cleaned = botIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(CreateRoomRequest.MAX_MEMBERS)
+        if (cleaned.isEmpty()) {
+            teamPrefs.edit().remove(KEY_DEFAULT_SQUAD_BOT_IDS).apply()
+        } else {
+            teamPrefs.edit().putString(KEY_DEFAULT_SQUAD_BOT_IDS, json.encodeToString(cleaned)).apply()
+        }
+        _uiState.update { it.copy(defaultSquadBotIds = cleaned) }
     }
 
     fun pair(rawUri: String, onSuccess: () -> Unit = {}) {
@@ -560,6 +668,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     fun wipeAllLocalData() {
         unpairDesktop()
         vault.clearDirectHermesCredentials()
+        teamPrefs.edit().remove(KEY_DEFAULT_SQUAD_BOT_IDS).apply()
         clearSnapshotCacheSerialized()
         _uiState.value = BotArkUiState()
     }
@@ -1447,6 +1556,157 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun startQuickTeamThread(
+        memberBotIds: List<String>? = null,
+        onOpened: (String) -> Unit
+    ) {
+        val state = _uiState.value
+        if (!state.canCreateRooms || state.pairedDesktop == null) {
+            viewModelScope.launch {
+                commandErrorChannel.send(tr("当前电脑端暂不支持新建协作群，请更新 BotArk 电脑端并重新连接"))
+            }
+            return
+        }
+        val resolvedIds = if (memberBotIds != null) {
+            resolveDefaultSquad(
+                savedIds = memberBotIds,
+                bots = state.snapshot.bots.filter { state.directCredential(it) == null },
+                rooms = emptyList(),
+                accounts = state.snapshot.accounts
+            )
+        } else {
+            state.resolvedDefaultSquadIds
+        }
+        if (resolvedIds.size < CreateRoomRequest.MIN_MEMBERS) {
+            viewModelScope.launch {
+                commandErrorChannel.send(tr("请先连接至少两位支持协作群的智能体"))
+            }
+            return
+        }
+        createRoom(
+            title = "",
+            goal = "",
+            memberIds = resolvedIds,
+            mode = CreateRoomRequest.MODE_TEAM,
+            turnLimit = CreateRoomRequest.DEFAULT_TURN_LIMIT,
+            clientRequestId = RoomCreateRequestTracker.newClientRequestId(),
+            pinned = false,
+            onSuccess = onOpened,
+            onError = { message ->
+                viewModelScope.launch { commandErrorChannel.send(message) }
+            }
+        )
+    }
+
+    fun toggleRoomPinned(roomId: String, pinned: Boolean? = null) {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("更新置顶状态失败")) {
+            val response = bridge.setRoomPinned(desktop, roomId, pinned)
+            _uiState.update { current ->
+                val rooms = current.snapshot.rooms.map { room ->
+                    if (room.id == roomId) room.copy(pinned = response.pinned) else room
+                }
+                val next = current.snapshot.copy(rooms = rooms)
+                persistSnapshotCache(next)
+                current.copy(snapshot = next)
+            }
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
+    fun renameRoom(roomId: String, newTitle: String) {
+        val trimmed = newTitle.trim()
+        if (trimmed.isEmpty()) {
+            viewModelScope.launch { commandErrorChannel.send(tr("名称不能为空")) }
+            return
+        }
+        if (trimmed.length > CreateRoomRequest.TITLE_MAX_CHARS) {
+            viewModelScope.launch {
+                commandErrorChannel.send(tr("群聊名称最多 ${CreateRoomRequest.TITLE_MAX_CHARS} 个字符"))
+            }
+            return
+        }
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("重命名会话失败")) {
+            val response = bridge.renameRoom(desktop, roomId, trimmed)
+            val resolvedTitle = response.title.ifBlank { trimmed }
+            _uiState.update { current ->
+                val rooms = current.snapshot.rooms.map { room ->
+                    if (room.id == roomId) room.copy(title = resolvedTitle) else room
+                }
+                val next = current.snapshot.copy(rooms = rooms)
+                persistSnapshotCache(next)
+                current.copy(snapshot = next)
+            }
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
+    fun deleteRoom(roomId: String, onDeleted: () -> Unit = {}) {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("删除会话失败")) {
+            bridge.deleteRoom(desktop, roomId)
+            _uiState.update { current ->
+                val rooms = current.snapshot.rooms.filterNot { it.id == roomId }
+                val next = current.snapshot.copy(rooms = rooms)
+                persistSnapshotCache(next)
+                current.copy(snapshot = next)
+            }
+            onDeleted()
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
+    fun deleteBot(botId: String, onDeleted: () -> Unit = {}) {
+        val state = _uiState.value
+        val targetBot = state.snapshot.bots.firstOrNull { it.id == botId }
+        if (targetBot != null && (targetBot.isStandaloneWeb || targetBot.id.startsWith("bot_and_"))) {
+            removeStandaloneBot(botId)
+            onDeleted()
+            return
+        }
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("移除智能体失败")) {
+            bridge.deleteBot(desktop, botId)
+            if (botId in _uiState.value.defaultSquadBotIds) {
+                saveDefaultSquad(_uiState.value.defaultSquadBotIds.filterNot { it == botId })
+            }
+            _uiState.update { current ->
+                val snap = current.snapshot
+                val newBots = snap.bots.filterNot { it.id == botId }
+                val newMessages = snap.messages.toMutableMap().apply { remove(botId) }
+                val next = snap.copy(
+                    bots = newBots,
+                    messages = newMessages,
+                    selectedBotId = if (snap.selectedBotId == botId) null else snap.selectedBotId
+                )
+                persistSnapshotCache(next)
+                current.copy(snapshot = next)
+            }
+            onDeleted()
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
     fun createRoom(
         title: String,
         goal: String,
@@ -1454,6 +1714,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         mode: String,
         turnLimit: Int,
         clientRequestId: String,
+        pinned: Boolean? = null,
         onSuccess: (String) -> Unit,
         onError: (String) -> Unit
     ) {
@@ -1474,8 +1735,9 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
             clientRequestId = clientRequestId,
             mode = mode,
             turnLimit = turnLimit,
-            title = title.trim().takeIf { it.isNotEmpty() },
-            goal = goal.trim().takeIf { it.isNotEmpty() }
+            title = title.trim(),
+            goal = goal.trim().takeIf { it.isNotEmpty() },
+            pinned = pinned
         )
         _uiState.update { it.copy(creatingRoom = true) }
         viewModelScope.launch {
@@ -1985,5 +2247,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     companion object {
         const val MAX_RESYNC_ATTEMPTS = 3
         const val RESYNC_RETRY_BASE_MS = 1_000L
+        private const val TEAM_PREFS_NAME = "botark_team_prefs"
+        private const val KEY_DEFAULT_SQUAD_BOT_IDS = "default_squad_bot_ids"
     }
 }

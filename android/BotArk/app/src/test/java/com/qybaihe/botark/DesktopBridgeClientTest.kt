@@ -686,6 +686,90 @@ class DesktopBridgeClientTest {
         assertTrue(unauthAction.unauthorized)
     }
 
+    @Test
+    fun buildsAndInvokesRoomManagementAndBotDeleteRoutes() {
+        val urlBridge = bridgeResponding { 200 }
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room%2Falpha%201/pin",
+            urlBridge.roomPinUrl(desktop, "room/alpha 1")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room%2Falpha%201/rename",
+            urlBridge.roomRenameUrl(desktop, "room/alpha 1")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room%2Falpha%201",
+            urlBridge.roomDeleteUrl(desktop, "room/alpha 1")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/bots/bot%2Fstale%202",
+            urlBridge.botDeleteUrl(desktop, "bot/stale 2")
+        )
+
+        val pinBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/rooms/room_1/pin") 200 else 404 },
+            responseBody = { """{"ok":true,"roomId":"room_1","pinned":true}""" }
+        )
+        val pinResp = runBlocking { pinBridge.setRoomPinned(desktop, "room_1", true) }
+        assertTrue(pinResp.ok)
+        assertEquals("room_1", pinResp.roomId)
+        assertTrue(pinResp.pinned)
+        val pinReq = commands.last()
+        assertEquals("POST", pinReq.method)
+        assertEquals("Bearer test-token", pinReq.header("Authorization"))
+        assertEquals(
+            JsonObject(mapOf("pinned" to JsonPrimitive(true))),
+            Json.parseToJsonElement(bodyOf(pinReq))
+        )
+
+        val renameBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/rooms/room_1/rename") 200 else 404 },
+            responseBody = { """{"ok":true,"roomId":"room_1","title":"Release Plan"}""" }
+        )
+        val renameResp = runBlocking { renameBridge.renameRoom(desktop, "room_1", "  Release Plan  ") }
+        assertTrue(renameResp.ok)
+        assertEquals("Release Plan", renameResp.title)
+        val renameReq = commands.last()
+        assertEquals("POST", renameReq.method)
+        assertEquals("Bearer test-token", renameReq.header("Authorization"))
+        assertEquals(
+            JsonObject(mapOf("title" to JsonPrimitive("Release Plan"))),
+            Json.parseToJsonElement(bodyOf(renameReq))
+        )
+
+        val deleteRoomBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/rooms/room_1") 200 else 404 },
+            responseBody = { """{"ok":true,"roomId":"room_1"}""" }
+        )
+        val delRoomResp = runBlocking { deleteRoomBridge.deleteRoom(desktop, "room_1") }
+        assertTrue(delRoomResp.ok)
+        assertEquals("room_1", delRoomResp.roomId)
+        val delRoomReq = commands.last()
+        assertEquals("DELETE", delRoomReq.method)
+        assertEquals("Bearer test-token", delRoomReq.header("Authorization"))
+
+        val deleteBotBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/bots/bot_stale") 200 else 404 },
+            responseBody = { """{"ok":true,"botId":"bot_stale"}""" }
+        )
+        val delBotResp = runBlocking { deleteBotBridge.deleteBot(desktop, "bot_stale") }
+        assertTrue(delBotResp.ok)
+        assertEquals("bot_stale", delBotResp.botId)
+        val delBotReq = commands.last()
+        assertEquals("DELETE", delBotReq.method)
+        assertEquals("Bearer test-token", delBotReq.header("Authorization"))
+
+        val unauthPin = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).setRoomPinned(desktop, "r1", true) }
+        }
+        assertTrue(unauthPin.unauthorized)
+
+        val unauthDeleteBot = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).deleteBot(desktop, "b1") }
+        }
+        assertTrue(unauthDeleteBot.unauthorized)
+    }
+
     private fun bridgeResponding(
         responseBody: (Request) -> String = { "" },
         status: (Request) -> Int

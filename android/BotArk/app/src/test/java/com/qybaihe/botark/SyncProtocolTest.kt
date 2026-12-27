@@ -1,5 +1,6 @@
 package com.qybaihe.botark
 
+import com.qybaihe.botark.model.BotDeleteResponse
 import com.qybaihe.botark.model.BridgeConnectionState
 import com.qybaihe.botark.model.ConnectionStatus
 import com.qybaihe.botark.model.CreateRoomApiResponse
@@ -22,6 +23,9 @@ import com.qybaihe.botark.model.PairingPayload
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.PromptTemplatesApiResponse
 import com.qybaihe.botark.model.RoomCreateRequestTracker
+import com.qybaihe.botark.model.RoomDeleteResponse
+import com.qybaihe.botark.model.RoomPinResponse
+import com.qybaihe.botark.model.RoomRenameResponse
 import com.qybaihe.botark.model.SnapshotPatchOutcome
 import com.qybaihe.botark.model.SnapshotPatchTracker
 import com.qybaihe.botark.model.StopLiveRunApiResponse
@@ -55,6 +59,8 @@ import com.qybaihe.botark.service.HermesSseParser
 import com.qybaihe.botark.service.SyncCrypto
 import com.qybaihe.botark.ui.screens.RoomMentionAutocomplete
 import com.qybaihe.botark.viewmodel.BotArkUiState
+import com.qybaihe.botark.viewmodel.resolveDefaultSquad
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1708,6 +1714,191 @@ class SyncProtocolTest {
         )
         assertTrue(actionResp.ok)
         assertEquals("Logged 250ml", actionResp.message)
+    }
+
+    @Test
+    fun decodesRoomAndBotManagementResponsesAndCreateRoomOptionalTitleAndPinned() {
+        val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+
+        val pinOk = json.decodeFromString<RoomPinResponse>(
+            """{"ok":true,"roomId":"room_1","pinned":true}"""
+        )
+        assertTrue(pinOk.ok)
+        assertEquals("room_1", pinOk.roomId)
+        assertTrue(pinOk.pinned)
+        assertNull(pinOk.message)
+
+        val pinErr = json.decodeFromString<RoomPinResponse>(
+            """{"ok":false,"code":"not_found","message":"Room not found"}"""
+        )
+        assertFalse(pinErr.ok)
+        assertEquals("not_found", pinErr.code)
+        assertEquals("Room not found", pinErr.message)
+
+        val renameOk = json.decodeFromString<RoomRenameResponse>(
+            """{"ok":true,"roomId":"room_1","title":"Q4 Launch"}"""
+        )
+        assertTrue(renameOk.ok)
+        assertEquals("room_1", renameOk.roomId)
+        assertEquals("Q4 Launch", renameOk.title)
+
+        val deleteRoomOk = json.decodeFromString<RoomDeleteResponse>(
+            """{"ok":true,"roomId":"room_1"}"""
+        )
+        assertTrue(deleteRoomOk.ok)
+        assertEquals("room_1", deleteRoomOk.roomId)
+
+        val deleteBotOk = json.decodeFromString<BotDeleteResponse>(
+            """{"ok":true,"botId":"bot_grok"}"""
+        )
+        assertTrue(deleteBotOk.ok)
+        assertEquals("bot_grok", deleteBotOk.botId)
+
+        val decodedNoTitle = json.decodeFromString<CreateRoomRequest>(
+            """{"memberIds":["b1","b2"],"clientRequestId":"req_1","mode":"team","turnLimit":8,"pinned":false}"""
+        )
+        assertEquals("", decodedNoTitle.title)
+        assertEquals(false, decodedNoTitle.pinned)
+
+        val encodedPinned = json.encodeToString(
+            CreateRoomRequest(
+                memberIds = listOf("b1", "b2"),
+                clientRequestId = "req_2",
+                mode = CreateRoomRequest.MODE_TEAM,
+                turnLimit = 8,
+                title = "",
+                pinned = true
+            )
+        )
+        val roundTripped = json.decodeFromString<CreateRoomRequest>(encodedPinned)
+        assertEquals("", roundTripped.title)
+        assertEquals(true, roundTripped.pinned)
+    }
+
+    @Test
+    fun resolveDefaultSquadFiltersSavedPrefersOnlineFallsBackToTeamRoomThenOnlineBots() {
+        val bots = listOf(
+            SyncedBot("b1", PlatformId.GROK, "Grok", activeAccountId = "a1"),
+            SyncedBot("b2", PlatformId.META_MUSE, "Muse", activeAccountId = "a2"),
+            SyncedBot("b3", PlatformId.DOT, "Dot", activeAccountId = "a3"),
+            SyncedBot("b4", PlatformId.HARK, "Hark", activeAccountId = "a4"),
+            SyncedBot("b5", PlatformId.ANTIGRAVITY, "AG", activeAccountId = "a5"),
+            SyncedBot("b6", PlatformId.CUE, "Cue", activeAccountId = "a6"),
+            SyncedBot("b7", PlatformId.QWEN, "Qwen", activeAccountId = "a7"),
+            SyncedBot("b_off1", PlatformId.DOUBAO, "Offline1", activeAccountId = "a_off1"),
+            SyncedBot("b_off2", PlatformId.HERMES, "Offline2", activeAccountId = "a_off2"),
+            SyncedBot("b_orca", PlatformId.ORCA, "Orca", activeAccountId = "a_orca"),
+            SyncedBot("b_local", PlatformId.GROK, "Web", activeAccountId = "a_local", standaloneUrl = "https://grok.com")
+        )
+        val accounts = mapOf(
+            "a1" to SyncedAccount("a1", PlatformId.GROK, status = ConnectionStatus.ONLINE),
+            "a2" to SyncedAccount("a2", PlatformId.META_MUSE, status = ConnectionStatus.BUSY),
+            "a3" to SyncedAccount("a3", PlatformId.DOT, status = ConnectionStatus.ONLINE),
+            "a4" to SyncedAccount("a4", PlatformId.HARK, status = ConnectionStatus.ONLINE),
+            "a5" to SyncedAccount("a5", PlatformId.ANTIGRAVITY, status = ConnectionStatus.ONLINE),
+            "a6" to SyncedAccount("a6", PlatformId.CUE, status = ConnectionStatus.ONLINE),
+            "a7" to SyncedAccount("a7", PlatformId.QWEN, status = ConnectionStatus.ONLINE),
+            "a_off1" to SyncedAccount("a_off1", PlatformId.DOUBAO, status = ConnectionStatus.OFFLINE),
+            "a_off2" to SyncedAccount("a_off2", PlatformId.HERMES, status = ConnectionStatus.ERROR),
+            "a_orca" to SyncedAccount("a_orca", PlatformId.ORCA, status = ConnectionStatus.ONLINE),
+            "a_local" to SyncedAccount("a_local", PlatformId.GROK, status = ConnectionStatus.ONLINE)
+        )
+        val olderTeamRoom = SyncedRoom(
+            id = "r_old_team",
+            title = "Old Team",
+            mode = CreateRoomRequest.MODE_TEAM,
+            updatedAtMs = 100.0,
+            members = listOf(
+                SyncedRoomMember("b1", "Grok"),
+                SyncedRoomMember("b2", "Muse")
+            )
+        )
+        val newerAutoRoom = SyncedRoom(
+            id = "r_new_auto",
+            title = "New Auto",
+            mode = CreateRoomRequest.MODE_AUTO,
+            updatedAtMs = 300.0,
+            members = listOf(
+                SyncedRoomMember("b5", "AG"),
+                SyncedRoomMember("b6", "Cue")
+            )
+        )
+        val latestTeamRoom = SyncedRoom(
+            id = "r_latest_team",
+            title = "Latest Team",
+            mode = CreateRoomRequest.MODE_TEAM,
+            updatedAtMs = 200.0,
+            members = listOf(
+                SyncedRoomMember("b3", "Dot"),
+                SyncedRoomMember("b_off1", "Offline1"),
+                SyncedRoomMember("b4", "Hark"),
+                SyncedRoomMember("b_deleted", "Deleted")
+            )
+        )
+        val rooms = listOf(olderTeamRoom, newerAutoRoom, latestTeamRoom)
+
+        // 1a. Saved squad filters out deleted/ineligible/offline bots when >= 2 online saved bots exist.
+        assertEquals(
+            listOf("b2", "b4"),
+            resolveDefaultSquad(
+                savedIds = listOf("b_deleted", "b_orca", "b2", "b_off1", "b4", "b2"),
+                bots = bots,
+                rooms = rooms,
+                accounts = accounts
+            )
+        )
+
+        // 1b. Saved squad falls back to existing saved bots if < 2 are online but >= 2 still exist.
+        assertEquals(
+            listOf("b_off1", "b_off2"),
+            resolveDefaultSquad(
+                savedIds = listOf("b_off1", "b_off2", "b_deleted"),
+                bots = bots,
+                rooms = rooms,
+                accounts = accounts
+            )
+        )
+
+        // 2. Empty (or < 2 remaining) saved squad infers from most recent team-mode room's online members.
+        assertEquals(
+            listOf("b3", "b4"),
+            resolveDefaultSquad(
+                savedIds = emptyList(),
+                bots = bots,
+                rooms = rooms,
+                accounts = accounts
+            )
+        )
+        assertEquals(
+            listOf("b3", "b4"),
+            resolveDefaultSquad(
+                savedIds = listOf("b1", "b_deleted"),
+                bots = bots,
+                rooms = rooms,
+                accounts = accounts
+            )
+        )
+
+        // 3. No saved squad and no team rooms -> falls back to all online collab-eligible bots up to 6.
+        assertEquals(
+            listOf("b1", "b2", "b3", "b4", "b5", "b6"),
+            resolveDefaultSquad(
+                savedIds = emptyList(),
+                bots = bots,
+                rooms = listOf(newerAutoRoom),
+                accounts = accounts
+            )
+        )
+
+        // 3-arg overload works without accounts map (treats collab-eligible bots as online).
+        assertEquals(
+            listOf("b1", "b2", "b3"),
+            resolveDefaultSquad(
+                savedIds = emptyList(),
+                bots = bots.take(3),
+                rooms = emptyList()
+            )
+        )
     }
 
     private fun jsonError(code: String): DecideDecisionApiResponse =
