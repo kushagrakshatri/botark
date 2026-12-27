@@ -944,16 +944,18 @@ export class TeamEngine {
           if (!this.isKnownAttempt(current, cb.attemptId)) {
             return structuredClone(current)
           }
+          // Duplicate completion idempotency: already-settled attempts are ignored completely
+          // (not re-appended to the event log, never wake the conductor, never double-counted).
+          if (current.completedAttemptIds.includes(cb.attemptId)) {
+            return structuredClone(current)
+          }
           // Epoch fencing: stale epoch replies are recorded as notes only and NEVER wake the conductor!
           const isStaleEpoch = cb.epoch < current.epoch
-          // Duplicate completion idempotency: already completed attempts NEVER wake the conductor again!
-          const isDuplicate = !isStaleEpoch && current.completedAttemptIds.includes(cb.attemptId)
           // Unknown/cancelled/reaped attempt check: only active current-epoch attempts wake the conductor
           const wasInFlight = !isStaleEpoch && isAttemptInFlight(current, cb.attemptId, cb.botId)
 
           // If current-epoch attempt was already reaped (e.g. stuck after reload) or skipped, record as stale note instead of mutating active items
-          const isTerminatedNonDuplicate =
-            !isStaleEpoch && !isDuplicate && !wasInFlight
+          const isTerminatedNonDuplicate = !isStaleEpoch && !wasInFlight
 
           const artifacts = cb.artifacts?.filter((a) => typeof a === 'string' && a.trim().length > 0) ?? []
           const usable = hasUsablePeerOutput({
@@ -1010,7 +1012,7 @@ export class TeamEngine {
           }))
 
           const after = this.ensureState(cb.roomId)
-          if (!isStaleEpoch && !isDuplicate && wasInFlight && !after.frozen) {
+          if (!isStaleEpoch && wasInFlight && !after.frozen) {
             await this.runConductorCycle(cb.roomId, event)
           }
           return structuredClone(this.ensureState(cb.roomId))
@@ -1236,7 +1238,7 @@ export class TeamEngine {
         current = this.ensureState(roomId)
       }
 
-      // A wave is ONE task run (resets only on TaskCreated / user Continue / New Goal).
+      // A wave is ONE user turn of work (resets on TaskCreated or a new UserMessage in the active task).
       const activeWave = current.wave === 0 ? 1 : current.wave
       const waveAttemptId = this.config.createId('wave')
       const now = this.config.now()

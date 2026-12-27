@@ -441,6 +441,19 @@ export function forwardLateTeamAdapterMessage(params: {
 }): boolean {
   const bridge = getTeamBridge()
   const cleanedText = cleanRoomReplyText(params.text)
+
+  // If an active executeRendererTeamTurn owns this turn, it is already subscribed to the
+  // adapter and will report interim/completed once the turn settles. Swallow here so
+  // adapterBridge neither leaks it to 1-1 DM nor double-reports completion via knownTeamSessions.
+  for (const entry of activeTurnMeta.values()) {
+    if (entry.cmd.member.accountId !== params.accountId) continue
+    const convMatch = Boolean(params.conversationId && entry.conversationId === params.conversationId)
+    const sessMatch = Boolean(params.sessionId && entry.sessionId && entry.sessionId === params.sessionId)
+    if (convMatch || sessMatch) {
+      return true
+    }
+  }
+
   const matches: Array<{ attemptId: string; cmd: TeamExecuteTurnCommand; sessionId?: string }> = []
   for (const [attemptId, entry] of awaitingLateTurns.entries()) {
     if (entry.cmd.member.accountId !== params.accountId) continue
@@ -497,23 +510,39 @@ export function forwardLateTeamAdapterMessage(params: {
     const persisted = knownTeamSessions.get(sessionLookupKey(params.accountId, params.sessionId))
     if (persisted) {
       if (bridge) {
-        bridge.reportAdapterEvent({
-          type: 'completed',
-          roomId: persisted.roomId,
-          taskId: persisted.taskId,
-          epoch: persisted.epoch,
-          attemptId: persisted.attemptId,
-          botId: persisted.botId,
-          botName: persisted.botName,
-          messageId: params.messageId,
-          text: cleanedText,
-          lifecycle: params.turnLifecycle === 'completed' ? 'completed' : 'unknown',
-          sessionId: params.sessionId,
-          ...(params.media?.length ? { media: params.media } : {}),
-          ...(params.widgets?.length ? { widgets: params.widgets } : {}),
-          ...(params.richWidgets?.length ? { richWidgets: params.richWidgets } : {}),
-          ...(params.tools?.length ? { tools: params.tools } : {})
-        })
+        if (params.turnLifecycle === 'interim') {
+          bridge.reportAdapterEvent({
+            type: 'interim',
+            roomId: persisted.roomId,
+            taskId: persisted.taskId,
+            epoch: persisted.epoch,
+            attemptId: persisted.attemptId,
+            botId: persisted.botId,
+            botName: persisted.botName,
+            messageId: params.messageId,
+            text: cleanedText,
+            lifecycle: 'interim',
+            sessionId: params.sessionId
+          })
+        } else {
+          bridge.reportAdapterEvent({
+            type: 'completed',
+            roomId: persisted.roomId,
+            taskId: persisted.taskId,
+            epoch: persisted.epoch,
+            attemptId: persisted.attemptId,
+            botId: persisted.botId,
+            botName: persisted.botName,
+            messageId: params.messageId,
+            text: cleanedText,
+            lifecycle: params.turnLifecycle === 'completed' ? 'completed' : 'unknown',
+            sessionId: params.sessionId,
+            ...(params.media?.length ? { media: params.media } : {}),
+            ...(params.widgets?.length ? { widgets: params.widgets } : {}),
+            ...(params.richWidgets?.length ? { richWidgets: params.richWidgets } : {}),
+            ...(params.tools?.length ? { tools: params.tools } : {})
+          })
+        }
       }
       return true
     }

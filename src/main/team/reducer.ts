@@ -135,20 +135,30 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         ...(event.references?.length ? { references: event.references } : {})
       }
       const alreadyExists = state.messages.some((m) => m.id === msg.id)
-      const resetWave = event.routingMode === 'continue'
+      const inActiveTask = Boolean(state.taskId && state.epoch > 0 && !state.frozen)
+      const startNewWave =
+        !alreadyExists &&
+        (event.routingMode === 'continue' || (inActiveTask && state.wave > 0))
+      const refreshInitialWave = !alreadyExists && inActiveTask && state.wave === 0
       return {
         ...state,
         seq: baseSeq,
         updatedAt: baseUpdatedAt,
         progressVersion: state.progressVersion + 1,
-        ...(resetWave
+        ...(startNewWave
           ? {
               wave: Math.max(1, state.wave + 1),
               waveStartedAt: event.at,
               waveDispatchCount: 0,
               recentTurns: []
             }
-          : {}),
+          : refreshInitialWave
+            ? {
+                waveStartedAt: event.at,
+                waveDispatchCount: 0,
+                recentTurns: []
+              }
+            : {}),
         messages: alreadyExists ? state.messages : [...state.messages, msg]
       }
     }
@@ -430,6 +440,10 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
     }
 
     case 'PeerCompleted': {
+      // Duplicate completion idempotency: ignore if this attempt already settled (even if epoch later advanced).
+      if (state.completedAttemptIds.includes(event.attemptId)) {
+        return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
+      }
       // Epoch fencing: ignore future epochs; replies from a superseded epoch become notes only.
       if (event.epoch > state.epoch) {
         return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
@@ -452,11 +466,6 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
           updatedAt: baseUpdatedAt,
           staleNotes: pushStaleNote(state, note)
         }
-      }
-
-      // Duplicate completion idempotency: ignore if this attempt already settled.
-      if (state.completedAttemptIds.includes(event.attemptId)) {
-        return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
       }
 
       const completedAttemptIds = [...state.completedAttemptIds, event.attemptId].slice(

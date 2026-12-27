@@ -605,4 +605,92 @@ describe('Items 13, 14 & prose guards: post-reload late replies, roster/clear/de
     expect(after.board?.claims).toBeUndefined()
     expect(after.messages).toHaveLength(0)
   })
+
+  it('does not double-emit completed when adapterBridge forwards messages during an active executeRendererTeamTurn with a known sessionId', async () => {
+    const reported: TeamAdapterCallbackEvent[] = []
+    setTeamBridgeOverrideForTests({
+      getState: async () => null,
+      listStates: async () => [],
+      syncRoster: async () => createInitialTeamRoomState('room_dup'),
+      sendIntent: async () => createInitialTeamRoomState('room_dup'),
+      reportAdapterEvent: (ev) => reported.push(ev),
+      onStateChanged: () => () => undefined,
+      onExecuteTurn: () => () => undefined,
+      onCancelTurn: () => () => undefined
+    })
+
+    const startSessionSpy = vi.fn(async () => ({ sessionId: 'muse_known_sess_1' }))
+    vi.stubGlobal('window', { electron: { muse: { startSession: startSessionSpy } } })
+
+    const museAdapter = new TestAdapter('meta-muse', async (msg, emit) => {
+      // Interim update on the known session while the turn is active
+      emit({
+        type: 'message',
+        message: {
+          id: 'm_interim_1',
+          conversationId: msg.conversationId,
+          accountId: msg.accountId,
+          sessionId: msg.sessionId,
+          text: 'Working on analysis...',
+          createdAt: 1000,
+          turnLifecycle: 'interim'
+        }
+      })
+      // Final completed message on the known session while sendMessage is still resolving
+      emit({
+        type: 'message',
+        message: {
+          id: 'm_final_1',
+          conversationId: msg.conversationId,
+          accountId: msg.accountId,
+          sessionId: msg.sessionId,
+          text: 'Synthetic analysis complete.',
+          createdAt: 1001,
+          turnLifecycle: 'completed'
+        }
+      })
+      return { messageId: 'r_muse_1', acceptedAt: 1002, sessionId: msg.sessionId }
+    })
+    installAdapter(museAdapter)
+
+    // Simulate startAdapterBridge's global adapter subscriber running concurrently with executeRendererTeamTurn
+    const leakedToDm: IncomingMessage[] = []
+    const unsubGlobalBridge = museAdapter.subscribe((ev) => {
+      if (ev.type !== 'message') return
+      const m = ev.message
+      const swallowed = forwardLateTeamAdapterMessage({
+        accountId: m.accountId,
+        sessionId: m.sessionId,
+        conversationId: m.conversationId,
+        messageId: m.id,
+        text: m.text,
+        turnLifecycle: m.turnLifecycle
+      })
+      if (!swallowed) leakedToDm.push(m)
+    })
+
+    try {
+      await executeRendererTeamTurn(
+        makeCmd({
+          roomId: 'room_dup',
+          attemptId: 'att_muse_single',
+          member: { botId: 'bot_muse', accountId: 'acc_muse', platform: 'meta-muse', name: 'Muse' }
+        }),
+        (ev) => reported.push(ev)
+      )
+    } finally {
+      unsubGlobalBridge()
+    }
+
+    expect(leakedToDm).toHaveLength(0)
+    const completedEvents = reported.filter((e) => e.type === 'completed')
+    expect(completedEvents).toHaveLength(1)
+    expect(completedEvents[0]).toMatchObject({
+      type: 'completed',
+      attemptId: 'att_muse_single',
+      messageId: 'm_final_1',
+      text: 'Synthetic analysis complete.'
+    })
+    expect(reported.filter((e) => e.type === 'interim')).toHaveLength(1)
+  })
 })

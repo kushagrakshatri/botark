@@ -21,7 +21,7 @@ afterEach(() => {
   }
 })
 
-describe('Team v3 fault-injection simulator (49 scripted scenarios)', () => {
+describe('Team v3 fault-injection simulator (51 scripted scenarios)', () => {
   it('01_handoff_buried_mid_message: ignores buried [HANDOFF] prose and routes strictly by conductor', async () => {
     const w = await spawn({
       decisions: [
@@ -1478,5 +1478,256 @@ describe('Team v3 fault-injection simulator (49 scripted scenarios)', () => {
     await flushMicrotasks()
 
     expect(w.engine.getState(w.roomId)?.phase).toBe('done')
+  })
+
+  it('50_user_reply_starts_fresh_wave_while_autonomous_loop_trips_cap: 8 dispatches then user reply allows 2 more, while autonomous loop with no user message still trips cap', async () => {
+    const w = await spawn({
+      decisions: [
+        // Wave 1 (autonomous sequence reaching 8 dispatches: 4 + 4)
+        {
+          action: 'dispatch',
+          to: ['grok', 'dot', 'muse', 'hark'],
+          asks: {
+            grok: 'Analyze option A',
+            dot: 'Analyze option B',
+            muse: 'Analyze option C',
+            hark: 'Analyze option D'
+          },
+          flag: 'Wave 1 batch 1 (4 dispatches)'
+        },
+        { action: 'wait', to: [], asks: {}, flag: 'Wait for remaining peers' },
+        { action: 'wait', to: [], asks: {}, flag: 'Wait for remaining peers' },
+        { action: 'wait', to: [], asks: {}, flag: 'Wait for remaining peers' },
+        {
+          action: 'dispatch',
+          to: ['grok', 'dot', 'muse', 'hark'],
+          asks: {
+            grok: 'Synthesize A',
+            dot: 'Synthesize B',
+            muse: 'Synthesize C',
+            hark: 'Synthesize D'
+          },
+          flag: 'Wave 1 batch 2 (total 8 dispatches)'
+        },
+        { action: 'wait', to: [], asks: {}, flag: 'Wait for remaining peers' },
+        { action: 'wait', to: [], asks: {}, flag: 'Wait for remaining peers' },
+        { action: 'wait', to: [], asks: {}, flag: 'Wait for remaining peers' },
+        { action: 'ask_user', to: [], asks: {}, flag: 'Present options to user' },
+
+        // Wave 2: User replies inside the SAME task with NO routingMode -> fresh wave!
+        // Conductor dispatches 2 more -> MUST go out (NOT ask_user).
+        {
+          action: 'continue_task',
+          to: ['grok', 'dot'],
+          asks: { grok: 'Execute chosen plan part 1', dot: 'Execute chosen plan part 2' },
+          flag: 'Wave 2 batch 1 (2 dispatches)'
+        },
+        { action: 'wait', to: [], asks: {}, flag: 'Wait for dot' },
+
+        // Autonomous loop in Wave 2 with NO user message: +2 -> 4, +2 -> 6, +2 -> 8, then +2 -> trips cap!
+        {
+          action: 'dispatch',
+          to: ['muse', 'hark'],
+          asks: { muse: 'Autonomous step 2a', hark: 'Autonomous step 2b' },
+          flag: 'Wave 2 batch 2 (4 dispatches)'
+        },
+        { action: 'wait', to: [], asks: {}, flag: 'Wait for hark' },
+        {
+          action: 'dispatch',
+          to: ['grok', 'dot'],
+          asks: { grok: 'Autonomous step 3a', dot: 'Autonomous step 3b' },
+          flag: 'Wave 2 batch 3 (6 dispatches)'
+        },
+        { action: 'wait', to: [], asks: {}, flag: 'Wait for dot' },
+        {
+          action: 'dispatch',
+          to: ['muse', 'hark'],
+          asks: { muse: 'Autonomous step 4a', hark: 'Autonomous step 4b' },
+          flag: 'Wave 2 batch 4 (8 dispatches)'
+        },
+        { action: 'wait', to: [], asks: {}, flag: 'Wait for hark' },
+        {
+          action: 'dispatch',
+          to: ['grok', 'dot'],
+          asks: { grok: 'Autonomous step 5a (exceeds cap)', dot: 'Autonomous step 5b (exceeds cap)' },
+          flag: 'Wave 2 batch 5 (8 + 2 > 8 must trip cap)'
+        }
+      ]
+    })
+
+    // Initial user message creates task
+    await w.engine.handleIntent({
+      type: 'user_message',
+      roomId: w.roomId,
+      text: 'Evaluate synthetic architecture options'
+    })
+    await flushMicrotasks()
+    const taskId = w.engine.getState(w.roomId)!.taskId
+    const epoch = w.engine.getState(w.roomId)!.epoch
+    expect(w.engine.getState(w.roomId)?.wave).toBe(1)
+    expect(w.engine.getState(w.roomId)?.waveDispatchCount).toBe(4)
+
+    // Complete Wave 1 batch 1 -> triggers Wave 1 batch 2 (4 + 4 = 8 dispatches)
+    for (const botId of ['grok', 'dot', 'muse', 'hark']) {
+      await w.transport.emitCompleted(w.transport.latestFor(botId), `Batch 1 result from ${botId}`)
+      await flushMicrotasks()
+    }
+    expect(w.engine.getState(w.roomId)?.wave).toBe(1)
+    expect(w.engine.getState(w.roomId)?.waveDispatchCount).toBe(8)
+    expect(w.transport.dispatches).toHaveLength(8)
+
+    // Complete Wave 1 batch 2 -> asks user
+    for (const botId of ['grok', 'dot', 'muse', 'hark']) {
+      await w.transport.emitCompleted(w.transport.latestFor(botId), `Batch 2 result from ${botId}`)
+      await flushMicrotasks()
+    }
+    expect(w.engine.getState(w.roomId)?.phase).toBe('waiting_user')
+    expect(w.engine.getState(w.roomId)?.waveDispatchCount).toBe(8)
+
+    // Normal user reply in the SAME task with NO routingMode -> starts wave 2 and dispatches 2 bots
+    const afterUserReply = await w.engine.handleIntent({
+      type: 'user_message',
+      roomId: w.roomId,
+      text: 'Proceed with option A and implement'
+    })
+    await flushMicrotasks()
+
+    expect(afterUserReply.taskId).toBe(taskId)
+    expect(afterUserReply.epoch).toBe(epoch)
+    expect(afterUserReply.wave).toBe(2)
+    expect(afterUserReply.waveDispatchCount).toBe(2)
+    expect(afterUserReply.phase).toBe('executing')
+    expect(afterUserReply.lastDecision?.overriddenAction).toBeUndefined()
+    expect(w.transport.dispatches).toHaveLength(10)
+    expect(w.transport.dispatches.slice(-2).map((d) => d.cmd.member.botId)).toEqual(['grok', 'dot'])
+
+    // Autonomous loop with NO user message accumulates in wave 2 until 8 + 2 > 8 trips the cap
+    // Complete wave 2 batch 1 (grok, dot) -> batch 2 (muse, hark; count=4)
+    for (const botId of ['grok', 'dot']) {
+      await w.transport.emitCompleted(w.transport.latestFor(botId), `Wave 2 b1 ${botId}`, {
+        artifacts: [`artifact://w2/b1/${botId}`]
+      })
+      await flushMicrotasks()
+    }
+    expect(w.engine.getState(w.roomId)?.wave).toBe(2)
+    expect(w.engine.getState(w.roomId)?.waveDispatchCount).toBe(4)
+
+    // Complete batch 2 (muse, hark) -> batch 3 (grok, dot; count=6)
+    for (const botId of ['muse', 'hark']) {
+      await w.transport.emitCompleted(w.transport.latestFor(botId), `Wave 2 b2 ${botId}`, {
+        artifacts: [`artifact://w2/b2/${botId}`]
+      })
+      await flushMicrotasks()
+    }
+    expect(w.engine.getState(w.roomId)?.waveDispatchCount).toBe(6)
+
+    // Complete batch 3 (grok, dot) -> batch 4 (muse, hark; count=8)
+    for (const botId of ['grok', 'dot']) {
+      await w.transport.emitCompleted(w.transport.latestFor(botId), `Wave 2 b3 ${botId}`, {
+        artifacts: [`artifact://w2/b3/${botId}`]
+      })
+      await flushMicrotasks()
+    }
+    expect(w.engine.getState(w.roomId)?.waveDispatchCount).toBe(8)
+    expect(w.transport.dispatches).toHaveLength(16)
+
+    // Complete batch 4 (muse, hark) -> batch 5 tries +2 (8 + 2 > 8) with NO user message -> MUST trip cap!
+    await w.transport.emitCompleted(w.transport.latestFor('muse'), 'Wave 2 b4 muse', {
+      artifacts: ['artifact://w2/b4/muse']
+    })
+    await flushMicrotasks()
+    const afterAutonomousCap = await w.transport.emitCompleted(
+      w.transport.latestFor('hark'),
+      'Wave 2 b4 hark',
+      { artifacts: ['artifact://w2/b4/hark'] }
+    )
+    await flushMicrotasks()
+
+    expect(afterAutonomousCap.phase).toBe('waiting_user')
+    expect(afterAutonomousCap.lastDecision?.overriddenAction).toBe('ask_user')
+    expect(afterAutonomousCap.lastDecision?.validationNotes?.[0]).toContain(
+      'Max dispatches per wave exceeded (8 + 2 > 8)'
+    )
+    expect(w.transport.dispatches).toHaveLength(16)
+  })
+
+  it('51_duplicate_peer_completed_single_event_and_single_conductor_step: duplicate PeerCompleted for one attempt produces one completion event and one conductor step', async () => {
+    const w = await spawn({
+      decisions: [
+        {
+          action: 'dispatch',
+          to: ['muse', 'dot'],
+          asks: { muse: 'Collect metrics', dot: 'Draft summary' },
+          flag: 'Start parallel wave'
+        },
+        { action: 'wait', to: [], asks: {}, flag: 'Wait for dot' },
+        { action: 'finish', to: [], asks: {}, flag: 'Both peers completed' }
+      ]
+    })
+
+    await w.engine.handleIntent({
+      type: 'user_message',
+      roomId: w.roomId,
+      text: 'Run synthetic metrics and summary check'
+    })
+    await flushMicrotasks()
+    const museCmd = w.transport.latestFor('muse')
+    const dotCmd = w.transport.latestFor('dot')
+    const conductorCallsBeforeMuse = w.conductor.calls.length
+
+    // First completion for Muse -> recorded once, triggers 1 conductor step
+    await w.transport.emitCompleted(museCmd, 'Synthetic metrics collected.', {
+      messageId: 'syn_muse_msg_1'
+    })
+    await flushMicrotasks()
+    const seqAfterFirstMuse = w.engine.getState(w.roomId)!.seq
+    const msgCountAfterFirstMuse = w.engine.getState(w.roomId)!.messages.length
+
+    expect(w.conductor.calls.length).toBe(conductorCallsBeforeMuse + 1)
+    expect(
+      w.engine
+        .getEvents(w.roomId)
+        .filter((e) => e.type === 'PeerCompleted' && e.attemptId === museCmd.attemptId)
+    ).toHaveLength(1)
+
+    // Duplicate completion arrives for the exact same attemptId and messageId (e.g. a few seconds later)
+    w.clock.advance(4_000)
+    await w.transport.emitCompleted(museCmd, 'Synthetic metrics collected.', {
+      messageId: 'syn_muse_msg_1'
+    })
+    await flushMicrotasks()
+
+    expect(
+      w.engine
+        .getEvents(w.roomId)
+        .filter((e) => e.type === 'PeerCompleted' && e.attemptId === museCmd.attemptId)
+    ).toHaveLength(1)
+    expect(w.conductor.calls.length).toBe(conductorCallsBeforeMuse + 1)
+    expect(w.engine.getState(w.roomId)!.seq).toBe(seqAfterFirstMuse)
+    expect(w.engine.getState(w.roomId)!.messages.length).toBe(msgCountAfterFirstMuse)
+
+    // Dot completes -> conductor finishes task (bumping epoch)
+    const conductorCallsBeforeDot = w.conductor.calls.length
+    await w.transport.emitCompleted(dotCmd, 'Synthetic summary drafted.', {
+      messageId: 'syn_dot_msg_1'
+    })
+    await flushMicrotasks()
+    expect(w.engine.getState(w.roomId)?.phase).toBe('done')
+    expect(w.conductor.calls.length).toBe(conductorCallsBeforeDot + 1)
+
+    // Late duplicate completion for Dot arriving after epoch bumped is also ignored (no second event, no staleNote)
+    w.clock.advance(3_000)
+    await w.transport.emitCompleted(dotCmd, 'Synthetic summary drafted.', {
+      messageId: 'syn_dot_msg_1'
+    })
+    await flushMicrotasks()
+
+    expect(
+      w.engine
+        .getEvents(w.roomId)
+        .filter((e) => e.type === 'PeerCompleted' && e.attemptId === dotCmd.attemptId)
+    ).toHaveLength(1)
+    expect(w.conductor.calls.length).toBe(conductorCallsBeforeDot + 1)
+    expect(w.engine.getState(w.roomId)?.staleNotes).toHaveLength(0)
   })
 })
