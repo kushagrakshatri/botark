@@ -215,6 +215,7 @@ export async function runDotRpc(req: DotTurnRequest): Promise<DotRpcResponse> {
         // Default: Calpico Room + Celsius WS mode (`mode === 'dot'`)
         const result = await sendAndWatchDotRoomReply(req.accountId, {
           turnId,
+          teamTurn: req.teamTurn,
           botId: req.botId,
           dotId: req.dotId,
           roomId: req.roomId,

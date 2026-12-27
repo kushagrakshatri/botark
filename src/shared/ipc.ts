@@ -1191,6 +1191,7 @@ export type DotRpcRequest =
   | {
       accountId: string
       op: 'sendMessage'
+      teamTurn?: boolean
       botId?: string
       dotId?: string
       roomId?: string

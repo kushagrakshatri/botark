@@ -373,6 +373,7 @@ export class DotAdapter implements PlatformAdapter {
     const rpcPromise = invokeDotRpc({
       accountId: message.accountId,
       op: 'sendMessage',
+      teamTurn: message.teamTurn,
       botId: message.conversationId,
       turnId: turn.id,
       roomId: message.sessionId,
@@ -510,6 +511,7 @@ export class DotAdapter implements PlatformAdapter {
           res?.mode === 'native'
             ? res?.threadId || message.sessionId
             : res?.roomId || res?.threadId || message.sessionId,
+        ...(res?.mode === 'native' && gotReply ? { roomTurnLifecycle: 'completed' as const } : {}),
         ...(gotReply ? {} : { noReply: true })
       }
     } catch (error) {

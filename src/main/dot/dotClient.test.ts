@@ -418,6 +418,46 @@ describe('Dot native App-Server turn failures', () => {
 })
 
 describe('WS-aware room reply waiting', () => {
+  it('keeps a team cloud turn unresolved after a prose bubble and never sends a recovery nudge', async () => {
+    vi.useFakeTimers()
+    const accountId = 'dot_structured_team'
+    seedAccount(accountId)
+    const { patchStoredDotAccount } = await import('./dotAuth')
+    patchStoredDotAccount(accountId, { activeDotId: 'd1', roomId: 'r1', threadId: 'thread-1' })
+    let posts = 0
+    vi.mocked(proxyFetch).mockImplementation(async (_proxy, url, init) => {
+      const target = String(url)
+      if (target.includes('/celsius/ws/user')) return Response.json({ websocket_url: 'wss://ws.chatgpt.com/fixture' })
+      if (target.endsWith('/live')) return new Response(null, { status: 204 })
+      if (target.includes('/messaging/rooms/r1/messages')) {
+        if (init?.method === 'POST') { posts++; return Response.json({ id: 'm-user', room_id: 'r1', role: 'user', content: { text: 'hello' }, created_at: new Date().toISOString() }) }
+        return Response.json({ items: [] })
+      }
+      return Response.json({})
+    })
+    void ensureCelsiusWatcher(accountId, 'r1')
+    await vi.advanceTimersByTimeAsync(20)
+    const celsius = sockets.find(s => String(s.url).includes('ws.chatgpt.com'))!
+    const push = (id: string, text: string) => celsius.push({ type: 'message', payload: {
+      type: 'calpico-message-add', payload: { room_id: 'r1', message: {
+        id, room_id: 'r1', role: 'assistant', content: { text }, created_at: new Date().toISOString() } }
+    } })
+    const resolved = vi.fn()
+    const turn = sendAndWatchDotRoomReply(accountId, {dotId:'d1',roomId:'r1',text:'hello',teamTurn:true,timeoutMs:60_000}).then(resolved)
+    await vi.advanceTimersByTimeAsync(100)
+    push('ack', 'Done.\nhttps://example.test')
+    celsius.push({ type:'message', payload: { type:'calpico-is-responding-heartbeat', payload: { room_id:'r1',typing:false } } })
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(resolved).not.toHaveBeenCalled()
+    expect(posts).toBe(1)
+    push('result', '[RESULT]\nAnswer.')
+    celsius.push({ type:'message', payload: { type:'calpico-is-responding-heartbeat', payload: { room_id:'r1',typing:false } } })
+    await vi.advanceTimersByTimeAsync(10_000)
+    await turn
+    expect(resolved).toHaveBeenCalledWith(expect.objectContaining({ replies: expect.arrayContaining([expect.objectContaining({id:'result'})]) }))
+    expect(posts).toBe(1)
+  })
+
   it('stretches fallback history polling while Celsius WS is live and settles promptly on pushed events', async () => {
     vi.useFakeTimers()
     const accountId = 'dot_adaptive_poll'

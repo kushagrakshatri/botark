@@ -1,3 +1,4 @@
+import { isTerminalTeamReply } from '../../shared/teamControl'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delayDotRequest } from 'node:timers/promises'
 import WebSocket from 'ws'
@@ -1310,6 +1311,7 @@ export async function sendAndWatchDotRoomReply(
   accountId: string,
   opts: DotTarget & {
     turnId?: string
+    teamTurn?: boolean
     botId?: string
     text: string
     attachments?: DotUploadAttachmentInput[]
@@ -1353,6 +1355,7 @@ export async function sendAndWatchDotRoomReply(
     const startedAt = Date.now()
     const repliesById = new Map<string, DotRoomMessage>()
     const emittedSignatures = new Map<string, string>()
+    const pendingReply = (message: DotRoomMessage) => opts.teamTurn ? !isTerminalTeamReply(message.text) : isDotAckMessage(message)
     let lastBusy = true
     let lastReplyAt = 0
     let idleEmptyChecks = 0
@@ -1394,7 +1397,7 @@ export async function sendAndWatchDotRoomReply(
         lastReplyAt = Date.now()
         idleEmptyChecks = 0
         if (opts.onMessage) {
-          opts.onMessage(msg, true, isDotAckMessage(msg), target)
+          opts.onMessage(msg, true, pendingReply(msg), target)
         } else {
           emitRealtime({
             type: 'message', accountId, botId: opts.botId ?? getStoredDotAccount(accountId)?.botId,
@@ -1465,10 +1468,10 @@ export async function sendAndWatchDotRoomReply(
             }
             const rootBusy = await checkRootBusy()
             if (!ownsTurn()) return
-            if (rootBusy || (isDotAckMessage(latest) && Date.now() - lastReplyAt < 8000)) {
+            if (rootBusy || (pendingReply(latest) && (opts.teamTurn || Date.now() - lastReplyAt < 8000))) {
               lastBusy = true
               opts.onActivity?.('thinking', 'Dot 正在后台处理并生成后续回复/文件…', true)
-            } else if (!recoverySent && rootBusy === false && replies.every((m) => m.turnTrigger === 'aeon_transplant')) {
+            } else if (!opts.teamTurn && !recoverySent && rootBusy === false && replies.every((m) => m.turnTrigger === 'aeon_transplant')) {
               await recover(true)
             } else {
               finish()
@@ -1485,7 +1488,7 @@ export async function sendAndWatchDotRoomReply(
               idleEmptyChecks = 0
             }
             if (idleEmptyChecks >= 2) {
-              if (!recoverySent && rootBusy === false) await recover(false)
+              if (!opts.teamTurn && !recoverySent && rootBusy === false) await recover(false)
               else if (idleEmptyChecks >= 4 || rootBusy === null) finish()
             }
           }
@@ -1505,7 +1508,7 @@ export async function sendAndWatchDotRoomReply(
         } else {
           recordReply(event.message)
           // Settle promptly on pushed replies instead of waiting for the stretched fallback poll.
-          schedulePoll(isDotAckMessage(event.message) ? 4_000 : 2_600)
+          schedulePoll(pendingReply(event.message) ? 4_000 : 2_600)
         }
       })
       const deadline = setTimeout(finish, opts.timeoutMs ?? 300_000)
