@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { app, BrowserWindow, dialog, ipcMain, type WebContents } from 'electron'
 import {
+  MOBILE_HARK_STYLESHEET_MAX_BYTES,
   MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS,
   MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES,
   MOBILE_SURFACE_INLINE_TEXT_MAX_BYTES,
@@ -25,6 +26,8 @@ import {
   type MobileHarkPanelAppCommand,
   type MobileHarkPanelAppResult,
   type MobileHarkPanelPayload,
+  type MobileHarkStyleSheetCommand,
+  type MobileHarkStyleSheetResult,
   type MobileHarkWeather,
   type MobileManageCommand,
   type MobileManageResult,
@@ -57,9 +60,17 @@ import {
 } from '@shared/mobileSync'
 import { capUtf8String, validateHarkAssetUrl } from '@shared/harkHomeCards'
 import type { TranscriptExportFormat } from '@shared/transcriptExport'
+import { preparedSessionForAccount } from '../hark/harkClient'
+import {
+  fetchHarkStyleSheet,
+  HarkPanelFetchError,
+  isAuthenticatedHarkStyleHost,
+  type HarkFetchImpl
+} from '../hark/harkPanelFetch'
 import { getHermesAccount, listHermesAccountRecords } from '../hermes/hermesStore'
 import { stopMobileLiveRun } from '../mcp/liveRunsIpc'
 import { getPromptTemplateStoreForMobile } from '../promptTemplates/promptTemplatesIpc'
+import { logSurfaceShape } from '../surfacesDebugLog'
 import { toMobilePromptTemplates } from './mobilePromptTemplates'
 import {
   defaultMobileSyncDevicesPath,
@@ -83,6 +94,7 @@ import {
 let syncServer: MobileSyncServer | null = null
 let registered = false
 let primaryRendererContents: WebContents | null = null
+const knownHarkAccountIds = new Set<string>()
 const pendingSends = new Map<string, { contents: WebContents; finish: (result: MobileSendResult) => void }>()
 const pendingConclusions = new Map<string, { contents: WebContents; finish: (result: MobileRoomSendConclusionResult) => void }>()
 const pendingRoomCreates = new Map<string, { contents: WebContents; finish: (result: MobileRoomCreateResult) => void }>()
@@ -1197,9 +1209,118 @@ function dispatchSurfaceFilePreviewToRenderer(
   })
 }
 
+function rememberHarkAccountId(accountId: string | undefined): void {
+  const trimmed = accountId?.trim()
+  if (!trimmed) return
+  knownHarkAccountIds.add(trimmed)
+}
+
+function rememberHarkAccountsFromSurfaces(result: MobileSurfacesResult | null): void {
+  if (!result || !result.ok) return
+  const groups = [
+    ...result.home,
+    ...(result.feed ?? []),
+    ...result.schedules,
+    ...result.files,
+    ...result.memory
+  ]
+  for (const group of groups) {
+    if (group.provider === 'hark') {
+      rememberHarkAccountId(group.accountId)
+    }
+    for (const item of group.items) {
+      if (item.provider === 'hark') {
+        rememberHarkAccountId(item.accountId)
+      }
+    }
+  }
+}
+
+function collectHarkAccountIds(): string[] {
+  const ordered: string[] = []
+  const seen = new Set<string>()
+  const push = (id: string | undefined) => {
+    const trimmed = id?.trim()
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed)
+      ordered.push(trimmed)
+    }
+  }
+  for (const id of syncServer?.listSnapshotAccountIds('hark') ?? []) {
+    push(id)
+  }
+  for (const id of knownHarkAccountIds) {
+    push(id)
+  }
+  return ordered
+}
+
+async function fetchHarkStyleSheetForMobile(
+  command: MobileHarkStyleSheetCommand
+): Promise<MobileHarkStyleSheetResult> {
+  const validUrl = validateHarkAssetUrl(command.url)
+  if (!validUrl) {
+    logSurfaceShape('mobileSync:hark-stylesheet', { ok: false }, { status: 400, reason: 'invalid_url' })
+    return {
+      ok: false,
+      status: 400,
+      code: 'invalid_request',
+      message: 'Stylesheet URL must be an HTTPS URL on hark.com'
+    }
+  }
+  const host = new URL(validUrl).hostname.toLowerCase()
+  let fetchImpl: HarkFetchImpl | undefined
+  let usedAuthenticatedSession = false
+  if (isAuthenticatedHarkStyleHost(host)) {
+    const candidateAccountIds = collectHarkAccountIds()
+    for (const accountId of candidateAccountIds) {
+      try {
+        const ses = await preparedSessionForAccount(accountId)
+        if (ses && typeof ses.fetch === 'function') {
+          fetchImpl = ses.fetch.bind(ses)
+          usedAuthenticatedSession = true
+          break
+        }
+      } catch {
+        /* Try next Hark account or fall back cleanly to plain fetch. */
+      }
+    }
+  }
+  try {
+    const text = await fetchHarkStyleSheet(validUrl, {
+      maxBytes: MOBILE_HARK_STYLESHEET_MAX_BYTES,
+      ...(fetchImpl ? { fetchImpl } : {})
+    })
+    const trimmed = text.trimStart()
+    const kind = trimmed.startsWith('{') || trimmed.startsWith('[') ? 'json' : 'text'
+    logSurfaceShape('mobileSync:hark-stylesheet', { ok: true, kind }, {
+      host,
+      bytes: Buffer.byteLength(text, 'utf8'),
+      authenticated: usedAuthenticatedSession
+    })
+    return { ok: true, text }
+  } catch (error) {
+    logSurfaceShape('mobileSync:hark-stylesheet', { ok: false }, {
+      host,
+      authenticated: usedAuthenticatedSession,
+      error: error instanceof HarkPanelFetchError ? error.code : error instanceof Error ? error.name : 'error'
+    })
+    if (error instanceof HarkPanelFetchError && error.code === 'invalid_url') {
+      return { ok: false, status: 400, code: 'invalid_request', message: error.message }
+    }
+    return {
+      ok: false,
+      status: 502,
+      code: 'failed',
+      message: error instanceof Error ? error.message : 'Failed to fetch Hark stylesheet'
+    }
+  }
+}
+
 function dispatchHarkCardActionToRenderer(
   command: MobileHarkCardActionCommand
 ): Promise<MobileHarkCardActionResult> {
+  rememberHarkAccountId(command.accountId)
   const win = getPrimaryRendererWindow()
   const unavailable: MobileHarkCardActionResult = {
     ok: false,
@@ -1232,6 +1353,7 @@ function dispatchHarkCardActionToRenderer(
 function dispatchHarkPanelAppToRenderer(
   command: MobileHarkPanelAppCommand
 ): Promise<MobileHarkPanelAppResult> {
+  rememberHarkAccountId(command.accountId)
   const win = getPrimaryRendererWindow()
   const unavailable: MobileHarkPanelAppResult = {
     ok: false,
@@ -1463,6 +1585,7 @@ function ensureServer(): MobileSyncServer {
       onSurfaceFilePreview: dispatchSurfaceFilePreviewToRenderer,
       onHarkCardAction: dispatchHarkCardActionToRenderer,
       onHarkPanelApp: dispatchHarkPanelAppToRenderer,
+      onHarkStyleSheet: fetchHarkStyleSheetForMobile,
       onMuseFeedAction: dispatchMuseFeedActionToRenderer,
       onGrokScheduleToggle: dispatchGrokScheduleToggleToRenderer,
       onDotGoal: dispatchDotGoalToRenderer,
@@ -1556,6 +1679,7 @@ export function registerMobileSyncIpc(): void {
     const pending = pendingSurfaces.get(requestId)
     if (pending?.contents !== event.sender) return
     const validated = validateSurfacesCommandResult(result)
+    rememberHarkAccountsFromSurfaces(validated)
     pending.finish(validated ?? MOBILE_SURFACES_UNCONFIRMED)
   })
 

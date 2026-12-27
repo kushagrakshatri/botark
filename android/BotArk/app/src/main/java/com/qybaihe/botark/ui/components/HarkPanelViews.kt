@@ -2,12 +2,15 @@ package com.qybaihe.botark.ui.components
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Color as AndroidColor
 import android.os.Handler
 import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -68,6 +71,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -110,6 +114,9 @@ private const val PANEL_MAX_HEIGHT_DP = 560
 private const val PANEL_DEFAULT_HEIGHT_DP = 140
 private const val PANEL_READY_TIMEOUT_MS = 12_000L
 private const val JS_BRIDGE_NAME = "HarkPanelNative"
+private const val DEFAULT_PANEL_SURFACE_HEX = "#FFFFFF"
+private val HEX_COLOR_REGEX = Regex("^#[0-9a-fA-F]{6}$")
+private val HARK_SUBDOMAIN_REGEX = Regex("^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+hark\\.com$")
 
 private val panelProtocolJson = Json {
     ignoreUnknownKeys = true
@@ -373,6 +380,8 @@ fun HarkInteractivePanelCard(
     val palette = ArkColors.current
     val isDark = palette.canvas.luminance() < 0.5f
     val colorScheme = if (isDark) "dark" else "light"
+    val surfaceArgb = palette.surface.copy(alpha = 1f).toArgb()
+    val surfaceHex = remember(surfaceArgb) { colorToOpaqueHex(surfaceArgb) }
     val shape = RoundedCornerShape(18.dp)
     val effectiveAccountId = accountIdOverride?.takeIf { it.isNotBlank() }
         ?: item.accountId?.takeIf { it.isNotBlank() }
@@ -402,7 +411,6 @@ fun HarkInteractivePanelCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .shadow(6.dp, shape, ambientColor = Color.Black.copy(alpha = 0.06f))
             .clip(shape)
             .background(palette.surface)
             .border(0.85.dp, palette.hairline, shape)
@@ -518,6 +526,8 @@ fun HarkInteractivePanelCard(
                     panel = panel,
                     accountId = effectiveAccountId,
                     colorScheme = colorScheme,
+                    surfaceArgb = surfaceArgb,
+                    surfaceHex = surfaceHex,
                     panelHeightDp = panelHeightDp,
                     hasReady = hasReady,
                     onReady = { hasReady = true },
@@ -562,8 +572,14 @@ fun HarkInteractivePanelCard(
             }
         }
 
-        // Action pills
-        if (item.actions.isNotEmpty()) {
+        // Action pills (hide duplicate "Fix panel" action while live interactive panel is active)
+        val visibleActions = remember(item.actions, hasInteractivePanel, fallbackMode) {
+            visibleHarkPanelActions(
+                actions = item.actions,
+                livePanelActive = hasInteractivePanel && !fallbackMode
+            )
+        }
+        if (visibleActions.isNotEmpty()) {
             HorizontalDivider(thickness = 0.6.dp, color = palette.hairline)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -572,7 +588,7 @@ fun HarkInteractivePanelCard(
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
-                item.actions.forEachIndexed { idx, action ->
+                visibleActions.forEachIndexed { idx, action ->
                     HarkPanelActionPill(
                         action = action,
                         primary = idx == 0 && action.type == "prompt",
@@ -729,6 +745,12 @@ private class HarkPanelJsBridge(
     }
 }
 
+private data class PanelWebViewState(
+    val hostHtml: String,
+    val heightDp: Int,
+    val surfaceArgb: Int
+)
+
 @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @Composable
 private fun HarkPanelFrameWebView(
@@ -736,6 +758,8 @@ private fun HarkPanelFrameWebView(
     panel: SyncedHarkPanel,
     accountId: String,
     colorScheme: String,
+    surfaceArgb: Int,
+    surfaceHex: String,
     panelHeightDp: Int,
     hasReady: Boolean,
     onReady: () -> Unit,
@@ -748,7 +772,9 @@ private fun HarkPanelFrameWebView(
 ) {
     val coroutineScope = rememberCoroutineScope()
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    val hostHtml = remember(panel.frameScriptUrl) { buildHarkPanelHostHtml(panel.frameScriptUrl) }
+    val hostHtml = remember(panel.frameScriptUrl, surfaceHex) {
+        buildHarkPanelHostHtml(panel.frameScriptUrl, surfaceHex)
+    }
 
     val latestItem by rememberUpdatedState(item)
     val latestPanel by rememberUpdatedState(panel)
@@ -822,6 +848,7 @@ private fun HarkPanelFrameWebView(
                         val clamped = ceil(rawHeight).toInt().coerceIn(PANEL_MIN_HEIGHT_DP, PANEL_MAX_HEIGHT_DP)
                         mainHandler.post {
                             if (disposedFlag[0]) return@post
+                            webViewHolder[0]?.evaluateJavascript("window.__harkSetHeight($clamped);", null)
                             latestOnLayoutHeight(clamped)
                         }
                     }
@@ -833,21 +860,14 @@ private fun HarkPanelFrameWebView(
                         ?: latestPanel.styleSheet?.url.orEmpty()
                     coroutineScope.launch(Dispatchers.IO) {
                         val cssText = try {
-                            latestOnFetchStyleSheet(requestedUrl).orEmpty()
+                            latestOnFetchStyleSheet(requestedUrl)?.takeIf { it.isNotBlank() }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {
-                            ""
+                            null
                         }
                         if (disposedFlag[0]) return@launch
-                        deliverToIframe(
-                            buildJsonObject {
-                                put("kind", PANEL_FRAME_KIND)
-                                put("type", "styleSheet")
-                                put("id", reqId)
-                                put("text", cssText)
-                            }
-                        )
+                        deliverToIframe(buildPanelStyleSheetEnvelope(reqId, cssText))
                     }
                 }
                 "app" -> {
@@ -921,7 +941,11 @@ private fun HarkPanelFrameWebView(
     AndroidView(
         factory = { ctx ->
             InteractivePanelHostWebView(ctx).apply {
-                setBackgroundColor(AndroidColor.TRANSPARENT)
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                setBackgroundColor(surfaceArgb)
                 isVerticalScrollBarEnabled = false
                 isHorizontalScrollBarEnabled = false
                 overScrollMode = View.OVER_SCROLL_NEVER
@@ -938,10 +962,13 @@ private fun HarkPanelFrameWebView(
                     @Suppress("DEPRECATION")
                     allowUniversalAccessFromFileURLs = false
                     mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                    useWideViewPort = true
-                    loadWithOverviewMode = true
+                    useWideViewPort = false
+                    loadWithOverviewMode = false
                 }
                 addJavascriptInterface(bridge, JS_BRIDGE_NAME)
+                webChromeClient = object : WebChromeClient() {
+                    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean = true
+                }
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
@@ -954,16 +981,45 @@ private fun HarkPanelFrameWebView(
                         }
                         return true
                     }
+
+                    override fun onRenderProcessGone(
+                        view: WebView?,
+                        detail: RenderProcessGoneDetail?
+                    ): Boolean {
+                        if (!disposedFlag[0]) {
+                            mainHandler.post {
+                                if (!disposedFlag[0]) {
+                                    latestOnFailed()
+                                }
+                            }
+                        }
+                        return true
+                    }
                 }
-                tag = hostHtml
+                tag = PanelWebViewState(hostHtml, panelHeightDp, surfaceArgb)
                 loadDataWithBaseURL("https://assets.hark.com/", hostHtml, "text/html", "utf-8", null)
                 webViewHolder[0] = this
             }
         },
         update = { view ->
-            if (view.tag != hostHtml) {
-                view.tag = hostHtml
+            val prev = view.tag as? PanelWebViewState
+            val htmlChanged = prev == null || prev.hostHtml != hostHtml
+            val heightChanged = prev == null || prev.heightDp != panelHeightDp
+            val surfaceChanged = prev == null || prev.surfaceArgb != surfaceArgb
+            if (surfaceChanged) {
+                view.setBackgroundColor(surfaceArgb)
+            }
+            if (htmlChanged) {
                 view.loadDataWithBaseURL("https://assets.hark.com/", hostHtml, "text/html", "utf-8", null)
+            } else if (heightChanged) {
+                view.evaluateJavascript("window.__harkSetHeight($panelHeightDp);", null)
+            }
+            if (heightChanged || surfaceChanged) {
+                view.requestLayout()
+                view.invalidate()
+            }
+            if (htmlChanged || heightChanged || surfaceChanged) {
+                view.tag = PanelWebViewState(hostHtml, panelHeightDp, surfaceArgb)
             }
         },
         modifier = Modifier
@@ -975,6 +1031,45 @@ private fun HarkPanelFrameWebView(
 private fun unreachableAppResult(): JsonObject = buildJsonObject {
     put("ok", false)
     put("reason", "unreachable")
+}
+
+internal fun colorToOpaqueHex(argb: Int): String =
+    String.format("#%06X", argb and 0x00FFFFFF)
+
+internal fun sanitizePanelSurfaceHex(raw: String?): String {
+    val trimmed = raw?.trim().orEmpty()
+    return if (HEX_COLOR_REGEX.matches(trimmed)) trimmed else DEFAULT_PANEL_SURFACE_HEX
+}
+
+internal fun isFixPanelAction(action: SyncedSurfaceAction): Boolean {
+    val id = action.id.trim().lowercase()
+    val label = action.label.trim().lowercase()
+    return id == "fix" ||
+        id == "fix_panel" ||
+        id == "fix-panel" ||
+        label == "fix panel" ||
+        label.startsWith("fix panel ")
+}
+
+internal fun visibleHarkPanelActions(
+    actions: List<SyncedSurfaceAction>,
+    livePanelActive: Boolean
+): List<SyncedSurfaceAction> =
+    if (livePanelActive) actions.filterNot(::isFixPanelAction) else actions
+
+internal fun buildPanelStyleSheetEnvelope(
+    reqId: JsonElement,
+    cssText: String?
+): JsonObject = buildJsonObject {
+    put("kind", PANEL_FRAME_KIND)
+    put("type", "styleSheet")
+    put("id", reqId)
+    val clean = cssText?.takeIf { it.isNotBlank() }
+    if (clean != null) {
+        put("text", clean)
+    } else {
+        put("text", JsonNull)
+    }
 }
 
 internal fun buildPanelRenderEnvelope(
@@ -1008,12 +1103,18 @@ internal fun buildPanelRenderEnvelope(
     )
 }
 
+internal fun isAllowedHarkPanelHost(host: String?): Boolean {
+    val lower = host?.lowercase() ?: return false
+    return lower == "hark.com" || HARK_SUBDOMAIN_REGEX.matches(lower)
+}
+
 internal fun validateHarkPanelAssetUrl(raw: String?): String {
     val trimmed = raw?.trim().orEmpty()
     if (trimmed.isEmpty() || trimmed.length > 2_048) return SyncedHarkPanel.DEFAULT_FRAME_SCRIPT_URL
+    if (trimmed.any { it.code < 0x20 || it.code == 0x7F }) return SyncedHarkPanel.DEFAULT_FRAME_SCRIPT_URL
     val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return SyncedHarkPanel.DEFAULT_FRAME_SCRIPT_URL
     if (!parsed.scheme.equals("https", ignoreCase = true)) return SyncedHarkPanel.DEFAULT_FRAME_SCRIPT_URL
-    if (!parsed.host.equals("assets.hark.com", ignoreCase = true)) return SyncedHarkPanel.DEFAULT_FRAME_SCRIPT_URL
+    if (!isAllowedHarkPanelHost(parsed.host)) return SyncedHarkPanel.DEFAULT_FRAME_SCRIPT_URL
     if (parsed.port != -1 && parsed.port != 443) return SyncedHarkPanel.DEFAULT_FRAME_SCRIPT_URL
     if (parsed.userInfo != null) return SyncedHarkPanel.DEFAULT_FRAME_SCRIPT_URL
     val path = parsed.rawPath.orEmpty()
@@ -1037,14 +1138,18 @@ private fun escapeHtmlAttr(value: String): String = buildString(value.length + 1
 private fun safeJsJsonLiteral(jsonStr: String): String =
     jsonStr.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
-internal fun buildHarkPanelHostHtml(frameScriptUrl: String?): String {
+internal fun buildHarkPanelHostHtml(
+    frameScriptUrl: String?,
+    surfaceHex: String = DEFAULT_PANEL_SURFACE_HEX
+): String {
     val safeScriptUrl = validateHarkPanelAssetUrl(frameScriptUrl)
+    val safeSurfaceHex = sanitizePanelSurfaceHex(surfaceHex)
     val escapedScriptUrl = escapeHtmlAttr(safeScriptUrl)
     val innerSrcDoc =
         "<!doctype html><html><head><meta charset=\"utf-8\"/>" +
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>" +
-            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src https://assets.hark.com 'unsafe-eval'; style-src 'unsafe-inline'; img-src https: data:; connect-src 'none'; frame-src 'none';\"/>" +
-            "<style>html,body{margin:0;padding:0;background:transparent;overflow-x:hidden;}</style>" +
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src https://assets.hark.com https://hark.com https://*.hark.com 'unsafe-eval'; style-src 'unsafe-inline'; img-src https: data:; connect-src 'none'; frame-src 'none';\"/>" +
+            "<style>html,body{margin:0;padding:0;background:$safeSurfaceHex;overflow-x:hidden;}</style>" +
             "</head><body><div id=\"root\"></div><script src=\"$escapedScriptUrl\"></script></body></html>"
     val escapedSrcDoc = escapeHtmlAttr(innerSrcDoc)
 
@@ -1054,13 +1159,24 @@ internal fun buildHarkPanelHostHtml(frameScriptUrl: String?): String {
         <head>
           <meta charset="utf-8"/>
           <meta name="viewport" content="width=device-width,initial-scale=1"/>
-          <style>html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overflow:hidden;}</style>
+          <style>html,body{margin:0;padding:0;width:100%;height:100%;background:$safeSurfaceHex;overflow:hidden;}</style>
         </head>
         <body>
-          <iframe id="pf" sandbox="allow-scripts" referrerpolicy="no-referrer" style="width:100%;height:100%;border:0;display:block;background:transparent" srcdoc="$escapedSrcDoc"></iframe>
+          <iframe id="pf" sandbox="allow-scripts" referrerpolicy="no-referrer" style="width:100%;height:100%;border:0;display:block;background:$safeSurfaceHex" srcdoc="$escapedSrcDoc"></iframe>
           <script>
           (function(){
             var KIND = "hark.panelFrame";
+            window.__harkSetHeight = function(px) {
+              var n = Number(px);
+              if (!isFinite(n) || n <= 0) return;
+              var h = Math.ceil(n) + "px";
+              document.documentElement.style.height = h;
+              document.body.style.height = h;
+              var pf = document.getElementById("pf");
+              if (pf) {
+                pf.style.height = h;
+              }
+            };
             window.addEventListener("message", function(ev) {
               var pf = document.getElementById("pf");
               if (!pf || !pf.contentWindow || ev.source !== pf.contentWindow) return;

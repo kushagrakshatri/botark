@@ -1857,13 +1857,19 @@ class SyncProtocolTest {
             validateHarkPanelAssetUrl("https://assets.hark.com/assets/panel-frame-custom.js")
         )
         assertEquals(
+            "https://hark.com/assets/panel-frame-custom.js",
+            validateHarkPanelAssetUrl("https://hark.com/assets/panel-frame-custom.js")
+        )
+        assertEquals(
             SyncedHarkPanel.DEFAULT_FRAME_SCRIPT_URL,
             validateHarkPanelAssetUrl("https://evil.example/panel-frame.js")
         )
-        val hostHtml = buildHarkPanelHostHtml(panel.frameScriptUrl)
+        val hostHtml = buildHarkPanelHostHtml(panel.frameScriptUrl, surfaceHex = "#181A20")
         assertTrue(hostHtml.contains("""sandbox="allow-scripts""""))
         assertTrue(hostHtml.contains("HarkPanelNative"))
         assertTrue(hostHtml.contains("window.__harkDeliver"))
+        assertTrue(hostHtml.contains("window.__harkSetHeight"))
+        assertTrue(hostHtml.contains("background:#181A20"))
         assertTrue(hostHtml.contains("panel-frame-4fa3377066d0.js"))
 
         val renderEnv = buildPanelRenderEnvelope(panel, colorScheme = "dark", nowMs = 123456L)

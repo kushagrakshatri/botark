@@ -820,6 +820,35 @@ export class MobileSyncServer {
     return this.getState()
   }
 
+  listSnapshotAccountIds(platformId: MobilePlatformId): string[] {
+    const ordered: string[] = []
+    const seen = new Set<string>()
+    const push = (id: string | undefined) => {
+      const trimmed = id?.trim()
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed)
+        ordered.push(trimmed)
+      }
+    }
+    const accounts = Object.values(this.latestSnapshot.accounts ?? {})
+    for (const acc of accounts) {
+      if (acc?.platformId === platformId && (acc.status === 'online' || acc.status === 'busy')) {
+        push(acc.id)
+      }
+    }
+    for (const acc of accounts) {
+      if (acc?.platformId === platformId) {
+        push(acc.id)
+      }
+    }
+    for (const bot of this.latestSnapshot.bots ?? []) {
+      if (bot?.platformId === platformId) {
+        push(bot.activeAccountId)
+      }
+    }
+    return ordered
+  }
+
   updateSnapshot(
     snapshot: MobileWorkspaceSnapshot,
     publish = true,

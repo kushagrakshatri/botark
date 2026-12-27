@@ -11,7 +11,8 @@ const fixture = vi.hoisted(() => ({
   directory: '',
   windows: [] as unknown[],
   on: new Map<string, (...args: unknown[]) => unknown>(),
-  handle: new Map<string, (...args: unknown[]) => unknown>()
+  handle: new Map<string, (...args: unknown[]) => unknown>(),
+  preparedSessionForAccount: vi.fn()
 }))
 vi.mock('electron', () => ({
   app: { getPath: () => fixture.directory, getVersion: () => '1.0.0' },
@@ -26,6 +27,9 @@ vi.mock('../hermes/hermesStore', () => ({
   listHermesAccountRecords: () => [],
   getHermesAccount: () => undefined
 }))
+vi.mock('../hark/harkClient', () => ({
+  preparedSessionForAccount: (...args: unknown[]) => fixture.preparedSessionForAccount(...args)
+}))
 
 let stopServer: () => Promise<void>
 
@@ -34,6 +38,7 @@ beforeEach(async () => {
   fixture.on.clear()
   fixture.handle.clear()
   fixture.windows = []
+  fixture.preparedSessionForAccount.mockReset()
   fixture.directory = mkdtempSync(join(tmpdir(), 'botark-export-test-'))
   const ipc = await import('./mobileSyncIpc')
   stopServer = ipc.stopMobileSyncServer
@@ -442,4 +447,74 @@ it('relays surfaces and idea-card execute requests to the renderer window and ig
   })
   expect(execRes.status).toBe(200)
   expect(await execRes.json()).toEqual({ ok: true, message: 'Suggestion started' })
+})
+
+it('fetches authenticated hark.com stylesheets via the connected Hark account Electron session and falls back cleanly when none exists', async () => {
+  const { clearHarkStyleSheetCache } = await import('../hark/harkPanelFetch')
+  clearHarkStyleSheetCache()
+
+  const realFetch = globalThis.fetch
+  const sessionFetch = vi.fn(async (url: string) => {
+    return new Response(JSON.stringify({ v: 3, from: 'session', url }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    })
+  })
+  fixture.preparedSessionForAccount.mockResolvedValue({ fetch: sessionFetch })
+
+  const state = await fixture.handle.get(MOBILE_SYNC_CHANNELS.start)!() as MobileSyncStateView
+  const base = `http://127.0.0.1:${state.port}/api/mobile/v1`
+  const paired = await realFetch(`${base}/pair`, {
+    method: 'POST',
+    body: JSON.stringify({ pairToken: parsePairingUri(state.pairUri!)?.token })
+  }).then((res) => res.json() as Promise<{ deviceId: string; deviceToken: string }>)
+
+  const renderer = new Renderer()
+  fixture.on.get(MOBILE_SYNC_CHANNELS.pushSnapshot)!({ sender: renderer }, {
+    ...snapshot,
+    accounts: {
+      acc_hark_online: {
+        id: 'acc_hark_online',
+        platformId: 'hark',
+        displayName: 'Hark',
+        handle: '@kush',
+        status: 'online'
+      }
+    }
+  })
+
+  const targetUrl = 'https://hark.com/api/widget-styles/cold-start.json'
+  const res = await realFetch(
+    `${base}/surfaces/hark-stylesheet?url=${encodeURIComponent(targetUrl)}`,
+    { headers: { Authorization: `Bearer ${paired.deviceToken}` } }
+  )
+  expect(res.status).toBe(200)
+  expect(await res.json()).toEqual({
+    ok: true,
+    text: JSON.stringify({ v: 3, from: 'session', url: targetUrl })
+  })
+  expect(fixture.preparedSessionForAccount).toHaveBeenCalledWith('acc_hark_online')
+  expect(sessionFetch).toHaveBeenCalledTimes(1)
+
+  // Public assets.hark.com URL does not require Electron session and falls back to plain fetch
+  const plainFetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (u === 'https://assets.hark.com/assets/plain-fallback.css') {
+      return new Response('.plain { color: #111; }', { status: 200 })
+    }
+    return realFetch(input, init)
+  })
+  try {
+    fixture.preparedSessionForAccount.mockClear()
+    const assetsRes = await realFetch(
+      `${base}/surfaces/hark-stylesheet?url=${encodeURIComponent('https://assets.hark.com/assets/plain-fallback.css')}`,
+      { headers: { Authorization: `Bearer ${paired.deviceToken}` } }
+    )
+    expect(assetsRes.status).toBe(200)
+    expect(await assetsRes.json()).toEqual({ ok: true, text: '.plain { color: #111; }' })
+    expect(fixture.preparedSessionForAccount).not.toHaveBeenCalled()
+  } finally {
+    plainFetchSpy.mockRestore()
+    clearHarkStyleSheetCache()
+  }
 })
