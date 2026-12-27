@@ -92,6 +92,10 @@ const activeRuns = new Map<string, ActiveRun>()
 const pendingCancellations = new Map<string, Promise<unknown>>()
 const cookieKeepalive = createGoogleCookieKeepaliveRegistry()
 
+export function isAntigravityAccountBusy(accountId: string): boolean {
+  return activeRuns.has(accountId)
+}
+
 // Store the verified index with the partition so it follows the Google cookies
 // across restarts and sign-outs. This reserved origin is only used for storage.
 export const ANTIGRAVITY_AUTH_USER_HOST = 'antigravity.botark.invalid'

@@ -29,6 +29,10 @@ export interface ActiveOrcaRun {
 const activeRuns = new Map<string, ActiveOrcaRun>()
 const accountRunIds = new Map<string, Set<string>>()
 
+export function isOrcaAccountBusy(accountId: string): boolean {
+  return (accountRunIds.get(accountId)?.size ?? 0) > 0
+}
+
 function trackRun(accountId: string, requestId: string, controller: AbortController): void {
   activeRuns.set(requestId, { accountId, controller })
   let ids = accountRunIds.get(accountId)

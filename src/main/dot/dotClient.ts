@@ -420,6 +420,10 @@ const activeDotTurns = new Map<string, DotTurn>()
 const runtimeInterrupts = new Map<string, { promise: Promise<void>; controller: AbortController }>()
 const nativeConnections = new Map<string, Set<(error: Error) => void>>()
 
+export function isDotAccountBusy(accountId: string): boolean {
+  return activeDotTurns.has(accountId)
+}
+
 function requireStableDotProfile(accountId: string): void {
   if (profileSelections.has(accountId)) throw new DotApiError(409, 'A Dot profile switch is in progress')
 }

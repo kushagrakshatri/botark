@@ -254,6 +254,25 @@ function hasActiveTurnForSession(accountId: string, sessionId: string): boolean 
   return false
 }
 
+export function isCueSocketMemberBusy(accountId: string, sessionId?: string): boolean {
+  const turns = activeTurns.get(accountId)
+  if (turns) {
+    for (const turn of turns) {
+      if (!sessionId || !turn.sessionId || turn.sessionId === sessionId) return true
+    }
+  }
+  if (sockets.has(accountId)) {
+    const watch = backgroundWatches.get(accountId)
+    if (watch) {
+      for (const [sid, buf] of watch.buffers) {
+        if (!buf.seenRunning) continue
+        if (!sessionId || sid === sessionId) return true
+      }
+    }
+  }
+  return false
+}
+
 /**
  * Immediately cancel any active native Cue turn(s) for an account (optionally
  * filtered by `sessionId` or `requestId`) without tearing down the shared socket.

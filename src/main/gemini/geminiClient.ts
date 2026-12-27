@@ -31,6 +31,15 @@ export function cancelAccountRuns(accountId: string) {
   for (const run of runs.values()) if (accountId === '*' || run.accountId === accountId) run.controller.abort()
 }
 
+export function isGeminiMemberBusy(accountId: string, sessionId?: string): boolean {
+  for (const run of runs.values()) {
+    if (run.isolatedRun || run.accountId !== accountId) continue
+    if (sessionId && run.sessionId && run.sessionId !== sessionId) continue
+    return true
+  }
+  return false
+}
+
 async function request(proxy: string | undefined, account: Account, path: string, init: RequestInit) {
   const response = await proxyFetch(proxy, account.baseUrl + '/v1beta/' + path, {
     ...init, redirect: 'error',

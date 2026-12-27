@@ -28,6 +28,13 @@ import { cancelHarkWatch } from '../hark/harkClient'
 
 const managers = new Map<number, MuseSessionManager>()
 
+export function isMuseMemberBusy(accountId: string, sessionId?: string): boolean {
+  for (const mgr of managers.values()) {
+    if (mgr.isAccountBusy(accountId, sessionId)) return true
+  }
+  return false
+}
+
 export function disposeAllMuseManagers(): void {
   for (const mgr of managers.values()) {
     mgr.destroyAll()

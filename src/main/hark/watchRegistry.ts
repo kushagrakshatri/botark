@@ -3,16 +3,25 @@
  * used to cancel the previous watch, cutting the first reply short.
  */
 export class HarkWatchRegistry {
-  private readonly byAccount = new Map<string, Map<string, { abort: () => void; target?: string; conversationId?: string }>>()
+  private readonly byAccount = new Map<
+    string,
+    Map<string, { abort: () => void; target?: string; conversationId?: string; kind: 'reply' | 'view' }>
+  >()
   private seq = 0
   /** Replies already returned by a finished watch (bounded per account). */
   private readonly taken = new Map<string, string[]>()
 
-  add(accountId: string, abort: () => void, target?: string, conversationId?: string): string {
+  add(
+    accountId: string,
+    abort: () => void,
+    target?: string,
+    conversationId?: string,
+    kind: 'reply' | 'view' = 'reply'
+  ): string {
     const token = `w${++this.seq}`
     let map = this.byAccount.get(accountId)
     if (!map) this.byAccount.set(accountId, (map = new Map()))
-    map.set(token, { abort, target, conversationId })
+    map.set(token, { abort, target, conversationId, kind })
     return token
   }
 
@@ -69,5 +78,16 @@ export class HarkWatchRegistry {
 
   size(accountId: string): number {
     return this.byAccount.get(accountId)?.size ?? 0
+  }
+
+  hasActiveReply(accountId: string, conversationId?: string): boolean {
+    const map = this.byAccount.get(accountId)
+    if (!map) return false
+    for (const watch of map.values()) {
+      if (watch.kind === 'view') continue
+      if (conversationId && watch.conversationId && watch.conversationId !== conversationId) continue
+      return true
+    }
+    return false
   }
 }

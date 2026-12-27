@@ -58,6 +58,7 @@ export interface GrokAccountWatchHandle {
   stop: () => void
   rebindNetwork: () => void
   watchesSession: (agentId: string, sessionId: string) => boolean
+  isAgentBusy: (agentId?: string, sessionId?: string) => boolean
   getWatermark: (agentId: string, sessionId: string) => string | undefined
   /**
    * Tap raw `WatchGrokBotTranscripts` frames for an already-watched session so
@@ -152,6 +153,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
   private readonly approvals = new Map<string, GrokPendingApprovalItem>()
   private readonly presignedReads = new Map<string, PresignedCacheEntry>()
   private readonly recentTools = new Map<string, Map<string, MuseToolCallView>>()
+  private readonly busyScopes = new Map<string, { agentId: string; sessionId: string }>()
   private readonly frameSubscribers = new Set<FrameSubscriber>()
 
   private stopped = false
@@ -210,6 +212,30 @@ class AccountWatchController implements GrokAccountWatchHandle {
 
   watchesSession(agentId: string, sessionId: string): boolean {
     return this.cursors.has(grokSessionKey(agentId, sessionId))
+  }
+
+  private setScopeBusy(agentId: string, sessionId: string, busy: boolean): void {
+    const key = grokSessionKey(agentId, sessionId)
+    if (busy) {
+      this.busyScopes.set(key, { agentId, sessionId })
+    } else {
+      this.busyScopes.delete(key)
+    }
+  }
+
+  isAgentBusy(agentId?: string, sessionId?: string): boolean {
+    if (this.stopped) return false
+    if (!agentId) return this.busyScopes.size > 0
+    if (sessionId) {
+      return (
+        this.busyScopes.has(grokSessionKey(agentId, sessionId)) ||
+        this.busyScopes.has(grokSessionKey(agentId, ''))
+      )
+    }
+    for (const scope of this.busyScopes.values()) {
+      if (scope.agentId === agentId) return true
+    }
+    return false
   }
 
   getWatermark(agentId: string, sessionId: string): string | undefined {
@@ -326,6 +352,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
       if (liveKeys.has(key)) continue
       this.cursors.delete(key)
       this.recentTools.delete(key)
+      this.busyScopes.delete(key)
     }
     if (conversationMap || targets.some((target) => target.conversationId)) {
       this.conversationsByScope.clear()
@@ -527,6 +554,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
 
   stop(): void {
     this.stopped = true
+    this.busyScopes.clear()
     if (this.streaming) this.notifyStreamState(false)
     this.frameSubscribers.clear()
     if (this.currentAbort) {
@@ -690,6 +718,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
     cursor.lastBackfilled = undefined
     cursor.revisions = new GrokEntryRevisions()
     this.recentTools.delete(grokSessionKey(cursor.agentId, cursor.sessionId))
+    this.busyScopes.delete(grokSessionKey(cursor.agentId, cursor.sessionId))
     for (const [id, approval] of this.approvals) {
       if (approval.agentId === cursor.agentId && (approval.sessionId ?? '') === cursor.sessionId) this.approvals.delete(id)
     }
@@ -776,11 +805,12 @@ class AccountWatchController implements GrokAccountWatchHandle {
       const agentId = str(agentState['agentId'] ?? agentState['agent_id'])
       if (!agentId) return
       const sessionId = str(agentState['sessionId'] ?? agentState['session_id']) || undefined
-      if (sessionId !== undefined && !this.isRouted(agentId, sessionId)) return
       const isRunning = Boolean(agentState['isRunning'] ?? agentState['is_running'])
       const isComposing = Boolean(
         agentState['isComposingMessage'] ?? agentState['is_composing_message']
       )
+      this.setScopeBusy(agentId, sessionId ?? '', isRunning || isComposing)
+      if (sessionId !== undefined && !this.isRouted(agentId, sessionId)) return
       const hasSubagents = Boolean(
         agentState['hasRunningSubagents'] ?? agentState['has_running_subagents']
       )
@@ -808,6 +838,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
       const agentId = str(turnFailed['agentId'] ?? turnFailed['agent_id'])
       if (!agentId) return
       const sessionId = str(turnFailed['sessionId'] ?? turnFailed['session_id']) || undefined
+      this.setScopeBusy(agentId, sessionId ?? '', false)
       if (!this.isRouted(agentId, sessionId ?? '')) return
       const turnId = str(turnFailed['turnId'] ?? turnFailed['turn_id']) || undefined
       const code = str(turnFailed['code'] ?? 'FAILED')
@@ -837,6 +868,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
             if (cur.agentId !== agentId) continue
             this.cursors.delete(key)
             this.recentTools.delete(key)
+            this.busyScopes.delete(key)
             targetsChanged = true
           }
           for (const [id, approval] of this.approvals) {
@@ -933,6 +965,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
           if (cur.agentId !== agentId || (sessionId && cur.sessionId !== sessionId)) continue
           this.cursors.delete(key)
           this.recentTools.delete(key)
+          this.busyScopes.delete(key)
           removed = true
         }
         if (removed && !this.stopped) this.triggerReconnect()

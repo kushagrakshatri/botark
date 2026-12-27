@@ -752,6 +752,8 @@ async function readHarkPreview(response: Response, signal: AbortSignal): Promise
  * `POST /api/messages/send?cid=<conversationId>`
  * `{ timezone, conversationId, message, idempotencyKey, responseMessageId, attachments? }`
  */
+const activeHarkSends = new Set<{ accountId: string; conversationId: string }>()
+
 export async function sendMessage(
   accountId: string,
   conversationId: string,
@@ -763,23 +765,29 @@ export async function sendMessage(
   idempotencyKey: string
   responseMessageId: string
 }> {
-  const ses = await preparedSessionForAccount(accountId)
-  const idempotencyKey = randomUUID()
-  const responseMessageId = randomUUID()
-  const body: Record<string, unknown> = {
-    timezone,
-    conversationId,
-    message: text,
-    idempotencyKey,
-    responseMessageId,
-    ...(attachments && attachments.length > 0 ? { attachments } : {})
+  const sendRecord = { accountId, conversationId }
+  activeHarkSends.add(sendRecord)
+  try {
+    const ses = await preparedSessionForAccount(accountId)
+    const idempotencyKey = randomUUID()
+    const responseMessageId = randomUUID()
+    const body: Record<string, unknown> = {
+      timezone,
+      conversationId,
+      message: text,
+      idempotencyKey,
+      responseMessageId,
+      ...(attachments && attachments.length > 0 ? { attachments } : {})
+    }
+    const result = await harkFetch(ses, '/messages/send', {
+      method: 'POST',
+      query: { cid: conversationId },
+      body
+    })
+    return { result, idempotencyKey, responseMessageId }
+  } finally {
+    activeHarkSends.delete(sendRecord)
   }
-  const result = await harkFetch(ses, '/messages/send', {
-    method: 'POST',
-    query: { cid: conversationId },
-    body
-  })
-  return { result, idempotencyKey, responseMessageId }
 }
 
 export type HarkChatMessage = {
@@ -1922,8 +1930,18 @@ export async function readHarkStream(
 
 const activeHarkWatches = new HarkWatchRegistry()
 
+export function isHarkMemberBusy(accountId: string, sessionId?: string): boolean {
+  if (activeHarkWatches.hasActiveReply(accountId, sessionId)) return true
+  for (const send of activeHarkSends) {
+    if (send.accountId !== accountId) continue
+    if (sessionId && send.conversationId && send.conversationId !== sessionId) continue
+    return true
+  }
+  return false
+}
+
 export function registerHarkViewStop(accountId: string, stop: () => void): () => void {
-  const token = activeHarkWatches.add(accountId, stop)
+  const token = activeHarkWatches.add(accountId, stop, undefined, undefined, 'view')
   return () => activeHarkWatches.remove(accountId, token)
 }
 

@@ -86,6 +86,10 @@ interface ActiveRunState {
 
 const activeRuns = new Map<string, ActiveRunState>()
 
+export function isHermesAccountBusy(accountId: string): boolean {
+  return activeRuns.has(accountId)
+}
+
 const HERMES_CONNECT_TIMEOUT_MS = 45_000
 const HERMES_STREAM_IDLE_TIMEOUT_MS = 90_000
 const HERMES_STREAM_MAX_TURN_MS = 10 * 60_000

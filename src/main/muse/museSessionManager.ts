@@ -279,6 +279,7 @@ interface AccountSession {
   /** Currently selected/active chat session_id for spontaneous watch filtering. */
   activeSessionId?: string
   roomSessions: Set<string>
+  busySessions: Set<string>
   schedules?: MuseSchedule[]
   invite?: MuseInviteSnapshot
   chatSessions?: MuseChatSessionView[]
@@ -322,6 +323,15 @@ export class MuseSessionManager {
   onEvent(listener: (event: MuseClientEvent) => void): () => void {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
+  }
+
+  isAccountBusy(accountId: string, sessionId?: string): boolean {
+    if (this.disposed) return false
+    if (this.activeStreams.has(accountId)) return true
+    const session = this.sessions.get(accountId)
+    if (!session || session.busySessions.size === 0) return false
+    if (!sessionId) return true
+    return session.busySessions.has(sessionId) || session.busySessions.has('')
   }
 
   private emit(event: MuseClientEvent): void {
@@ -432,6 +442,7 @@ export class MuseSessionManager {
           approvalSnapshots: new MuseApprovalSnapshots(),
           approvalVersion: 0,
           roomSessions: new Set(),
+          busySessions: new Set(),
           watchTexts: new Map(),
           externalUserTurnAt: new Map()
         }
@@ -966,6 +977,9 @@ export class MuseSessionManager {
     const p = e.payload
     if (e.name === 'agent.status') {
       const act = parseAgentStatus(p)
+      const statusSessionId = museEventSessionId(p) || ''
+      if (act.busy) session.busySessions.add(statusSessionId)
+      else session.busySessions.delete(statusSessionId)
       this.emit({
         type: 'activity',
         accountId,
@@ -1729,6 +1743,7 @@ export class MuseSessionManager {
     session.chatWatch?.dispose()
     session.chatWatch = undefined
     session.watchTexts.clear()
+    session.busySessions.clear()
     for (const subscription of session.subscriptions.values()) {
       subscription.disposed = true
       subscription.cancel?.('disposed')

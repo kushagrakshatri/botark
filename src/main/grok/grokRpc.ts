@@ -32,6 +32,24 @@ import {
   stopGrokAccountWatch
 } from './grokWatchManager'
 
+interface ActiveGrokTurn {
+  accountId: string
+  agentId: string
+  sessionId: string
+}
+
+const activeGrokTurns = new Set<ActiveGrokTurn>()
+
+export function isGrokMemberBusy(accountId: string, agentId?: string, sessionId?: string): boolean {
+  for (const turn of activeGrokTurns) {
+    if (turn.accountId !== accountId) continue
+    if (agentId && turn.agentId !== agentId) continue
+    if (sessionId && turn.sessionId && turn.sessionId !== sessionId) continue
+    return true
+  }
+  return Boolean(getGrokAccountWatch(accountId)?.isAgentBusy(agentId, sessionId))
+}
+
 export function broadcastGrokEvent(event: GrokMainEvent): void {
   for (const win of BrowserWindow.getAllWindows()) {
     if (win.isDestroyed() || win.webContents.isDestroyed()) continue
@@ -438,6 +456,8 @@ export async function watchUntilReply(
     return false
   }
 
+  const activeTurn: ActiveGrokTurn = { accountId, agentId, sessionId }
+  activeGrokTurns.add(activeTurn)
   try {
     unsubscribeTap = watchHandle?.subscribeFrames?.(
       agentId,
@@ -507,6 +527,7 @@ export async function watchUntilReply(
       .sort((a, b) => compareGrokEntries(a.entry, b.entry)).map(({ bubble }) => bubble)
     return { ...messages.at(-1), text: messages.at(-1)?.text ?? '', messages, turnFailed, echoEntryId }
   } finally {
+    activeGrokTurns.delete(activeTurn)
     unsubscribeTap?.()
     tappedStreamHealthy = false
     ac.abort()
@@ -770,61 +791,71 @@ async function runGrokRpcOnce(
         return { ok: true, data }
       }
       case 'sendUserMessage': {
-        const attachmentPaths = [...(request.attachmentPaths ?? [])]
-        const attachmentNames = [...(request.attachmentNames ?? [])]
-        if (request.attachments?.length) {
-          for (const att of request.attachments) {
-            if (!att.dataBase64) continue
-            const uploaded = await client.uploadAttachment({
-              agentId: request.agentId,
-              sessionId: request.sessionId,
-              fileName: att.name,
-              mimeType: att.mimeType,
-              bytes: Buffer.from(att.dataBase64, 'base64')
-            }, signal)
-            assertCurrent()
-            attachmentPaths.push(uploaded.alias)
-            attachmentNames.push(uploaded.fileName)
-          }
-        }
-        assertCurrent()
-        const data = await client.sendUserMessage({
+        const activeTurn: ActiveGrokTurn = {
+          accountId: request.accountId,
           agentId: request.agentId,
-          messageId: request.messageId,
-          text: request.text,
-          sessionId: request.sessionId ?? defaultSession,
-          machineId: request.machineId ?? client.machineId,
-          sentAtMs: request.sentAtMs,
-          replyToId: request.replyToId,
-          replyQuote: request.replyQuote,
-          attachmentPaths,
-          attachmentNames
-        }, signal)
-        assertCurrent()
-
-        // Inspect 0.79.3 `SendGrokBotUserMessageResponse` refusal / delivery!
-        const delivery = data['delivery']
-        const refusal = data['refusal'] as
-          | { failure_code?: string; failureCode?: string; message?: string }
-          | undefined
-        const isRefused =
-          delivery === 3 ||
-          delivery === 'GROK_BOT_USER_MESSAGE_DELIVERY_REFUSED' ||
-          Boolean(refusal?.message || refusal?.failure_code || refusal?.failureCode)
-        if (isRefused) {
-          const msg =
-            refusal?.message ||
-            refusal?.failure_code ||
-            refusal?.failureCode ||
-            'Message refused by Grok Bot server'
-          return {
-            ok: false,
-            status: 422,
-            code: refusal?.failure_code ?? refusal?.failureCode ?? 'message_refused',
-            message: msg
-          }
+          sessionId: request.sessionId ?? defaultSession
         }
-        return { ok: true, data }
+        activeGrokTurns.add(activeTurn)
+        try {
+          const attachmentPaths = [...(request.attachmentPaths ?? [])]
+          const attachmentNames = [...(request.attachmentNames ?? [])]
+          if (request.attachments?.length) {
+            for (const att of request.attachments) {
+              if (!att.dataBase64) continue
+              const uploaded = await client.uploadAttachment({
+                agentId: request.agentId,
+                sessionId: request.sessionId,
+                fileName: att.name,
+                mimeType: att.mimeType,
+                bytes: Buffer.from(att.dataBase64, 'base64')
+              }, signal)
+              assertCurrent()
+              attachmentPaths.push(uploaded.alias)
+              attachmentNames.push(uploaded.fileName)
+            }
+          }
+          assertCurrent()
+          const data = await client.sendUserMessage({
+            agentId: request.agentId,
+            messageId: request.messageId,
+            text: request.text,
+            sessionId: request.sessionId ?? defaultSession,
+            machineId: request.machineId ?? client.machineId,
+            sentAtMs: request.sentAtMs,
+            replyToId: request.replyToId,
+            replyQuote: request.replyQuote,
+            attachmentPaths,
+            attachmentNames
+          }, signal)
+          assertCurrent()
+
+          // Inspect 0.79.3 `SendGrokBotUserMessageResponse` refusal / delivery!
+          const delivery = data['delivery']
+          const refusal = data['refusal'] as
+            | { failure_code?: string; failureCode?: string; message?: string }
+            | undefined
+          const isRefused =
+            delivery === 3 ||
+            delivery === 'GROK_BOT_USER_MESSAGE_DELIVERY_REFUSED' ||
+            Boolean(refusal?.message || refusal?.failure_code || refusal?.failureCode)
+          if (isRefused) {
+            const msg =
+              refusal?.message ||
+              refusal?.failure_code ||
+              refusal?.failureCode ||
+              'Message refused by Grok Bot server'
+            return {
+              ok: false,
+              status: 422,
+              code: refusal?.failure_code ?? refusal?.failureCode ?? 'message_refused',
+              message: msg
+            }
+          }
+          return { ok: true, data }
+        } finally {
+          activeGrokTurns.delete(activeTurn)
+        }
       }
       case 'getSendStatus': {
         const data = await client.getSendStatus({

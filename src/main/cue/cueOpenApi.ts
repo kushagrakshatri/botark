@@ -71,6 +71,11 @@ export function abortCueOpenApiPolls(accountId: string, sessionId?: string): num
   return count
 }
 
+export function hasActiveCueOpenApiPoll(accountId: string, sessionId?: string): boolean {
+  const key = sessionId ? pollKey(accountId, sessionId) : pollKey(accountId)
+  return (activeOpenApiPolls.get(key)?.size ?? 0) > 0
+}
+
 function object(data: unknown): Data {
   return data && typeof data === 'object' && !Array.isArray(data) ? (data as Data) : {}
 }

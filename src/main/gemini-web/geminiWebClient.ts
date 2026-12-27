@@ -101,6 +101,10 @@ const BOOTSTRAP_TTL_MS = 5 * 60_000
 
 const accountPrefs = new Map<string, GeminiWebAccountPrefs>()
 const activeRuns = new Map<string, ActiveRun>()
+
+export function isGeminiWebAccountBusy(accountId: string): boolean {
+  return activeRuns.has(accountId)
+}
 const knownAccounts = new Set<string>()
 const bootstrapCache = new Map<string, { bootstrap: GeminiWebBootstrap; fetchedAt: number }>()
 const sessionCursors = new Map<string, GeminiWebTurnCursor>()

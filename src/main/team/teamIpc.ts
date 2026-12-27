@@ -9,6 +9,7 @@ import {
   type TeamRoomState
 } from '@shared/teamEngine'
 import { credentials as geminiCredentials, listAccounts as listGeminiAccounts } from '../gemini/geminiStore'
+import { isProductionMemberBusy } from './adapterBusy'
 import {
   createConductorProvider,
   loadConductorSettings,
@@ -115,13 +116,15 @@ export function createDesktopTransport(opts?: {
       unavailableMemberKeys.has(member.botId) ||
       unavailableMemberKeys.has(member.accountId) ||
       unavailableMemberKeys.has(memberAvailabilityKey(member)))
-  const isBusy = opts?.isMemberBusy
+  const isBusy = opts?.isMemberBusy ?? isProductionMemberBusy
 
   return {
     isMemberAvailable(member: TeamMemberInfo): boolean {
       return !isUnavailable(member)
     },
-    ...(isBusy ? { isMemberBusy: isBusy } : {}),
+    isMemberBusy(member: TeamMemberInfo): boolean {
+      return isBusy(member)
+    },
     async dispatchTurn(cmd: TeamExecuteTurnCommand) {
       if (!isMounted()) {
         return { accepted: false, error: 'Desktop renderer team bridge is not mounted' }

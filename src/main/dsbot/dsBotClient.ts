@@ -156,6 +156,22 @@ const activeRelays = new Map<string, DsBotRelayClient>()
 const activeRelayConnects = new Map<string, Promise<DsBotRelayClient>>()
 const activeChannelFeeds = new Map<string, AbortController>()
 const activeTurns = new Map<string, ActiveTurnTracker>()
+
+export function isDsBotMemberBusy(accountId: string, agentId?: string): boolean {
+  const target = agentId ? parseDsBotAgentId(agentId) : undefined
+  for (const turn of activeTurns.values()) {
+    if (turn.accountId !== accountId || turn.done) continue
+    if (
+      target &&
+      turn.agentId !== agentId &&
+      !(turn.targetKind === target.kind && turn.rawTargetId === target.rawId)
+    ) {
+      continue
+    }
+    return true
+  }
+  return false
+}
 const accountBotNameMap = new Map<string, Map<string, string>>()
 const SECRET_SYNC_DEBOUNCE_MS = 80
 const SECRET_PENDING_POLL_MS = 5_000
