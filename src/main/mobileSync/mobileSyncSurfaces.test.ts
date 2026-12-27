@@ -425,6 +425,60 @@ describe('Mobile Sync: Room goal actions + Unified Agent Surfaces endpoints', ()
     }
     expect(validateSurfacesCommandResult(richSurfaces)).toEqual(richSurfaces)
 
+    // 220 KB TSX panel body is preserved whole; >1 MB TSX panel body omits panel cleanly
+    const largePanelBody = `export default () => <Card>${'w'.repeat(220 * 1024)}</Card>`
+    const oversizedPanelBody = `export default () => <Card>${'x'.repeat(1024 * 1024 + 1024)}</Card>`
+    const panelSizeResult = validateSurfacesCommandResult({
+      ...valid,
+      home: [
+        {
+          key: 'hark_home',
+          title: 'Hark Home',
+          provider: 'hark',
+          status: 'ok',
+          items: [
+            {
+              id: 'w_220k',
+              title: 'Water',
+              body: '3 / 8 cups',
+              provider: 'hark',
+              cardKind: 'widget',
+              panel: {
+                cardId: 'w_220k',
+                renderId: 'w_220k:1',
+                body: largePanelBody,
+                app: true,
+                runtimeVersion: 3.1,
+                frameScriptUrl: HARK_PANEL_FRAME_SCRIPT_URL
+              }
+            },
+            {
+              id: 'w_huge',
+              title: 'Huge',
+              body: 'Fallback summary',
+              provider: 'hark',
+              cardKind: 'widget',
+              panel: {
+                cardId: 'w_huge',
+                renderId: 'w_huge:1',
+                body: oversizedPanelBody,
+                app: true,
+                runtimeVersion: 3.1,
+                frameScriptUrl: HARK_PANEL_FRAME_SCRIPT_URL
+              }
+            }
+          ]
+        }
+      ]
+    })
+    expect(panelSizeResult && panelSizeResult.ok ? panelSizeResult.home[0]!.items[0]!.panel?.body : null).toBe(
+      largePanelBody
+    )
+    expect(panelSizeResult && panelSizeResult.ok ? panelSizeResult.home[0]!.items[1]!.panel : null).toBeUndefined()
+    expect(panelSizeResult && panelSizeResult.ok ? panelSizeResult.home[0]!.items[1]!.body : null).toBe(
+      'Fallback summary'
+    )
+
     // Validate file-preview and hark-card-action IPC validators
     expect(
       validateSurfaceFilePreviewCommandResult({

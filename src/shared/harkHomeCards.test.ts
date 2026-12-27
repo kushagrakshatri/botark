@@ -479,7 +479,9 @@ describe('parseHarkHomeCards', () => {
     expect(cards[2]!.widgetHtml).toBeUndefined()
   })
 
-  it('extracts widgetStyleSheet and TSX panel payloads in parseHarkHomeCardsResponse while capping body at 128KB', () => {
+  it('extracts widgetStyleSheet and TSX panel payloads in parseHarkHomeCardsResponse, preserving 220KB bundles whole and omitting >1MB bundles cleanly', () => {
+    expect(HARK_PANEL_BODY_MAX_BYTES).toBe(1024 * 1024)
+    const largeTsx = `export default () => <Card>${'w'.repeat(220 * 1024)}</Card>`
     const oversizedTsx = `export default () => <Card>${'a'.repeat(HARK_PANEL_BODY_MAX_BYTES + 4_096)}</Card>`
     const parsed = parseHarkHomeCardsResponse({
       widgetStyleSheet: {
@@ -506,6 +508,19 @@ describe('parseHarkHomeCards', () => {
           }
         },
         {
+          id: 'card_220kb_panel',
+          kind: 'widget',
+          presentation: {
+            v: 1,
+            requiredRuntimeVersion: 3.1,
+            app: true,
+            header: { title: 'Water' },
+            body: largeTsx,
+            fallback: { title: 'Water', text: '3 / 8 cups' },
+            actions: []
+          }
+        },
+        {
           id: 'card_huge_panel',
           kind: 'widget',
           presentation: {
@@ -524,7 +539,7 @@ describe('parseHarkHomeCards', () => {
       sha: 'abc123sha',
       url: 'https://assets.hark.com/assets/widget-style-abc123.css'
     })
-    expect(parsed.cards).toHaveLength(2)
+    expect(parsed.cards).toHaveLength(3)
     expect(parsed.cards[0]!.widgetHtml).toBeUndefined()
     expect(parsed.cards[0]!.panel).toEqual({
       cardId: 'card_water_app',
@@ -538,9 +553,12 @@ describe('parseHarkHomeCards', () => {
       },
       frameScriptUrl: HARK_PANEL_FRAME_SCRIPT_URL
     })
-    expect(
-      new TextEncoder().encode(parsed.cards[1]!.panel!.body).byteLength
-    ).toBeLessThanOrEqual(HARK_PANEL_BODY_MAX_BYTES)
+    // 220 KB TSX bundle is preserved completely intact (never truncated)
+    expect(parsed.cards[1]!.panel?.body).toBe(largeTsx)
+    expect(parsed.cards[1]!.panel?.body.length).toBe(largeTsx.length)
+    // >1 MB TSX bundle omits panel cleanly so card falls back to fallback.text instead of truncating mid-syntax
+    expect(parsed.cards[2]!.panel).toBeUndefined()
+    expect(parsed.cards[2]!.summary).toBe('Fallback')
 
     // Rejects non-allowlisted stylesheet origins and protocol-relative URLs
     const badOrigin = parseHarkHomeCardsResponse({

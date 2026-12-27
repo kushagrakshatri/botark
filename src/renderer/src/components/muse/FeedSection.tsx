@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { ExternalLink, RefreshCw, Sparkles, ThumbsDown, ThumbsUp, UsersRound } from 'lucide-react'
 import { asObj } from '@shared/parse'
 import { EmptyLine, Section } from '@/components/info/Section'
@@ -13,10 +13,18 @@ import { selectDefaultCollabBots } from '@/rooms/model'
 import { addRoom, submitBrief } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
 
+export interface MuseFeedStat {
+  label: string
+  value: string
+}
+
 export interface MuseFeedUnit {
   id: string
   title: string
   summary?: string
+  kicker?: string
+  emoji?: string
+  stats?: MuseFeedStat[]
   source?: string
   url?: string
   imageUrl?: string
@@ -85,6 +93,8 @@ const ALL_COLLECTION_KEYS = [...DIRECT_UNIT_ARRAY_KEYS, ...GROUPED_COLLECTION_KE
 const WRAPPER_OBJECT_KEYS = ['data', 'result', 'feed', 'payload', 'response'] as const
 const UNIT_SUB_OBJECT_KEYS = ['content', 'payload', 'card', 'data', 'unit', 'item', 'article'] as const
 const TEXT_SPAN_KEYS = [
+  'body_md',
+  'bodyMd',
   'text',
   'value',
   'content',
@@ -500,6 +510,96 @@ function museRpcFailure(raw: unknown): string | undefined {
   return inspect(raw)
 }
 
+const MAX_FEED_STATS = 4
+const MARKDOWN_HTTPS_LINK_RE = /\[[^\]]+\]\((https:\/\/(?:[^\s()]+|\([^\s()]*\))+)\)/i
+const INLINE_MD_TOKEN_RE =
+  /\[([^\]]+)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)|\*\*([^*]+)\*\*|`([^`]+)`/g
+
+function extractStats(sources: readonly Record<string, unknown>[]): MuseFeedStat[] {
+  const out: MuseFeedStat[] = []
+  for (const key of ['stats', 'metrics'] as const) {
+    for (const src of sources) {
+      const raw = src[key]
+      if (!Array.isArray(raw)) continue
+      for (const entry of raw) {
+        if (out.length >= MAX_FEED_STATS) return out
+        const obj = asObj(entry)
+        if (!obj) continue
+        const label = safeText(obj['label'] ?? obj['name'] ?? obj['key'] ?? obj['title'])
+        const value = safeText(obj['value'] ?? obj['val'] ?? obj['text'] ?? obj['amount'] ?? obj['metric'])
+        if (label && value) out.push({ label, value })
+      }
+      if (out.length > 0) return out
+    }
+  }
+  return out
+}
+
+function extractFirstHttpsMarkdownUrl(markdown: string): string {
+  if (!markdown) return ''
+  const match = MARKDOWN_HTTPS_LINK_RE.exec(markdown)
+  if (!match?.[1]) return ''
+  try {
+    const parsed = new URL(match[1])
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return ''
+    return parsed.toString()
+  } catch {
+    return ''
+  }
+}
+
+function renderInlineMarkdown(text: string): ReactNode {
+  const nodes: ReactNode[] = []
+  let lastIndex = 0
+  let tokenIndex = 0
+  INLINE_MD_TOKEN_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = INLINE_MD_TOKEN_RE.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index))
+    }
+    const [, linkLabel, linkHref, boldText, codeText] = match
+    if (linkLabel !== undefined && linkHref !== undefined) {
+      const safeHref = safeUrl(linkHref)
+      if (safeHref) {
+        nodes.push(
+          <a
+            key={`md-link-${tokenIndex++}`}
+            href={safeHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-medium text-ink underline decoration-line underline-offset-2 hover:decoration-ink"
+          >
+            {linkLabel}
+          </a>
+        )
+      } else {
+        nodes.push(linkLabel)
+      }
+    } else if (boldText !== undefined) {
+      nodes.push(
+        <strong key={`md-bold-${tokenIndex++}`} className="font-medium text-ink">
+          {boldText}
+        </strong>
+      )
+    } else if (codeText !== undefined) {
+      nodes.push(
+        <code
+          key={`md-code-${tokenIndex++}`}
+          className="rounded bg-sunken px-1 py-0.5 font-mono text-[11px] text-ink"
+        >
+          {codeText}
+        </code>
+      )
+    }
+    lastIndex = match.index + match[0].length
+  }
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex))
+  }
+  return nodes.length > 0 ? nodes : text
+}
+
 /**
  * Defensively parses Muse `feed.list` payloads across flat, nested (`data`/`result`/`feed`),
  * and grouped (`days[].editions[].units[]`, `sections`/`groups`/`batches`/`days`/`buckets`)
@@ -515,20 +615,23 @@ export function parseMuseFeedResponse(raw: unknown): MuseFeedUnit[] {
 
     const id = pickId(sources, ['id', 'unit_id', 'unitId', 'uuid', 'card_id', 'cardId'])
     const title = pickText(sources, ['title', 'headline', 'heading', 'name', 'subject'])
-    let summary = pickText(sources, [
-      'summary',
-      'body',
-      'blurb',
-      'markdown',
-      'paragraphs',
-      'blocks',
-      'segments',
-      'text',
-      'description',
-      'snippet',
-      'copy',
-      'preview'
-    ])
+    const bodyMd = pickText(sources, ['body_md', 'bodyMd'])
+    let summary =
+      bodyMd ||
+      pickText(sources, [
+        'summary',
+        'body',
+        'blurb',
+        'markdown',
+        'paragraphs',
+        'blocks',
+        'segments',
+        'text',
+        'description',
+        'snippet',
+        'copy',
+        'preview'
+      ])
     if (!summary) {
       for (const src of sources) {
         const rawContent = src['content']
@@ -547,8 +650,11 @@ export function parseMuseFeedResponse(raw: unknown): MuseFeedUnit[] {
     if (!resolvedTitle || seen.has(resolvedId)) continue
     seen.add(resolvedId)
 
-    const source = extractSourceLabel(sources) || context.editionTitle || context.localDate || ''
-    const url = pickUrl(sources, [
+    const emoji = pickText(sources, ['emoji', 'icon_emoji', 'iconEmoji'])
+    const kicker = pickText(sources, ['kicker', 'category'])
+    const source = extractSourceLabel(sources) || context.editionTitle || context.localDate || kicker || ''
+    const stats = extractStats(sources)
+    const directUrl = pickUrl(sources, [
       'url',
       'link',
       'source_url',
@@ -563,6 +669,7 @@ export function parseMuseFeedResponse(raw: unknown): MuseFeedUnit[] {
       'action',
       'actions'
     ])
+    const url = directUrl || extractFirstHttpsMarkdownUrl(bodyMd || summary)
     const imageUrl = pickUrl(sources, [
       'image_url',
       'imageUrl',
@@ -583,6 +690,9 @@ export function parseMuseFeedResponse(raw: unknown): MuseFeedUnit[] {
       id: resolvedId,
       title: resolvedTitle,
       ...(summary && summary !== resolvedTitle ? { summary } : {}),
+      ...(kicker ? { kicker } : {}),
+      ...(emoji ? { emoji } : {}),
+      ...(stats.length > 0 ? { stats } : {}),
       ...(source ? { source } : {}),
       ...(url ? { url } : {}),
       ...(imageUrl ? { imageUrl } : {}),
@@ -814,11 +924,27 @@ export function FeedSection({ accountId, botId }: { accountId: string; botId?: s
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
-                      <p className="text-[13px] leading-5 font-medium text-ink">{unit.title}</p>
-                      {unit.source && (
-                        <span className="mt-0.5 inline-block rounded-full bg-sunken px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary">
-                          {unit.source}
-                        </span>
+                      <p className="text-[13px] leading-5 font-medium text-ink">
+                        {unit.emoji && (
+                          <span className="mr-1.5 inline-block" aria-hidden>
+                            {unit.emoji}
+                          </span>
+                        )}
+                        {unit.title}
+                      </p>
+                      {(unit.kicker || unit.source) && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1">
+                          {unit.kicker && (
+                            <span className="inline-block rounded-full bg-sunken px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary">
+                              {unit.kicker}
+                            </span>
+                          )}
+                          {unit.source && unit.source.toLowerCase() !== unit.kicker?.toLowerCase() && (
+                            <span className="inline-block rounded-full bg-sunken px-2 py-0.5 text-[10.5px] font-medium text-ink-muted">
+                              {unit.source}
+                            </span>
+                          )}
+                        </div>
                       )}
                     </div>
                     {unit.url && /^https?:\/\//i.test(unit.url) && (
@@ -835,9 +961,23 @@ export function FeedSection({ accountId, botId }: { accountId: string; botId?: s
                   </div>
 
                   {unit.summary && (
-                    <p className="line-clamp-3 text-[12px] leading-[18px] text-ink-secondary">
-                      {unit.summary}
+                    <p className="line-clamp-4 text-[12px] leading-[18px] text-ink-secondary">
+                      {renderInlineMarkdown(unit.summary)}
                     </p>
+                  )}
+
+                  {unit.stats && unit.stats.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {unit.stats.map((stat, idx) => (
+                        <span
+                          key={`${stat.label}-${idx}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-line bg-sunken/70 px-1.5 py-0.5 text-[10.5px] text-ink-secondary"
+                        >
+                          <span className="text-ink-muted">{stat.label}:</span>
+                          <span className="font-medium text-ink">{stat.value}</span>
+                        </span>
+                      ))}
+                    </div>
                   )}
 
                   <div className="mt-1 flex flex-wrap items-center gap-1.5">

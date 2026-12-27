@@ -2,7 +2,7 @@ import type { HarkProject } from './harkProjects'
 import { asObj, str } from './parse'
 
 export const HARK_WIDGET_HTML_MAX_BYTES = 32 * 1024
-export const HARK_PANEL_BODY_MAX_BYTES = 128 * 1024
+export const HARK_PANEL_BODY_MAX_BYTES = 1024 * 1024
 export const HARK_PANEL_FRAME_SCRIPT_URL = 'https://assets.hark.com/assets/panel-frame-4fa3377066d0.js'
 
 const MAX_HARK_CARD_ACTIONS = 8
@@ -497,8 +497,7 @@ export function parseHarkHomeCardsResponse(raw: unknown): ParsedHarkHomeCardsRes
         typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 0 ? rawTs : undefined
 
       let panel: HarkPanelPayload | undefined
-      if (isV1 && rawBody) {
-        const panelBody = capUtf8String(rawBody, HARK_PANEL_BODY_MAX_BYTES).value
+      if (isV1 && rawBody && utf8Encoder.encode(rawBody).byteLength <= HARK_PANEL_BODY_MAX_BYTES) {
         const rawRuntime = widgetSource['requiredRuntimeVersion'] ?? payload['requiredRuntimeVersion']
         const runtimeVersion =
           typeof rawRuntime === 'number' && Number.isFinite(rawRuntime) && rawRuntime > 0
@@ -519,7 +518,7 @@ export function parseHarkHomeCardsResponse(raw: unknown): ParsedHarkHomeCardsRes
         panel = {
           cardId: id,
           renderId,
-          body: panelBody,
+          body: rawBody,
           app: isApp,
           runtimeVersion,
           ...(cardStyleSheet ? { styleSheet: cardStyleSheet } : {}),

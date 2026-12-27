@@ -342,7 +342,10 @@ function validateSurfacePanel(raw: unknown): MobileHarkPanelPayload | undefined 
   if (!cardId || !renderId || !rawBody || runtimeVersion === undefined || !frameScriptUrl) {
     return undefined
   }
-  const body = capUtf8String(rawBody, MOBILE_SURFACE_PANEL_BODY_MAX_BYTES).value
+  if (Buffer.byteLength(rawBody, 'utf8') > MOBILE_SURFACE_PANEL_BODY_MAX_BYTES) {
+    return undefined
+  }
+  const body = rawBody
   let styleSheet: MobileHarkPanelPayload['styleSheet']
   if (r['styleSheet'] && typeof r['styleSheet'] === 'object' && !Array.isArray(r['styleSheet'])) {
     const ss = r['styleSheet'] as Record<string, unknown>

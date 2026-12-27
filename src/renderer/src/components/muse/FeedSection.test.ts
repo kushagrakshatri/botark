@@ -311,4 +311,85 @@ describe('parseMuseFeedResponse', () => {
       }
     ])
   })
+
+  it('parses exact live Muse unit0 shape with body_md, kicker, emoji, stats (capped at 4), and inline HTTPS markdown URL extraction', () => {
+    const raw = {
+      days: [
+        {
+          local_date: '2026-12-26',
+          editions: [
+            {
+              kind: 'morning',
+              title: 'Morning Briefing',
+              generated_at_ms: 1798300800000,
+              units: [
+                {
+                  unit_id: '11111111-2222-3333-4444-555555555555',
+                  kicker: 'AI DEVELOPER TOOLS',
+                  title: 'Local Agent Runtimes Cross 100k Weekly Active Developers',
+                  body_md:
+                    'New telemetry from [OpenBench](https://openbench.example.com/report/2026) and [GitHub](https://github.com/openbench) shows **local-first agent workspaces** grew 3.4x this quarter with sub-second tool dispatch.',
+                  category: 'Developer Tools',
+                  stats: [
+                    { label: 'Growth', value: '+240% QoQ' },
+                    { label: 'Latency', value: '82 ms' },
+                    { label: 'Stars', value: '48.2k' },
+                    { label: 'License', value: 'Apache-2.0' },
+                    { label: 'Ignored Fifth', value: '999' }
+                  ],
+                  why_did_i_see_this: 'Matches your saved feed prompt on AI developer tools and local agents.',
+                  emoji: '⚡',
+                  attachment: {
+                    kind: 'hero_image',
+                    hero_image_url: '/api/v1/feed/media/hero-12345.webp'
+                  },
+                  created_at_ms: 1798301000000
+                },
+                {
+                  unit_id: 'unit_camel_body_md',
+                  title: 'Category Fallback & Unsafe Link Guard',
+                  bodyMd:
+                    'Skips [unsafe](javascript:alert(1)) and falls back to [secure docs](https://docs.example.com/guide_(v2)).',
+                  category: 'Hardware',
+                  stats: [{ label: 'Price', value: '$999' }]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+
+    const units = parseMuseFeedResponse(raw)
+    expect(units).toEqual([
+      {
+        id: '11111111-2222-3333-4444-555555555555',
+        title: 'Local Agent Runtimes Cross 100k Weekly Active Developers',
+        summary:
+          'New telemetry from [OpenBench](https://openbench.example.com/report/2026) and [GitHub](https://github.com/openbench) shows **local-first agent workspaces** grew 3.4x this quarter with sub-second tool dispatch.',
+        kicker: 'AI DEVELOPER TOOLS',
+        emoji: '⚡',
+        stats: [
+          { label: 'Growth', value: '+240% QoQ' },
+          { label: 'Latency', value: '82 ms' },
+          { label: 'Stars', value: '48.2k' },
+          { label: 'License', value: 'Apache-2.0' }
+        ],
+        source: 'Developer Tools',
+        url: 'https://openbench.example.com/report/2026',
+        updatedAtMs: 1798301000000
+      },
+      {
+        id: 'unit_camel_body_md',
+        title: 'Category Fallback & Unsafe Link Guard',
+        summary:
+          'Skips [unsafe](javascript:alert(1)) and falls back to [secure docs](https://docs.example.com/guide_(v2)).',
+        kicker: 'Hardware',
+        stats: [{ label: 'Price', value: '$999' }],
+        source: 'Hardware',
+        url: 'https://docs.example.com/guide_(v2)',
+        updatedAtMs: 1798300800000
+      }
+    ])
+  })
 })

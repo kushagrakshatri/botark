@@ -1139,6 +1139,19 @@ describe('mobileSurfaces', () => {
                 media_handle: 'mh_1',
                 reaction: 'like',
                 updated_at: AT
+              },
+              {
+                unit_id: 'u_live',
+                kicker: 'HARDWARE DEALS',
+                title: 'M5 MacBook Air hits record low',
+                body_md: 'See full specs at [Apple Store](https://apple.example.com/macbook-air) before Friday.',
+                category: 'Apple',
+                emoji: '💻',
+                stats: [
+                  { label: 'Price', value: '$899' },
+                  { label: 'Savings', value: '$200' }
+                ],
+                created_at_ms: AT + 1000
               }
             ]
           }
@@ -1197,6 +1210,22 @@ describe('mobileSurfaces', () => {
           source: 'ArXiv',
           mediaHandle: 'mh_1',
           reaction: 'like',
+          prompt: 'Focus on AI systems and developer tools'
+        }
+      }),
+      expect.objectContaining({
+        id: 'u_live',
+        title: '💻 M5 MacBook Air hits record low',
+        subtitle: 'HARDWARE DEALS · Apple · Price: $899 · Savings: $200',
+        badge: 'HARDWARE DEALS',
+        body: 'See full specs at [Apple Store](https://apple.example.com/macbook-air) before Friday.',
+        url: 'https://apple.example.com/macbook-air',
+        cardKind: 'feed_unit',
+        provider: 'muse',
+        actionKind: 'open_url',
+        feedMeta: {
+          unitId: 'u_live',
+          source: 'Apple',
           prompt: 'Focus on AI systems and developer tools'
         }
       })

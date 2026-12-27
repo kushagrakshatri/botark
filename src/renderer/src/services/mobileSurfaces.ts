@@ -1171,16 +1171,33 @@ async function fetchMuseFeedItems(
   const feedPrompt = cleanOptionalText(parseMuseFeedPrompt(promptRaw), MAX_BODY_CHARS)
 
   const items: MobileSurfaceItem[] = units.map((unit): MobileSurfaceItem => {
-    const title = cleanText(unit.title, MAX_TITLE_CHARS) || unit.id
+    const rawTitle = unit.emoji ? `${unit.emoji} ${unit.title}` : unit.title
+    const title = cleanText(rawTitle, MAX_TITLE_CHARS) || unit.id
+    const kicker = cleanOptionalText(unit.kicker, MAX_BADGE_CHARS)
     const source = cleanOptionalText(unit.source, MAX_BADGE_CHARS)
+    const badge = kicker ?? source
+    const statsText =
+      unit.stats && unit.stats.length > 0
+        ? unit.stats
+            .map((stat) => `${stat.label}: ${stat.value}`)
+            .join(' · ')
+        : ''
+    const subtitleParts = [
+      kicker,
+      source && source.toLowerCase() !== kicker?.toLowerCase() ? source : undefined,
+      statsText || undefined
+    ].filter((part): part is string => Boolean(part))
+    const subtitle = cleanOptionalText(subtitleParts.join(' · '), MAX_SUBTITLE_CHARS)
     const body = cleanOptionalText(unit.summary, MAX_BODY_CHARS)
     const url = sanitizePublicUrl(unit.url)
     const reaction = cleanOptionalText(unit.reaction, MAX_STATUS_CHARS)
     const mediaHandle = cleanOptionalText(unit.mediaHandle, 256)
+    const metaSource = source ?? kicker
     return {
       id: cleanText(unit.id, 128),
       title,
-      ...(source ? { subtitle: source, badge: source } : {}),
+      ...(subtitle ? { subtitle } : {}),
+      ...(badge ? { badge } : {}),
       ...(body ? { body } : {}),
       ...(reaction ? { status: reaction } : {}),
       ...(url ? { url } : {}),
@@ -1192,7 +1209,7 @@ async function fetchMuseFeedItems(
       actionKind: url ? 'open_url' : 'open_bot',
       feedMeta: {
         unitId: cleanText(unit.id, 128),
-        ...(source ? { source } : {}),
+        ...(metaSource ? { source: metaSource } : {}),
         ...(mediaHandle ? { mediaHandle } : {}),
         ...(reaction ? { reaction } : {}),
         ...(feedPrompt ? { prompt: feedPrompt } : {})
