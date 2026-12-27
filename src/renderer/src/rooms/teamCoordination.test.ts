@@ -43,6 +43,11 @@ describe('classifyTeamBrief', () => {
     ['working in background?', 'quick'],
     ["so what's the decision here? i think I have credits I mean that's the reason I got the phone", 'quick'],
     ['why did you get stuc', 'quick'],
+    ["but that's exactly I want y'all to do : find a hack/strategize how to go about this", 'followup'],
+    ['fix it, refer to the chats i have had so far and fix the gaps', 'followup'],
+    ['[NEW TASK] fix this other app', 'full'],
+    ['what should I have for lunch?', 'full'],
+    ['actually, what should we have for lunch?', 'full'],
     ['anything else to improve? specifically in terms of collaboration?', 'full'],
     ['what do you all think about the platform?', 'full'],
     ['yes, everyone weigh in', 'full']
@@ -78,8 +83,8 @@ describe('pickRoutedResponder', () => {
     expect(pickRoutedResponder('quick', [hark, dot, grok], b, messages)).toBe(hark)
   })
 
-  it('skips members that are offline', () => {
-    expect(pickRoutedResponder('continue', [hark, grok], board({ leadBotId: 'bot_dot' }), messages)).toBe(grok)
+  it('does not move approval to another member when prior lead is offline', () => {
+    expect(pickRoutedResponder('continue', [hark, grok], board({ leadBotId: 'bot_dot' }), messages)).toBeUndefined()
   })
 })
 

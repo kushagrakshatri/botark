@@ -2785,7 +2785,10 @@ async function runTeamModeBrief(
   const mentionedHealthy = mentioned.filter((m) => healthyIds.has(m.botId))
 
   // Short go-aheads and status questions on an ongoing task go to one member, not a full kickoff.
-  const briefKind = mentioned.length === 0 ? classifyTeamBrief(text, Boolean(priorBoard)) : 'full'
+  const directMentionPrefix = mentionedHealthy.length === 1 && mentioned.length === 1 && text.trimStart().startsWith('@' + mentionedHealthy[0]!.name)
+    ? text.trimStart().slice(mentionedHealthy[0]!.name.length + 1).replace(/^[\s,:]+/, '')
+    : text
+  const briefKind = classifyTeamBrief(directMentionPrefix, priorBoard)
   const routed = briefKind === 'full'
     ? undefined
     : pickRoutedResponder(
@@ -2798,12 +2801,26 @@ async function runTeamModeBrief(
       )
 
   // Case A: User explicitly @mentions exactly one healthy member, or a routed follow-up -> one Lead.
-  const directLead = mentioned.length === 1 && mentionedHealthy.length === 1 ? mentionedHealthy[0] : routed
+  const directLead = briefKind === 'continue' && priorBoard?.leadBotId
+    ? routed
+    : mentioned.length === 1 && mentionedHealthy.length === 1
+      ? mentionedHealthy[0]
+      : routed
+  // An unavailable owner cannot implicitly transfer an approval to another agent.
+  if (briefKind === 'continue' && priorBoard?.leadBotId && (!directLead || (mentioned.length > 0 && !mentioned.some((member) => member.botId === priorBoard.leadBotId)))) {
+    update(id, (r) => ({ ...r, board: { ...priorBoard, checkpoint: { kind: 'needs_user', at: Date.now(), reasons: ['The agent owning the proposed action is unavailable; no action was dispatched.'] } } }))
+    return
+  }
   if (directLead) {
     const lead = directLead
+    if (briefKind !== 'full' && priorBoard?.items.some((item) => item.ownerBotId === lead.botId && item.status === 'background')) {
+      update(id, (r) => ({ ...r, board: { ...priorBoard, leadBotId: lead.botId,
+        checkpoint: { kind: 'checkpoint', at: Date.now(), reasons: ['The lead is still working; your follow-up will be included when it returns.'], resumeRound: 0 } } }))
+      return
+    }
     // A routed follow-up continues the same goal: keep its task id (so its artifacts stay in scope),
     // its brief, decisions and open questions, instead of turning "yup go ahead" into the new goal.
-    if (routed && priorBoard) {
+    if (briefKind !== 'full' && priorBoard) {
       // Keep the task's items, including background work still waiting for its correlated reply;
       // refresh only the offline/skipped markers.
       const keptItems = priorBoard.items.filter((item) => item.status !== 'skipped')
@@ -2825,7 +2842,7 @@ async function runTeamModeBrief(
         summary: routed
           ? briefKind === 'continue'
             ? 'Continuing the task (routed go-ahead)'
-            : 'Answering status question (routed)'
+            : briefKind === 'followup' ? 'Continuing the same goal (follow-up)' : 'Answering status question (routed)'
           : 'Elected Lead (direct @mention)',
         status: 'running',
         updatedAt: now
@@ -2840,15 +2857,26 @@ async function runTeamModeBrief(
     await runTeamLeadLoop(id, run, {
       initialLeadBotId: lead.botId,
       initialTrigger: message,
-      startWave: 1,
+      startWave: initialBoard.wave,
       startRound: 0,
       timeouts
     })
     return
   }
 
-  // Case B: 0 mentions or multiple mentions -> Parallel Wave 1 Kickoff, then elect Lead.
-  const kickoffParticipants = mentionedHealthy.length >= 2 ? mentionedHealthy : healthyMembers
+  // A substantive follow-up with unavailable lead keeps the old goal. Re-elect only
+  // from members who are not carrying a background attempt, rather than reissuing it.
+  if (briefKind !== 'full' && priorBoard) {
+    initialBoard = { ...initialBoard, taskId: priorBoard.taskId, brief: priorBoard.brief,
+      decisions: priorBoard.decisions, openQuestions: priorBoard.openQuestions,
+      items: priorBoard.items, wave: priorBoard.wave + 1 }
+  }
+  const kickoffParticipants = (mentionedHealthy.length >= 2 ? mentionedHealthy : healthyMembers)
+    .filter((member) => !initialBoard.items.some((item) => item.ownerBotId === member.botId && item.status === 'background'))
+  if (!kickoffParticipants.length) {
+    update(id, (r) => ({ ...r, board: { ...initialBoard, checkpoint: { kind: 'checkpoint', at: Date.now(), reasons: ['All available members have pending background work.'] } } }))
+    return
+  }
   for (const member of kickoffParticipants) {
     initialBoard = upsertBoardItem(initialBoard, {
       ownerBotId: member.botId,
@@ -2897,7 +2925,7 @@ async function runTeamModeBrief(
   const eligibleIds = kickoffParticipants
     .filter((m) => !hardFailedIds.has(m.botId))
     .map((m) => m.botId)
-  const leadCandidates = eligibleIds.length > 0 ? eligibleIds : healthyMembers.map((m) => m.botId)
+  const leadCandidates = eligibleIds.length > 0 ? eligibleIds : kickoffParticipants.map((m) => m.botId)
   const electedLead = electTaskLead(latest.members, pitches, leadCandidates, latest.leadHistory)
   if (!electedLead) return
 

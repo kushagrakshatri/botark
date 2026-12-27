@@ -8,7 +8,7 @@ import type { RoomBoard, RoomBoardClaim, RoomMember, RoomMessage } from './model
  *   before either claim is recorded. A pre-action lease tool is the follow-up.
  */
 
-export type TeamBriefKind = 'continue' | 'quick' | 'full'
+export type TeamBriefKind = 'continue' | 'quick' | 'followup' | 'full'
 
 /** Claims older than this are dropped when a new brief starts. */
 export const CLAIM_TTL_MS = 2 * 60 * 60 * 1000
@@ -30,15 +30,35 @@ function wordCount(text: string): number {
  * Short go-aheads continue the previous task; short status questions get one answer.
  * Only applies when the room already has a task in progress or just finished.
  */
-export function classifyTeamBrief(text: string, hasPriorBoard: boolean): TeamBriefKind {
-  if (!hasPriorBoard) return 'full'
+const FRESH_GOAL_RE = /^(?:\[NEW TASK\]|\[NEW GOAL\]|(?:new|different|unrelated|separate) (?:task|goal|topic|question)|(?:switch|change) (?:topics?|subjects?)|(?:start|move on to) (?:a |another )?(?:new|different|unrelated) (?:task|goal|topic))/i
+const REFERENTIAL_RE = /\b(?:that(?:'s| is) (?:what|exactly|why)|(?:this|that|the same|previous|earlier|last) (?:task|goal|discussion|conversation|answer|proposal|plan|decision|approach|issue|problem|gap|step)|(?:fix|resolve|retry|finish|implement|continue|revisit|do|check|explain|clarify|verify|correct) (?:it|that|this|those|the same)|(?:as|like) (?:you|we) (?:said|discussed|agreed|planned)|(?:refer|look|go) (?:back|to) (?:the |our |my )?(?:earlier|previous|last|chats?|conversation)|(?:why|how) did (?:you|we) (?:get|stop|miss|forget))\b/i
+const STATUS_PREFIX_RE = /^(?:so[ ,]+)?what(?:'s| is) (?:the|our) (?:decision|conclusion|next step)\b|^why did (?:you|we|the team) get stu(?:ck|c)\b/i
+const TOPIC_STOP = new Set('about actually after also and any are been before but can could did does doing for from get got have here how into just less like make more much now only other our please should some than that the their them then there these they thing things this those through too use want was were what when where which who why will with would you your'.split(' '))
+function topicTerms(text: string): Set<string> {
+  return new Set((text.toLowerCase().match(/[a-z0-9][a-z0-9-]{2,}/g) ?? []).filter((term) => !TOPIC_STOP.has(term)))
+}
+/** Route explicit continuations and context-dependent corrections, while keeping unrelated
+ * requests and explicit fresh goals separate. Topic overlap is conservative: two
+ * distinctive words or an exact quoted entity are needed, and only while the goal is open.
+ * This is deterministic routing, not action authorization. */
+export function classifyTeamBrief(text: string, prior: boolean | RoomBoard | undefined): TeamBriefKind {
+  if (!prior) return 'full'
   const trimmed = text.trim()
-  if (!trimmed || WHOLE_TEAM_RE.test(trimmed)) return 'full'
+  if (!trimmed || FRESH_GOAL_RE.test(trimmed)) return 'full'
   const words = wordCount(trimmed)
-  if (/^(?:so[ ,]+)?what(?:'s| is) (?:the|our) (?:decision|conclusion|next step)\b/i.test(trimmed) || /^why did (?:you|we|the team) get stu(?:ck|c)\b/i.test(trimmed)) return 'quick'
-  if (words <= 8 && CONTINUE_RE.test(trimmed) && !trimmed.endsWith('?')) return 'continue'
+  const referential = REFERENTIAL_RE.test(trimmed)
+  const wholeTeam = WHOLE_TEAM_RE.test(trimmed)
+  if (!wholeTeam && (STATUS_PREFIX_RE.test(trimmed))) return 'quick'
+  if (!wholeTeam && words <= 8 && CONTINUE_RE.test(trimmed) && !trimmed.endsWith('?')) return 'continue'
   const asksSomething = trimmed.endsWith('?') || /^(?:where|is|are|did|has|have|was|any)\b/i.test(trimmed)
-  if (words <= 10 && asksSomething && QUICK_STATUS_RE.test(trimmed)) return 'quick'
+  if (!wholeTeam && words <= 10 && asksSomething && QUICK_STATUS_RE.test(trimmed)) return 'quick'
+  if (referential) return 'followup'
+  if (typeof prior === 'object' && prior.phase !== 'done') {
+    const terms = topicTerms(trimmed)
+    const previousTerms = topicTerms(prior.brief)
+    const shared = [...terms].filter((term) => previousTerms.has(term))
+    if (shared.length >= 2) return 'followup'
+  }
   return 'full'
 }
 
@@ -85,7 +105,7 @@ export function pickRoutedResponder(
   const picked = pickByRecency(kind, healthy, priorBoard, messages)
   // A go-ahead authorizes whoever proposed the action; it never moves to someone else. Capability
   // evidence (past GitHub work = familiarity, not proof of write access) only steers status questions.
-  if (kind !== 'quick' || !evidence || !picked) return picked
+  if (kind !== 'quick' || priorBoard?.checkpoint?.kind === 'needs_user' || !evidence || !picked) return picked
   const need = requiredCapability(briefText)
   if (!need || evidence.get(picked.botId)?.has(need)) return picked
   const capable = healthy.find((m) => evidence.get(m.botId)?.has(need))
@@ -107,7 +127,8 @@ function pickByRecency(
     return undefined
   }
   const priorLead = priorBoard?.leadBotId ? byId.get(priorBoard.leadBotId) : undefined
-  if (kind === 'continue') return priorLead ?? lastSpeaker()
+  if (kind === 'continue' || kind === 'followup') return priorBoard?.leadBotId ? priorLead : lastSpeaker()
+  if (priorBoard?.checkpoint?.kind === 'needs_user') return priorLead
   const recentFinisher = [...(priorBoard?.items ?? [])]
     .filter((item) => item.status === 'done' && byId.has(item.ownerBotId))
     .sort((a, b) => b.updatedAt - a.updatedAt)[0]

@@ -323,6 +323,35 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(new Set(called)).toEqual(new Set(['bot_dot', 'bot_muse', 'bot_hark']))
   })
 
+  it('keeps substantive correction in the same goal, but starts unmistakably unrelated and explicit new tasks', async () => {
+    const roster = makeRoster().slice(0, 3)
+    const called: string[] = []
+    setupTeamRoom({ roster, handler: async (member) => {
+      called.push(member.botId)
+      return '[FINAL]\n[DECISION] Preserve remaining credits.'
+    }})
+    await submitBrief('room_team', '@Dot compare phone upgrade offers')
+    const taskId = useRooms.getState().rooms[0]!.board!.taskId
+    for (const followup of [
+      "but that's exactly I want y'all to do: find a better strategy",
+      "so what's the decision here? i think I have credits",
+      '@Dot fix it, refer to the previous chats',
+    ]) {
+      called.length = 0
+      await submitBrief('room_team', followup)
+      const board = useRooms.getState().rooms[0]!.board!
+      expect(board.taskId).toBe(taskId)
+      expect(board.brief).toBe('@Dot compare phone upgrade offers')
+      expect(board.decisions).toContain('Preserve remaining credits.')
+      expect(called).toEqual(['bot_dot'])
+    }
+    await submitBrief('room_team', 'what should I have for lunch?')
+    const lunchTaskId = useRooms.getState().rooms[0]!.board!.taskId
+    expect(lunchTaskId).not.toBe(taskId)
+    await submitBrief('room_team', '[NEW TASK] compare a different phone upgrade')
+    expect(useRooms.getState().rooms[0]!.board!.taskId).not.toBe(lunchTaskId)
+  })
+
   it('dispatches 3 peers concurrently from Elected Lead and returns control to Lead ONLY ONCE after all 3 settle', async () => {
     const roster = makeRoster() // Dot, Muse, Hark, Hermes
     const peerGates = {
