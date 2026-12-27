@@ -13,9 +13,17 @@ import {
   type RoomTaskSnapshot,
   type RoomTaskState
 } from '@/workspace/roomTasks'
-import type { CollabRoom, RoomBoardItemStatus, RoomBoardPhase, RoomMember } from './model'
+import type { CollabRoom, RoomBoardItem, RoomBoardPhase, RoomMember } from './model'
 import { focusRoomMessage } from './roomFocus'
-import { continueRoomGoal, markRoomGoalDone, setRoomTaskLead, useRooms } from './roomStore'
+import {
+  continueRoomGoal,
+  markRoomGoalDone,
+  resolveRoomPendingApproval,
+  retryRoomBoardMember,
+  setRoomTaskLead,
+  skipRoomBoardMemberAndResume,
+  useRooms
+} from './roomStore'
 
 export const MAX_VISIBLE_ROOM_TASKS = 8
 
@@ -261,8 +269,20 @@ function teamPhaseLabel(phase: RoomBoardPhase): string {
   }
 }
 
-function teamStatusChip(status: RoomBoardItemStatus): { label: string; className: string } {
-  switch (status) {
+function teamStatusChip(item: RoomBoardItem): { label: string; className: string } {
+  if (item.timedOut) {
+    return {
+      label: desktopCopy('已超时', 'Timed out'),
+      className: 'bg-status-error/10 text-status-error'
+    }
+  }
+  if (item.passed) {
+    return {
+      label: desktopCopy('已跳过', 'Passed'),
+      className: 'bg-sunken text-ink-secondary'
+    }
+  }
+  switch (item.status) {
     case 'running':
       return {
         label: desktopCopy('运行中', 'running'),
@@ -431,12 +451,104 @@ function TeamBoardStrip({ room }: { room: CollabRoom }) {
           </label>
         </div>
 
+        {board?.pendingApproval && (
+          <div
+            data-testid="team-board-approval-card"
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[12px]"
+          >
+            <div className="min-w-0 flex-1 text-ink">
+              <span className="font-semibold text-amber-700 dark:text-amber-300">
+                {desktopCopy('等你决定 · {0}', 'Waiting on you · {0}', [board.pendingApproval.ownerName])}:
+              </span>{' '}
+              <span className="break-words">{board.pendingApproval.summary}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {board.pendingApproval.options?.map((option, idx) => (
+                <button
+                  key={`${option}-${idx}`}
+                  type="button"
+                  onClick={() => {
+                    void resolveRoomPendingApproval(room.id, {
+                      approvalId: board.pendingApproval!.id,
+                      approved: true,
+                      option
+                    })
+                  }}
+                  className="inline-flex items-center rounded-full border border-accent-600/30 bg-accent-50 px-2.5 py-0.5 text-[11px] font-medium text-accent-600 transition-colors hover:bg-accent-100"
+                >
+                  {option}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => {
+                  void resolveRoomPendingApproval(room.id, {
+                    approvalId: board.pendingApproval!.id,
+                    approved: true
+                  })
+                }}
+                className="inline-flex items-center rounded-full bg-accent-600 px-2.5 py-0.5 text-[11px] font-medium text-white transition-colors hover:bg-accent-700"
+              >
+                {board.pendingApproval.actionLabel || desktopCopy('批准', 'Approve')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void resolveRoomPendingApproval(room.id, {
+                    approvalId: board.pendingApproval!.id,
+                    approved: false
+                  })
+                }}
+                className="inline-flex items-center rounded-full border border-line bg-main px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+              >
+                {desktopCopy('拒绝', 'Deny')}
+              </button>
+            </div>
+          </div>
+        )}
+
         {!collapsed && board && (
           <div className="space-y-2 border-t border-line px-3 py-2">
+            {board.lastDispatch && (
+              <div
+                data-testid="team-board-dispatch-receipt"
+                className={`truncate text-[11.5px] ${
+                  board.lastDispatch.dispatched.length === 0
+                    ? 'font-medium text-amber-700 dark:text-amber-300'
+                    : 'text-ink-secondary'
+                }`}
+              >
+                {board.lastDispatch.dispatched.length > 0
+                  ? desktopCopy('第 {0} 波已调度：{1}', 'Wave {0} called: {1}', [
+                      board.lastDispatch.wave,
+                      board.lastDispatch.dispatched.map((d) => d.name).join(', ')
+                    ])
+                  : desktopCopy('第 {0} 波：未触达任何成员', 'Wave {0}: 0 peers reached', [
+                      board.lastDispatch.wave
+                    ])}
+                {board.lastDispatch.skipped.length > 0 && (
+                  <span>
+                    {' · '}
+                    {desktopCopy('已跳过：{0}', 'Skipped: {0}', [
+                      board.lastDispatch.skipped.map((s) => `${s.name} (${s.reason})`).join(', ')
+                    ])}
+                  </span>
+                )}
+                {board.lastDispatch.unresolved && board.lastDispatch.unresolved.length > 0 && (
+                  <span>
+                    {' · '}
+                    {desktopCopy('未解析：{0}', 'Unresolved: {0}', [
+                      board.lastDispatch.unresolved.join(', ')
+                    ])}
+                  </span>
+                )}
+              </div>
+            )}
+
             {board.items.length > 0 && (
               <div className="flex flex-wrap gap-1.5" aria-label={desktopCopy('成员任务状态', 'Member task statuses')}>
                 {board.items.map((item) => {
-                  const chip = teamStatusChip(item.status)
+                  const chip = teamStatusChip(item)
                   return (
                     <span
                       key={item.id}
@@ -449,6 +561,42 @@ function TeamBoardStrip({ room }: { room: CollabRoom }) {
                       </span>
                       {item.summary && (
                         <span className="max-w-[200px] truncate text-ink-muted">{item.summary}</span>
+                      )}
+                      {item.status === 'failed' && (
+                        <>
+                          <button
+                            type="button"
+                            data-testid="retry-peer-btn"
+                            onClick={() => {
+                              void retryRoomBoardMember(room.id, item.ownerBotId)
+                            }}
+                            className="inline-flex items-center rounded-full bg-accent-50 px-1.5 py-0.2 text-[10.5px] font-medium text-accent-600 transition-colors hover:bg-accent-100"
+                          >
+                            {desktopCopy('重试', 'Retry')}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="skip-peer-btn"
+                            onClick={() => {
+                              void skipRoomBoardMemberAndResume(room.id, item.ownerBotId)
+                            }}
+                            className="inline-flex items-center rounded-full border border-line bg-surface px-1.5 py-0.2 text-[10.5px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+                          >
+                            {desktopCopy('跳过', 'Skip')}
+                          </button>
+                        </>
+                      )}
+                      {item.status === 'background' && (
+                        <button
+                          type="button"
+                          data-testid="skip-peer-btn"
+                          onClick={() => {
+                            void skipRoomBoardMemberAndResume(room.id, item.ownerBotId)
+                          }}
+                          className="inline-flex items-center rounded-full border border-line bg-surface px-1.5 py-0.2 text-[10.5px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+                        >
+                          {desktopCopy('跳过', 'Skip')}
+                        </button>
                       )}
                     </span>
                   )

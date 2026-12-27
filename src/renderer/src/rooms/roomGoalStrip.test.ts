@@ -273,4 +273,119 @@ describe('RoomTaskStateBadge and RoomGoalStrip', () => {
     expect(html).toContain('Think out loud without mentions')
     expect(html).not.toContain('Task checklist')
   })
+
+  it('renders Team Board scoped approval card, dispatch receipt, Timed out / Passed badges, and Retry / Skip buttons', () => {
+    const teamRoom = room({
+      id: 'room-team-ui',
+      mode: 'team',
+      members: [member('dot', 'Dot'), member('muse', 'Muse'), member('hark', 'Hark')],
+      board: {
+        taskId: 'task-1',
+        brief: 'Ship Phase 2 UI',
+        leadBotId: 'dot',
+        phase: 'executing',
+        wave: 2,
+        items: [
+          {
+            id: 'i-dot',
+            ownerBotId: 'dot',
+            ownerName: 'Dot',
+            summary: 'Coordinating',
+            status: 'done',
+            updatedAt: 100
+          },
+          {
+            id: 'i-hark',
+            ownerBotId: 'hark',
+            ownerName: 'Hark',
+            summary: 'Timed out in background (no reply received)',
+            status: 'failed',
+            timedOut: true,
+            updatedAt: 101
+          },
+          {
+            id: 'i-muse',
+            ownerBotId: 'muse',
+            ownerName: 'Muse',
+            summary: 'Passed: No billing access',
+            status: 'skipped',
+            passed: true,
+            updatedAt: 102
+          },
+          {
+            id: 'i-bg',
+            ownerBotId: 'grok',
+            ownerName: 'Grok',
+            summary: 'Working in background',
+            status: 'background',
+            updatedAt: 103
+          }
+        ],
+        decisions: [],
+        openQuestions: [],
+        pendingApproval: {
+          id: 'appr-1',
+          taskId: 'task-1',
+          ownerBotId: 'dot',
+          ownerName: 'Dot',
+          summary: 'Deploy to staging or production?',
+          actionLabel: 'Deploy now',
+          options: ['Staging', 'Production'],
+          createdAt: 104
+        },
+        lastDispatch: {
+          wave: 2,
+          at: 104,
+          dispatched: [{ botId: 'hark', name: 'Hark' }],
+          skipped: [{ botId: 'muse', name: 'Muse', reason: 'offline or busy' }],
+          unresolved: ['ghost']
+        },
+        updatedAt: 104
+      }
+    })
+
+    const html = renderToStaticMarkup(createElement(RoomGoalStrip, { room: teamRoom }))
+    expect(html).toContain('data-testid="team-board-approval-card"')
+    expect(html).toContain('Waiting on you · Dot')
+    expect(html).toContain('Deploy to staging or production?')
+    expect(html).toContain('Staging')
+    expect(html).toContain('Production')
+    expect(html).toContain('Deploy now')
+    expect(html).toContain('Deny')
+
+    expect(html).toContain('data-testid="team-board-dispatch-receipt"')
+    expect(html).toContain('Wave 2 called: Hark')
+    expect(html).toContain('Skipped: Muse (offline or busy)')
+    expect(html).toContain('Unresolved: ghost')
+
+    expect(html).toContain('Timed out')
+    expect(html).toContain('Passed')
+    expect(html).toContain('data-testid="retry-peer-btn"')
+    expect(html).toContain('data-testid="skip-peer-btn"')
+    expect(html).toContain('Retry')
+    expect(html).toContain('Skip')
+
+    // Empty dispatched wave renders amber "0 peers reached" receipt
+    const emptyDispatchHtml = renderToStaticMarkup(
+      createElement(RoomGoalStrip, {
+        room: {
+          ...teamRoom,
+          id: 'room-team-empty-dispatch',
+          board: {
+            ...teamRoom.board!,
+            pendingApproval: undefined,
+            lastDispatch: {
+              wave: 3,
+              at: 200,
+              dispatched: [],
+              skipped: [{ botId: 'hark', name: 'Hark', reason: 'offline or busy' }]
+            }
+          }
+        }
+      })
+    )
+    expect(emptyDispatchHtml).toContain('Wave 3: 0 peers reached')
+    expect(emptyDispatchHtml).toContain('text-amber-700')
+    expect(emptyDispatchHtml).not.toContain('data-testid="team-board-approval-card"')
+  })
 })

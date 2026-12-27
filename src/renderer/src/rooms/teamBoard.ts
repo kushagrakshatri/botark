@@ -9,6 +9,7 @@ import {
   type RoomBoardDispatchReceipt,
   type RoomBoardItem,
   type RoomBoardItemStatus,
+  type RoomBoardPendingApproval,
   type RoomBoardPhase,
   type RoomMember
 } from './model'
@@ -279,6 +280,7 @@ export function stripTeamControlLines(text: string): string {
 export function summarizeReplyForBoard(text: string, fallback = 'Completed turn'): string {
   const cleaned = stripFences(stripTeamControlLines(text))
     .replace(/^[\p{Zs}\t]*\[(?:HANDOFF|FINAL)\][^\r\n]*(?:\r?\n|$)/gimu, '')
+    .replace(/^[\p{Zs}\t]*\[(?:CHECKPOINT|STATUS|NEEDS[ _-]?YOU|WAITING(?:[ _-]ON[ _-]YOU)?)\][\p{Zs}\t:：—–-]*/gimu, '')
     .split(/\r?\n/)
     .map((line) => line.replace(/^#{1,6}\s+/, '').replace(/^[-*+•]\s+/, '').trim())
     .find((line) => line.length > 0)
@@ -764,6 +766,7 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
 
   const claims = normalizeClaims(rec.claims)
   const checkpoint = normalizeCheckpoint(rec.checkpoint)
+  const pendingApproval = normalizePendingApproval(rec.pendingApproval, taskId)
   const intent = rec.resumeDispatch as Record<string, unknown> | undefined
   const resumeDispatch = intent && intent.taskId === taskId && typeof intent.triggerId === 'string' &&
     typeof intent.leadBotId === 'string' && typeof intent.round === 'number' && Number.isSafeInteger(intent.round) && intent.round >= 0
@@ -787,10 +790,49 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
     openQuestions,
     ...(claims ? { claims } : {}),
     ...(checkpoint ? { checkpoint } : {}),
+    ...(pendingApproval ? { pendingApproval } : {}),
     ...(resumeDispatch ? { resumeDispatch } : {}),
     ...(verificationNotes && verificationNotes.length > 0 ? { verificationNotes } : {}),
     ...(lastDispatch ? { lastDispatch } : {}),
     updatedAt
+  }
+}
+
+function normalizePendingApproval(
+  raw: unknown,
+  boardTaskId: string
+): RoomBoardPendingApproval | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const rec = raw as Record<string, unknown>
+  const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+  const taskId = typeof rec.taskId === 'string' ? rec.taskId.trim() : ''
+  const ownerBotId = typeof rec.ownerBotId === 'string' ? rec.ownerBotId.trim() : ''
+  const ownerName = typeof rec.ownerName === 'string' ? rec.ownerName.trim() : ''
+  const rawSummary = typeof rec.summary === 'string' ? cleanEntry(rec.summary, MAX_BOARD_ENTRY_CHARS) : ''
+  const createdAt =
+    typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : undefined
+  if (!id || taskId !== boardTaskId || !ownerBotId || !ownerName || !rawSummary || createdAt === undefined) {
+    return undefined
+  }
+  const actionLabel =
+    typeof rec.actionLabel === 'string' && rec.actionLabel.trim()
+      ? cleanEntry(rec.actionLabel, 80)
+      : undefined
+  const options = Array.isArray(rec.options)
+    ? rec.options
+        .filter((o): o is string => typeof o === 'string' && Boolean(o.trim()))
+        .map((o) => cleanEntry(o, 120))
+        .slice(0, 8)
+    : undefined
+  return {
+    id,
+    taskId,
+    ownerBotId,
+    ownerName,
+    summary: rawSummary,
+    ...(actionLabel ? { actionLabel } : {}),
+    ...(options && options.length > 0 ? { options } : {}),
+    createdAt
   }
 }
 

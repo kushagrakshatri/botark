@@ -134,6 +134,7 @@ export interface RoomMessage {
 }
 
 export type RoomMode = 'manual' | 'auto' | 'team'
+export type TeamRoutingMode = 'auto' | 'continue' | 'team' | 'new_goal'
 export type RoomBoardItemStatus = 'pending' | 'running' | 'background' | 'done' | 'failed' | 'skipped'
 export type RoomBoardPhase = 'kickoff' | 'executing' | 'reviewing' | 'done'
 
@@ -173,6 +174,17 @@ export interface RoomBoardDispatchReceipt {
   unresolved?: string[]
 }
 
+export interface RoomBoardPendingApproval {
+  id: string
+  taskId: string
+  ownerBotId: string
+  ownerName: string
+  summary: string
+  actionLabel?: string
+  options?: string[]
+  createdAt: number
+}
+
 /** A member's claim on an action (push, build, swap...), so no one else performs it too. */
 export interface RoomBoardClaim {
   /** Normalized label used for matching. */
@@ -196,6 +208,8 @@ export interface RoomBoard {
   claims?: RoomBoardClaim[]
   /** Optional, additive: the round stopped but the goal is open (work continues, or waiting on the user). */
   checkpoint?: RoomBoardCheckpoint
+  /** Optional, additive: first-class scoped approval waiting on a specific owner bot. */
+  pendingApproval?: RoomBoardPendingApproval
   /** Automatic dispatch intent: unresolved after a crash means recovery, not replay. */
   resumeDispatch?: { taskId: string; triggerId: string; leadBotId: string; round: number }
   /** Optional, additive: non-blocking verification warnings attached when [FINAL] closed with unverified claims or open items. */

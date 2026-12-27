@@ -45,7 +45,10 @@ import {
   isTeamProgressOnly,
   markRoomGoalDone,
   flushRoomPersistence,
+  resolveRoomPendingApproval,
+  retryRoomBoardMember,
   setRoomTaskLead,
+  skipRoomBoardMemberAndResume,
   stopRoom,
   submitBrief,
   touchBackgroundBoardItem,
@@ -1963,5 +1966,336 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(room.messages.some((m) => m.authorBotId === 'bot_muse' && m.text === 'Passed: No AT&T access')).toBe(true)
     expect(room.board?.phase).toBe('done')
     expect(room.messages.at(-1)?.final).toBe(true)
+  })
+
+  it('populates board.pendingApproval for [NEEDS YOU] and structured needs_user, persists across reload, and enforces strict taskId normalization', async () => {
+    const roster = makeRoster().slice(0, 3) // Dot, Muse, Hark
+    let call = 0
+    setupTeamRoom({
+      roster,
+      handler: async () => {
+        call++
+        if (call === 1) {
+          return '[NEEDS YOU]\nApprove sending the customer refund?'
+        }
+        return [
+          'Ready to ship once you pick an environment.',
+          '```botark-team',
+          JSON.stringify({
+            action: 'needs_user',
+            question: 'Which environment should I deploy?',
+            actionLabel: 'Deploy now',
+            options: ['Staging', 'Production']
+          }),
+          '```'
+        ].join('\n')
+      }
+    })
+
+    // 1. Plain [NEEDS YOU] creates pendingApproval
+    await submitBrief('room_team', '@Dot prepare customer refund')
+    const afterPlain = useRooms.getState().rooms[0]!.board!
+    expect(afterPlain.pendingApproval).toMatchObject({
+      taskId: afterPlain.taskId,
+      ownerBotId: 'bot_dot',
+      ownerName: 'Dot',
+      summary: 'Approve sending the customer refund?'
+    })
+    expect(afterPlain.pendingApproval?.id).toMatch(/^appr_/)
+
+    // 2. Structured botark-team needs_user creates pendingApproval with actionLabel and options
+    await submitBrief('room_team', '@Muse prepare release', { routingMode: 'new_goal' })
+    const afterStructured = useRooms.getState().rooms[0]!.board!
+    expect(afterStructured.pendingApproval).toMatchObject({
+      taskId: afterStructured.taskId,
+      ownerBotId: 'bot_muse',
+      ownerName: 'Muse',
+      summary: 'Which environment should I deploy?',
+      actionLabel: 'Deploy now',
+      options: ['Staging', 'Production']
+    })
+
+    // Survives JSON round-trip / normalizeRoomBoard
+    const normalized = normalizeRoomBoard(JSON.parse(JSON.stringify(afterStructured)))
+    expect(normalized?.pendingApproval).toEqual(afterStructured.pendingApproval)
+
+    // Drops pendingApproval if taskId does not match board.taskId or required fields are missing
+    const mismatched = normalizeRoomBoard({
+      ...JSON.parse(JSON.stringify(afterStructured)),
+      pendingApproval: { ...afterStructured.pendingApproval, taskId: 'wrong_task' }
+    })
+    expect(mismatched?.pendingApproval).toBeUndefined()
+
+    const invalidCreatedAt = normalizeRoomBoard({
+      ...JSON.parse(JSON.stringify(afterStructured)),
+      pendingApproval: { ...afterStructured.pendingApproval, createdAt: Number.NaN }
+    })
+    expect(invalidCreatedAt?.pendingApproval).toBeUndefined()
+  })
+
+  it('resolves scoped pendingApproval strictly to ownerBotId on the same taskId, and rejects wrong approvalId or offline owner without transferring', async () => {
+    const roster = makeRoster().slice(0, 3) // Dot, Muse, Hark
+    const statuses: Record<string, ConnectionStatus> = {
+      acc_dot: 'online',
+      acc_muse: 'online',
+      acc_hark: 'online'
+    }
+    const called: Array<{ botId: string; text: string }> = []
+    let turn = 0
+    setupTeamRoom({
+      roster,
+      statuses,
+      handler: async (member, msg) => {
+        called.push({ botId: member.botId, text: msg.text })
+        turn++
+        if (turn === 1) {
+          return [
+            '```botark-team',
+            JSON.stringify({
+              action: 'needs_user',
+              question: 'Pick deploy target',
+              actionLabel: 'Ship',
+              options: ['Staging', 'Production']
+            }),
+            '```'
+          ].join('\n')
+        }
+        return '[FINAL]\nStaging release plan confirmed as approved.'
+      }
+    })
+
+    await submitBrief('room_team', '@Dot prepare release')
+    const pausedBoard = useRooms.getState().rooms[0]!.board!
+    const approval = pausedBoard.pendingApproval!
+    expect(approval.ownerBotId).toBe('bot_dot')
+    const originalTaskId = pausedBoard.taskId
+
+    // Wrong approvalId returns false and dispatches nothing
+    called.length = 0
+    expect(await resolveRoomPendingApproval('room_team', { approvalId: 'appr_wrong', approved: true })).toBe(false)
+    expect(called).toEqual([])
+    expect(useRooms.getState().rooms[0]!.board?.pendingApproval?.id).toBe(approval.id)
+
+    // Offline owner returns false, posts visible notice, does NOT transfer to Muse/Hark
+    statuses.acc_dot = 'offline'
+    useBotStore.setState((s) => ({
+      accounts: { ...s.accounts, acc_dot: { ...s.accounts.acc_dot!, status: 'offline' } }
+    }))
+    expect(await resolveRoomPendingApproval('room_team', { approvalId: approval.id, approved: true, option: 'Staging' })).toBe(false)
+    expect(called).toEqual([])
+    expect(useRooms.getState().rooms[0]!.board?.pendingApproval?.id).toBe(approval.id)
+    expect(
+      useRooms.getState().rooms[0]!.messages.some(
+        (m) => m.notice && m.text === 'Cannot apply decision: Dot is offline or unavailable.'
+      )
+    ).toBe(true)
+
+    // Bring owner back online -> matching approvalId dispatches strictly to ownerBotId on same taskId and clears pendingApproval
+    statuses.acc_dot = 'online'
+    useBotStore.setState((s) => ({
+      accounts: { ...s.accounts, acc_dot: { ...s.accounts.acc_dot!, status: 'online' } }
+    }))
+    expect(
+      await resolveRoomPendingApproval('room_team', {
+        approvalId: approval.id,
+        approved: true,
+        option: 'Staging',
+        note: 'after smoke tests'
+      })
+    ).toBe(true)
+
+    expect(called.map((c) => c.botId)).toEqual(['bot_dot'])
+    const finalRoom = useRooms.getState().rooms[0]!
+    expect(finalRoom.messages.some((m) => m.author === 'User' && m.text === 'Approved: Staging — after smoke tests')).toBe(true)
+    expect(finalRoom.board?.taskId).toBe(originalTaskId)
+    expect(finalRoom.board?.pendingApproval).toBeUndefined()
+    expect(finalRoom.board?.checkpoint).toBeUndefined()
+    expect(finalRoom.board?.phase).toBe('done')
+  })
+
+  it('routes free-text follow-ups strictly to pendingApproval.ownerBotId and clears pendingApproval upon dispatch', async () => {
+    const roster = makeRoster().slice(0, 3) // Dot, Muse, Hark
+    const statuses: Record<string, ConnectionStatus> = {
+      acc_dot: 'online',
+      acc_muse: 'online',
+      acc_hark: 'online'
+    }
+    const called: string[] = []
+    let dotTurn = 0
+    setupTeamRoom({
+      roster,
+      statuses,
+      handler: async (member) => {
+        called.push(member.botId)
+        if (member.botId === 'bot_dot') {
+          dotTurn++
+          if (dotTurn === 1) return '[NEEDS YOU]\nConfirm the account PIN?'
+          return '[FINAL]\nPIN applied.'
+        }
+        return '[FINAL]\nOther bot.'
+      }
+    })
+
+    await submitBrief('room_team', '@Dot unlock account')
+    const taskId = useRooms.getState().rooms[0]!.board!.taskId
+    // Even if leadBotId were switched to Muse manually, pendingApproval is still owned by Dot!
+    setRoomTaskLead('room_team', 'bot_muse')
+    expect(useRooms.getState().rooms[0]!.board?.pendingApproval?.ownerBotId).toBe('bot_dot')
+
+    // When pendingApproval owner is offline, free-text continue keeps needs_user + pendingApproval intact
+    statuses.acc_dot = 'offline'
+    useBotStore.setState((s) => ({
+      accounts: { ...s.accounts, acc_dot: { ...s.accounts.acc_dot!, status: 'offline' } }
+    }))
+    called.length = 0
+    await submitBrief('room_team', 'yes go ahead')
+    expect(called).toEqual([])
+    expect(useRooms.getState().rooms[0]!.board?.checkpoint?.kind).toBe('needs_user')
+    expect(useRooms.getState().rooms[0]!.board?.pendingApproval?.ownerBotId).toBe('bot_dot')
+
+    // Bring Dot back online -> free-text substantive follow-up routes strictly to Dot (not Muse) and clears pendingApproval
+    statuses.acc_dot = 'online'
+    useBotStore.setState((s) => ({
+      accounts: { ...s.accounts, acc_dot: { ...s.accounts.acc_dot!, status: 'online' } }
+    }))
+    called.length = 0
+    await submitBrief('room_team', 'use PIN 4829 for the primary line')
+    expect(called).toEqual(['bot_dot'])
+    const finalBoard = useRooms.getState().rooms[0]!.board!
+    expect(finalBoard.taskId).toBe(taskId)
+    expect(finalBoard.pendingApproval).toBeUndefined()
+    expect(finalBoard.phase).toBe('done')
+  })
+
+  it('supports explicit routingMode (continue, team, new_goal) bypassing prose classification deterministically', async () => {
+    const roster = makeRoster().slice(0, 3) // Dot, Muse, Hark
+    const called: string[] = []
+    setupTeamRoom({
+      roster,
+      handler: async (member) => {
+        called.push(member.botId)
+        if (member.botId === 'bot_dot') {
+          return '[FINAL]\n[DECISION] Keep SQLite WAL enabled.\nClaim: run migration script'
+        }
+        return `${member.name} checked this angle.`
+      }
+    })
+
+    // Seed active goal led by Dot
+    await submitBrief('room_team', '@Dot design storage migration')
+    const originalTaskId = useRooms.getState().rooms[0]!.board!.taskId
+    expect(useRooms.getState().rooms[0]!.board!.decisions).toContain('Keep SQLite WAL enabled.')
+
+    // 1. routingMode: 'continue' with totally unrelated prose stays on Dot & same taskId!
+    called.length = 0
+    await submitBrief('room_team', 'what should I have for lunch?', { routingMode: 'continue' })
+    expect(called).toEqual(['bot_dot'])
+    expect(useRooms.getState().rooms[0]!.board!.taskId).toBe(originalTaskId)
+    expect(useRooms.getState().rooms[0]!.board!.brief).toBe('@Dot design storage migration')
+    expect(useRooms.getState().rooms[0]!.board!.decisions).toContain('Keep SQLite WAL enabled.')
+
+    // 2. routingMode: 'team' runs all healthy peers while keeping the SAME taskId & decisions, then returns to Lead!
+    called.length = 0
+    await submitBrief('room_team', 'check this angle', { routingMode: 'team' })
+    expect(new Set(called)).toEqual(new Set(['bot_dot', 'bot_muse', 'bot_hark']))
+    // Dot ran in the parallel peer wave AND again as returning Lead to synthesize [FINAL]
+    expect(called.filter((id) => id === 'bot_dot').length).toBeGreaterThanOrEqual(2)
+    expect(useRooms.getState().rooms[0]!.board!.taskId).toBe(originalTaskId)
+    expect(useRooms.getState().rooms[0]!.board!.decisions).toContain('Keep SQLite WAL enabled.')
+    expect(useRooms.getState().rooms[0]!.board!.phase).toBe('done')
+
+    // 3. routingMode: 'new_goal' with short "got it" starts a brand-new taskId + full kickoff (carrying over claims)
+    called.length = 0
+    await submitBrief('room_team', 'got it', { routingMode: 'new_goal' })
+    expect(new Set(called)).toEqual(new Set(['bot_dot', 'bot_muse', 'bot_hark']))
+    const newGoalBoard = useRooms.getState().rooms[0]!.board!
+    expect(newGoalBoard.taskId).not.toBe(originalTaskId)
+    expect(newGoalBoard.brief).toBe('got it')
+    expect(newGoalBoard.claims?.[0]?.label).toBe('run migration script')
+
+    // 4. [NEW TASK] prefix wins even when routingMode is 'continue'
+    const beforeNewTask = newGoalBoard.taskId
+    called.length = 0
+    await submitBrief('room_team', '[NEW TASK] audit release notes', { routingMode: 'continue' })
+    expect(useRooms.getState().rooms[0]!.board!.taskId).not.toBe(beforeNewTask)
+    expect(new Set(called)).toEqual(new Set(['bot_dot', 'bot_muse', 'bot_hark']))
+  })
+
+  it('retries a failed/timed-out peer via retryRoomBoardMember and wakes the Lead to produce [FINAL]', async () => {
+    const roster = makeRoster().slice(0, 3) // Dot, Muse, Hark
+    let dotCalls = 0
+    let harkCalls = 0
+    setupTeamRoom({
+      roster,
+      handler: async (member) => {
+        if (member.botId === 'bot_dot') {
+          dotCalls++
+          if (dotCalls === 1) return '[HANDOFF] ["bot_muse", "bot_hark"]\nRun checks.'
+          return '[FINAL]\nSynthesized after Hark recovery.'
+        }
+        if (member.botId === 'bot_hark') {
+          harkCalls++
+          if (harkCalls === 1) throw new Error('401 Unauthorized')
+          return 'Hark recovered and verified the receipt.'
+        }
+        return 'Muse check passed.'
+      }
+    })
+
+    await submitBrief('room_team', '@Dot run checks')
+    const afterFailure = useRooms.getState().rooms[0]!
+    expect(afterFailure.board?.phase).not.toBe('done')
+    expect(afterFailure.board?.items.find((i) => i.ownerBotId === 'bot_hark')?.status).toBe('failed')
+    expect(dotCalls).toBe(2)
+
+    // Retry Hark -> Hark succeeds, Lead wakes automatically and produces [FINAL]
+    const retried = await retryRoomBoardMember('room_team', 'bot_hark')
+    expect(retried).toBe(true)
+    expect(harkCalls).toBe(2)
+    expect(dotCalls).toBe(3)
+    const afterRetry = useRooms.getState().rooms[0]!
+    expect(afterRetry.board?.items.find((i) => i.ownerBotId === 'bot_hark')?.status).toBe('done')
+    expect(afterRetry.board?.phase).toBe('done')
+    expect(afterRetry.messages.at(-1)?.final).toBe(true)
+  })
+
+  it('skips a stuck background peer via skipRoomBoardMemberAndResume and wakes the Lead to produce [FINAL]', async () => {
+    const roster = makeRoster().slice(0, 3) // Dot, Muse, Hark
+    let dotCalls = 0
+    setupTeamRoom({
+      roster,
+      handler: async (member) => {
+        if (member.botId === 'bot_dot') {
+          dotCalls++
+          if (dotCalls === 1) return '[HANDOFF] ["bot_muse", "bot_hark"]\nInvestigate in parallel.'
+          return '[FINAL]\nProceeding with Muse findings after skipping Hark.'
+        }
+        if (member.botId === 'bot_hark') {
+          throw new AdapterError('no-reply', 'Timed out waiting for Hark')
+        }
+        return 'Muse findings complete.'
+      }
+    })
+
+    await submitBrief('room_team', '@Dot investigate issue')
+    const afterPark = useRooms.getState().rooms[0]!
+    expect(afterPark.board?.phase).not.toBe('done')
+    expect(afterPark.board?.items.find((i) => i.ownerBotId === 'bot_hark')?.status).toBe('background')
+    expect(dotCalls).toBe(2)
+
+    // User clicks Skip on stuck background peer Hark -> item flips to skipped & Lead wakes to finalize
+    const skipped = await skipRoomBoardMemberAndResume('room_team', 'bot_hark')
+    expect(skipped).toBe(true)
+    expect(dotCalls).toBe(3)
+    const afterSkip = useRooms.getState().rooms[0]!
+    const harkItem = afterSkip.board?.items.find((i) => i.ownerBotId === 'bot_hark')
+    expect(harkItem).toMatchObject({
+      status: 'skipped',
+      summary: 'Skipped by user'
+    })
+    expect(harkItem?.expiresAt).toBeUndefined()
+    expect(harkItem?.timedOut).toBeUndefined()
+    expect(afterSkip.board?.phase).toBe('done')
+    expect(afterSkip.messages.at(-1)?.final).toBe(true)
   })
 })

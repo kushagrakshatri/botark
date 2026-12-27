@@ -36,6 +36,7 @@ import {
   roomRecipient,
   splitMentionSegments,
   stripFinalPrefix,
+  summarizeReplyForBoard,
   isDefaultCollabPlatform,
   supportsCollabRooms,
   turnPrompt,
@@ -46,11 +47,15 @@ import {
   type RoomBoard,
   type RoomBoardDispatchReceipt,
   type RoomBoardItem,
+  type RoomBoardPendingApproval,
   type RoomBoardPhase,
   type RoomMember,
   type RoomMessage,
-  type RoomReference
+  type RoomReference,
+  type TeamRoutingMode
 } from './model'
+
+export type { TeamRoutingMode } from './model'
 import {
   buildBranchConclusionMessage,
   canBranchRoom,
@@ -913,7 +918,7 @@ export function setRoomTaskLead(roomId: string, botId: string): void {
 export function markRoomGoalDone(roomId: string): void {
   update(roomId, (r) => {
     if (!r.board) return r
-    const { checkpoint: _cleared, ...rest } = r.board
+    const { checkpoint: _cleared, pendingApproval: _clearedApproval, ...rest } = r.board
     return {
       ...r,
       board: {
@@ -935,7 +940,7 @@ export async function continueRoomGoal(roomId: string): Promise<void> {
   if (!lead) return
   update(roomId, (r) => {
     if (!r.board) return r
-    const { checkpoint: _cleared, ...rest } = r.board
+    const { checkpoint: _cleared, pendingApproval: _clearedApproval, ...rest } = r.board
     return {
       ...r,
       board: {
@@ -946,6 +951,327 @@ export async function continueRoomGoal(roomId: string): Promise<void> {
     }
   })
   await submitBrief(roomId, 'Continue from checkpoint and finish with [FINAL].')
+}
+
+export async function resolveRoomPendingApproval(
+  id: string,
+  decision: { approvalId: string; approved: boolean; option?: string; note?: string }
+): Promise<boolean> {
+  if (runs.has(id)) return false
+  const room = roomById(id)
+  const board = room?.board
+  const pending = board?.pendingApproval
+  if (!room || room.mode !== 'team' || room.coordinatorId || !board || !pending) return false
+  if (pending.id !== decision.approvalId || pending.taskId !== board.taskId) return false
+
+  const owner = room.members.find((m) => m.botId === pending.ownerBotId)
+  if (!owner || !isMemberHealthyForTeamWave(owner)) {
+    const notice: RoomMessage = {
+      id: createId('post'),
+      author: 'BotArk',
+      notice: true,
+      text: `Cannot apply decision: ${pending.ownerName} is offline or unavailable.`,
+      createdAt: Date.now()
+    }
+    update(id, (r) => ({ ...r, messages: [...r.messages, notice] }))
+    return false
+  }
+
+  const option = decision.option?.trim() || ''
+  const note = decision.note?.trim() || ''
+  const text = decision.approved
+    ? `Approved${option ? `: ${option}` : ''}${note ? ` — ${note}` : ''}`
+    : `Denied${note ? ` — ${note}` : ''}`
+  const now = Date.now()
+  const userMessage: RoomMessage = {
+    id: createId('post'),
+    author: 'User',
+    text,
+    createdAt: now
+  }
+  const nextWave = board.wave + 1
+  setError(id)
+  update(id, (r) => {
+    if (!r.board) return r
+    const {
+      pendingApproval: _clearedApproval,
+      checkpoint: _clearedCheckpoint,
+      resumeDispatch: _clearedResume,
+      ...rest
+    } = r.board
+    return advanceRoomMemory({
+      ...r,
+      finalId: undefined,
+      messages: [...r.messages, userMessage],
+      board: {
+        ...rest,
+        leadBotId: owner.botId,
+        phase: 'executing',
+        wave: nextWave,
+        openQuestions: [],
+        updatedAt: now
+      },
+      leadHistory: recordLeadHistory(r.leadHistory, owner.botId)
+    })
+  })
+
+  const run = createRoomRun(id, roomSlackDestination(room))
+  try {
+    await runTeamLeadLoop(id, run, {
+      initialLeadBotId: owner.botId,
+      initialTrigger: userMessage,
+      startWave: nextWave,
+      startRound: 0
+    })
+  } catch (e) {
+    if (!run.controller.signal.aborted) setError(id, e instanceof Error ? e.message : String(e))
+  } finally {
+    if (runs.get(id) === run) {
+      runs.delete(id)
+      emitRoomRun({ type: 'end', roomId: id })
+      useRooms.setState((s) => ({
+        speakers: { ...s.speakers, [id]: undefined },
+        activeSpeakers: { ...s.activeSpeakers, [id]: undefined },
+        liveReplies: { ...s.liveReplies, [id]: undefined },
+        turnProgress: { ...s.turnProgress, [id]: undefined }
+      }))
+    }
+    run.finish()
+    void resumeSettledTeam(id)
+  }
+  return true
+}
+
+export async function retryRoomBoardMember(roomId: string, botId: string): Promise<boolean> {
+  if (runs.has(roomId)) return false
+  const room = roomById(roomId)
+  const board = room?.board
+  if (!room || room.mode !== 'team' || room.coordinatorId || !board) return false
+  const member = room.members.find((m) => m.botId === botId)
+  if (!member || !isMemberHealthyForTeamWave(member)) {
+    const label = member?.name ?? botId
+    const reason = `Cannot retry ${label}: offline or unavailable.`
+    setError(roomId, reason)
+    const notice: RoomMessage = {
+      id: createId('post'),
+      author: 'BotArk',
+      notice: true,
+      text: reason,
+      createdAt: Date.now()
+    }
+    update(roomId, (r) => ({ ...r, messages: [...r.messages, notice] }))
+    return false
+  }
+
+  const now = Date.now()
+  const existingItem =
+    board.items.findLast((i) => i.ownerBotId === botId && (i.status === 'failed' || i.status === 'background')) ??
+    board.items.findLast((i) => i.ownerBotId === botId)
+  const nextWave = board.wave
+  const trigger: RoomMessage =
+    room.messages.findLast((m) => m.handoffBotIds?.includes(botId)) ??
+    room.messages.findLast((m) => !m.notice) ??
+    room.messages.at(-1) ?? {
+      id: board.taskId,
+      author: 'User',
+      text: board.brief || room.title,
+      createdAt: now
+    }
+
+  setError(roomId)
+  update(roomId, (r) => {
+    if (!r.board) return r
+    const { checkpoint: _clearedCheckpoint, ...rest } = r.board
+    const cleanedItems = existingItem
+      ? rest.items.filter((i) => !(i.ownerBotId === botId && i.status === 'background' && i.id !== existingItem.id))
+      : rest.items.filter((i) => !(i.ownerBotId === botId && i.status === 'background'))
+    return {
+      ...r,
+      board: upsertBoardItem(
+        {
+          ...rest,
+          items: cleanedItems,
+          phase: r.board.phase === 'done' ? 'executing' : r.board.phase,
+          updatedAt: now
+        },
+        {
+          ...(existingItem ? { itemId: existingItem.id } : {}),
+          ownerBotId: member.botId,
+          ownerName: member.name,
+          summary: 'Retrying task',
+          status: 'running',
+          wave: nextWave,
+          startedAt: now,
+          timedOut: false,
+          passed: false,
+          updatedAt: now
+        }
+      )
+    }
+  })
+
+  const run = createRoomRun(roomId, roomSlackDestination(room))
+  const { signal } = run.controller
+  let succeeded = false
+  try {
+    if (member.botId === board.leadBotId) {
+      await runTeamLeadLoop(roomId, run, {
+        initialLeadBotId: member.botId,
+        initialTrigger: trigger,
+        startWave: nextWave,
+        startRound: 0
+      })
+      succeeded = true
+    } else {
+      setRoomActiveSpeakers(roomId, [member.name])
+      useRooms.setState((s) => ({
+        turnProgress: { ...s.turnProgress, [roomId]: { turn: 1, limit: room.limit } }
+      }))
+      const outcome = await executeTeamMemberTurn(roomId, member, trigger, signal, {
+        isLeadTurn: false
+      })
+      signal.throwIfAborted()
+      if (outcome.ok) {
+        succeeded = true
+        const latest = roomById(roomId)
+        const latestBoard = latest?.board
+        const lead = latestBoard?.leadBotId
+          ? latest?.members.find((m) => m.botId === latestBoard.leadBotId)
+          : undefined
+        if (
+          latest &&
+          latestBoard &&
+          lead &&
+          lead.botId !== member.botId &&
+          isMemberHealthyForTeamWave(lead) &&
+          !hasLiveCurrentWaveBackground(latestBoard, Date.now())
+        ) {
+          await runTeamLeadLoop(roomId, run, {
+            initialLeadBotId: lead.botId,
+            initialTrigger: outcome.post,
+            startWave: latestBoard.wave,
+            startRound: 0
+          })
+        }
+      }
+    }
+  } catch (e) {
+    if (!signal.aborted) setError(roomId, e instanceof Error ? e.message : String(e))
+  } finally {
+    if (runs.get(roomId) === run) {
+      runs.delete(roomId)
+      emitRoomRun({ type: 'end', roomId })
+      useRooms.setState((s) => ({
+        speakers: { ...s.speakers, [roomId]: undefined },
+        activeSpeakers: { ...s.activeSpeakers, [roomId]: undefined },
+        liveReplies: { ...s.liveReplies, [roomId]: undefined },
+        turnProgress: { ...s.turnProgress, [roomId]: undefined }
+      }))
+    }
+    run.finish()
+    void resumeSettledTeam(roomId)
+  }
+  return succeeded
+}
+
+export async function skipRoomBoardMemberAndResume(roomId: string, botId: string): Promise<boolean> {
+  const room = roomById(roomId)
+  const board = room?.board
+  if (!room || room.mode !== 'team' || room.coordinatorId || !board) return false
+  const hasTarget = board.items.some(
+    (item) =>
+      item.ownerBotId === botId &&
+      (item.status === 'background' || item.status === 'failed' || item.status === 'pending')
+  )
+  if (!hasTarget) return false
+
+  const now = Date.now()
+  const memberName =
+    room.members.find((m) => m.botId === botId)?.name ??
+    board.items.find((i) => i.ownerBotId === botId)?.ownerName ??
+    botId
+  const notice: RoomMessage = {
+    id: createId('post'),
+    author: 'BotArk',
+    notice: true,
+    text: `Skipped ${memberName} — continuing without them.`,
+    createdAt: now
+  }
+
+  update(roomId, (r) => {
+    if (!r.board) return r
+    const nextItems: RoomBoardItem[] = r.board.items.map((item) => {
+      if (
+        item.ownerBotId !== botId ||
+        (item.status !== 'background' && item.status !== 'failed' && item.status !== 'pending')
+      ) {
+        return item
+      }
+      const { timedOut: _t, expiresAt: _e, required: _r, ...rest } = item
+      return {
+        ...rest,
+        status: 'skipped' as const,
+        summary: 'Skipped by user',
+        updatedAt: now
+      }
+    })
+    return {
+      ...r,
+      messages: [...r.messages, notice],
+      board: {
+        ...r.board,
+        items: nextItems,
+        updatedAt: now
+      }
+    }
+  })
+
+  const latest = roomById(roomId)
+  const nextBoard = latest?.board
+  const lead = nextBoard?.leadBotId
+    ? latest?.members.find((m) => m.botId === nextBoard.leadBotId)
+    : undefined
+  if (
+    latest &&
+    nextBoard &&
+    !runs.has(roomId) &&
+    !hasLiveCurrentWaveBackground(nextBoard, Date.now()) &&
+    lead &&
+    lead.botId !== botId &&
+    isMemberHealthyForTeamWave(lead) &&
+    nextBoard.phase !== 'done'
+  ) {
+    update(roomId, (r) => {
+      if (!r.board) return r
+      const { checkpoint: _clearedCheckpoint, ...rest } = r.board
+      return { ...r, board: { ...rest, updatedAt: Date.now() } }
+    })
+    const run = createRoomRun(roomId, roomSlackDestination(latest))
+    try {
+      await runTeamLeadLoop(roomId, run, {
+        initialLeadBotId: lead.botId,
+        initialTrigger: notice,
+        startWave: nextBoard.wave,
+        startRound: 0
+      })
+    } catch (e) {
+      if (!run.controller.signal.aborted) setError(roomId, e instanceof Error ? e.message : String(e))
+    } finally {
+      if (runs.get(roomId) === run) {
+        runs.delete(roomId)
+        emitRoomRun({ type: 'end', roomId })
+        useRooms.setState((s) => ({
+          speakers: { ...s.speakers, [roomId]: undefined },
+          activeSpeakers: { ...s.activeSpeakers, [roomId]: undefined },
+          liveReplies: { ...s.liveReplies, [roomId]: undefined },
+          turnProgress: { ...s.turnProgress, [roomId]: undefined }
+        }))
+      }
+      run.finish()
+      void resumeSettledTeam(roomId)
+    }
+  }
+  return true
 }
 
 function setError(id: string, error?: string) {
@@ -2652,6 +2978,8 @@ async function executeTeamMemberTurn(
       .join('\n')
       .trim()
     if (!withoutPassLine) postText = passSummary
+  } else if (!postText.trim() && structuredNeedsUser?.question) {
+    postText = structuredNeedsUser.question
   }
 
   const post: RoomMessage = {
@@ -2711,7 +3039,12 @@ async function executeTeamMemberTurn(
           board = applyReplyUpdatesToBoard(board, member.botId, member.name, post.text, 'done')
         }
         if (done) {
-          const { checkpoint: _closed, verificationNotes: _prevNotes, ...rest } = board
+          const {
+            checkpoint: _closed,
+            pendingApproval: _closedApproval,
+            verificationNotes: _prevNotes,
+            ...rest
+          } = board
           const verificationNotes = finalGate && !finalGate.ok && finalGate.reasons.length > 0
             ? finalGate.reasons
             : undefined
@@ -2722,7 +3055,8 @@ async function executeTeamMemberTurn(
             updatedAt: Date.now()
           }
         } else if (explicitCheckpoint === 'needs_user' || (explicitCheckpoint === 'checkpoint' && !hasHandoffTargets)) {
-          const { verificationNotes: _prevNotes, ...rest } = board
+          const { verificationNotes: _prevNotes, pendingApproval: _prevApproval, ...rest } = board
+          const now = Date.now()
           const open = board.items
             .filter((i) => i.ownerBotId !== member.botId && (i.status === 'running' || i.status === 'background' || i.status === 'pending' || i.status === 'failed'))
             .map((i) => `${i.ownerName}: ${i.status}`)
@@ -2736,9 +3070,30 @@ async function executeTeamMemberTurn(
               ? [...open, ...board.openQuestions]
               : open
           const reasons = [...new Set([...baseReasons, ...extraReasons])]
-          board = { ...rest, checkpoint: { kind: explicitCheckpoint, at: Date.now(), reasons }, updatedAt: Date.now() }
-        } else if (opts.isLeadTurn && board.checkpoint) {
-          const { checkpoint: _cleared, ...rest } = board
+          const pendingApproval: RoomBoardPendingApproval | undefined =
+            explicitCheckpoint === 'needs_user'
+              ? {
+                  id: createId('appr'),
+                  taskId: board.taskId,
+                  ownerBotId: member.botId,
+                  ownerName: member.name,
+                  summary:
+                    structuredNeedsUser?.question ||
+                    reasons[0] ||
+                    summarizeReplyForBoard(post.text, 'Waiting for your decision'),
+                  ...(structuredNeedsUser?.actionLabel ? { actionLabel: structuredNeedsUser.actionLabel } : {}),
+                  ...(structuredNeedsUser?.options?.length ? { options: structuredNeedsUser.options } : {}),
+                  createdAt: now
+                }
+              : undefined
+          board = {
+            ...rest,
+            checkpoint: { kind: explicitCheckpoint, at: now, reasons },
+            ...(pendingApproval ? { pendingApproval } : {}),
+            updatedAt: now
+          }
+        } else if (opts.isLeadTurn && (board.checkpoint || board.pendingApproval)) {
+          const { checkpoint: _cleared, pendingApproval: _clearedApproval, ...rest } = board
           board = { ...rest, updatedAt: Date.now() }
         }
         recordReplyArtifacts({ roomId: r.id, taskId: board.taskId, botId: member.botId, botName: member.name, text: post.text })
@@ -3183,7 +3538,8 @@ async function runTeamModeBrief(
   message: RoomMessage,
   text: string,
   timeouts?: RoomRunTimeouts,
-  onAccepted?: () => void
+  onAccepted?: () => void,
+  routingMode: TeamRoutingMode = 'auto'
 ): Promise<void> {
   const { signal } = run.controller
   const healthyMembers: RoomMember[] = []
@@ -3225,6 +3581,9 @@ async function runTeamModeBrief(
 
   // Short go-aheads and status questions on an ongoing task go to one member, not a full kickoff.
   const trimmedText = text.trimStart()
+  const explicitNewTask = /^\s*\[(?:NEW TASK|NEW GOAL)\]/i.test(trimmedText)
+  const effectiveMode: TeamRoutingMode = explicitNewTask ? 'new_goal' : routingMode
+
   const leadSegments = mentionedHealthy.length === 1 && mentioned.length === 1
     ? splitMentionSegments(trimmedText, room.members)
     : []
@@ -3233,60 +3592,198 @@ async function runTeamModeBrief(
       ? trimmedText.slice(leadSegments[0].text.length).replace(/^[\s,:，：]+/u, '')
       : text
   const recentMessages = room.messages.filter((m) => m.id !== message.id)
-  const briefKind = classifyTeamBrief(directMentionPrefix, priorBoard, recentMessages)
-  // A status question is not consent to a pending operation. Keep the human
-  // checkpoint intact rather than starting another turn that might replay it.
-  if (priorBoard?.checkpoint?.kind === 'needs_user' && (briefKind === 'quick' || (priorBoard.resumeDispatch && briefKind === 'followup'))) {
-    const notice: RoomMessage = { id: createId('post'), author: 'BotArk', notice: true,
-      text: 'Waiting for your decision: ' + (priorBoard.checkpoint.reasons.join('; ') || 'The previous action still needs your approval.'),
-      createdAt: Date.now() }
-    update(id, (r) => ({ ...r, messages: [...r.messages, notice], board: priorBoard }))
-    return
-  }
-  const routed = briefKind === 'full'
-    ? undefined
-    : pickRoutedResponder(
-        briefKind,
-        healthyMembers,
-        priorBoard,
-        recentMessages,
-        capabilityEvidence(priorBoard, safeListRoomArtifacts(room.id)),
-        text
-      )
 
-  // Case A: User explicitly @mentions exactly one healthy member, or a routed follow-up -> one Lead.
-  const directLead = briefKind === 'continue' && priorBoard?.leadBotId
-    ? routed
-    : mentioned.length === 1 && mentionedHealthy.length === 1
-      ? mentionedHealthy[0]
-      : routed
-  // An unavailable owner cannot implicitly transfer an approval to another agent.
-  if (briefKind === 'continue' && priorBoard?.leadBotId && (!directLead || (mentioned.length > 0 && !mentioned.some((member) => member.botId === priorBoard.leadBotId)))) {
-    update(id, (r) => ({ ...r, board: { ...priorBoard, checkpoint: { kind: 'needs_user', at: Date.now(), reasons: ['The agent owning the proposed action is unavailable; no action was dispatched.'] } } }))
-    return
+  const preservePriorGoalOnInitialBoard = (board: RoomBoard): void => {
+    const keptItems = board.items.filter((item) => item.status !== 'skipped')
+    initialBoard = {
+      ...initialBoard,
+      items: [
+        ...keptItems,
+        ...initialBoard.items.filter(
+          (item) => !keptItems.some((k) => k.ownerBotId === item.ownerBotId && k.status === 'background')
+        )
+      ],
+      taskId: board.taskId,
+      brief: board.brief,
+      decisions: board.decisions,
+      openQuestions: board.openQuestions,
+      wave: board.wave + 1
+    }
   }
-  if (directLead) {
+
+  let briefKind: ReturnType<typeof classifyTeamBrief>
+  let routed: RoomMember | undefined
+  let directLead: RoomMember | undefined
+  let preserveGoal = false
+  let forceTeamWave = false
+
+  if (effectiveMode === 'new_goal') {
+    briefKind = 'full'
+    directLead = mentioned.length === 1 && mentionedHealthy.length === 1 ? mentionedHealthy[0] : undefined
+  } else if (effectiveMode === 'team') {
+    briefKind = priorBoard ? 'followup' : 'full'
+    preserveGoal = Boolean(priorBoard)
+    forceTeamWave = true
+  } else if (effectiveMode === 'continue') {
+    if (!priorBoard) {
+      briefKind = 'full'
+      directLead = mentioned.length === 1 && mentionedHealthy.length === 1 ? mentionedHealthy[0] : undefined
+    } else {
+      briefKind = 'followup'
+      preserveGoal = true
+      const approvalOwnerId = priorBoard.pendingApproval?.ownerBotId
+      if (approvalOwnerId) {
+        const approvalOwner = healthyMembers.find((m) => m.botId === approvalOwnerId)
+        if (!approvalOwner || (mentioned.length > 0 && !mentioned.some((m) => m.botId === approvalOwnerId))) {
+          update(id, (r) => ({
+            ...r,
+            board: {
+              ...priorBoard,
+              checkpoint: {
+                kind: 'needs_user',
+                at: Date.now(),
+                reasons: ['The agent owning the proposed action is unavailable; no action was dispatched.']
+              }
+            }
+          }))
+          return
+        }
+        directLead = approvalOwner
+        routed = approvalOwner
+      } else if (mentioned.length === 1 && mentionedHealthy.length === 1) {
+        directLead = mentionedHealthy[0]
+      } else {
+        const leadCandidate = priorBoard.leadBotId
+          ? healthyMembers.find((m) => m.botId === priorBoard.leadBotId)
+          : undefined
+        directLead =
+          leadCandidate ??
+          pickRoutedResponder(
+            'followup',
+            healthyMembers,
+            priorBoard,
+            recentMessages,
+            capabilityEvidence(priorBoard, safeListRoomArtifacts(room.id)),
+            text
+          )
+        routed = directLead
+      }
+    }
+  } else {
+    briefKind = classifyTeamBrief(directMentionPrefix, priorBoard, recentMessages)
+    // A status question is not consent to a pending operation. Keep the human
+    // checkpoint intact rather than starting another turn that might replay it.
+    if (
+      (priorBoard?.checkpoint?.kind === 'needs_user' || priorBoard?.pendingApproval) &&
+      (briefKind === 'quick' || (priorBoard?.resumeDispatch && briefKind === 'followup'))
+    ) {
+      const notice: RoomMessage = {
+        id: createId('post'),
+        author: 'BotArk',
+        notice: true,
+        text:
+          'Waiting for your decision: ' +
+          (priorBoard.checkpoint?.reasons.join('; ') ||
+            priorBoard.pendingApproval?.summary ||
+            'The previous action still needs your approval.'),
+        createdAt: Date.now()
+      }
+      update(id, (r) => ({ ...r, messages: [...r.messages, notice], board: priorBoard }))
+      return
+    }
+
+    // Strict owner routing while a scoped pendingApproval is open.
+    if (priorBoard?.pendingApproval && (briefKind === 'continue' || briefKind === 'followup')) {
+      const approvalOwnerId = priorBoard.pendingApproval.ownerBotId
+      const approvalOwner = healthyMembers.find((m) => m.botId === approvalOwnerId)
+      if (
+        !approvalOwner ||
+        (briefKind === 'continue' && mentioned.length > 0 && !mentioned.some((m) => m.botId === approvalOwnerId))
+      ) {
+        update(id, (r) => ({
+          ...r,
+          board: {
+            ...priorBoard,
+            checkpoint: {
+              kind: 'needs_user',
+              at: Date.now(),
+              reasons: ['The agent owning the proposed action is unavailable; no action was dispatched.']
+            }
+          }
+        }))
+        return
+      }
+      directLead = approvalOwner
+      routed = approvalOwner
+      preserveGoal = true
+    } else {
+      routed =
+        briefKind === 'full'
+          ? undefined
+          : pickRoutedResponder(
+              briefKind,
+              healthyMembers,
+              priorBoard,
+              recentMessages,
+              capabilityEvidence(priorBoard, safeListRoomArtifacts(room.id)),
+              text
+            )
+
+      // Case A: User explicitly @mentions exactly one healthy member, or a routed follow-up -> one Lead.
+      directLead =
+        briefKind === 'continue' && priorBoard?.leadBotId
+          ? routed
+          : mentioned.length === 1 && mentionedHealthy.length === 1
+            ? mentionedHealthy[0]
+            : routed
+      // An unavailable owner cannot implicitly transfer an approval to another agent.
+      if (
+        briefKind === 'continue' &&
+        priorBoard?.leadBotId &&
+        (!directLead || (mentioned.length > 0 && !mentioned.some((member) => member.botId === priorBoard.leadBotId)))
+      ) {
+        update(id, (r) => ({
+          ...r,
+          board: {
+            ...priorBoard,
+            checkpoint: {
+              kind: 'needs_user',
+              at: Date.now(),
+              reasons: ['The agent owning the proposed action is unavailable; no action was dispatched.']
+            }
+          }
+        }))
+        return
+      }
+      preserveGoal = briefKind !== 'full' && Boolean(priorBoard)
+    }
+  }
+
+  if (directLead && !forceTeamWave) {
     const lead = directLead
-    if (briefKind !== 'full' && priorBoard?.items.some((item) => item.ownerBotId === lead.botId && item.status === 'background')) {
-      update(id, (r) => ({ ...r, board: { ...priorBoard, leadBotId: lead.botId,
-        checkpoint: priorBoard.checkpoint?.kind === 'needs_user' && briefKind !== 'continue' ? priorBoard.checkpoint : { kind: 'checkpoint', at: Date.now(), reasons: ['The lead is still working; your follow-up will be included when it returns.'], resumeRound: 0 } } }))
+    if (preserveGoal && priorBoard?.items.some((item) => item.ownerBotId === lead.botId && item.status === 'background')) {
+      update(id, (r) => ({
+        ...r,
+        board: {
+          ...priorBoard,
+          leadBotId: lead.botId,
+          checkpoint:
+            priorBoard.checkpoint?.kind === 'needs_user' && briefKind !== 'continue'
+              ? priorBoard.checkpoint
+              : {
+                  kind: 'checkpoint',
+                  at: Date.now(),
+                  reasons: ['The lead is still working; your follow-up will be included when it returns.'],
+                  resumeRound: 0
+                }
+        }
+      }))
       return
     }
     // A routed follow-up continues the same goal: keep its task id (so its artifacts stay in scope),
     // its brief, decisions and open questions, instead of turning "yup go ahead" into the new goal.
-    if (briefKind !== 'full' && priorBoard) {
-      // Keep the task's items, including background work still waiting for its correlated reply;
-      // refresh only the offline/skipped markers.
-      const keptItems = priorBoard.items.filter((item) => item.status !== 'skipped')
-      initialBoard = {
-        ...initialBoard,
-        items: [...keptItems, ...initialBoard.items.filter((item) => !keptItems.some((k) => k.ownerBotId === item.ownerBotId && k.status === 'background'))],
-        taskId: priorBoard.taskId,
-        brief: priorBoard.brief,
-        decisions: priorBoard.decisions,
-        openQuestions: priorBoard.openQuestions,
-        wave: priorBoard.wave + 1
-      }
+    if (preserveGoal && priorBoard) {
+      preservePriorGoalOnInitialBoard(priorBoard)
     }
     initialBoard = upsertBoardItem(
       { ...initialBoard, leadBotId: lead.botId, phase: 'executing', wave: initialBoard.wave },
@@ -3296,7 +3793,9 @@ async function runTeamModeBrief(
         summary: routed
           ? briefKind === 'continue'
             ? 'Continuing the task (routed go-ahead)'
-            : briefKind === 'followup' ? 'Continuing the same goal (follow-up)' : 'Answering status question (routed)'
+            : briefKind === 'followup'
+              ? 'Continuing the same goal (follow-up)'
+              : 'Answering status question (routed)'
           : 'Elected Lead (direct @mention)',
         status: 'running',
         updatedAt: now
@@ -3318,27 +3817,55 @@ async function runTeamModeBrief(
     return
   }
 
-  // A substantive follow-up with unavailable lead keeps the old goal. Re-elect only
-  // from members who are not carrying a background attempt, rather than reissuing it.
-  if (briefKind !== 'full' && priorBoard) {
-    initialBoard = { ...initialBoard, taskId: priorBoard.taskId, brief: priorBoard.brief,
-      decisions: priorBoard.decisions, openQuestions: priorBoard.openQuestions,
-      items: priorBoard.items, wave: priorBoard.wave + 1 }
+  // A substantive follow-up (or explicit 'team' wave) keeps the old goal.
+  if (preserveGoal && priorBoard) {
+    preservePriorGoalOnInitialBoard(priorBoard)
   }
-  const kickoffParticipants = (mentionedHealthy.length >= 2 ? mentionedHealthy : healthyMembers)
-    .filter((member) => !initialBoard.items.some((item) => item.ownerBotId === member.botId && item.status === 'background'))
+  const hasLiveCurrentWaveBg = (botId: string) =>
+    Boolean(
+      priorBoard &&
+        preserveGoal &&
+        priorBoard.items.some(
+          (item) =>
+            item.ownerBotId === botId &&
+            item.status === 'background' &&
+            (item.taskId === undefined || item.taskId === priorBoard.taskId) &&
+            (item.wave === undefined || item.wave >= priorBoard.wave) &&
+            !isBackgroundItemExpired(item, now)
+        )
+    )
+  const waveBaseMembers = forceTeamWave
+    ? healthyMembers
+    : mentionedHealthy.length >= 2
+      ? mentionedHealthy
+      : healthyMembers
+  const kickoffParticipants = waveBaseMembers.filter((member) =>
+    forceTeamWave
+      ? !hasLiveCurrentWaveBg(member.botId)
+      : !initialBoard.items.some((item) => item.ownerBotId === member.botId && item.status === 'background')
+  )
   if (!kickoffParticipants.length) {
-    update(id, (r) => ({ ...r, board: { ...initialBoard, checkpoint: { kind: 'checkpoint', at: Date.now(), reasons: ['All available members have pending background work.'] } } }))
+    update(id, (r) => ({
+      ...r,
+      board: {
+        ...initialBoard,
+        checkpoint: { kind: 'checkpoint', at: Date.now(), reasons: ['All available members have pending background work.'] }
+      }
+    }))
     return
   }
   for (const member of kickoffParticipants) {
     initialBoard = upsertBoardItem(initialBoard, {
       ownerBotId: member.botId,
       ownerName: member.name,
-      summary: 'Kickoff pitch',
+      summary: forceTeamWave ? 'Team wave input' : 'Kickoff pitch',
       status: 'running',
+      wave: initialBoard.wave,
       updatedAt: now
     })
+  }
+  if (forceTeamWave && priorBoard?.leadBotId && room.members.some((m) => m.botId === priorBoard.leadBotId)) {
+    initialBoard = { ...initialBoard, leadBotId: priorBoard.leadBotId, phase: 'executing' }
   }
   update(id, (r) => ({ ...r, board: initialBoard }))
   onAccepted?.()
@@ -3380,7 +3907,17 @@ async function runTeamModeBrief(
     .filter((m) => !hardFailedIds.has(m.botId))
     .map((m) => m.botId)
   const leadCandidates = eligibleIds.length > 0 ? eligibleIds : kickoffParticipants.map((m) => m.botId)
-  const electedLead = electTaskLead(latest.members, pitches, leadCandidates, latest.leadHistory)
+  const priorLeadMember =
+    forceTeamWave && priorBoard?.leadBotId
+      ? latest.members.find(
+          (m) =>
+            m.botId === priorBoard.leadBotId &&
+            healthyIds.has(m.botId) &&
+            !hardFailedIds.has(m.botId)
+        )
+      : undefined
+  const electedLead =
+    priorLeadMember ?? electTaskLead(latest.members, pitches, leadCandidates, latest.leadHistory)
   if (!electedLead) return
 
   update(id, (r) => ({
@@ -3401,7 +3938,7 @@ async function runTeamModeBrief(
   await runTeamLeadLoop(id, run, {
     initialLeadBotId: electedLead.botId,
     initialTrigger: lastKickoffPost ?? message,
-    startWave: 1,
+    startWave: initialBoard.wave,
     startRound: 1,
     timeouts
   })
@@ -3565,7 +4102,7 @@ export async function deliverQueuedRoomMemberTurn(
 export async function submitBrief(
   id: string,
   input: string,
-  { author = 'User', messageId = createId('post'), references = [], slackDestination, timeouts, scheduleId, onAccepted }: {
+  { author = 'User', messageId = createId('post'), references = [], slackDestination, timeouts, scheduleId, onAccepted, routingMode }: {
     author?: string
     messageId?: string
     references?: RoomReference[]
@@ -3573,6 +4110,7 @@ export async function submitBrief(
     timeouts?: RoomRunTimeouts
     scheduleId?: string
     onAccepted?: () => void
+    routingMode?: TeamRoutingMode
   } = {}
 ) {
   reconcileRooms(id)
@@ -3612,7 +4150,7 @@ export async function submitBrief(
       return
     }
     if (room.mode === 'team' && !room.coordinatorId) {
-      await runTeamModeBrief(id, run, roomById(id) ?? room, message, text, timeouts, onAccepted)
+      await runTeamModeBrief(id, run, roomById(id) ?? room, message, text, timeouts, onAccepted, routingMode)
       return
     }
     const coordinator = room.members.find((m) => m.botId === room.coordinatorId)

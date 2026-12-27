@@ -79,7 +79,8 @@ import {
   type CollabRoom,
   type RoomMember,
   type RoomMessage,
-  type RoomReference
+  type RoomReference,
+  type TeamRoutingMode
 } from './model'
 import { RoomAvatarCluster } from './RoomAvatarCluster'
 import { BranchSourceBadge, RoomBranchBanner, SendConclusionDialog } from './RoomBranchControls'
@@ -891,6 +892,7 @@ export function RoomView({ id }: { id: string }) {
   const [conclusionMessageId, setConclusionMessageId] = useState<string | undefined>(undefined)
   const [sentToParent, setSentToParent] = useState<{ parentRoomId: string; title: string } | null>(null)
   const [text, setText] = useState('')
+  const [routingMode, setRoutingMode] = useState<'continue' | 'team' | 'new_goal'>('continue')
   const [references, setReferences] = useState<RoomReference[]>([])
   const [readingFiles, setReadingFiles] = useState(false)
   const [attachFeedback, setAttachFeedback] = useState<string[]>([])
@@ -942,6 +944,7 @@ export function RoomView({ id }: { id: string }) {
     setConclusionOpen(false)
     setConclusionMessageId(undefined)
     setSentToParent(null)
+    setRoutingMode('continue')
   }, [id])
 
   useLayoutEffect(() => {
@@ -1061,16 +1064,27 @@ export function RoomView({ id }: { id: string }) {
   const prompts = usePromptSlashMenu(textareaRef, text, setText, resize, recipient, mentionCandidates.length > 0, id)
   if (!room) return <CreateRoom />
 
+  const showTeamRoutingPills = !room.coordinatorId && room.mode === 'team' && Boolean(room.board)
+  const activeTeamLeadId = room.board?.pendingApproval?.ownerBotId ?? room.board?.leadBotId
+  const activeTeamLead = activeTeamLeadId
+    ? room.members.find((m) => m.botId === activeTeamLeadId)
+    : undefined
+  const shortLeadName = activeTeamLead
+    ? activeTeamLead.name.split(/\s*[·•・]\s*/)[0]?.trim() || activeTeamLead.name
+    : undefined
+
   // Sending is gated while attachment files are still being read, so a brief
   // can never go out without a file that then resurrects into the next draft.
   const canSend = !readingFiles && Boolean(text.trim() || references.length)
   const submit = () => {
     if (!canSend) return
-    void submitBrief(id, text, { references })
+    const modeToSend: TeamRoutingMode | undefined = showTeamRoutingPills ? routingMode : undefined
+    void submitBrief(id, text, { references, ...(modeToSend ? { routingMode: modeToSend } : {}) })
     setText('')
     setReferences([])
     setAttachFeedback([])
     setMentionCursor(0)
+    if (routingMode !== 'continue') setRoutingMode('continue')
   }
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1435,6 +1449,59 @@ export function RoomView({ id }: { id: string }) {
             </div>
           )}
 
+          {showTeamRoutingPills && (
+            <div
+              data-testid="team-routing-pills"
+              role="group"
+              aria-label={desktopCopy("消息路由模式", "Message routing mode")}
+              className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1"
+            >
+              {(
+                [
+                  {
+                    value: 'continue' as const,
+                    testId: 'team-routing-pill-continue',
+                    label: shortLeadName
+                      ? desktopCopy('继续 · {0}', 'Continue · {0}', [shortLeadName])
+                      : desktopCopy('继续', 'Continue')
+                  },
+                  {
+                    value: 'team' as const,
+                    testId: 'team-routing-pill-team',
+                    label: desktopCopy('询问全队', 'Ask Team')
+                  },
+                  {
+                    value: 'new_goal' as const,
+                    testId: 'team-routing-pill-new-goal',
+                    label: desktopCopy('新目标', 'New Goal')
+                  }
+                ] as const
+              ).map((pill) => {
+                const active = routingMode === pill.value
+                return (
+                  <button
+                    key={pill.value}
+                    type="button"
+                    data-testid={pill.testId}
+                    aria-pressed={active}
+                    onClick={() => {
+                      setRoutingMode(pill.value)
+                      textareaRef.current?.focus()
+                    }}
+                    className={cn(
+                      'press inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition-colors',
+                      active
+                        ? 'border-accent-600/35 bg-accent-50 text-accent-600'
+                        : 'border-line bg-surface text-ink-secondary hover:bg-hover hover:text-ink'
+                    )}
+                  >
+                    {pill.label}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
           <div
             className={cn(
               'border border-line-strong bg-surface p-[7px] shadow-card transition-[border-color,box-shadow,border-radius] duration-200',
@@ -1509,8 +1576,14 @@ export function RoomView({ id }: { id: string }) {
                 placeholder={
                   !room.coordinatorId && room.mode === 'manual'
                     ? desktopCopy("当前为手动 @ 模式，输入 @ 成员名点名回复…", "Manual mode: @mention a member to get a reply…")
-                    : !room.coordinatorId && room.mode === 'team' && room.board
-                      ? desktopCopy("继续讨论；输入 [NEW TASK] 开始新任务…", "Continue discussion; start with [NEW TASK] for a new goal…")
+                    : showTeamRoutingPills
+                      ? routingMode === 'team'
+                        ? desktopCopy("就此目标询问整个团队…", "Ask the whole team on this goal…")
+                        : routingMode === 'new_goal'
+                          ? desktopCopy("开始一个新的团队目标…", "Start a new team goal…")
+                          : shortLeadName
+                            ? desktopCopy("与 {0} 继续…", "Continue with {0}…", [shortLeadName])
+                            : desktopCopy("继续当前目标…", "Continue this goal…")
                       : desktopCopy("发消息，或输入 @ 点名接力…", "Send a message or @mention a member…")
                 }
                 aria-label={desktopCopy("发消息到 {0}", "Message {0}", [(roomDisplayTitle(room))])}
