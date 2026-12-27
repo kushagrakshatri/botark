@@ -7,6 +7,7 @@ import type {
 } from '@shared/teamEngine'
 
 const MAX_COMPLETED_ATTEMPTS = 256
+const MAX_KNOWN_ATTEMPTS = 512
 const MAX_RECENT_TURNS = 32
 const MAX_STALE_NOTES = 64
 const MAX_BOARD_ITEMS = 64
@@ -37,9 +38,10 @@ export function createInitialTeamRoomState(roomId: string): TeamRoomState {
     decisions: [],
     openQuestions: [],
     artifacts: [],
-    facts: [],
+    progressVersion: 0,
     recentTurns: [],
     completedAttemptIds: [],
+    knownAttemptIds: [],
     updatedAt: 0
   }
 }
@@ -133,16 +135,39 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         ...(event.references?.length ? { references: event.references } : {})
       }
       const alreadyExists = state.messages.some((m) => m.id === msg.id)
+      const resetWave = event.routingMode === 'continue'
       return {
         ...state,
         seq: baseSeq,
         updatedAt: baseUpdatedAt,
+        progressVersion: state.progressVersion + 1,
+        ...(resetWave
+          ? {
+              wave: Math.max(1, state.wave + 1),
+              waveStartedAt: event.at,
+              waveDispatchCount: 0,
+              recentTurns: []
+            }
+          : {}),
         messages: alreadyExists ? state.messages : [...state.messages, msg]
       }
     }
 
     case 'TaskCreated': {
       const nextEpoch = Math.max(state.epoch, event.epoch)
+      const messages = state.pendingApproval
+        ? [
+            ...state.messages,
+            {
+              id: `void_appr_${event.eventId}`,
+              author: 'BotArk',
+              notice: true,
+              text: `Voided pending approval (${state.pendingApproval.ownerName}: ${state.pendingApproval.summary}) because a new task started.`,
+              createdAt: event.at,
+              epoch: nextEpoch
+            }
+          ]
+        : state.messages
       return {
         ...state,
         seq: baseSeq,
@@ -161,29 +186,33 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         // Drop items/leases from previous tasks/epochs so stale items never freeze new tasks
         items: [],
         leases: [],
+        messages,
         pendingApproval: undefined,
         waitingUserReason: undefined,
         waitingUserOptions: undefined,
         decisions: [],
         openQuestions: [],
         artifacts: [],
-        facts: [],
+        progressVersion: state.progressVersion + 1,
         recentTurns: []
       }
     }
 
     case 'WaveDispatched': {
-      // Epoch fencing: ignore dispatches for superseded epochs
-      if (event.epoch < state.epoch) {
+      // Epoch fencing: ignore dispatches for superseded or future epochs
+      if (event.epoch !== state.epoch) {
         return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
       }
-      const waveChanged = event.wave !== state.wave
+      const isInitialWave = state.wave === 0
+      const waveChanged = !isInitialWave && event.wave !== state.wave
       const newItems: TeamTaskItem[] = []
       const replacedBotIds = new Set<string>()
       const newLeases: TeamLease[] = []
+      let addedNewClaim = false
 
       for (const target of event.targets) {
         replacedBotIds.add(target.botId)
+        const normKey = target.claimKey ? normalizeClaimKey(target.claimKey) : ''
         newItems.push({
           id: target.itemId,
           taskId: event.taskId,
@@ -196,7 +225,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
           summary: target.ask ? summarizeText(target.ask, 'Working') : 'Working',
           status: 'running',
           lifecycle: 'unknown',
-          ...(target.claimKey ? { claimKey: normalizeClaimKey(target.claimKey) } : {}),
+          ...(normKey ? { claimKey: normKey } : {}),
           ...(target.claimLabel ? { claimLabel: target.claimLabel } : {}),
           ...(target.sessionId ? { sessionId: target.sessionId } : {}),
           artifactUrls: [],
@@ -205,21 +234,22 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
           expiresAt: target.expiresAt,
           updatedAt: event.at
         })
-        if (target.claimKey) {
-          const normKey = normalizeClaimKey(target.claimKey)
-          if (normKey) {
-            newLeases.push({
-              key: normKey,
-              label: target.claimLabel || target.claimKey,
-              ownerBotId: target.botId,
-              ownerName: target.name,
-              attemptId: target.attemptId,
-              taskId: event.taskId,
-              epoch: event.epoch,
-              acquiredAt: event.at,
-              expiresAt: target.expiresAt
-            })
-          }
+        if (normKey) {
+          const alreadyHeldByBot = state.leases.some(
+            (l) => l.epoch === event.epoch && l.key === normKey && l.ownerBotId === target.botId
+          )
+          if (!alreadyHeldByBot) addedNewClaim = true
+          newLeases.push({
+            key: normKey,
+            label: target.claimLabel || target.claimKey || normKey,
+            ownerBotId: target.botId,
+            ownerName: target.name,
+            attemptId: target.attemptId,
+            taskId: event.taskId,
+            epoch: event.epoch,
+            acquiredAt: event.at,
+            expiresAt: target.expiresAt
+          })
         }
       }
 
@@ -240,11 +270,27 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         (l) => l.epoch === event.epoch && !newLeaseKeys.has(l.key)
       )
 
-      const factCount = state.artifacts.length + state.facts.length
-      const nextRecentTurns = [
-        ...state.recentTurns,
-        ...event.targets.map((t) => ({ botId: t.botId, at: event.at, factCount }))
-      ].slice(-MAX_RECENT_TURNS)
+      const nextProgressVersion = addedNewClaim ? state.progressVersion + 1 : state.progressVersion
+      const targetBotIds = event.targets.map((t) => t.botId)
+      const targetsKey = [...targetBotIds].sort().join(',')
+      const nextRecentTurns =
+        targetBotIds.length > 0
+          ? [
+              ...state.recentTurns,
+              {
+                botId: targetBotIds[0]!,
+                botIds: targetBotIds,
+                targetsKey,
+                at: event.at,
+                progressVersion: nextProgressVersion
+              }
+            ].slice(-MAX_RECENT_TURNS)
+          : state.recentTurns
+
+      const knownAttemptIds = [
+        ...state.knownAttemptIds,
+        ...event.targets.map((t) => t.attemptId)
+      ].slice(-MAX_KNOWN_ATTEMPTS)
 
       return {
         ...state,
@@ -276,11 +322,16 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
           })),
           skipped: event.skipped ?? []
         },
-        recentTurns: nextRecentTurns
+        progressVersion: nextProgressVersion,
+        recentTurns: nextRecentTurns,
+        knownAttemptIds
       }
     }
 
     case 'PeerInterim': {
+      if (event.epoch > state.epoch) {
+        return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
+      }
       // Epoch fencing: stale epoch replies are recorded as notes only and never mutate active state.
       if (event.epoch < state.epoch) {
         if (!event.text.trim()) return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
@@ -357,7 +408,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
     }
 
     case 'PeerHeartbeat': {
-      if (event.epoch < state.epoch) {
+      if (event.epoch !== state.epoch) {
         return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
       }
       const items = state.items.map((item) => {
@@ -379,7 +430,10 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
     }
 
     case 'PeerCompleted': {
-      // Epoch fencing: replies from a superseded epoch become notes only.
+      // Epoch fencing: ignore future epochs; replies from a superseded epoch become notes only.
+      if (event.epoch > state.epoch) {
+        return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
+      }
       if (event.epoch < state.epoch) {
         const note: TeamRoomMessage = {
           id: event.messageId || `stale_${event.eventId}`,
@@ -400,7 +454,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         }
       }
 
-      // Duplicate completion idempotency: ignore if this attempt already completed.
+      // Duplicate completion idempotency: ignore if this attempt already settled.
       if (state.completedAttemptIds.includes(event.attemptId)) {
         return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
       }
@@ -410,7 +464,12 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
       )
 
       const nextArtifacts = appendUnique(state.artifacts, event.artifacts)
-      const nextFacts = appendUnique(state.facts, event.facts)
+      const hasStructuredProgress =
+        nextArtifacts.length > state.artifacts.length ||
+        Boolean(event.media?.length) ||
+        Boolean(event.widgets?.length) ||
+        Boolean(event.richWidgets?.length) ||
+        Boolean(event.tools?.length)
 
       let matchedItem = false
       const items = state.items.map((item) => {
@@ -491,15 +550,22 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         members,
         messages,
         artifacts: nextArtifacts,
-        facts: nextFacts,
+        progressVersion: hasStructuredProgress ? state.progressVersion + 1 : state.progressVersion,
         completedAttemptIds
       }
     }
 
     case 'PeerFailed': {
-      if (event.epoch < state.epoch) {
+      if (event.epoch !== state.epoch) {
         return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
       }
+      // Dedupe failed like completed
+      if (state.completedAttemptIds.includes(event.attemptId)) {
+        return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
+      }
+      const completedAttemptIds = [...state.completedAttemptIds, event.attemptId].slice(
+        -MAX_COMPLETED_ATTEMPTS
+      )
       const items = state.items.map((item) => {
         if (item.attemptId !== event.attemptId || item.ownerBotId !== event.botId) return item
         const status = event.reason === 'no_output' ? ('no_output' as const) : ('failed' as const)
@@ -528,6 +594,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         updatedAt: baseUpdatedAt,
         items,
         leases,
+        completedAttemptIds,
         messages: [...state.messages, notice]
       }
     }
@@ -613,11 +680,26 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
     }
 
     case 'ConductorDecision': {
-      if (event.epoch < state.epoch) {
+      if (event.epoch !== state.epoch) {
         return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
       }
       const effectiveAction = event.overriddenAction ?? event.decision.action
       const waitingUser = effectiveAction === 'ask_user'
+      const messages = event.fallbackUsed
+        ? [
+            ...state.messages,
+            {
+              id: `fallback_${event.eventId}`,
+              author: 'BotArk',
+              notice: true,
+              text: event.decision.flag
+                ? `Conductor offline, using fallback (${event.decision.flag})`
+                : 'Conductor offline, using fallback',
+              createdAt: event.at,
+              epoch: event.epoch
+            }
+          ]
+        : state.messages
       return {
         ...state,
         seq: baseSeq,
@@ -628,6 +710,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
               waitingUserReason: event.decision.flag || 'Needs your input to continue'
             }
           : {}),
+        messages,
         lastDecision: {
           at: event.at,
           decision: event.decision,
@@ -666,7 +749,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
     }
 
     case 'ApprovalGranted': {
-      if (event.epoch < state.epoch) {
+      if (event.epoch !== state.epoch) {
         return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
       }
       const cleared = state.pendingApproval?.id === event.approvalId
@@ -676,6 +759,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         seq: baseSeq,
         updatedAt: baseUpdatedAt,
         phase: state.frozen ? 'frozen' : 'executing',
+        progressVersion: state.progressVersion + 1,
         pendingApproval: cleared ? undefined : state.pendingApproval,
         waitingUserReason: cleared ? undefined : state.waitingUserReason,
         waitingUserOptions: cleared ? undefined : state.waitingUserOptions,
@@ -693,7 +777,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
     }
 
     case 'ApprovalDenied': {
-      if (event.epoch < state.epoch) {
+      if (event.epoch !== state.epoch) {
         return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
       }
       const cleared = state.pendingApproval?.id === event.approvalId
@@ -703,6 +787,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         seq: baseSeq,
         updatedAt: baseUpdatedAt,
         phase: state.frozen ? 'frozen' : 'waiting_user',
+        progressVersion: state.progressVersion + 1,
         pendingApproval: cleared ? undefined : state.pendingApproval,
         waitingUserReason: cleared ? 'Approval denied' : state.waitingUserReason,
         waitingUserOptions: undefined,
@@ -720,14 +805,28 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
     }
 
     case 'TaskFinished': {
-      if (event.epoch < state.epoch) {
+      if (event.epoch !== state.epoch) {
         return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
       }
+      const nextEpoch = Math.max(state.epoch + 1, event.nextEpoch ?? event.epoch + 1)
+      const items = state.items.map((item) => {
+        if (item.status === 'running' || item.status === 'background' || item.status === 'pending') {
+          return {
+            ...item,
+            status: 'skipped' as const,
+            summary: 'Stopped (task finished)',
+            updatedAt: event.at
+          }
+        }
+        return item
+      })
       return {
         ...state,
         seq: baseSeq,
         updatedAt: baseUpdatedAt,
+        epoch: nextEpoch,
         phase: 'done',
+        items,
         pendingApproval: undefined,
         waitingUserReason: undefined,
         waitingUserOptions: undefined,
@@ -777,11 +876,14 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
     }
 
     case 'LeaseAcquired': {
-      if (event.epoch < state.epoch) {
+      if (event.epoch !== state.epoch) {
         return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
       }
       const normKey = normalizeClaimKey(event.key)
       if (!normKey) return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
+      const alreadyHeldByBot = state.leases.some(
+        (l) => l.epoch === event.epoch && l.key === normKey && l.ownerBotId === event.ownerBotId
+      )
       const filtered = state.leases.filter(
         (l) => l.epoch === event.epoch && l.key !== normKey
       )
@@ -789,6 +891,7 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         ...state,
         seq: baseSeq,
         updatedAt: baseUpdatedAt,
+        progressVersion: alreadyHeldByBot ? state.progressVersion : state.progressVersion + 1,
         leases: [
           ...filtered,
           {

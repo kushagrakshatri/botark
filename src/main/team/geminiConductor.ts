@@ -28,8 +28,10 @@ export interface GeminiConductorConfig {
 export function buildConductorResponseSchema(members: readonly TeamMemberInfo[]): Record<string, unknown> {
   const memberIds = members.map((m) => m.botId)
   const asksProperties: Record<string, unknown> = {}
+  const claimsProperties: Record<string, unknown> = {}
   for (const id of memberIds) {
     asksProperties[id] = { type: 'STRING' }
+    claimsProperties[id] = { type: 'STRING' }
   }
 
   const schema: Record<string, unknown> = {
@@ -54,6 +56,10 @@ export function buildConductorResponseSchema(members: readonly TeamMemberInfo[])
     ;(schema.properties as Record<string, unknown>).asks = {
       type: 'OBJECT',
       properties: asksProperties
+    }
+    ;(schema.properties as Record<string, unknown>).claims = {
+      type: 'OBJECT',
+      properties: claimsProperties
     }
   }
 
@@ -160,15 +166,28 @@ export class GeminiConductorProvider implements ConductorProvider {
     })
 
     let response = await this.callApi(apiKey, buildBody(true), signal)
-    // If a specific configured model rejects thinkingConfig with 400, retry once without it.
+    // If a specific configured model rejects thinkingConfig with 400, log and retry once without it.
     if (response.status === 400) {
-      await response.body?.cancel().catch(() => undefined)
+      const firstBody = await response.text().catch(() => '')
+      console.warn(
+        `[gemini-conductor] HTTP 400 with thinkingConfig (model=${this.model}), retrying without thinkingConfig:`,
+        firstBody.slice(0, 400)
+      )
       response = await this.callApi(apiKey, buildBody(false), signal)
     }
 
     if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined)
-      throw new Error(`Gemini conductor HTTP ${response.status}`)
+      const errBody = await response.text().catch(() => '')
+      const trimmedBody = errBody.trim().slice(0, 600)
+      console.error(
+        `[gemini-conductor] HTTP ${response.status} (model=${this.model}):`,
+        trimmedBody || response.statusText
+      )
+      throw new Error(
+        trimmedBody
+          ? `Gemini conductor HTTP ${response.status}: ${trimmedBody}`
+          : `Gemini conductor HTTP ${response.status}`
+      )
     }
 
     const payload = (await response.json()) as GeminiGenerateContentResponse

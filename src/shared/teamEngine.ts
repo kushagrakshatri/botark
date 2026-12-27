@@ -22,9 +22,22 @@ export const TEAM_ENGINE_CHANNELS = {
   syncRoster: 'bothub:team:sync-roster',
   stateChanged: 'bothub:team:state-changed',
   executeTurn: 'bothub:team:execute-turn',
+  executeTurnAck: 'bothub:team:execute-turn-ack',
+  rendererReady: 'bothub:team:renderer-ready',
+  updateAvailability: 'bothub:team:update-availability',
   cancelTurn: 'bothub:team:cancel-turn',
-  adapterEvent: 'bothub:team:adapter-event'
+  adapterEvent: 'bothub:team:adapter-event',
+  getConductorSettings: 'bothub:team:get-conductor-settings',
+  setConductorSettings: 'bothub:team:set-conductor-settings'
 } as const
+
+export type ConductorProviderKind = 'gemini-api' | 'agy-cli' | 'mock'
+
+export interface ConductorSettings {
+  provider: ConductorProviderKind
+  model: string
+  agyBinaryPath?: string
+}
 
 export type TeamRoutingIntentMode = 'auto' | 'continue' | 'team' | 'new_goal'
 
@@ -55,6 +68,8 @@ export interface ConductorOutput {
   action: ConductorAction
   to: string[]
   asks: Record<string, string>
+  /** Optional structural resource claims keyed by botId (e.g. { grok: "att.com:device-unlock" }). */
+  claims?: Record<string, string>
   flag: string
 }
 
@@ -65,6 +80,8 @@ export interface TeamMemberInfo {
   name: string
   agentId?: string
   sessionId?: string
+  hermesSessionKey?: string
+  available?: boolean
   /** Optional short capability description passed to the conductor. */
   capabilities?: string
 }
@@ -152,8 +169,12 @@ export interface TeamDispatchReceipt {
 
 export interface TeamBounceEntry {
   botId: string
+  /** Canonical sorted target signature for this dispatch (supports multi-bot & cycle detection). */
+  targetsKey?: string
+  botIds?: string[]
   at: number
-  factCount: number
+  /** Engine-tracked structured progress version at the time of dispatch (never derived from prose regex). */
+  progressVersion: number
 }
 
 export interface TeamConductorRecord {
@@ -192,9 +213,12 @@ export interface TeamRoomState {
   decisions: string[]
   openQuestions: string[]
   artifacts: string[]
-  facts: string[]
+  /** Monotonic counter incremented ONLY on structured progress (adapter media/widgets/tools/artifacts, new claims, human input). */
+  progressVersion: number
   recentTurns: TeamBounceEntry[]
   completedAttemptIds: string[]
+  /** All attemptIds dispatched in this room (used to reject unknown/forged adapter callbacks). */
+  knownAttemptIds: string[]
   updatedAt: number
 }
 
@@ -262,7 +286,6 @@ export interface PeerCompletedEvent extends TeamEventBase {
   lifecycle: 'completed' | 'unknown'
   hasUsableOutput: boolean
   artifacts?: string[]
-  facts?: string[]
   sessionId?: string
   media?: unknown[]
   widgets?: unknown[]
@@ -356,6 +379,7 @@ export interface TaskFinishedEvent extends TeamEventBase {
   type: 'TaskFinished'
   taskId: string
   epoch: number
+  nextEpoch?: number
   reason: string
   by: 'conductor' | 'user'
 }
@@ -445,9 +469,12 @@ export type TeamUserIntent =
   | { type: 'deny'; roomId: string; approvalId: string; note?: string }
   | { type: 'freeze_room'; roomId: string; reason?: string }
   | { type: 'mark_done'; roomId: string; reason?: string }
+  | { type: 'clear_room'; roomId: string }
+  | { type: 'delete_room'; roomId: string }
 
 export interface TeamExecuteTurnCommand {
   roomId: string
+  roomTitle?: string
   taskId: string
   epoch: number
   wave: number
@@ -455,6 +482,7 @@ export interface TeamExecuteTurnCommand {
   member: TeamMemberInfo
   prompt: string
   ask?: string
+  references?: TeamReference[]
 }
 
 export interface TeamCancelTurnCommand {
@@ -489,6 +517,7 @@ export type TeamAdapterCallbackEvent =
       text: string
       lifecycle: 'completed' | 'unknown'
       sessionId?: string
+      artifacts?: string[]
       media?: unknown[]
       widgets?: unknown[]
       richWidgets?: unknown[]
@@ -521,6 +550,11 @@ export interface TeamEngineBridge {
   syncRoster(roomId: string, members: TeamMemberInfo[], brief?: string): Promise<TeamRoomState>
   sendIntent(intent: TeamUserIntent): Promise<TeamRoomState>
   reportAdapterEvent(event: TeamAdapterCallbackEvent): void
+  ackExecuteTurn?(attemptId: string, result: { accepted: boolean; error?: string }): void
+  notifyRendererReady?(mounted: boolean): void
+  updateAvailability?(unavailableKeys: string[]): void
+  getConductorSettings?(): Promise<ConductorSettings>
+  setConductorSettings?(settings: Partial<ConductorSettings>): Promise<ConductorSettings>
   onStateChanged(listener: (state: TeamRoomState) => void): () => void
   onExecuteTurn(listener: (cmd: TeamExecuteTurnCommand) => void): () => void
   onCancelTurn(listener: (cmd: TeamCancelTurnCommand) => void): () => void

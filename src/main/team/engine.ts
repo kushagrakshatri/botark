@@ -7,6 +7,7 @@ import type {
   TeamEvent,
   TeamExecuteTurnCommand,
   TeamMemberInfo,
+  TeamReference,
   TeamRoomState,
   TeamUserIntent,
   WaveDispatchedTarget
@@ -42,6 +43,8 @@ export interface TeamEngineConfig {
   itemTtlMs: number
   /** Max time (ms) without a heartbeat before an in-flight item is reaped to `stuck`. Default: 5 min. */
   heartbeatTimeoutMs: number
+  /** Minimum interval (ms) between persisted PeerHeartbeat events per attempt. Default: 10s. */
+  heartbeatPersistIntervalMs: number
   /** Periodic reaper sweep interval (ms). Set 0 to disable background timer (e.g. in deterministic tests). */
   reapIntervalMs: number
   /** Hard-rule circuit breaker config. */
@@ -55,6 +58,7 @@ export interface TeamEngineConfig {
 export const DEFAULT_TEAM_ENGINE_CONFIG: TeamEngineConfig = {
   itemTtlMs: 15 * 60_000,
   heartbeatTimeoutMs: 5 * 60_000,
+  heartbeatPersistIntervalMs: 10_000,
   reapIntervalMs: 15_000,
   hardRules: DEFAULT_HARD_RULE_CONFIG,
   now: () => Date.now(),
@@ -62,6 +66,14 @@ export const DEFAULT_TEAM_ENGINE_CONFIG: TeamEngineConfig = {
 }
 
 export type TeamStateListener = (state: TeamRoomState) => void
+export type TeamRoomDeletedListener = (roomId: string) => void
+export type TeamApprovalResolvedListener = (info: {
+  roomId: string
+  approvalId: string
+  approved: boolean
+  option?: string
+  note?: string
+}) => void
 
 /**
  * Main-process Team v3 Engine.
@@ -70,19 +82,28 @@ export type TeamStateListener = (state: TeamRoomState) => void
  * - Append-only per-room event log + pure reducer state machine
  * - Startup crash recovery & stale in-flight reaping (TTL + heartbeat)
  * - Pluggable Conductor loop with untrusted-data framing & deterministic fallback
- * - Hard-rule validation in code (claims/leases, finish guard, epoch fencing, circuit breakers, no-output guard)
+ * - Hard-rule validation in code (structural claims/leases, finish guard, epoch fencing, circuit breakers, no-output guard)
  * - Authoritative adapter turn lifecycle (interim / completed / unknown)
- * - One-click Freeze Room (epoch bump + cancel in-flight + void pending approvals)
+ * - Preemptive Freeze Room (aborts active conductor call + epoch bump + cancel in-flight + void pending approvals)
  */
 export class TeamEngine {
   private readonly eventLog: TeamEventLog
-  private readonly conductor: ConductorProvider
+  private conductor: ConductorProvider
   private readonly transport: TeamAdapterTransport
   private readonly config: TeamEngineConfig
   private readonly states = new Map<string, TeamRoomState>()
+  private readonly deletedRoomIds = new Set<string>()
   private readonly listeners = new Set<TeamStateListener>()
-  /** Tracks attempts dispatched during THIS process lifetime (absent after cold app restart). */
+  private readonly deletedListeners = new Set<TeamRoomDeletedListener>()
+  private readonly approvalListeners = new Set<TeamApprovalResolvedListener>()
+  /** Tracks attempts dispatched during THIS process lifetime (absent after cold app restart or renderer reload). */
   private readonly liveAttempts = new Map<string, { roomId: string; member: TeamMemberInfo; epoch: number }>()
+  /** Tracks last persisted heartbeat timestamp per attemptId to coalesce fsyncs. */
+  private readonly lastPersistedHeartbeatAt = new Map<string, number>()
+  /** Tracks active conductor AbortControllers per room so Freeze/Clear/Delete can preempt immediately. */
+  private readonly activeConductorControllers = new Map<string, AbortController>()
+  /** Rooms currently preempted by an urgent freeze/clear/delete intent. */
+  private readonly preemptedRooms = new Set<string>()
   /** Serializes conductor + state transitions per room to prevent race conditions. */
   private readonly roomQueues = new Map<string, Promise<unknown>>()
   private reapTimer?: ReturnType<typeof setInterval>
@@ -91,7 +112,7 @@ export class TeamEngine {
     eventLog: TeamEventLog
     conductor: ConductorProvider
     transport: TeamAdapterTransport
-    config?: Partial<TeamEngineConfig> & { hardRules?: Partial<HardRuleConfig> }
+    config?: Partial<Omit<TeamEngineConfig, 'hardRules'>> & { hardRules?: Partial<HardRuleConfig> }
   }) {
     this.eventLog = deps.eventLog
     this.conductor = deps.conductor
@@ -118,13 +139,30 @@ export class TeamEngine {
     }
   }
 
+  /** Hot-swaps the pluggable conductor provider (e.g. after settings change). */
+  setConductor(conductor: ConductorProvider): void {
+    this.conductor = conductor
+  }
+
+  getConductor(): ConductorProvider {
+    return this.conductor
+  }
+
   dispose(): void {
     if (this.reapTimer) {
       clearInterval(this.reapTimer)
       this.reapTimer = undefined
     }
+    for (const controller of this.activeConductorControllers.values()) {
+      controller.abort(new Error('Engine disposed'))
+    }
+    this.activeConductorControllers.clear()
+    this.preemptedRooms.clear()
     this.listeners.clear()
+    this.deletedListeners.clear()
+    this.approvalListeners.clear()
     this.liveAttempts.clear()
+    this.lastPersistedHeartbeatAt.clear()
   }
 
   subscribe(listener: TeamStateListener): () => void {
@@ -134,6 +172,24 @@ export class TeamEngine {
     }
   }
 
+  onRoomDeleted(listener: TeamRoomDeletedListener): () => void {
+    this.deletedListeners.add(listener)
+    return () => {
+      this.deletedListeners.delete(listener)
+    }
+  }
+
+  onApprovalResolved(listener: TeamApprovalResolvedListener): () => void {
+    this.approvalListeners.add(listener)
+    return () => {
+      this.approvalListeners.delete(listener)
+    }
+  }
+
+  isRoomDeleted(roomId: string): boolean {
+    return this.deletedRoomIds.has(roomId)
+  }
+
   private emit(state: TeamRoomState): void {
     const snapshot = structuredClone(state)
     for (const listener of this.listeners) {
@@ -141,6 +197,32 @@ export class TeamEngine {
         listener(snapshot)
       } catch (err) {
         console.error('[team-engine] listener error', err)
+      }
+    }
+  }
+
+  private emitRoomDeleted(roomId: string): void {
+    for (const listener of this.deletedListeners) {
+      try {
+        listener(roomId)
+      } catch (err) {
+        console.error('[team-engine] room deleted listener error', err)
+      }
+    }
+  }
+
+  private emitApprovalResolved(info: {
+    roomId: string
+    approvalId: string
+    approved: boolean
+    option?: string
+    note?: string
+  }): void {
+    for (const listener of this.approvalListeners) {
+      try {
+        listener(info)
+      } catch (err) {
+        console.error('[team-engine] approval listener error', err)
       }
     }
   }
@@ -164,6 +246,7 @@ export class TeamEngine {
   getState(roomId: string): TeamRoomState | null {
     const existing = this.states.get(roomId)
     if (existing) return structuredClone(existing)
+    if (this.deletedRoomIds.has(roomId)) return null
     const events = this.eventLog.readAll(roomId)
     if (events.length === 0) return null
     const loaded = this.loadRoom(roomId)
@@ -188,7 +271,10 @@ export class TeamEngine {
     return next
   }
 
-  private appendAndReduce<T extends TeamEvent>(roomId: string, build: (base: { eventId: string; roomId: string; seq: number; at: number }) => T): { state: TeamRoomState; event: T } {
+  private appendAndReduce<T extends TeamEvent>(
+    roomId: string,
+    build: (base: { eventId: string; roomId: string; seq: number; at: number }) => T
+  ): { state: TeamRoomState; event: T } {
     const current = this.ensureState(roomId)
     const event = build({
       eventId: this.config.createId('evt'),
@@ -204,10 +290,13 @@ export class TeamEngine {
   }
 
   /**
-   * Reaps stale in-flight items (TTL expired, heartbeat timed out, or orphaned after app restart)
+   * Reaps stale in-flight items (TTL expired, heartbeat timed out, or orphaned after app restart / renderer reload)
    * into visible `stuck` state with Retry/Skip.
    */
-  reapStaleItemsSync(roomId: string, opts: { startupOrphanCheck?: boolean } = {}): TeamEvent[] {
+  reapStaleItemsSync(
+    roomId: string,
+    opts: { startupOrphanCheck?: boolean; orphanReason?: string } = {}
+  ): TeamEvent[] {
     const state = this.ensureState(roomId)
     const now = this.config.now()
     const inFlight = getInFlightItems(state)
@@ -222,7 +311,7 @@ export class TeamEngine {
 
       let reason: string
       if (orphanedOnRestart && !ttlExpired && !heartbeatStale) {
-        reason = 'Interrupted by app restart — Retry or Skip'
+        reason = opts.orphanReason ?? 'Interrupted by app restart — Retry or Skip'
       } else if (heartbeatStale) {
         reason = `No heartbeat for ${Math.round((now - item.lastHeartbeatAt) / 1000)}s`
       } else {
@@ -230,6 +319,7 @@ export class TeamEngine {
       }
 
       this.liveAttempts.delete(item.attemptId)
+      this.lastPersistedHeartbeatAt.delete(item.attemptId)
       const { event } = this.appendAndReduce(roomId, (base) => ({
         ...base,
         type: 'PeerTimedOut',
@@ -247,21 +337,45 @@ export class TeamEngine {
   }
 
   /**
-   * Sweeps all rooms for timed-out items and notifies the conductor for any newly timed-out rooms.
+   * Sweeps all rooms for timed-out items through `enqueueRoom` so reaping never races
+   * with active room transitions or blocks Freeze.
    */
   reapAllRooms(): void {
-    for (const roomId of this.states.keys()) {
-      const reaped = this.reapStaleItemsSync(roomId)
-      if (reaped.length > 0) {
-        const lastTimeout = reaped[reaped.length - 1]!
-        const state = this.ensureState(roomId)
-        if (!state.frozen && state.phase === 'executing') {
-          void this.enqueueRoom(roomId, async () => {
+    for (const roomId of [...this.states.keys()]) {
+      void this.enqueueRoom(roomId, async () => {
+        if (!this.states.has(roomId)) return
+        const reaped = this.reapStaleItemsSync(roomId)
+        if (reaped.length > 0) {
+          const lastTimeout = reaped[reaped.length - 1]!
+          const state = this.ensureState(roomId)
+          if (!state.frozen && state.phase === 'executing') {
             await this.runConductorCycle(roomId, lastTimeout)
-          })
+          }
         }
-      }
+      })
     }
+  }
+
+  /**
+   * Called when the desktop renderer reloads or crashes.
+   * Immediately clears all live attempt ownership and reaps orphaned in-flight items
+   * to visible `stuck` state with Retry/Skip semantics.
+   */
+  async handleRendererUnavailable(): Promise<void> {
+    this.liveAttempts.clear()
+    this.lastPersistedHeartbeatAt.clear()
+    const roomIds = [...this.states.keys()]
+    await Promise.allSettled(
+      roomIds.map((roomId) =>
+        this.enqueueRoom(roomId, async () => {
+          if (!this.states.has(roomId)) return
+          this.reapStaleItemsSync(roomId, {
+            startupOrphanCheck: true,
+            orphanReason: 'Interrupted by renderer reload — Retry or Skip'
+          })
+        })
+      )
+    )
   }
 
   /**
@@ -286,6 +400,7 @@ export class TeamEngine {
     brief?: string
   ): Promise<TeamRoomState> {
     return this.enqueueRoom(roomId, async () => {
+      this.deletedRoomIds.delete(roomId)
       const { state } = this.appendAndReduce(roomId, (base) => ({
         ...base,
         type: 'RoomRosterSynced',
@@ -384,150 +499,236 @@ export class TeamEngine {
     })
   }
 
+  private preemptConductor(roomId: string, reason: string): void {
+    this.preemptedRooms.add(roomId)
+    const activeController = this.activeConductorControllers.get(roomId)
+    if (activeController && !activeController.signal.aborted) {
+      activeController.abort(new Error(reason))
+    }
+  }
+
   /**
    * Handles all user intents from the renderer or mobileSync.
+   * Urgent preemption intents (`freeze_room`, `clear_room`, `delete_room`) immediately abort
+   * any in-flight `conductor.decide()` BEFORE entering the per-room queue.
    */
   async handleIntent(intent: TeamUserIntent): Promise<TeamRoomState> {
-    return this.enqueueRoom(intent.roomId, async () => {
-      const roomId = intent.roomId
-      switch (intent.type) {
-        case 'freeze_room': {
-          await this.freezeRoomInternal(roomId, intent.reason ?? 'Frozen by user')
-          return structuredClone(this.ensureState(roomId))
-        }
+    const roomId = intent.roomId
+    if (
+      intent.type === 'freeze_room' ||
+      intent.type === 'clear_room' ||
+      intent.type === 'delete_room'
+    ) {
+      const reason =
+        intent.type === 'freeze_room'
+          ? intent.reason ?? 'Frozen by user'
+          : intent.type === 'clear_room'
+            ? 'Room cleared'
+            : 'Room deleted'
+      this.preemptConductor(roomId, reason)
+    }
 
-        case 'mark_done': {
-          const current = this.ensureState(roomId)
-          if (current.taskId) {
+    return this.enqueueRoom(roomId, async () => {
+      try {
+        switch (intent.type) {
+          case 'freeze_room': {
+            await this.freezeRoomInternal(roomId, intent.reason ?? 'Frozen by user')
+            return structuredClone(this.ensureState(roomId))
+          }
+
+          case 'clear_room': {
+            const current = this.ensureState(roomId)
             await this.cancelInFlightAttempts(roomId)
-            this.appendAndReduce(roomId, (base) => ({
+            this.eventLog.clear?.(roomId)
+            for (const [attemptId, meta] of this.liveAttempts.entries()) {
+              if (meta.roomId === roomId) {
+                this.liveAttempts.delete(attemptId)
+                this.lastPersistedHeartbeatAt.delete(attemptId)
+              }
+            }
+            const fresh = createInitialTeamRoomState(roomId)
+            fresh.members = current.members.map(({ sessionId: _drop, ...rest }) => ({ ...rest }))
+            fresh.updatedAt = this.config.now()
+            this.states.set(roomId, fresh)
+            this.emit(fresh)
+            return structuredClone(fresh)
+          }
+
+          case 'delete_room': {
+            if (this.states.has(roomId)) {
+              await this.cancelInFlightAttempts(roomId)
+            }
+            for (const [attemptId, meta] of this.liveAttempts.entries()) {
+              if (meta.roomId === roomId) {
+                this.liveAttempts.delete(attemptId)
+                this.lastPersistedHeartbeatAt.delete(attemptId)
+              }
+            }
+            this.eventLog.clear?.(roomId)
+            this.states.delete(roomId)
+            this.deletedRoomIds.add(roomId)
+            this.emitRoomDeleted(roomId)
+            return createInitialTeamRoomState(roomId)
+          }
+
+          case 'mark_done': {
+            const current = this.ensureState(roomId)
+            if (current.taskId) {
+              await this.cancelInFlightAttempts(roomId)
+              this.appendAndReduce(roomId, (base) => ({
+                ...base,
+                type: 'TaskFinished',
+                taskId: current.taskId!,
+                epoch: current.epoch,
+                nextEpoch: current.epoch + 1,
+                reason: intent.reason ?? 'Marked done by user',
+                by: 'user'
+              }))
+            }
+            return structuredClone(this.ensureState(roomId))
+          }
+
+          case 'approve': {
+            const current = this.ensureState(roomId)
+            const pending = current.pendingApproval
+            if (!pending || pending.id !== intent.approvalId || current.frozen) {
+              return structuredClone(current)
+            }
+            const { event } = this.appendAndReduce(roomId, (base) => ({
               ...base,
-              type: 'TaskFinished',
+              type: 'ApprovalGranted',
+              taskId: pending.taskId,
+              epoch: current.epoch,
+              approvalId: pending.id,
+              ownerBotId: pending.ownerBotId,
+              ...(intent.option ? { option: intent.option } : {}),
+              ...(intent.note ? { note: intent.note } : {})
+            }))
+            this.emitApprovalResolved({
+              roomId,
+              approvalId: pending.id,
+              approved: true,
+              ...(intent.option ? { option: intent.option } : {}),
+              ...(intent.note ? { note: intent.note } : {})
+            })
+            await this.runConductorCycle(roomId, event)
+            return structuredClone(this.ensureState(roomId))
+          }
+
+          case 'deny': {
+            const current = this.ensureState(roomId)
+            const pending = current.pendingApproval
+            if (!pending || pending.id !== intent.approvalId || current.frozen) {
+              return structuredClone(current)
+            }
+            const { event } = this.appendAndReduce(roomId, (base) => ({
+              ...base,
+              type: 'ApprovalDenied',
+              taskId: pending.taskId,
+              epoch: current.epoch,
+              approvalId: pending.id,
+              ownerBotId: pending.ownerBotId,
+              ...(intent.note ? { note: intent.note } : {})
+            }))
+            this.emitApprovalResolved({
+              roomId,
+              approvalId: pending.id,
+              approved: false,
+              ...(intent.note ? { note: intent.note } : {})
+            })
+            await this.runConductorCycle(roomId, event)
+            return structuredClone(this.ensureState(roomId))
+          }
+
+          case 'retry_peer': {
+            const current = this.ensureState(roomId)
+            const member = current.members.find((m) => m.botId === intent.botId)
+            if (!member || !current.taskId || current.frozen) {
+              return structuredClone(current)
+            }
+            const prevItem = [...current.items]
+              .reverse()
+              .find((i) => i.ownerBotId === intent.botId)
+            const ask = prevItem?.ask || `Retry your part for: ${current.brief}`
+            const syntheticDecision: ConductorOutput = {
+              action: 'dispatch',
+              to: [member.botId],
+              asks: { [member.botId]: ask },
+              ...(prevItem?.claimLabel || prevItem?.claimKey
+                ? { claims: { [member.botId]: prevItem.claimLabel || prevItem.claimKey! } }
+                : {}),
+              flag: `User requested retry of ${member.name}`
+            }
+            await this.executeValidatedDecision(roomId, syntheticDecision, 'user-retry', false)
+            return structuredClone(this.ensureState(roomId))
+          }
+
+          case 'skip_peer': {
+            const current = this.ensureState(roomId)
+            if (!current.taskId || current.frozen) {
+              return structuredClone(current)
+            }
+            const memberName =
+              current.members.find((m) => m.botId === intent.botId)?.name ??
+              current.items.find((i) => i.ownerBotId === intent.botId)?.ownerName ??
+              intent.botId
+            // Cancel any in-flight attempt for this bot
+            for (const item of getInFlightItems(current)) {
+              if (item.ownerBotId === intent.botId) {
+                await this.cancelAttempt(roomId, item.attemptId, item.ownerBotId)
+              }
+            }
+            const { event } = this.appendAndReduce(roomId, (base) => ({
+              ...base,
+              type: 'PeerSkipped',
               taskId: current.taskId!,
               epoch: current.epoch,
-              reason: intent.reason ?? 'Marked done by user',
-              by: 'user'
+              botId: intent.botId,
+              botName: memberName,
+              reason: 'Skipped by user'
             }))
+            await this.runConductorCycle(roomId, event)
+            return structuredClone(this.ensureState(roomId))
           }
-          return structuredClone(this.ensureState(roomId))
-        }
 
-        case 'approve': {
-          const current = this.ensureState(roomId)
-          const pending = current.pendingApproval
-          if (!pending || pending.id !== intent.approvalId || current.frozen) {
-            return structuredClone(current)
+          case 'new_goal': {
+            return this.handleUserMessageInternal(roomId, {
+              text: intent.text,
+              routingMode: 'new_goal'
+            })
           }
-          const { event } = this.appendAndReduce(roomId, (base) => ({
-            ...base,
-            type: 'ApprovalGranted',
-            taskId: pending.taskId,
-            epoch: current.epoch,
-            approvalId: pending.id,
-            ownerBotId: pending.ownerBotId,
-            ...(intent.option ? { option: intent.option } : {}),
-            ...(intent.note ? { note: intent.note } : {})
-          }))
-          await this.runConductorCycle(roomId, event)
-          return structuredClone(this.ensureState(roomId))
-        }
 
-        case 'deny': {
-          const current = this.ensureState(roomId)
-          const pending = current.pendingApproval
-          if (!pending || pending.id !== intent.approvalId || current.frozen) {
-            return structuredClone(current)
+          case 'ask_team': {
+            return this.handleUserMessageInternal(roomId, {
+              text: intent.text,
+              routingMode: 'team'
+            })
           }
-          const { event } = this.appendAndReduce(roomId, (base) => ({
-            ...base,
-            type: 'ApprovalDenied',
-            taskId: pending.taskId,
-            epoch: current.epoch,
-            approvalId: pending.id,
-            ownerBotId: pending.ownerBotId,
-            ...(intent.note ? { note: intent.note } : {})
-          }))
-          await this.runConductorCycle(roomId, event)
-          return structuredClone(this.ensureState(roomId))
-        }
 
-        case 'retry_peer': {
-          const current = this.ensureState(roomId)
-          const member = current.members.find((m) => m.botId === intent.botId)
-          if (!member || !current.taskId || current.frozen) {
-            return structuredClone(current)
+          case 'continue_goal': {
+            return this.handleUserMessageInternal(roomId, {
+              text: intent.text?.trim() || 'Continue working on the current goal.',
+              routingMode: 'continue'
+            })
           }
-          const prevItem = [...current.items]
-            .reverse()
-            .find((i) => i.ownerBotId === intent.botId)
-          const ask = prevItem?.ask || `Retry your part for: ${current.brief}`
-          const syntheticDecision: ConductorOutput = {
-            action: 'dispatch',
-            to: [member.botId],
-            asks: { [member.botId]: ask },
-            flag: `User requested retry of ${member.name}`
+
+          case 'user_message': {
+            return this.handleUserMessageInternal(roomId, {
+              messageId: intent.messageId,
+              author: intent.author,
+              text: intent.text,
+              routingMode: intent.routingMode,
+              references: intent.references
+            })
           }
-          await this.executeValidatedDecision(roomId, syntheticDecision, 'user-retry', false)
-          return structuredClone(this.ensureState(roomId))
         }
-
-        case 'skip_peer': {
-          const current = this.ensureState(roomId)
-          if (!current.taskId || current.frozen) {
-            return structuredClone(current)
-          }
-          const memberName =
-            current.members.find((m) => m.botId === intent.botId)?.name ??
-            current.items.find((i) => i.ownerBotId === intent.botId)?.ownerName ??
-            intent.botId
-          // Cancel any in-flight attempt for this bot
-          for (const item of getInFlightItems(current)) {
-            if (item.ownerBotId === intent.botId) {
-              await this.cancelAttempt(roomId, item.attemptId, item.ownerBotId)
-            }
-          }
-          const { event } = this.appendAndReduce(roomId, (base) => ({
-            ...base,
-            type: 'PeerSkipped',
-            taskId: current.taskId!,
-            epoch: current.epoch,
-            botId: intent.botId,
-            botName: memberName,
-            reason: 'Skipped by user'
-          }))
-          await this.runConductorCycle(roomId, event)
-          return structuredClone(this.ensureState(roomId))
-        }
-
-        case 'new_goal': {
-          return this.handleUserMessageInternal(roomId, {
-            text: intent.text,
-            routingMode: 'new_goal'
-          })
-        }
-
-        case 'ask_team': {
-          return this.handleUserMessageInternal(roomId, {
-            text: intent.text,
-            routingMode: 'team'
-          })
-        }
-
-        case 'continue_goal': {
-          return this.handleUserMessageInternal(roomId, {
-            text: intent.text?.trim() || 'Continue working on the current goal.',
-            routingMode: 'continue'
-          })
-        }
-
-        case 'user_message': {
-          return this.handleUserMessageInternal(roomId, {
-            messageId: intent.messageId,
-            author: intent.author,
-            text: intent.text,
-            routingMode: intent.routingMode,
-            references: intent.references
-          })
+      } finally {
+        if (
+          intent.type === 'freeze_room' ||
+          intent.type === 'clear_room' ||
+          intent.type === 'delete_room'
+        ) {
+          this.preemptedRooms.delete(roomId)
         }
       }
     })
@@ -539,12 +740,13 @@ export class TeamEngine {
       messageId?: string
       author?: string
       text: string
-      routingMode?: TeamUserIntent extends never ? never : 'auto' | 'continue' | 'team' | 'new_goal'
-      references?: Array<{ label: string; text: string }>
+      routingMode?: 'auto' | 'continue' | 'team' | 'new_goal'
+      references?: TeamReference[]
     }
   ): Promise<TeamRoomState> {
     const text = params.text.trim()
     if (!text) return structuredClone(this.ensureState(roomId))
+    this.deletedRoomIds.delete(roomId)
     const messageId = params.messageId ?? this.config.createId('post')
     const author = params.author ?? 'User'
 
@@ -591,32 +793,84 @@ export class TeamEngine {
     return structuredClone(this.ensureState(roomId))
   }
 
+  private isKnownAttempt(state: TeamRoomState, attemptId: string): boolean {
+    if (state.knownAttemptIds.includes(attemptId)) return true
+    if (state.items.some((i) => i.attemptId === attemptId)) return true
+    if (state.completedAttemptIds.includes(attemptId)) return true
+    return false
+  }
+
   /**
    * Handles authoritative lifecycle callbacks emitted by adapters:
    * - `interim` (or `unknown` interim): updates heartbeat & records message; NEVER completes turn.
-   * - `completed`: completes attempt (checking epoch fence, duplicate completion, usable output) & invokes conductor.
-   * - `heartbeat`: updates `lastHeartbeatAt`.
-   * - `failed`: marks item failed & invokes conductor.
+   * - `completed`: completes attempt (checking epoch fence, known attempt, duplicate completion, usable output) & invokes conductor.
+   * - `heartbeat`: updates `lastHeartbeatAt` in memory immediately and coalesces persistence to at most once per ~10s.
+   * - `failed`: marks item failed (checking epoch fence, known attempt, dedupe) & invokes conductor.
    */
   async handleAdapterEvent(cb: TeamAdapterCallbackEvent): Promise<TeamRoomState> {
     return this.enqueueRoom(cb.roomId, async () => {
+      if (this.deletedRoomIds.has(cb.roomId)) {
+        return createInitialTeamRoomState(cb.roomId)
+      }
       const current = this.ensureState(cb.roomId)
+
+      // Strict epoch upper-bound guard: never accept forged/future epochs above current.epoch
+      if (cb.epoch > current.epoch) {
+        return structuredClone(current)
+      }
 
       switch (cb.type) {
         case 'heartbeat': {
-          this.appendAndReduce(cb.roomId, (base) => ({
-            ...base,
-            type: 'PeerHeartbeat',
-            taskId: cb.taskId,
-            epoch: cb.epoch,
-            attemptId: cb.attemptId,
-            botId: cb.botId,
-            ...(cb.activityLabel ? { activityLabel: cb.activityLabel } : {})
-          }))
+          if (cb.epoch !== current.epoch) {
+            return structuredClone(current)
+          }
+          if (!isAttemptInFlight(current, cb.attemptId, cb.botId)) {
+            return structuredClone(current)
+          }
+          const now = this.config.now()
+          const lastPersisted = this.lastPersistedHeartbeatAt.get(cb.attemptId) ?? 0
+          const shouldPersist =
+            this.config.heartbeatPersistIntervalMs <= 0 ||
+            now - lastPersisted >= this.config.heartbeatPersistIntervalMs
+
+          if (shouldPersist) {
+            this.lastPersistedHeartbeatAt.set(cb.attemptId, now)
+            this.appendAndReduce(cb.roomId, (base) => ({
+              ...base,
+              type: 'PeerHeartbeat',
+              taskId: cb.taskId,
+              epoch: cb.epoch,
+              attemptId: cb.attemptId,
+              botId: cb.botId,
+              ...(cb.activityLabel ? { activityLabel: cb.activityLabel } : {})
+            }))
+          } else {
+            // Update in-memory heartbeat without fsyncing a PeerHeartbeat per streaming token
+            const nextItems = current.items.map((item) => {
+              if (item.attemptId !== cb.attemptId || item.ownerBotId !== cb.botId) return item
+              if (item.status !== 'running' && item.status !== 'background') return item
+              return {
+                ...item,
+                lastHeartbeatAt: now,
+                updatedAt: now,
+                ...(cb.activityLabel ? { summary: cb.activityLabel } : {})
+              }
+            })
+            const nextState: TeamRoomState = {
+              ...current,
+              items: nextItems,
+              updatedAt: Math.max(current.updatedAt, now)
+            }
+            this.states.set(cb.roomId, nextState)
+            this.emit(nextState)
+          }
           return structuredClone(this.ensureState(cb.roomId))
         }
 
         case 'interim': {
+          if (cb.epoch === current.epoch && !this.isKnownAttempt(current, cb.attemptId)) {
+            return structuredClone(current)
+          }
           this.appendAndReduce(cb.roomId, (base) => ({
             ...base,
             type: 'PeerInterim',
@@ -636,8 +890,20 @@ export class TeamEngine {
 
         case 'failed': {
           this.liveAttempts.delete(cb.attemptId)
-          // Epoch fence check before invoking conductor
+          this.lastPersistedHeartbeatAt.delete(cb.attemptId)
+          // Ignore unknown attemptIds and stale epochs for failed callbacks
+          if (!this.isKnownAttempt(current, cb.attemptId)) {
+            return structuredClone(current)
+          }
           const isStaleEpoch = cb.epoch < current.epoch
+          if (isStaleEpoch) {
+            return structuredClone(current)
+          }
+          // Dedupe failed like completed
+          if (current.completedAttemptIds.includes(cb.attemptId)) {
+            return structuredClone(current)
+          }
+          const wasInFlight = isAttemptInFlight(current, cb.attemptId, cb.botId)
           const { event } = this.appendAndReduce(cb.roomId, (base) => ({
             ...base,
             type: 'PeerFailed',
@@ -650,7 +916,7 @@ export class TeamEngine {
             ...(cb.reason ? { reason: cb.reason } : {})
           }))
           const after = this.ensureState(cb.roomId)
-          if (!isStaleEpoch && !after.frozen && cb.reason !== 'cancelled') {
+          if (wasInFlight && !after.frozen && cb.reason !== 'cancelled') {
             await this.runConductorCycle(cb.roomId, event)
           }
           return structuredClone(this.ensureState(cb.roomId))
@@ -658,15 +924,23 @@ export class TeamEngine {
 
         case 'completed': {
           this.liveAttempts.delete(cb.attemptId)
+          this.lastPersistedHeartbeatAt.delete(cb.attemptId)
+          // Ignore unknown attemptIds (never dispatched by this engine)
+          if (!this.isKnownAttempt(current, cb.attemptId)) {
+            return structuredClone(current)
+          }
           // Epoch fencing: stale epoch replies are recorded as notes only and NEVER wake the conductor!
           const isStaleEpoch = cb.epoch < current.epoch
           // Duplicate completion idempotency: already completed attempts NEVER wake the conductor again!
           const isDuplicate = !isStaleEpoch && current.completedAttemptIds.includes(cb.attemptId)
-          // Unknown/cancelled attempt check: only active current-epoch attempts wake the conductor
+          // Unknown/cancelled/reaped attempt check: only active current-epoch attempts wake the conductor
           const wasInFlight = !isStaleEpoch && isAttemptInFlight(current, cb.attemptId, cb.botId)
 
-          const artifacts = extractUrls(cb.text)
-          const facts = extractFacts(cb.text)
+          // If current-epoch attempt was already reaped (e.g. stuck after reload) or skipped, record as stale note instead of mutating active items
+          const isTerminatedNonDuplicate =
+            !isStaleEpoch && !isDuplicate && !wasInFlight
+
+          const artifacts = cb.artifacts?.filter((a) => typeof a === 'string' && a.trim().length > 0) ?? []
           const usable = hasUsablePeerOutput({
             text: cb.text,
             media: cb.media,
@@ -674,6 +948,31 @@ export class TeamEngine {
             richWidgets: cb.richWidgets,
             artifacts
           })
+
+          if (isTerminatedNonDuplicate) {
+            // Route late completion for an already-reaped/terminated attempt as a stale note
+            const staleEpoch = Math.max(0, current.epoch - 1)
+            this.appendAndReduce(cb.roomId, (base) => ({
+              ...base,
+              type: 'PeerCompleted',
+              taskId: cb.taskId,
+              epoch: staleEpoch,
+              attemptId: cb.attemptId,
+              botId: cb.botId,
+              botName: cb.botName,
+              messageId: cb.messageId,
+              text: cb.text,
+              lifecycle: cb.lifecycle,
+              hasUsableOutput: usable,
+              ...(artifacts.length ? { artifacts } : {}),
+              ...(cb.sessionId ? { sessionId: cb.sessionId } : {}),
+              ...(cb.media?.length ? { media: cb.media } : {}),
+              ...(cb.widgets?.length ? { widgets: cb.widgets } : {}),
+              ...(cb.richWidgets?.length ? { richWidgets: cb.richWidgets } : {}),
+              ...(cb.tools?.length ? { tools: cb.tools } : {})
+            }))
+            return structuredClone(this.ensureState(cb.roomId))
+          }
 
           const { event } = this.appendAndReduce(cb.roomId, (base) => ({
             ...base,
@@ -688,7 +987,6 @@ export class TeamEngine {
             lifecycle: cb.lifecycle,
             hasUsableOutput: usable,
             ...(artifacts.length ? { artifacts } : {}),
-            ...(facts.length ? { facts } : {}),
             ...(cb.sessionId ? { sessionId: cb.sessionId } : {}),
             ...(cb.media?.length ? { media: cb.media } : {}),
             ...(cb.widgets?.length ? { widgets: cb.widgets } : {}),
@@ -725,6 +1023,15 @@ export class TeamEngine {
       voidedApprovalIds,
       cancelledAttemptIds
     }))
+
+    if (current.pendingApproval) {
+      this.emitApprovalResolved({
+        roomId,
+        approvalId: current.pendingApproval.id,
+        approved: false,
+        note: reason
+      })
+    }
   }
 
   private async cancelAttempt(roomId: string, attemptId: string, botId: string): Promise<void> {
@@ -733,6 +1040,7 @@ export class TeamEngine {
       this.liveAttempts.get(attemptId)?.member ??
       current.members.find((m) => m.botId === botId)
     this.liveAttempts.delete(attemptId)
+    this.lastPersistedHeartbeatAt.delete(attemptId)
     if (member && this.transport.cancelTurn) {
       await this.transport
         .cancelTurn({ roomId, attemptId, member })
@@ -750,23 +1058,42 @@ export class TeamEngine {
 
   private async runConductorCycle(roomId: string, triggerEvent: TeamEvent): Promise<void> {
     const state = this.ensureState(roomId)
-    if (state.frozen) return
+    if (state.frozen || this.preemptedRooms.has(roomId)) return
+
+    const controller = new AbortController()
+    this.activeConductorControllers.set(roomId, controller)
 
     let rawDecision: ConductorOutput
     let providerName = this.conductor.name
     let fallbackUsed = false
 
     try {
-      rawDecision = await this.conductor.decide({
-        state: structuredClone(state),
-        triggerEvent,
-        now: this.config.now()
-      })
+      rawDecision = await this.conductor.decide(
+        {
+          state: structuredClone(state),
+          triggerEvent,
+          now: this.config.now()
+        },
+        controller.signal
+      )
     } catch (err) {
+      // If preempted by Freeze / Clear / Delete, abort immediately without fallback
+      if (controller.signal.aborted || this.preemptedRooms.has(roomId)) {
+        return
+      }
       const detail = err instanceof Error ? err.message : String(err)
+      console.error(`[team-engine] conductor provider "${this.conductor.name}" failed:`, detail)
       rawDecision = fallbackConductorDecision(state, triggerEvent, detail)
       providerName = `${this.conductor.name}:fallback`
       fallbackUsed = true
+    } finally {
+      if (this.activeConductorControllers.get(roomId) === controller) {
+        this.activeConductorControllers.delete(roomId)
+      }
+    }
+
+    if (controller.signal.aborted || this.preemptedRooms.has(roomId) || this.ensureState(roomId).frozen) {
+      return
     }
 
     await this.executeValidatedDecision(roomId, rawDecision, providerName, fallbackUsed, triggerEvent)
@@ -781,12 +1108,14 @@ export class TeamEngine {
   ): Promise<void> {
     let current = this.ensureState(roomId)
 
-    // Handle `new_task`: bump epoch & create fresh task before dispatching any targets
+    // Handle `new_task`: bump epoch & create fresh task (voiding any pending approval with visible notice),
+    // then ALWAYS validate and dispatch its targets through validateConductorDecision (if `to` is empty -> ask_user).
     if (rawDecision.action === 'new_task' && !current.frozen) {
       const briefText =
         triggerEvent?.type === 'UserMessage'
           ? triggerEvent.text
           : rawDecision.flag || current.brief || 'New task'
+      const prevApproval = current.pendingApproval
       await this.cancelInFlightAttempts(roomId)
       const nextEpoch = current.epoch + 1
       const nextTaskId = this.config.createId('task')
@@ -797,28 +1126,23 @@ export class TeamEngine {
         brief: briefText,
         epoch: nextEpoch
       }))
-      current = this.ensureState(roomId)
-      // If the conductor also specified initial targets for the new task, dispatch them
-      if (rawDecision.to.length > 0) {
-        const dispatchDecision: ConductorOutput = {
-          action: 'dispatch',
-          to: rawDecision.to,
-          asks: rawDecision.asks,
-          flag: rawDecision.flag
-        }
-        await this.executeValidatedDecision(roomId, dispatchDecision, providerName, fallbackUsed)
-        return
+      if (prevApproval) {
+        this.emitApprovalResolved({
+          roomId,
+          approvalId: prevApproval.id,
+          approved: false,
+          note: 'New task started'
+        })
       }
-      // Record the new_task decision and dispatch to available members if conductor gave empty `to`
-      this.appendAndReduce(roomId, (base) => ({
-        ...base,
-        type: 'ConductorDecision',
-        taskId: current.taskId,
-        epoch: current.epoch,
-        decision: rawDecision,
-        provider: providerName,
-        ...(fallbackUsed ? { fallbackUsed: true } : {})
-      }))
+      // Route through validateConductorDecision as a dispatch (never bypass validator; empty `to` -> ask_user)
+      const dispatchDecision: ConductorOutput = {
+        action: 'dispatch',
+        to: rawDecision.to,
+        asks: rawDecision.asks,
+        ...(rawDecision.claims ? { claims: rawDecision.claims } : {}),
+        flag: rawDecision.flag
+      }
+      await this.executeValidatedDecision(roomId, dispatchDecision, providerName, fallbackUsed)
       return
     }
 
@@ -835,6 +1159,7 @@ export class TeamEngine {
     const validated = validateConductorDecision(current, rawDecision, {
       now: this.config.now(),
       config: this.config.hardRules,
+      claimKeysByBot: rawDecision.claims,
       unavailableBotIds
     })
 
@@ -845,7 +1170,9 @@ export class TeamEngine {
       ...(current.taskId ? { taskId: current.taskId } : {}),
       epoch: current.epoch,
       decision: validated.decision,
-      ...(validated.overriddenAction ? { rawDecision: validated.rawDecision, overriddenAction: validated.overriddenAction } : {}),
+      ...(validated.overriddenAction
+        ? { rawDecision: validated.rawDecision, overriddenAction: validated.overriddenAction }
+        : {}),
       provider: providerName,
       ...(fallbackUsed ? { fallbackUsed: true } : {}),
       ...(validated.validationNotes.length ? { validationNotes: validated.validationNotes } : {})
@@ -865,6 +1192,7 @@ export class TeamEngine {
           type: 'TaskFinished',
           taskId: current.taskId!,
           epoch: current.epoch,
+          nextEpoch: current.epoch + 1,
           reason: validated.decision.flag || 'Goal met',
           by: 'conductor'
         }))
@@ -889,7 +1217,8 @@ export class TeamEngine {
         current = this.ensureState(roomId)
       }
 
-      const nextWave = current.wave + 1
+      // A wave is ONE task run (resets only on TaskCreated / user Continue / New Goal).
+      const activeWave = current.wave === 0 ? 1 : current.wave
       const waveAttemptId = this.config.createId('wave')
       const now = this.config.now()
       const memberById = new Map(current.members.map((m) => [m.botId, m]))
@@ -900,10 +1229,13 @@ export class TeamEngine {
         if (!member) continue
         const attemptId = this.config.createId('att')
         const ask = validated.decision.asks[botId] || validated.decision.flag || current.brief
+        const rawClaim = validated.decision.claims?.[botId]?.trim()
+        const normClaimKey = rawClaim ? normalizeClaimKey(rawClaim) : ''
         targets.push({
           botId: member.botId,
           name: member.name,
           ask,
+          ...(normClaimKey ? { claimKey: normClaimKey, claimLabel: rawClaim } : {}),
           ...(member.sessionId ? { sessionId: member.sessionId } : {}),
           itemId: this.config.createId('item'),
           attemptId,
@@ -918,12 +1250,15 @@ export class TeamEngine {
         type: 'WaveDispatched',
         taskId: current.taskId!,
         epoch: current.epoch,
-        wave: nextWave,
+        wave: activeWave,
         attemptId: waveAttemptId,
         targets,
         ...(validated.skippedTargets.length ? { skipped: validated.skippedTargets } : {}),
         ...(validated.decision.flag ? { reason: validated.decision.flag } : {})
       }))
+
+      // Collect recent user references to pass along with the turn command
+      const recentReferences = collectRecentReferences(dispatchedState)
 
       // Dispatch turns via transport
       for (const target of targets) {
@@ -938,11 +1273,12 @@ export class TeamEngine {
           roomId,
           taskId: dispatchedState.taskId!,
           epoch: dispatchedState.epoch,
-          wave: nextWave,
+          wave: activeWave,
           attemptId: target.attemptId,
           member,
           prompt,
-          ask: target.ask
+          ask: target.ask,
+          ...(recentReferences.length > 0 ? { references: recentReferences } : {})
         }
         // Dispatch asynchronously so parallel peers run concurrently without blocking the room queue
         void Promise.resolve(this.transport.dispatchTurn(cmd))
@@ -980,51 +1316,68 @@ export class TeamEngine {
   }
 }
 
-const URL_RE = /\bhttps?:\/\/[^\s<>"'`()\[\]]+/gi
-
-function extractUrls(text: string): string[] {
-  if (!text) return []
-  const urls = new Set<string>()
-  for (const m of text.matchAll(URL_RE)) {
-    const cleaned = m[0].replace(/[.,;:!?)]+$/, '')
-    if (cleaned) urls.add(cleaned)
+function collectRecentReferences(state: TeamRoomState): TeamReference[] {
+  const refs: TeamReference[] = []
+  for (const msg of state.messages.slice(-12)) {
+    if (msg.notice || msg.staleNote || !msg.references?.length) continue
+    for (const ref of msg.references) {
+      refs.push({ label: ref.label, text: ref.text })
+    }
   }
-  return [...urls].slice(0, 12)
+  return refs.slice(-8)
+}
+
+function formatMessageWithRefs(msg: TeamRoomState['messages'][number]): string {
+  const base = `${msg.author}: ${msg.text}`
+  if (!msg.references?.length) return base
+  const refBlock = msg.references
+    .map((r) => `[Attachment: ${r.label}]\n${r.text}`)
+    .join('\n\n')
+  return `${base}\n\n${refBlock}`
+}
+
+function formatRoomWorkScope(roomId: string, taskId: string): string {
+  const clean = (v: string) => v.toLowerCase().replace(/[^a-z0-9_.-]/g, '-').slice(0, 64)
+  return `room:${clean(roomId)}/task:${clean(taskId)}`
 }
 
 /**
- * Extracts concrete factual signals (file paths, commit SHAs, PR/issue numbers, prices/amounts)
- * purely for loop-detector progress tracking (NEVER for control flow!).
+ * Builds the peer turn prompt.
+ * Respects `refusesRoomFrame` for Hark (`platform === 'hark'`): plain natural-language framing
+ * with zero control-tag or multi-agent protocol jargon.
  */
-function extractFacts(text: string): string[] {
-  if (!text) return []
-  const facts = new Set<string>()
-  for (const url of extractUrls(text)) facts.add(url)
-  for (const m of text.matchAll(/\b(?:src|tests|docs)\/[\w./-]+(?::\d+)?/g)) {
-    facts.add(m[0])
-  }
-  for (const m of text.matchAll(/\b[0-9a-f]{7,40}\b/g)) {
-    if (/[a-f]/.test(m[0]) && /\d/.test(m[0])) facts.add(m[0])
-  }
-  for (const m of text.matchAll(/\$\d+(?:,\d{3})*(?:\.\d{2})?/g)) {
-    facts.add(m[0])
-  }
-  return [...facts].slice(0, 16)
-}
-
-function buildPeerTurnPrompt(
+export function buildPeerTurnPrompt(
   state: TeamRoomState,
   member: TeamMemberInfo,
   ask?: string
 ): string {
+  const plainAssistant = member.platform === 'hark'
   const recent = state.messages
     .filter((m) => !m.notice && !m.staleNote)
     .slice(-12)
-    .map((m) => `${m.author}: ${m.text}`)
+    .map(formatMessageWithRefs)
     .join('\n\n')
+
+  if (plainAssistant) {
+    const parts = [
+      'Please help with the user’s request below using the context provided.',
+      state.brief ? `User request: ${state.brief}` : '',
+      ask && ask !== state.brief ? `Focus on: ${ask}` : '',
+      state.taskId
+        ? `Work scope (if using claim_resource): ${formatRoomWorkScope(state.roomId, state.taskId)}`
+        : '',
+      recent ? `Recent discussion:\n${recent}` : '',
+      'Reply directly and concisely with your findings, answer, or concrete question.'
+    ].filter(Boolean)
+    return parts.join('\n\n')
+  }
+
   const parts = [
     `Goal: ${state.brief}`,
     ask ? `Your assignment (@${member.name}): ${ask}` : '',
+    state.taskId
+      ? `Work scope (for claim_resource): ${formatRoomWorkScope(state.roomId, state.taskId)}`
+      : '',
     recent ? `Recent room discussion:\n${recent}` : '',
     'Respond directly with your findings, output, or concrete question. Do not emit control tags.'
   ].filter(Boolean)

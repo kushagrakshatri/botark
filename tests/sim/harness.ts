@@ -121,8 +121,11 @@ export class SimAdapterTransport implements TeamAdapterTransport {
     opts?: {
       lifecycle?: 'completed' | 'unknown'
       messageId?: string
+      artifacts?: string[]
       media?: unknown[]
       widgets?: unknown[]
+      richWidgets?: unknown[]
+      tools?: unknown[]
     }
   ): Promise<TeamRoomState> {
     return this.engine!.handleAdapterEvent({
@@ -136,8 +139,11 @@ export class SimAdapterTransport implements TeamAdapterTransport {
       messageId: opts?.messageId ?? `msg_${cmd.attemptId}`,
       text,
       lifecycle: opts?.lifecycle ?? 'completed',
+      ...(opts?.artifacts ? { artifacts: opts.artifacts } : {}),
       ...(opts?.media ? { media: opts.media } : {}),
-      ...(opts?.widgets ? { widgets: opts.widgets } : {})
+      ...(opts?.widgets ? { widgets: opts.widgets } : {}),
+      ...(opts?.richWidgets ? { richWidgets: opts.richWidgets } : {}),
+      ...(opts?.tools ? { tools: opts.tools } : {})
     })
   }
 

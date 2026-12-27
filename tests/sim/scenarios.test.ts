@@ -405,21 +405,30 @@ describe('Team v3 fault-injection simulator (32 scripted scenarios)', () => {
     expect(state.lastDecision?.validationNotes?.[0]).toContain('active leases')
   })
 
-  it('18_double_dispatch_onto_claimed_work: hard rule blocks sending Hark onto AT&T unlock leased by Grok', async () => {
+  it('18_double_dispatch_onto_claimed_work: hard rule blocks sending Hark onto AT&T unlock leased by Grok (exact structural claim key)', async () => {
     const w = await spawn({
       decisions: [
-        { action: 'dispatch', to: ['grok'], asks: { grok: 'Submit att.com device unlock' }, flag: 'Grok claims unlock' },
-        { action: 'dispatch', to: ['hark'], asks: { hark: 'Run the AT&T unlock too' }, flag: 'Duplicate unlock attempt' }
+        {
+          action: 'dispatch',
+          to: ['grok'],
+          asks: { grok: 'Submit att.com device unlock' },
+          claims: { grok: 'att.com/device-unlock' },
+          flag: 'Grok claims unlock'
+        },
+        {
+          action: 'dispatch',
+          to: ['hark'],
+          asks: { hark: 'Run the AT&T unlock too' },
+          claims: { hark: 'att.com:device_unlock' },
+          flag: 'Duplicate unlock attempt'
+        }
       ]
     })
 
     await w.engine.handleIntent({ type: 'user_message', roomId: w.roomId, text: 'Unlock the AT&T SIM' })
     await flushMicrotasks()
-    await w.engine.acquireLease(w.roomId, {
-      key: 'att.com device unlock',
-      ownerBotId: 'grok'
-    })
-    // User pings during active lease; conductor wrongly tries to dispatch Hark to the same AT&T unlock
+    expect(w.engine.getState(w.roomId)?.leases.some((l) => l.ownerBotId === 'grok')).toBe(true)
+    // User pings during active lease; conductor wrongly tries to dispatch Hark with the same structural claim key
     const state = await w.engine.handleIntent({ type: 'user_message', roomId: w.roomId, text: 'Any update on AT&T unlock?' })
     expect(w.transport.dispatches.some((d) => d.cmd.member.botId === 'hark')).toBe(false)
     expect(state.lastDecision?.overriddenAction).toBe('wait')
@@ -484,7 +493,7 @@ describe('Team v3 fault-injection simulator (32 scripted scenarios)', () => {
     expect(afterBounce3.lastDecision?.validationNotes?.[0]).toContain('Loop detected')
   })
 
-  it('22_loop_detector_allows_progress_with_new_facts: alternating bots adding new artifacts/facts are NOT blocked', async () => {
+  it('22_loop_detector_allows_progress_with_structured_outputs: alternating bots emitting structured adapter artifacts/media/tools are NOT blocked', async () => {
     const w = await spawn({
       decisions: [
         { action: 'dispatch', to: ['dot'], asks: { dot: 'Step 1' }, flag: '1' },
@@ -498,15 +507,23 @@ describe('Team v3 fault-injection simulator (32 scripted scenarios)', () => {
 
     await w.engine.handleIntent({ type: 'user_message', roomId: w.roomId, text: 'Iterative build' })
     await flushMicrotasks()
-    await w.transport.emitCompleted(w.transport.latestFor('dot'), 'Updated src/main/team/engine.ts:42')
+    await w.transport.emitCompleted(w.transport.latestFor('dot'), 'Updated engine', {
+      tools: [{ id: 't1', name: 'write_file', status: 'done' }]
+    })
     await flushMicrotasks()
-    await w.transport.emitCompleted(w.transport.latestFor('grok'), 'Verified PR https://github.com/org/repo/pull/101')
+    await w.transport.emitCompleted(w.transport.latestFor('grok'), 'Verified PR', {
+      artifacts: ['https://github.com/org/repo/pull/101']
+    })
     await flushMicrotasks()
-    await w.transport.emitCompleted(w.transport.latestFor('dot'), 'Pushed commit a1b2c3d4 in src/main/team/reducer.ts:10')
+    await w.transport.emitCompleted(w.transport.latestFor('dot'), 'Attached diff screenshot', {
+      media: [{ path: '/tmp/diff.png', mimeType: 'image/png' }]
+    })
     await flushMicrotasks()
-    await w.transport.emitCompleted(w.transport.latestFor('grok'), 'Verified bill $120.95 and https://github.com/org/repo/pull/102')
+    await w.transport.emitCompleted(w.transport.latestFor('grok'), 'Verified bill', {
+      artifacts: ['https://github.com/org/repo/pull/102']
+    })
     await flushMicrotasks()
-    // 5th turn proceeds because new facts/artifacts were added
+    // 5th turn proceeds because structured adapter outputs advanced progressVersion
     expect(w.engine.getState(w.roomId)?.lastDecision?.overriddenAction).toBeUndefined()
     await w.transport.emitCompleted(w.transport.latestFor('dot'), 'Final check passed.')
     expect(w.engine.getState(w.roomId)?.phase).toBe('done')
