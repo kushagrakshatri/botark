@@ -5,7 +5,7 @@ import { rendererAlias } from "./vite.shared.mts"
 export default defineConfig({
   resolve: { alias: rendererAlias },
   test: {
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "tests/sim/**/*.test.ts"],
     environment: "node"
   }
 })
