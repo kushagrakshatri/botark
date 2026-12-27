@@ -36,6 +36,7 @@ export interface TeamAdapterTransport {
   dispatchTurn(cmd: TeamExecuteTurnCommand): Promise<{ accepted?: boolean; error?: string } | void>
   cancelTurn?(cmd: TeamCancelTurnCommand): Promise<boolean>
   isMemberAvailable?(member: TeamMemberInfo): boolean
+  isMemberBusy?(member: TeamMemberInfo): boolean
 }
 
 export interface TeamEngineConfig {
@@ -300,12 +301,17 @@ export class TeamEngine {
     const state = this.ensureState(roomId)
     const now = this.config.now()
     const inFlight = getInFlightItems(state)
+    const memberById = new Map(state.members.map((m) => [m.botId, m]))
     const reapedEvents: TeamEvent[] = []
 
     for (const item of inFlight) {
       const ttlExpired = now >= item.expiresAt || now - item.startedAt > this.config.itemTtlMs
       const heartbeatStale = now - item.lastHeartbeatAt > this.config.heartbeatTimeoutMs
-      const orphanedOnRestart = Boolean(opts.startupOrphanCheck && !this.liveAttempts.has(item.attemptId))
+      const member = memberById.get(item.ownerBotId)
+      const adapterStillBusy = Boolean(member && this.transport.isMemberBusy?.(member))
+      const orphanedOnRestart = Boolean(
+        opts.startupOrphanCheck && !this.liveAttempts.has(item.attemptId) && !adapterStillBusy
+      )
 
       if (!ttlExpired && !heartbeatStale && !orphanedOnRestart) continue
 
@@ -358,21 +364,30 @@ export class TeamEngine {
 
   /**
    * Called when the desktop renderer reloads or crashes.
-   * Immediately clears all live attempt ownership and reaps orphaned in-flight items
+   * Immediately clears all live attempt ownership, rebuilds room state from the authoritative
+   * event log, and reaps orphaned in-flight items whose adapter is no longer actively busy
    * to visible `stuck` state with Retry/Skip semantics.
    */
   async handleRendererUnavailable(): Promise<void> {
     this.liveAttempts.clear()
     this.lastPersistedHeartbeatAt.clear()
-    const roomIds = [...this.states.keys()]
+    const roomIds = [...new Set([...this.states.keys(), ...this.eventLog.listRoomIds()])]
     await Promise.allSettled(
       roomIds.map((roomId) =>
         this.enqueueRoom(roomId, async () => {
-          if (!this.states.has(roomId)) return
+          if (this.deletedRoomIds.has(roomId)) return
+          const events = this.eventLog.readAll(roomId)
+          if (events.length > 0) {
+            this.states.set(roomId, replayTeamEvents(roomId, events))
+          } else if (!this.states.has(roomId)) {
+            return
+          }
           this.reapStaleItemsSync(roomId, {
             startupOrphanCheck: true,
             orphanReason: 'Interrupted by renderer reload — Retry or Skip'
           })
+          const latest = this.states.get(roomId)
+          if (latest) this.emit(latest)
         })
       )
     )
@@ -1146,13 +1161,15 @@ export class TeamEngine {
       return
     }
 
-    // Collect unavailable members from transport
+    // Collect unavailable and busy members from transport
     const unavailableBotIds = new Set<string>()
-    if (this.transport.isMemberAvailable) {
-      for (const m of current.members) {
-        if (!this.transport.isMemberAvailable(m)) {
-          unavailableBotIds.add(m.botId)
-        }
+    const busyBotIds = new Set<string>()
+    for (const m of current.members) {
+      if (this.transport.isMemberBusy?.(m)) {
+        busyBotIds.add(m.botId)
+      }
+      if (this.transport.isMemberAvailable && !this.transport.isMemberAvailable(m)) {
+        unavailableBotIds.add(m.botId)
       }
     }
 
@@ -1160,10 +1177,11 @@ export class TeamEngine {
       now: this.config.now(),
       config: this.config.hardRules,
       claimKeysByBot: rawDecision.claims,
-      unavailableBotIds
+      unavailableBotIds,
+      busyBotIds
     })
 
-    // Record the ConductorDecision event (with any hard-rule overrides/notes)
+    // Record the ConductorDecision event (with any hard-rule overrides/notes/skipped targets)
     this.appendAndReduce(roomId, (base) => ({
       ...base,
       type: 'ConductorDecision',
@@ -1175,7 +1193,8 @@ export class TeamEngine {
         : {}),
       provider: providerName,
       ...(fallbackUsed ? { fallbackUsed: true } : {}),
-      ...(validated.validationNotes.length ? { validationNotes: validated.validationNotes } : {})
+      ...(validated.validationNotes.length ? { validationNotes: validated.validationNotes } : {}),
+      ...(validated.skippedTargets.length ? { skippedTargets: validated.skippedTargets } : {})
     }))
 
     current = this.ensureState(roomId)

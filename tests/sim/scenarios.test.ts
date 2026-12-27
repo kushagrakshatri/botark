@@ -3,8 +3,9 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MockConductor, buildConductorUserPrompt } from '../../src/main/team/conductor'
 import { buildPeerTurnPrompt } from '../../src/main/team/engine'
+import { replayTeamEvents } from '../../src/main/team/reducer'
 import { dispatchMobileCommand, handleMobileSendRoomMessage } from '../../src/main/mobileSync/mobileSyncIpc'
-import { createSimWorld, flushMicrotasks, type SimWorld } from './harness'
+import { SIM_ROSTER, createSimWorld, flushMicrotasks, type SimWorld } from './harness'
 
 const worlds: SimWorld[] = []
 
@@ -20,7 +21,7 @@ afterEach(() => {
   }
 })
 
-describe('Team v3 fault-injection simulator (47 scripted scenarios)', () => {
+describe('Team v3 fault-injection simulator (49 scripted scenarios)', () => {
   it('01_handoff_buried_mid_message: ignores buried [HANDOFF] prose and routes strictly by conductor', async () => {
     const w = await spawn({
       decisions: [
@@ -1225,5 +1226,257 @@ describe('Team v3 fault-injection simulator (47 scripted scenarios)', () => {
     await w.transport.emitCrash(cmd, 'duplicate crash')
     expect(w.conductor.calls.length).toBe(callsStart + 1)
     expect(w.engine.getState(w.roomId)!.messages.length).toBe(msgCountAfterFail)
+  })
+
+  it('48_busy_bot_guard_blocks_dispatch_and_continue_task: blocks wrong dispatch and continue_task to busy Grok with structured reason and resumes on completion', async () => {
+    const roster = SIM_ROSTER.filter((m) => m.botId === 'hark' || m.botId === 'grok' || m.botId === 'dot')
+    const w = await spawn({
+      roster,
+      decisions: [
+        {
+          action: 'dispatch',
+          to: ['grok'],
+          asks: { grok: 'Check live trade-in quotes and Keep & Switch eligibility' },
+          flag: 'Start trade-in check'
+        },
+        // Wrong conductor decision #1 (ip8-style): dispatches Grok while Grok is already busy
+        {
+          action: 'dispatch',
+          to: ['grok'],
+          asks: { grok: 'Check live trade-in quotes now' },
+          flag: 'Wrong dispatch to busy Grok'
+        },
+        // Wrong conductor decision #2 (at5-style): continue_task targeting Grok while still busy
+        {
+          action: 'continue_task',
+          to: ['grok'],
+          asks: { grok: 'Unlock the SIM now' },
+          flag: 'Wrong continue_task to busy Grok'
+        },
+        // After Grok finishes, conductor resumes cleanly with Hark, then finishes
+        {
+          action: 'dispatch',
+          to: ['hark'],
+          asks: { hark: 'Use Grok findings to confirm SIM unlock steps' },
+          flag: 'Resume after Grok completes'
+        },
+        { action: 'finish', to: [], asks: {}, flag: 'Trade-in and SIM unlock complete' }
+      ]
+    })
+
+    await w.engine.handleIntent({
+      type: 'user_message',
+      roomId: w.roomId,
+      text: 'Check live trade-in quotes and Keep & Switch eligibility'
+    })
+    await flushMicrotasks()
+
+    const grokCmd = w.transport.latestFor('grok')
+    w.transport.busyBotIds.add('grok')
+    await w.transport.emitInterim(grokCmd, 'Checking Vault, Gmail, and live trade-in quotes...', 'interim')
+
+    expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'grok')).toHaveLength(1)
+    expect(w.engine.getState(w.roomId)?.items.find((i) => i.ownerBotId === 'grok')?.status).toBe('running')
+
+    // Step 1: wrong `dispatch` targeting busy Grok is blocked with structured skip reason
+    const afterWrongDispatch = await w.engine.handleIntent({
+      type: 'user_message',
+      roomId: w.roomId,
+      text: 'Any update on the trade-in quotes?'
+    })
+    await flushMicrotasks()
+
+    expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'grok')).toHaveLength(1)
+    expect(afterWrongDispatch.phase).toBe('executing')
+    expect(afterWrongDispatch.lastDecision?.rawDecision?.action).toBe('dispatch')
+    expect(afterWrongDispatch.lastDecision?.overriddenAction).toBe('wait')
+    expect(afterWrongDispatch.lastDecision?.decision.action).toBe('wait')
+    expect(afterWrongDispatch.lastDecision?.skippedTargets).toEqual([
+      expect.objectContaining({
+        botId: 'grok',
+        name: 'Grok',
+        code: 'busy_in_flight'
+      })
+    ])
+
+    const dispatchDecisionEvent = [...w.engine.getEvents(w.roomId)]
+      .reverse()
+      .find((e) => e.type === 'ConductorDecision')
+    expect(dispatchDecisionEvent?.type).toBe('ConductorDecision')
+    if (dispatchDecisionEvent?.type === 'ConductorDecision') {
+      expect(dispatchDecisionEvent.overriddenAction).toBe('wait')
+      expect(dispatchDecisionEvent.skippedTargets).toEqual([
+        expect.objectContaining({ botId: 'grok', code: 'busy_in_flight' })
+      ])
+    }
+
+    // Step 2: wrong `continue_task` targeting busy Grok is also blocked with structured skip reason
+    const afterWrongContinue = await w.engine.handleIntent({
+      type: 'user_message',
+      roomId: w.roomId,
+      text: 'unlock the SIM'
+    })
+    await flushMicrotasks()
+
+    expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'grok')).toHaveLength(1)
+    expect(afterWrongContinue.phase).toBe('executing')
+    expect(afterWrongContinue.lastDecision?.rawDecision?.action).toBe('continue_task')
+    expect(afterWrongContinue.lastDecision?.overriddenAction).toBe('wait')
+    expect(afterWrongContinue.lastDecision?.decision.action).toBe('wait')
+    expect(afterWrongContinue.lastDecision?.skippedTargets).toEqual([
+      expect.objectContaining({
+        botId: 'grok',
+        name: 'Grok',
+        code: 'busy_in_flight'
+      })
+    ])
+    expect(afterWrongContinue.items.find((i) => i.ownerBotId === 'grok')?.status).toBe('running')
+
+    // Room does not stall: once Grok finishes, conductor wakes up, dispatches Hark, and finishes
+    w.transport.busyBotIds.delete('grok')
+    const afterGrokDone = await w.transport.emitCompleted(
+      grokCmd,
+      'Trade-in quote is $450 and Vault/Gmail unlock details are ready.'
+    )
+    await flushMicrotasks()
+
+    expect(afterGrokDone.staleNotes).toHaveLength(0)
+    expect(afterGrokDone.items.find((i) => i.ownerBotId === 'grok')?.status).toBe('done')
+    expect(afterGrokDone.lastDispatch?.dispatched.map((d) => d.botId)).toEqual(['hark'])
+
+    const harkCmd = w.transport.latestFor('hark')
+    await w.transport.emitCompleted(harkCmd, 'Confirmed SIM unlock steps.')
+    await flushMicrotasks()
+
+    expect(w.engine.getState(w.roomId)?.phase).toBe('done')
+  })
+
+  it('49_busy_bot_guard_survives_renderer_reload_from_event_log: rebuilds Grok in-flight state from event log on renderer reload and still blocks double-dispatch', async () => {
+    const roster = SIM_ROSTER.filter((m) => m.botId === 'hark' || m.botId === 'grok' || m.botId === 'dot')
+    const w = await spawn({
+      useJsonl: true,
+      roster,
+      decisions: [
+        {
+          action: 'dispatch',
+          to: ['grok'],
+          asks: { grok: 'Check Vault and Gmail for trade-in and SIM details' },
+          flag: 'Start Grok check'
+        },
+        // Wrong conductor decision #1 after renderer reload: dispatch to busy Grok
+        {
+          action: 'dispatch',
+          to: ['grok'],
+          asks: { grok: 'Check live trade-in quotes' },
+          flag: 'Wrong post-reload dispatch to Grok'
+        },
+        // Wrong conductor decision #2 after renderer reload: continue_task to busy Grok
+        {
+          action: 'continue_task',
+          to: ['grok'],
+          asks: { grok: 'Unlock the SIM now' },
+          flag: 'Wrong post-reload continue_task to Grok'
+        },
+        // Once Grok completes, room resumes cleanly without stalling
+        {
+          action: 'dispatch',
+          to: ['hark'],
+          asks: { hark: 'Complete SIM unlock follow-up' },
+          flag: 'Resume after Grok completes'
+        },
+        { action: 'finish', to: [], asks: {}, flag: 'Done after reload recovery' }
+      ]
+    })
+
+    await w.engine.handleIntent({
+      type: 'user_message',
+      roomId: w.roomId,
+      text: 'Check Vault and Gmail for trade-in and SIM details'
+    })
+    await flushMicrotasks()
+
+    const grokCmd = w.transport.latestFor('grok')
+    w.transport.busyBotIds.add('grok')
+    await w.transport.emitInterim(grokCmd, 'Checking Vault and Gmail now...', 'interim')
+
+    // Renderer reloads mid-task while Grok's adapter is still busy
+    const readAllSpy = vi.spyOn(w.eventLog, 'readAll')
+    await w.engine.handleRendererUnavailable()
+
+    expect(readAllSpy).toHaveBeenCalledWith(w.roomId)
+    readAllSpy.mockRestore()
+
+    const afterReload = w.engine.getState(w.roomId)!
+    const rebuiltFromLog = replayTeamEvents(w.roomId, w.eventLog.readAll(w.roomId))
+    expect(afterReload.phase).toBe('executing')
+    expect(afterReload.items.find((i) => i.ownerBotId === 'grok')).toMatchObject({
+      attemptId: grokCmd.attemptId,
+      status: 'running',
+      lifecycle: 'interim'
+    })
+    expect(rebuiltFromLog.items.find((i) => i.ownerBotId === 'grok')).toMatchObject({
+      attemptId: grokCmd.attemptId,
+      status: 'running'
+    })
+
+    // Step 1 after reload: wrong `dispatch` targeting Grok is still blocked
+    const afterWrongDispatch = await w.engine.handleIntent({
+      type: 'user_message',
+      roomId: w.roomId,
+      text: 'Any update on the trade-in quotes?'
+    })
+    await flushMicrotasks()
+
+    expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'grok')).toHaveLength(1)
+    expect(afterWrongDispatch.phase).toBe('executing')
+    expect(afterWrongDispatch.lastDecision?.rawDecision?.action).toBe('dispatch')
+    expect(afterWrongDispatch.lastDecision?.overriddenAction).toBe('wait')
+    expect(afterWrongDispatch.lastDecision?.decision.action).toBe('wait')
+    expect(afterWrongDispatch.lastDecision?.skippedTargets).toEqual([
+      expect.objectContaining({
+        botId: 'grok',
+        name: 'Grok',
+        code: 'busy_in_flight'
+      })
+    ])
+
+    // Step 2 after reload: wrong `continue_task` targeting Grok ("unlock the SIM") is still blocked
+    const afterWrongContinue = await w.engine.handleIntent({
+      type: 'user_message',
+      roomId: w.roomId,
+      text: 'unlock the SIM'
+    })
+    await flushMicrotasks()
+
+    expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'grok')).toHaveLength(1)
+    expect(afterWrongContinue.phase).toBe('executing')
+    expect(afterWrongContinue.lastDecision?.rawDecision?.action).toBe('continue_task')
+    expect(afterWrongContinue.lastDecision?.overriddenAction).toBe('wait')
+    expect(afterWrongContinue.lastDecision?.decision.action).toBe('wait')
+    expect(afterWrongContinue.lastDecision?.skippedTargets).toEqual([
+      expect.objectContaining({
+        botId: 'grok',
+        name: 'Grok',
+        code: 'busy_in_flight'
+      })
+    ])
+
+    // Grok's original turn completes -> matches rebuilt in-flight attempt and resumes room cleanly
+    w.transport.busyBotIds.delete('grok')
+    const afterGrokDone = await w.transport.emitCompleted(
+      grokCmd,
+      'Vault and Gmail details retrieved; trade-in quote confirmed.'
+    )
+    await flushMicrotasks()
+
+    expect(afterGrokDone.staleNotes).toHaveLength(0)
+    expect(afterGrokDone.items.find((i) => i.ownerBotId === 'grok')?.status).toBe('done')
+    expect(afterGrokDone.lastDispatch?.dispatched.map((d) => d.botId)).toEqual(['hark'])
+
+    const harkCmd = w.transport.latestFor('hark')
+    await w.transport.emitCompleted(harkCmd, 'SIM unlock follow-up completed.')
+    await flushMicrotasks()
+
+    expect(w.engine.getState(w.roomId)?.phase).toBe('done')
   })
 })

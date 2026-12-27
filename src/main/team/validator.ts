@@ -2,7 +2,8 @@ import type {
   ConductorAction,
   ConductorOutput,
   TeamLease,
-  TeamRoomState
+  TeamRoomState,
+  TeamSkippedTarget
 } from '@shared/teamEngine'
 import { getActiveLeases, getInFlightItems, normalizeClaimKey } from './reducer'
 
@@ -26,7 +27,7 @@ export interface ValidatedDecision {
   rawDecision: ConductorOutput
   overriddenAction?: ConductorAction
   validationNotes: string[]
-  skippedTargets: Array<{ botId: string; name: string; reason: string }>
+  skippedTargets: TeamSkippedTarget[]
 }
 
 /**
@@ -198,12 +199,13 @@ export function validateConductorDecision(
     config?: Partial<HardRuleConfig>
     claimKeysByBot?: Record<string, string>
     unavailableBotIds?: ReadonlySet<string>
+    busyBotIds?: ReadonlySet<string>
   } = {}
 ): ValidatedDecision {
   const now = options.now ?? Date.now()
   const config: HardRuleConfig = { ...DEFAULT_HARD_RULE_CONFIG, ...options.config }
   const validationNotes: string[] = []
-  const skippedTargets: Array<{ botId: string; name: string; reason: string }> = []
+  const skippedTargets: TeamSkippedTarget[] = []
   const inFlight = getInFlightItems(state)
   const activeLeases = getActiveLeases(state, now)
   const memberById = new Map(state.members.map((m) => [m.botId, m]))
@@ -372,22 +374,32 @@ export function validateConductorDecision(
     const member = memberById.get(botId)
     if (!member) {
       validationNotes.push(`Dropped unknown target ${botId}`)
-      skippedTargets.push({ botId, name: botId, reason: 'unknown roster member' })
+      skippedTargets.push({ botId, name: botId, reason: 'unknown roster member', code: 'unknown_member' })
+      continue
+    }
+
+    const busyItem = inFlight.find((item) => item.ownerBotId === botId)
+    const adapterBusy = Boolean(options.busyBotIds?.has(botId))
+    if (busyItem) {
+      const reason = adapterBusy
+        ? `already busy in wave ${busyItem.wave} (adapter reports busy)`
+        : `already busy in wave ${busyItem.wave}`
+      validationNotes.push(`Blocked double-dispatch to ${member.name}: ${reason}`)
+      skippedTargets.push({ botId, name: member.name, reason, code: 'busy_in_flight' })
+      continue
+    }
+
+    if (adapterBusy) {
+      const reason = 'adapter reports busy'
+      validationNotes.push(`Blocked double-dispatch to ${member.name}: ${reason}`)
+      skippedTargets.push({ botId, name: member.name, reason, code: 'adapter_busy' })
       continue
     }
 
     if (options.unavailableBotIds?.has(botId)) {
       const reason = 'offline or unavailable'
       validationNotes.push(`Skipped ${member.name}: ${reason}`)
-      skippedTargets.push({ botId, name: member.name, reason })
-      continue
-    }
-
-    const busyItem = inFlight.find((item) => item.ownerBotId === botId)
-    if (busyItem) {
-      const reason = `already busy in wave ${busyItem.wave}`
-      validationNotes.push(`Blocked double-dispatch to ${member.name}: ${reason}`)
-      skippedTargets.push({ botId, name: member.name, reason })
+      skippedTargets.push({ botId, name: member.name, reason, code: 'unavailable' })
       continue
     }
 
@@ -400,7 +412,7 @@ export function validateConductorDecision(
       if (conflictingLease) {
         const reason = `claim '${conflictingLease.label}' is held by ${conflictingLease.ownerName}`
         validationNotes.push(`Blocked dispatch to ${member.name}: ${reason}`)
-        skippedTargets.push({ botId, name: member.name, reason })
+        skippedTargets.push({ botId, name: member.name, reason, code: 'claim_conflict' })
         continue
       }
 
@@ -408,7 +420,7 @@ export function validateConductorDecision(
       if (inFlightConflict) {
         const reason = `work '${inFlightConflict.label}' is already in flight with ${inFlightConflict.ownerName}`
         validationNotes.push(`Blocked dispatch to ${member.name}: ${reason}`)
-        skippedTargets.push({ botId, name: member.name, reason })
+        skippedTargets.push({ botId, name: member.name, reason, code: 'in_flight_claim_conflict' })
         continue
       }
 
@@ -416,7 +428,7 @@ export function validateConductorDecision(
       if (sameDispatchConflict) {
         const reason = `claim '${sameDispatchConflict.label}' already taken in this dispatch by ${sameDispatchConflict.name}`
         validationNotes.push(`Blocked dispatch to ${member.name}: ${reason}`)
-        skippedTargets.push({ botId, name: member.name, reason })
+        skippedTargets.push({ botId, name: member.name, reason, code: 'duplicate_dispatch_claim' })
         continue
       }
 

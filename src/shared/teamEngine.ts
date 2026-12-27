@@ -158,13 +158,29 @@ export interface TeamRoomMessage {
   tools?: unknown[]
 }
 
+export type TeamSkipReasonCode =
+  | 'busy_in_flight'
+  | 'adapter_busy'
+  | 'unavailable'
+  | 'unknown_member'
+  | 'claim_conflict'
+  | 'in_flight_claim_conflict'
+  | 'duplicate_dispatch_claim'
+
+export interface TeamSkippedTarget {
+  botId: string
+  name: string
+  reason: string
+  code?: TeamSkipReasonCode
+}
+
 export interface TeamDispatchReceipt {
   wave: number
   epoch: number
   attemptId: string
   at: number
   dispatched: Array<{ botId: string; name: string; ask?: string }>
-  skipped: Array<{ botId: string; name: string; reason: string }>
+  skipped: TeamSkippedTarget[]
 }
 
 export interface TeamBounceEntry {
@@ -185,6 +201,7 @@ export interface TeamConductorRecord {
   fallbackUsed?: boolean
   validationNotes?: string[]
   overriddenAction?: ConductorAction
+  skippedTargets?: TeamSkippedTarget[]
 }
 
 export interface TeamRoomState {
@@ -257,7 +274,7 @@ export interface WaveDispatchedEvent extends TeamEventBase {
   wave: number
   attemptId: string
   targets: WaveDispatchedTarget[]
-  skipped?: Array<{ botId: string; name: string; reason: string }>
+  skipped?: TeamSkippedTarget[]
   reason?: string
 }
 
@@ -342,6 +359,7 @@ export interface ConductorDecisionEvent extends TeamEventBase {
   fallbackUsed?: boolean
   validationNotes?: string[]
   overriddenAction?: ConductorAction
+  skippedTargets?: TeamSkippedTarget[]
 }
 
 export interface ApprovalRequestedEvent extends TeamEventBase {

@@ -103,6 +103,7 @@ export function createDesktopTransport(opts?: {
   isMounted?: () => boolean
   send?: (channel: string, payload: unknown) => boolean
   isMemberUnavailable?: (member: TeamMemberInfo) => boolean
+  isMemberBusy?: (member: TeamMemberInfo) => boolean
 }): TeamAdapterTransport {
   const ackTimeoutMs = opts?.ackTimeoutMs ?? EXECUTE_TURN_ACK_TIMEOUT_MS
   const isMounted = opts?.isMounted ?? (() => rendererBridgeMounted)
@@ -114,11 +115,13 @@ export function createDesktopTransport(opts?: {
       unavailableMemberKeys.has(member.botId) ||
       unavailableMemberKeys.has(member.accountId) ||
       unavailableMemberKeys.has(memberAvailabilityKey(member)))
+  const isBusy = opts?.isMemberBusy
 
   return {
     isMemberAvailable(member: TeamMemberInfo): boolean {
       return !isUnavailable(member)
     },
+    ...(isBusy ? { isMemberBusy: isBusy } : {}),
     async dispatchTurn(cmd: TeamExecuteTurnCommand) {
       if (!isMounted()) {
         return { accepted: false, error: 'Desktop renderer team bridge is not mounted' }

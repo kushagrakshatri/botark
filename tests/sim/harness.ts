@@ -33,6 +33,7 @@ export class SimAdapterTransport implements TeamAdapterTransport {
   readonly dispatches: ScriptedAdapterRecord[] = []
   readonly cancellations: TeamCancelTurnCommand[] = []
   readonly unavailableBotIds = new Set<string>()
+  readonly busyBotIds = new Set<string>()
   private readonly onDispatchHooks: Array<(cmd: TeamExecuteTurnCommand) => Promise<void> | void> = []
   private nextDispatchError?: { botId?: string; error: string }
   private engine?: TeamEngine
@@ -51,6 +52,10 @@ export class SimAdapterTransport implements TeamAdapterTransport {
 
   isMemberAvailable(member: TeamMemberInfo): boolean {
     return !this.unavailableBotIds.has(member.botId)
+  }
+
+  isMemberBusy(member: TeamMemberInfo): boolean {
+    return this.busyBotIds.has(member.botId)
   }
 
   async dispatchTurn(cmd: TeamExecuteTurnCommand): Promise<{ accepted?: boolean; error?: string }> {

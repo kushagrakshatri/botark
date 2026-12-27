@@ -685,6 +685,8 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
       }
       const effectiveAction = event.overriddenAction ?? event.decision.action
       const waitingUser = effectiveAction === 'ask_user'
+      const waitingInFlight =
+        effectiveAction === 'wait' && !state.frozen && getInFlightItems(state).length > 0
       const messages = event.fallbackUsed
         ? [
             ...state.messages,
@@ -704,12 +706,17 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         ...state,
         seq: baseSeq,
         updatedAt: baseUpdatedAt,
-        phase: waitingUser ? 'waiting_user' : state.phase,
+        phase: waitingUser ? 'waiting_user' : waitingInFlight ? 'executing' : state.phase,
         ...(waitingUser
           ? {
               waitingUserReason: event.decision.flag || 'Needs your input to continue'
             }
-          : {}),
+          : waitingInFlight
+            ? {
+                waitingUserReason: undefined,
+                waitingUserOptions: undefined
+              }
+            : {}),
         messages,
         lastDecision: {
           at: event.at,
@@ -718,7 +725,8 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
           provider: event.provider,
           ...(event.fallbackUsed ? { fallbackUsed: true } : {}),
           ...(event.validationNotes?.length ? { validationNotes: event.validationNotes } : {}),
-          ...(event.overriddenAction ? { overriddenAction: event.overriddenAction } : {})
+          ...(event.overriddenAction ? { overriddenAction: event.overriddenAction } : {}),
+          ...(event.skippedTargets?.length ? { skippedTargets: event.skippedTargets } : {})
         }
       }
     }
