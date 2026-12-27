@@ -718,6 +718,40 @@ const bridge: BotHubBridge = {
       ipcRenderer.on(MOBILE_SYNC_CHANNELS.harkCardActionCommand, handler)
       return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.harkCardActionCommand, handler)
     },
+    onHarkPanelAppCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileHarkPanelAppCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileHarkPanelAppResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not invoke the Hark panel app'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.harkPanelAppCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.harkPanelAppCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.harkPanelAppCommand, handler)
+    },
+    onHarkStyleSheetCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileHarkStyleSheetCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileHarkStyleSheetResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not load the Hark stylesheet'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.harkStyleSheetCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.harkStyleSheetCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.harkStyleSheetCommand, handler)
+    },
     onManageCommand: (listener) => {
       const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileManageCommand) => {
         Promise.resolve()

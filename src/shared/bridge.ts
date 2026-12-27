@@ -112,6 +112,10 @@ import type {
   MobileExecuteIdeaCardResult,
   MobileHarkCardActionCommand,
   MobileHarkCardActionResult,
+  MobileHarkPanelAppCommand,
+  MobileHarkPanelAppResult,
+  MobileHarkStyleSheetCommand,
+  MobileHarkStyleSheetResult,
   MobileManageCommand,
   MobileManageResult,
   MobileRelayCommand,
@@ -410,6 +414,16 @@ export interface MobileSyncBridge {
     listener: (
       command: MobileHarkCardActionCommand
     ) => Promise<MobileHarkCardActionResult> | MobileHarkCardActionResult
+  ): () => void
+  onHarkPanelAppCommand?(
+    listener: (
+      command: MobileHarkPanelAppCommand
+    ) => Promise<MobileHarkPanelAppResult> | MobileHarkPanelAppResult
+  ): () => void
+  onHarkStyleSheetCommand?(
+    listener: (
+      command: MobileHarkStyleSheetCommand
+    ) => Promise<MobileHarkStyleSheetResult> | MobileHarkStyleSheetResult
   ): () => void
   onManageCommand?(
     listener: (

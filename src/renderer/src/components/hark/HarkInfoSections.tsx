@@ -1,8 +1,9 @@
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { HarkPanelFrame } from './HarkPanelFrame'
 import { HarkProjects } from './HarkProjects'
 import { HarkScreenshot } from './HarkScreenshot'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Download, ExternalLink, FileText, Globe, KeyRound, Monitor, RefreshCw, ShieldAlert, Terminal } from 'lucide-react'
+import { CloudSun, Download, ExternalLink, FileText, Globe, KeyRound, Monitor, RefreshCw, ShieldAlert, Sunset, Terminal, Thermometer, Wind, X } from 'lucide-react'
 import { EmptyLine, Section } from '@/components/info/Section'
 import { Button } from '@/components/ui/Button'
 import { ConnectorIcon } from '@/components/ui/ConnectorIcon'
@@ -12,7 +13,12 @@ import { getBridge } from '@/lib/bridge'
 import { harkRpc } from '@adapters/hark/harkRequests'
 import { createId } from '@shared/id'
 import { currentHarkBrowser, harkScreenshotReference } from '@shared/harkBrowserPreview'
-import { parseHarkHomeCards, type ParsedHarkHomeCard } from '@shared/harkHomeCards'
+import {
+  parseHarkHomeCardsResponse,
+  parseHarkWeather,
+  type HarkWeatherCard,
+  type ParsedHarkHomeCard
+} from '@shared/harkHomeCards'
 import { asObj, str } from '@shared/parse'
 import { cleanSidebarError } from '@/lib/sidebarCompat'
 import { useBotStore } from '@/store/botStore'
@@ -187,25 +193,42 @@ function buildHarkWidgetSrcDoc(widgetHtml: string): string {
 }
 
 /**
- * 2. Hark Home Cards & Proactive Actions (`/home/cards`, `/act`, `/dismiss`, `/refresh`)
+ * 2. Hark Home Cards, Live Native Weather & Interactive Panels
+ * (`/home/cards`, `/home/weather`, `/panel/:cardId`, `/dismiss`, `/refresh`)
  */
 export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; botId: string }) {
   useDesktopLocale()
   const connected = useHarkConnected(accountId)
   const sendMessage = useBotStore((s) => s.sendMessage)
   const [cards, setCards] = useState<ParsedHarkHomeCard[]>([])
+  const [weather, setWeather] = useState<HarkWeatherCard | null>(null)
+  const [failedPanels, setFailedPanels] = useState<Record<string, boolean>>({})
   const [loading, setLoading] = useState(false)
   const [busyId, setBusyId] = useState<string>()
 
   const refresh = useCallback(async () => {
     setLoading(true)
+    const timezone =
+      Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Los_Angeles'
     try {
-      const raw = await callHark(accountId, '/home/cards', {
-        query: { widgetRuntimeVersion: '3.1.0' }
-      })
-      setCards(parseHarkHomeCards(raw))
-    } catch {
-      setCards([])
+      const [cardsRes, weatherRes] = await Promise.allSettled([
+        callHark(accountId, '/home/cards', {
+          query: { widgetRuntimeVersion: '3.1.0' }
+        }),
+        callHark(accountId, '/home/weather', {
+          query: { timezone }
+        })
+      ])
+      if (cardsRes.status === 'fulfilled') {
+        setCards(parseHarkHomeCardsResponse(cardsRes.value).cards)
+      } else {
+        setCards([])
+      }
+      if (weatherRes.status === 'fulfilled') {
+        setWeather(parseHarkWeather(weatherRes.value))
+      } else {
+        setWeather(null)
+      }
     } finally {
       setLoading(false)
     }
@@ -241,84 +264,179 @@ export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; 
     }
   }
 
-  if (cards.length === 0 && !loading) return null
+  const triggerCardAction = (card: ParsedHarkHomeCard, actionId: string) => {
+    const act = card.actions.find((a) => a.id === actionId)
+    if (!act) return
+    if (act.type === 'prompt' && act.prompt) {
+      void sendMessage(botId, act.prompt)
+    } else if (act.type === 'open_url' && act.url) {
+      if (act.url.startsWith('https://') || act.url.startsWith('http://')) {
+        void getBridge()?.muse?.openHttps?.(act.url).catch(() => {
+          window.open(act.url, '_blank', 'noopener,noreferrer')
+        })
+      } else {
+        window.open(act.url, '_blank', 'noopener,noreferrer')
+      }
+    }
+  }
+
+  const totalCount = cards.length + (weather ? 1 : 0)
+  if (totalCount === 0 && !loading) return null
 
   return (
     <Section
       title={desktopCopy("智能建议", "Smart advice")}
-      count={cards.length || undefined}
+      count={totalCount || undefined}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       <div className="flex flex-col gap-2 text-[12px]">
+        {weather && (
+          <div className="rounded-lg border border-line bg-surface p-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink-secondary">
+                  <CloudSun className="size-3.5 shrink-0" aria-hidden />
+                  <span className="truncate">{weather.location || desktopCopy("天气", "Weather")}</span>
+                </div>
+                {weather.condition && (
+                  <p className="mt-0.5 text-[12px] font-medium text-ink">{weather.condition}</p>
+                )}
+              </div>
+              {weather.temp && (
+                <span className="shrink-0 text-[20px] font-semibold leading-none tabular-nums text-ink">
+                  {weather.temp}
+                </span>
+              )}
+            </div>
+            {(weather.feelsLike || weather.sunset || weather.wind || weather.humidity) && (
+              <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-secondary">
+                {weather.feelsLike && (
+                  <span className="inline-flex items-center gap-1">
+                    <Thermometer className="size-3 shrink-0" aria-hidden />
+                    {desktopCopy("体感", "Feels like")} {weather.feelsLike}
+                  </span>
+                )}
+                {weather.sunset && (
+                  <span className="inline-flex items-center gap-1">
+                    <Sunset className="size-3 shrink-0" aria-hidden />
+                    {desktopCopy("日落", "Sunset")} {weather.sunset}
+                  </span>
+                )}
+                {weather.wind && (
+                  <span className="inline-flex items-center gap-1">
+                    <Wind className="size-3 shrink-0" aria-hidden />
+                    {weather.wind}
+                  </span>
+                )}
+                {weather.humidity && <span>{weather.humidity}</span>}
+              </div>
+            )}
+            {weather.advice && (
+              <p className="mt-1.5 text-[11.5px] leading-4 text-ink-secondary">{weather.advice}</p>
+            )}
+          </div>
+        )}
+
         {cards.map((c) => {
           const isBusy = busyId === c.id
           if (c.cardKind === 'widget') {
+            const panelKey = c.panel ? `${c.id}:${c.panel.renderId}` : ''
+            const canRenderPanel = Boolean(
+              c.panel?.body && c.panel?.styleSheet && !failedPanels[panelKey]
+            )
             return (
               <div key={c.id} className="rounded-lg border border-line bg-surface p-2.5">
                 <div className="flex items-start justify-between gap-2">
-                  <p className="min-w-0 font-medium text-ink">{c.title}</p>
-                  {c.attribution && (
-                    <span className="shrink-0 rounded-full bg-hover px-2 py-0.5 text-[10px] font-medium text-ink-secondary">
-                      {c.attribution}
-                    </span>
-                  )}
-                </div>
-                {c.summary && <p className="mt-1 text-[11.5px] leading-4 text-ink-secondary">{c.summary}</p>}
-                {c.widgetHtml && (
-                  <iframe
-                    title={c.title}
-                    sandbox=""
-                    srcDoc={buildHarkWidgetSrcDoc(c.widgetHtml)}
-                    className="mt-2 h-40 w-full rounded-md border border-line bg-canvas"
-                  />
-                )}
-                <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                  {c.actions.map((act) =>
-                    act.type === 'prompt' && act.prompt ? (
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <p className="min-w-0 font-medium text-ink">{c.title}</p>
+                    {c.attribution && (
+                      <span className="shrink-0 rounded-full bg-hover px-2 py-0.5 text-[10px] font-medium text-ink-secondary">
+                        {c.attribution}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    {c.refreshable && (
                       <Button
-                        key={act.id}
                         size="sm"
-                        variant="primary"
+                        variant="ghost"
                         disabled={isBusy}
-                        onClick={() => void sendMessage(botId, act.prompt!)}
+                        aria-label={desktopCopy("刷新", "Refresh")}
+                        title={desktopCopy("刷新", "Refresh")}
+                        onClick={() => void refreshCard(c.id)}
+                        className="h-6 px-1.5 text-[11px]"
                       >
-                        {act.label}
+                        <RefreshCw className="size-3" aria-hidden />
                       </Button>
-                    ) : act.type === 'open_url' && act.url ? (
-                      <Button
-                        key={act.id}
-                        size="sm"
-                        variant="secondary"
-                        disabled={isBusy}
-                        onClick={() => {
-                          window.open(act.url, '_blank', 'noopener,noreferrer')
-                        }}
-                      >
-                        <ExternalLink className="mr-1 size-3" aria-hidden />
-                        {act.label}
-                      </Button>
-                    ) : null
-                  )}
-                  {c.refreshable && (
+                    )}
                     <Button
                       size="sm"
                       variant="ghost"
                       disabled={isBusy}
-                      onClick={() => void refreshCard(c.id)}
+                      aria-label={desktopCopy("忽略", "Dismiss")}
+                      title={desktopCopy("忽略", "Dismiss")}
+                      onClick={() => void dismissCard(c.id)}
+                      className="h-6 px-1.5 text-[11px]"
                     >
-                      <RefreshCw className="mr-1 size-3" aria-hidden />
-                      {desktopCopy("刷新", "Refresh")}
+                      <X className="size-3" aria-hidden />
                     </Button>
-                  )}
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={isBusy}
-                    onClick={() => void dismissCard(c.id)}
-                  >
-                    {desktopCopy("忽略", "Dismiss")}
-                  </Button>
+                  </div>
                 </div>
+
+                {canRenderPanel && c.panel ? (
+                  <HarkPanelFrame
+                    accountId={accountId}
+                    panel={c.panel}
+                    title={c.title}
+                    onAction={(actionId) => triggerCardAction(c, actionId)}
+                    onFailed={() =>
+                      setFailedPanels((prev) => ({ ...prev, [panelKey]: true }))
+                    }
+                  />
+                ) : (
+                  <>
+                    {c.summary && (
+                      <p className="mt-1 text-[11.5px] leading-4 text-ink-secondary">{c.summary}</p>
+                    )}
+                    {c.widgetHtml && (
+                      <iframe
+                        title={c.title}
+                        sandbox=""
+                        srcDoc={buildHarkWidgetSrcDoc(c.widgetHtml)}
+                        className="mt-2 h-40 w-full rounded-md border border-line bg-canvas"
+                      />
+                    )}
+                  </>
+                )}
+
+                {c.actions.length > 0 && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    {c.actions.map((act) =>
+                      act.type === 'prompt' && act.prompt ? (
+                        <Button
+                          key={act.id}
+                          size="sm"
+                          variant="primary"
+                          disabled={isBusy}
+                          onClick={() => void sendMessage(botId, act.prompt!)}
+                        >
+                          {act.label}
+                        </Button>
+                      ) : act.type === 'open_url' && act.url ? (
+                        <Button
+                          key={act.id}
+                          size="sm"
+                          variant="secondary"
+                          disabled={isBusy}
+                          onClick={() => triggerCardAction(c, act.id)}
+                        >
+                          <ExternalLink className="mr-1 size-3" aria-hidden />
+                          {act.label}
+                        </Button>
+                      ) : null
+                    )}
+                  </div>
+                )}
               </div>
             )
           }

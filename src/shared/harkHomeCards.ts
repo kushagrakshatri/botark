@@ -2,10 +2,14 @@ import type { HarkProject } from './harkProjects'
 import { asObj, str } from './parse'
 
 export const HARK_WIDGET_HTML_MAX_BYTES = 32 * 1024
+export const HARK_PANEL_BODY_MAX_BYTES = 128 * 1024
+export const HARK_PANEL_FRAME_SCRIPT_URL = 'https://assets.hark.com/assets/panel-frame-4fa3377066d0.js'
+
 const MAX_HARK_CARD_ACTIONS = 8
 const MAX_ACTION_URL_CHARS = 1_000
 const MAX_ACTION_PROMPT_CHARS = 4_000
 const MAX_ACTION_LABEL_CHARS = 120
+const MAX_ASSET_URL_CHARS = 2_048
 
 const CHROME_CARD_KINDS = new Set(['create_panel', 'invite_friends', 'setup'])
 const CHROME_TITLES = new Set(['create a new panel'])
@@ -16,8 +20,52 @@ const JSX_COMPONENT_TAG_RE = /<[A-Z]/
 const JSX_ATTR_RE = /\b(?:className|on[A-Z][a-zA-Z]*)\s*=/
 const STANDARD_HTML_TAG_RE =
   /<(?:div|p|span|table|thead|tbody|tr|td|th|ul|ol|li|section|article|header|footer|main|nav|aside|h[1-6]|svg|style|html|body|a|img|br|hr|strong|em|b|i|small|pre|code|dl|dt|dd|figure|figcaption|blockquote|button|canvas|meter|progress)(?=[\s/>])/
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/
+
+const HARK_PANEL_APP_FAILURE_MAP: Readonly<Record<string, string>> = {
+  timeout: 'timeout',
+  unreachable: 'unreachable',
+  not_found: 'crashed',
+  crashed: 'crashed',
+  misfit: 'misfit',
+  walled: 'crashed',
+  limited: 'crashed',
+  unanswered: 'unreachable'
+}
 
 export type HarkHomeCardPlacement = 'footer' | 'inline' | 'row'
+
+export interface HarkWidgetStyleSheet {
+  sha: string
+  url: string
+}
+
+export interface HarkWeatherCard {
+  location: string
+  temp: string
+  condition: string
+  feelsLike?: string
+  wind?: string
+  humidity?: string
+  sunset?: string
+  icon?: string
+  advice?: string
+  refreshedAt?: number
+}
+
+export type HarkPanelAppResult =
+  | { ok: true; data: unknown; savedCopy?: boolean }
+  | { ok: false; reason: string; message?: string }
+
+export interface HarkPanelPayload {
+  cardId: string
+  renderId: string
+  body: string
+  app: boolean
+  runtimeVersion: number
+  styleSheet?: HarkWidgetStyleSheet
+  frameScriptUrl: string
+}
 
 export interface ParsedHarkHomeCardAction {
   id: string
@@ -41,8 +89,210 @@ export interface ParsedHarkHomeCard {
   attribution?: string
   timestampMs?: number
   widgetHtml?: string
+  panel?: HarkPanelPayload
   refreshable?: boolean
   actions: ParsedHarkHomeCardAction[]
+}
+
+export interface ParsedHarkHomeCardsResponse {
+  cards: ParsedHarkHomeCard[]
+  widgetStyleSheet?: HarkWidgetStyleSheet
+}
+
+/** Validates that a URL strictly points to `https://assets.hark.com/...`. */
+export function validateHarkAssetUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > MAX_ASSET_URL_CHARS || CONTROL_CHARS_RE.test(trimmed)) {
+    return undefined
+  }
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:') return undefined
+    if (parsed.hostname.toLowerCase() !== 'assets.hark.com') return undefined
+    if (parsed.port && parsed.port !== '443') return undefined
+    if (parsed.username || parsed.password) return undefined
+    if (!parsed.pathname || parsed.pathname === '/') return undefined
+    return parsed.toString()
+  } catch {
+    return undefined
+  }
+}
+
+function isPrivateIpv4Literal(host: string): boolean {
+  const parts = host.split('.')
+  if (parts.length !== 4) return false
+  const nums: number[] = []
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return false
+    const n = Number(part)
+    if (n < 0 || n > 255) return false
+    nums.push(n)
+  }
+  const [a, b] = nums as [number, number, number, number]
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a >= 224) return true
+  return false
+}
+
+function isPrivateIpv6Literal(host: string): boolean {
+  const clean = host.replace(/^\[|\]$/g, '').toLowerCase()
+  if (!clean.includes(':')) return false
+  if (clean === '::' || clean === '::1') return true
+  if (clean.startsWith('fc') || clean.startsWith('fd')) return true
+  if (/^fe[89ab]/.test(clean)) return true
+  if (clean.startsWith('ff')) return true
+  if (clean.startsWith('::ffff:')) {
+    const mapped = clean.slice('::ffff:'.length)
+    if (mapped.includes('.')) return isPrivateIpv4Literal(mapped)
+    // Hex-encoded IPv4 mapped address (e.g. ::ffff:7f00:1)
+    const hexParts = mapped.split(':')
+    if (hexParts.length === 2) {
+      const hi = Number.parseInt(hexParts[0]!, 16)
+      const lo = Number.parseInt(hexParts[1]!, 16)
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        return isPrivateIpv4Literal(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`)
+      }
+    }
+    return true
+  }
+  return false
+}
+
+/**
+ * Pure synchronous pre-check ensuring an external HTTPS URL is not pointing to
+ * localhost, local domains, or private/loopback/link-local IP literals.
+ * Server-side fetches additionally resolve DNS and check every resolved IP.
+ */
+export function isSafeExternalHttpsUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > MAX_ASSET_URL_CHARS || CONTROL_CHARS_RE.test(trimmed)) {
+    return false
+  }
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:') return false
+    if (parsed.username || parsed.password) return false
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '')
+    if (!host) return false
+    if (
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.endsWith('.home.arpa')
+    ) {
+      return false
+    }
+    if (host.startsWith('[') || host.includes(':')) {
+      return !isPrivateIpv6Literal(host)
+    }
+    if (/^\d+(?:\.\d+)*$/.test(host)) {
+      if (isPrivateIpv4Literal(host)) return false
+      // Reject integer/octal/shortened numeric IP forms (e.g. 2130706433 or 127.1)
+      if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return false
+    }
+    if (!host.includes('.')) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Maps raw Hark `GET`/`POST /panel/:cardId` outcomes to the pinned `panel-frame` `appResult` contract. */
+export function mapHarkPanelAppOutcome(raw: unknown): HarkPanelAppResult {
+  const res = asObj(raw)
+  if (!res) return { ok: false, reason: 'crashed' }
+  const outcome = res['outcome']
+  if (outcome === 'saved') {
+    return {
+      ok: true,
+      data: res['data'],
+      ...(res['copy'] === true ? { savedCopy: true } : {})
+    }
+  }
+  if (outcome === 'refused') {
+    const message =
+      typeof res['refusal'] === 'string' && res['refusal'].trim()
+        ? res['refusal'].trim()
+        : undefined
+    return {
+      ok: false,
+      reason: 'refused',
+      ...(message !== undefined ? { message } : {})
+    }
+  }
+  if (outcome === 'failed') {
+    const rawReason = typeof res['reason'] === 'string' ? res['reason'] : ''
+    const mapped = Object.prototype.hasOwnProperty.call(HARK_PANEL_APP_FAILURE_MAP, rawReason)
+      ? HARK_PANEL_APP_FAILURE_MAP[rawReason]!
+      : 'crashed'
+    return { ok: false, reason: mapped }
+  }
+  return { ok: false, reason: 'crashed' }
+}
+
+function parseHarkWidgetStyleSheet(raw: unknown): HarkWidgetStyleSheet | undefined {
+  const o = asObj(raw)
+  if (!o) return undefined
+  const sha = str(o['sha']).trim()
+  const url = validateHarkAssetUrl(o['url'])
+  if (!sha || !url) return undefined
+  return { sha, url }
+}
+
+function weatherField(raw: unknown, maxChars: number): string {
+  if (typeof raw === 'string') return raw.trim().slice(0, maxChars)
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw).slice(0, maxChars)
+  return ''
+}
+
+/**
+ * Parses `GET /api/home/weather?timezone=<IANA tz>` responses into a clean
+ * native weather card payload. Requires at least `temp` or `condition`.
+ */
+export function parseHarkWeather(raw: unknown): HarkWeatherCard | null {
+  const root = asObj(raw)
+  if (!root) return null
+  const o = asObj(root['weather']) ?? root
+  const location = weatherField(o['location'] ?? o['city'] ?? o['place'], 160)
+  const temp = weatherField(o['temp'] ?? o['temperature'], 64)
+  const condition = weatherField(o['condition'] ?? o['summary'] ?? o['description'], 160)
+  if (!temp && !condition) return null
+
+  const feelsLike = weatherField(o['feelsLike'] ?? o['feels_like'], 64) || undefined
+  const wind = weatherField(o['wind'], 64) || undefined
+  const humidity = weatherField(o['humidity'], 64) || undefined
+  const sunset = weatherField(o['sunset'], 64) || undefined
+  const icon = weatherField(o['icon'], 64) || undefined
+  const advice = weatherField(o['advice'], 400) || undefined
+
+  const rawRefreshedAt = o['refreshedAt'] ?? o['refreshed_at']
+  let refreshedAt: number | undefined
+  if (typeof rawRefreshedAt === 'number' && Number.isFinite(rawRefreshedAt) && rawRefreshedAt > 0) {
+    refreshedAt = rawRefreshedAt
+  } else if (typeof rawRefreshedAt === 'string' && rawRefreshedAt.trim()) {
+    const parsedMs = Date.parse(rawRefreshedAt.trim())
+    if (Number.isFinite(parsedMs) && parsedMs > 0) refreshedAt = parsedMs
+  }
+
+  return {
+    location,
+    temp,
+    condition,
+    ...(feelsLike ? { feelsLike } : {}),
+    ...(wind ? { wind } : {}),
+    ...(humidity ? { humidity } : {}),
+    ...(sunset ? { sunset } : {}),
+    ...(icon ? { icon } : {}),
+    ...(advice ? { advice } : {}),
+    ...(refreshedAt !== undefined ? { refreshedAt } : {})
+  }
 }
 
 const utf8Encoder = new TextEncoder()
@@ -185,13 +435,14 @@ function extractAttribution(header: Record<string, unknown> | null): string | un
 
 /**
  * Parses `GET /api/home/cards?widgetRuntimeVersion=3.1.0` payloads into clean,
- * structured interactive widget and proactive suggestion cards, dropping UI-only
- * chrome cards (`create_panel`, `invite_friends`, `setup`, `"Create a new panel"`)
- * and unparsed raw `widget:<uuid>` stubs.
+ * structured interactive widget (with `panel` metadata and top-level `widgetStyleSheet`)
+ * and proactive suggestion cards, dropping UI-only chrome cards (`create_panel`,
+ * `invite_friends`, `setup`, `"Create a new panel"`) and unparsed raw `widget:<uuid>` stubs.
  */
-export function parseHarkHomeCards(raw: unknown): ParsedHarkHomeCard[] {
+export function parseHarkHomeCardsResponse(raw: unknown): ParsedHarkHomeCardsResponse {
   const root = asObj(raw)
   const list = Array.isArray(raw) ? raw : Array.isArray(root?.['cards']) ? root['cards'] : []
+  const widgetStyleSheet = parseHarkWidgetStyleSheet(root?.['widgetStyleSheet'])
   const out: ParsedHarkHomeCard[] = []
 
   for (const item of list) {
@@ -209,8 +460,9 @@ export function parseHarkHomeCards(raw: unknown): ParsedHarkHomeCard[] {
     const widgetSource = asObj(c['presentation']) ?? asObj(payload['presentation']) ?? payload
     const header = asObj(widgetSource['header']) ?? asObj(payload['header'])
     const fallback = asObj(widgetSource['fallback']) ?? asObj(payload['fallback'])
+    const isV1 = widgetSource['v'] === 1 || payload['v'] === 1
     const isWidget =
-      (widgetSource['v'] === 1 && (header !== null || fallback !== null)) ||
+      (isV1 && (header !== null || fallback !== null)) ||
       dedupKey.toLowerCase().startsWith('widget:')
 
     if (isWidget) {
@@ -224,18 +476,46 @@ export function parseHarkHomeCards(raw: unknown): ParsedHarkHomeCard[] {
           ? capUtf8String(rawBody, HARK_WIDGET_HTML_MAX_BYTES).value
           : undefined
 
+      const rawTs = header?.['timestampMs']
+      const timestampMs =
+        typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 0 ? rawTs : undefined
+
+      let panel: HarkPanelPayload | undefined
+      if (isV1 && rawBody) {
+        const panelBody = capUtf8String(rawBody, HARK_PANEL_BODY_MAX_BYTES).value
+        const rawRuntime = widgetSource['requiredRuntimeVersion'] ?? payload['requiredRuntimeVersion']
+        const runtimeVersion =
+          typeof rawRuntime === 'number' && Number.isFinite(rawRuntime) && rawRuntime > 0
+            ? rawRuntime
+            : 3
+        const isApp = widgetSource['app'] === true || payload['app'] === true
+        const explicitRenderId = str(
+          widgetSource['renderId'] ?? c['renderId'] ?? payload['renderId']
+        ).trim()
+        const renderId =
+          explicitRenderId || (timestampMs !== undefined ? `${id}:${timestampMs}` : id)
+        const cardStyleSheet =
+          parseHarkWidgetStyleSheet(widgetSource['styleSheet']) ?? widgetStyleSheet
+        panel = {
+          cardId: id,
+          renderId,
+          body: panelBody,
+          app: isApp,
+          runtimeVersion,
+          ...(cardStyleSheet ? { styleSheet: cardStyleSheet } : {}),
+          frameScriptUrl: HARK_PANEL_FRAME_SCRIPT_URL
+        }
+      }
+
       // Drop unparsed widget stubs or chrome cards with no real title or content.
       if (!title || isChromeTitle(title) || isRawWidgetKey(title)) continue
-      if (!summary && !widgetHtml && !header) continue
+      if (!summary && !widgetHtml && !panel && !header) continue
 
       const rawActions = Array.isArray(widgetSource['actions'])
         ? widgetSource['actions']
         : payload['actions']
       const actions = parseCardActions(rawActions)
       const attribution = extractAttribution(header)
-      const rawTs = header?.['timestampMs']
-      const timestampMs =
-        typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 0 ? rawTs : undefined
       const refreshable =
         typeof widgetSource['refreshable'] === 'boolean'
           ? widgetSource['refreshable']
@@ -250,6 +530,7 @@ export function parseHarkHomeCards(raw: unknown): ParsedHarkHomeCard[] {
         ...(attribution ? { attribution } : {}),
         ...(timestampMs !== undefined ? { timestampMs } : {}),
         ...(widgetHtml ? { widgetHtml } : {}),
+        ...(panel ? { panel } : {}),
         ...(refreshable ? { refreshable: true } : {}),
         actions
       })
@@ -301,7 +582,15 @@ export function parseHarkHomeCards(raw: unknown): ParsedHarkHomeCard[] {
     })
   }
 
-  return out
+  return {
+    cards: out,
+    ...(widgetStyleSheet ? { widgetStyleSheet } : {})
+  }
+}
+
+/** Backwards-compatible wrapper returning only the parsed cards array. */
+export function parseHarkHomeCards(raw: unknown): ParsedHarkHomeCard[] {
+  return parseHarkHomeCardsResponse(raw).cards
 }
 
 function normalizeProjectTitle(title: string): string {

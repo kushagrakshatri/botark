@@ -2,9 +2,14 @@ import { describe, expect, it } from 'vitest'
 import type { HarkProject } from './harkProjects'
 import {
   filterCleanHarkProjects,
+  HARK_PANEL_BODY_MAX_BYTES,
+  HARK_PANEL_FRAME_SCRIPT_URL,
   HARK_WIDGET_HTML_MAX_BYTES,
   isRenderableWidgetHtml,
-  parseHarkHomeCards
+  mapHarkPanelAppOutcome,
+  parseHarkHomeCards,
+  parseHarkHomeCardsResponse,
+  parseHarkWeather
 } from './harkHomeCards'
 
 describe('parseHarkHomeCards', () => {
@@ -296,6 +301,14 @@ describe('parseHarkHomeCards', () => {
         attribution: 'Hark Health',
         timestampMs: 1_700_000_000_500,
         widgetHtml: '<section><h3>Water</h3><p>0 of 3 bottles</p></section>',
+        panel: {
+          cardId: 'card_water_live',
+          renderId: 'card_water_live:1700000000500',
+          body: '<section><h3>Water</h3><p>0 of 3 bottles</p></section>',
+          app: false,
+          runtimeVersion: 3,
+          frameScriptUrl: HARK_PANEL_FRAME_SCRIPT_URL
+        },
         refreshable: true,
         actions: [
           {
@@ -314,6 +327,14 @@ describe('parseHarkHomeCards', () => {
         title: 'Weather Nested',
         summary: '62°F · Clear',
         widgetHtml: '<div><span>62°F</span></div>',
+        panel: {
+          cardId: 'card_nested_presentation',
+          renderId: 'card_nested_presentation',
+          body: '<div><span>62°F</span></div>',
+          app: false,
+          runtimeVersion: 3,
+          frameScriptUrl: HARK_PANEL_FRAME_SCRIPT_URL
+        },
         actions: [
           {
             id: 'open_radar',
@@ -410,6 +431,14 @@ describe('parseHarkHomeCards', () => {
       cardKind: 'widget',
       title: 'Water tracker',
       summary: '0 of 3 bottles',
+      panel: {
+        cardId: 'card_jsx',
+        renderId: 'card_jsx',
+        body: 'export default function WaterWidget() { return <VStack><div className="count">0 / 3</div></VStack> }',
+        app: false,
+        runtimeVersion: 3,
+        frameScriptUrl: HARK_PANEL_FRAME_SCRIPT_URL
+      },
       refreshable: true,
       actions: [
         {
@@ -429,6 +458,14 @@ describe('parseHarkHomeCards', () => {
       cardKind: 'widget',
       title: 'Sleep score',
       summary: '84 · Good',
+      panel: {
+        cardId: 'card_json',
+        renderId: 'card_json',
+        body: '{"type":"metric","value":84}',
+        app: false,
+        runtimeVersion: 3,
+        frameScriptUrl: HARK_PANEL_FRAME_SCRIPT_URL
+      },
       actions: [
         {
           id: 'sleep_1',
@@ -439,6 +476,184 @@ describe('parseHarkHomeCards', () => {
       ]
     })
     expect(cards[2]!.widgetHtml).toBeUndefined()
+  })
+
+  it('extracts widgetStyleSheet and TSX panel payloads in parseHarkHomeCardsResponse while capping body at 128KB', () => {
+    const oversizedTsx = `export default () => <Card>${'a'.repeat(HARK_PANEL_BODY_MAX_BYTES + 4_096)}</Card>`
+    const parsed = parseHarkHomeCardsResponse({
+      widgetStyleSheet: {
+        sha: 'abc123sha',
+        url: 'https://assets.hark.com/assets/widget-style-abc123.css'
+      },
+      cards: [
+        {
+          id: 'card_water_app',
+          kind: 'widget',
+          payload: {},
+          presentation: {
+            v: 1,
+            requiredRuntimeVersion: 3.1,
+            app: true,
+            header: {
+              title: 'Water Tracker',
+              timestampMs: 1_700_000_123_000
+            },
+            body: 'export default function App({ app }) { return <Button onClick={() => app("log")}>Log</Button> }',
+            fallback: { title: 'Water Tracker', text: '2 / 8 cups' },
+            actions: [],
+            refreshable: true
+          }
+        },
+        {
+          id: 'card_huge_panel',
+          kind: 'widget',
+          presentation: {
+            v: 1,
+            requiredRuntimeVersion: 3,
+            header: { title: 'Huge Panel' },
+            body: oversizedTsx,
+            fallback: { title: 'Huge Panel', text: 'Fallback' },
+            actions: []
+          }
+        }
+      ]
+    })
+
+    expect(parsed.widgetStyleSheet).toEqual({
+      sha: 'abc123sha',
+      url: 'https://assets.hark.com/assets/widget-style-abc123.css'
+    })
+    expect(parsed.cards).toHaveLength(2)
+    expect(parsed.cards[0]!.widgetHtml).toBeUndefined()
+    expect(parsed.cards[0]!.panel).toEqual({
+      cardId: 'card_water_app',
+      renderId: 'card_water_app:1700000123000',
+      body: 'export default function App({ app }) { return <Button onClick={() => app("log")}>Log</Button> }',
+      app: true,
+      runtimeVersion: 3.1,
+      styleSheet: {
+        sha: 'abc123sha',
+        url: 'https://assets.hark.com/assets/widget-style-abc123.css'
+      },
+      frameScriptUrl: HARK_PANEL_FRAME_SCRIPT_URL
+    })
+    expect(
+      new TextEncoder().encode(parsed.cards[1]!.panel!.body).byteLength
+    ).toBeLessThanOrEqual(HARK_PANEL_BODY_MAX_BYTES)
+
+    // Rejects non-assets.hark.com stylesheet origins
+    const badOrigin = parseHarkHomeCardsResponse({
+      widgetStyleSheet: {
+        sha: 'deadbeef',
+        url: 'https://evil.example.com/assets/widget.css'
+      },
+      cards: [
+        {
+          id: 'card_1',
+          kind: 'widget',
+          presentation: {
+            v: 1,
+            header: { title: 'Panel' },
+            body: '<VStack />',
+            fallback: { title: 'Panel', text: 'Fallback' },
+            actions: []
+          }
+        }
+      ]
+    })
+    expect(badOrigin.widgetStyleSheet).toBeUndefined()
+    expect(badOrigin.cards[0]!.panel?.styleSheet).toBeUndefined()
+  })
+})
+
+describe('parseHarkWeather', () => {
+  it('parses native Hark weather payloads and rejects empty payloads', () => {
+    expect(
+      parseHarkWeather({
+        location: 'San Francisco, CA',
+        temp: '61°F',
+        condition: 'Partly Cloudy',
+        feelsLike: '59°F',
+        wind: '10 mph NW',
+        humidity: '64%',
+        sunset: '5:12 PM',
+        icon: 'cloud.sun',
+        advice: 'Light jacket recommended.',
+        refreshedAt: 1_700_000_000_000
+      })
+    ).toEqual({
+      location: 'San Francisco, CA',
+      temp: '61°F',
+      condition: 'Partly Cloudy',
+      feelsLike: '59°F',
+      wind: '10 mph NW',
+      humidity: '64%',
+      sunset: '5:12 PM',
+      icon: 'cloud.sun',
+      advice: 'Light jacket recommended.',
+      refreshedAt: 1_700_000_000_000
+    })
+
+    // Allows temp-only or condition-only payloads and nested weather object
+    expect(parseHarkWeather({ weather: { location: 'Tokyo', temp: '18°C' } })).toEqual({
+      location: 'Tokyo',
+      temp: '18°C',
+      condition: ''
+    })
+    expect(parseHarkWeather({ condition: 'Clear', refreshedAt: '2026-12-26T16:00:00.000Z' })).toEqual({
+      location: '',
+      temp: '',
+      condition: 'Clear',
+      refreshedAt: Date.parse('2026-12-26T16:00:00.000Z')
+    })
+
+    // Rejects missing temp & condition or non-objects
+    expect(parseHarkWeather({ location: 'Nowhere' })).toBeNull()
+    expect(parseHarkWeather(null)).toBeNull()
+    expect(parseHarkWeather('sunny')).toBeNull()
+  })
+})
+
+describe('mapHarkPanelAppOutcome', () => {
+  it('maps saved, savedCopy, refused, and failed outcomes according to CeexKjQZ.js', () => {
+    expect(mapHarkPanelAppOutcome({ outcome: 'saved', data: { cups: 3 } })).toEqual({
+      ok: true,
+      data: { cups: 3 }
+    })
+    expect(mapHarkPanelAppOutcome({ outcome: 'saved', data: { cups: 4 }, copy: true })).toEqual({
+      ok: true,
+      data: { cups: 4 },
+      savedCopy: true
+    })
+    expect(mapHarkPanelAppOutcome({ outcome: 'refused', refusal: 'Daily limit reached' })).toEqual({
+      ok: false,
+      reason: 'refused',
+      message: 'Daily limit reached'
+    })
+    expect(mapHarkPanelAppOutcome({ outcome: 'failed', reason: 'timeout' })).toEqual({
+      ok: false,
+      reason: 'timeout'
+    })
+    expect(mapHarkPanelAppOutcome({ outcome: 'failed', reason: 'unreachable' })).toEqual({
+      ok: false,
+      reason: 'unreachable'
+    })
+    expect(mapHarkPanelAppOutcome({ outcome: 'failed', reason: 'unanswered' })).toEqual({
+      ok: false,
+      reason: 'unreachable'
+    })
+    expect(mapHarkPanelAppOutcome({ outcome: 'failed', reason: 'misfit' })).toEqual({
+      ok: false,
+      reason: 'misfit'
+    })
+    for (const crashedReason of ['not_found', 'crashed', 'walled', 'limited', 'something_new', 'toString']) {
+      expect(mapHarkPanelAppOutcome({ outcome: 'failed', reason: crashedReason })).toEqual({
+        ok: false,
+        reason: 'crashed'
+      })
+    }
+    expect(mapHarkPanelAppOutcome(null)).toEqual({ ok: false, reason: 'crashed' })
+    expect(mapHarkPanelAppOutcome({ outcome: 'unknown' })).toEqual({ ok: false, reason: 'crashed' })
   })
 })
 

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { HARK_PANEL_FRAME_SCRIPT_URL } from '@shared/harkHomeCards'
 import {
   MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS,
   MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES,
@@ -7,6 +8,8 @@ import {
   type MobileExecuteIdeaCardResult,
   type MobileHarkCardActionCommand,
   type MobileHarkCardActionResult,
+  type MobileHarkPanelAppCommand,
+  type MobileHarkPanelAppResult,
   type MobileRelayCommand,
   type MobileSurfaceFilePreviewCommand,
   type MobileSurfaceFilePreviewResult,
@@ -22,8 +25,13 @@ vi.mock('electron', () => ({
 }))
 
 import {
+  clearHarkStyleSheetCache,
+  fetchSafePanelDataJson
+} from '../hark/harkPanelFetch'
+import {
   validateExecuteIdeaCardCommandResult,
   validateHarkCardActionCommandResult,
+  validateHarkPanelAppCommandResult,
   validateSurfaceFilePreviewCommandResult,
   validateSurfacesCommandResult
 } from './mobileSyncIpc'
@@ -126,6 +134,8 @@ describe('Mobile Sync: Room goal actions + Unified Agent Surfaces endpoints', ()
   afterEach(async () => {
     await server?.stop()
     server = undefined
+    clearHarkStyleSheetCache()
+    vi.restoreAllMocks()
   })
 
   it('requires bearer auth and dispatches markRoomGoalDone and continueRoomGoal', async () => {
@@ -336,7 +346,7 @@ describe('Mobile Sync: Room goal actions + Unified Agent Surfaces endpoints', ()
     })
     expect(validateExecuteIdeaCardCommandResult({ ok: false, status: 418, code: 'bad', message: 'no' })).toBeNull()
 
-    // Validate extended surface item fields (widgetHtml, cardKind, actions, fileRef, preview_file)
+    // Validate extended surface item fields (weather, panel, widgetHtml, cardKind, actions, fileRef, preview_file)
     const richSurfaces: MobileSurfacesResponse = {
       ...valid,
       home: [
@@ -347,12 +357,40 @@ describe('Mobile Sync: Room goal actions + Unified Agent Surfaces endpoints', ()
           status: 'ok',
           items: [
             {
+              id: 'hark_weather',
+              title: 'Santa Clara, CA',
+              subtitle: 'Moderate Rain',
+              badge: '56°F',
+              provider: 'hark',
+              cardKind: 'weather',
+              weather: {
+                location: 'Santa Clara, CA',
+                temp: '56°F',
+                condition: 'Moderate Rain',
+                feelsLike: '54°F',
+                sunset: '4:56 PM'
+              },
+              actionKind: 'open_bot'
+            },
+            {
               id: 'w1',
-              title: 'Santa Clara County, CA',
-              body: '56°F · Moderate Rain',
+              title: 'Water Tracker',
+              body: '3 / 8 cups',
               provider: 'hark',
               cardKind: 'widget',
               widgetHtml: '<div>56°F</div>',
+              panel: {
+                cardId: 'w1',
+                renderId: 'w1:1',
+                body: 'export default () => <Card />',
+                app: true,
+                runtimeVersion: 3.1,
+                styleSheet: {
+                  sha: 'sha_1',
+                  url: 'https://assets.hark.com/assets/style.css'
+                },
+                frameScriptUrl: HARK_PANEL_FRAME_SCRIPT_URL
+              },
               refreshable: true,
               actions: [{ id: 'a1', label: 'Details', type: 'prompt', prompt: 'Show details' }],
               actionKind: 'open_bot'
@@ -410,6 +448,13 @@ describe('Mobile Sync: Room goal actions + Unified Agent Surfaces endpoints', ()
       message: 'Dismissed'
     })
     expect(validateHarkCardActionCommandResult({ ok: false, status: 418, code: 'bad', message: 'no' })).toBeNull()
+    expect(
+      validateHarkPanelAppCommandResult({ ok: true, result: { ok: true, data: { cups: 3 }, savedCopy: true } })
+    ).toEqual({ ok: true, result: { ok: true, data: { cups: 3 }, savedCopy: true } })
+    expect(
+      validateHarkPanelAppCommandResult({ ok: true, result: { ok: false, reason: 'refused', message: 'Nope' } })
+    ).toEqual({ ok: true, result: { ok: false, reason: 'refused', message: 'Nope' } })
+    expect(validateHarkPanelAppCommandResult({ ok: true, result: { ok: 'invalid' } })).toBeNull()
   })
 
   it('requires bearer auth, validates provider/paths, and enforces size bounds on GET /api/mobile/v1/surfaces/file-preview', async () => {
@@ -616,5 +661,216 @@ describe('Mobile Sync: Room goal actions + Unified Agent Surfaces endpoints', ()
       { accountId: 'acc_hark', botId: 'bot_hark', cardId: 'c1', kind: 'prompt', prompt: 'Show forecast' },
       { accountId: 'acc_hark', cardId: 'missing', kind: 'dismiss' }
     ])
+  })
+
+  it('requires bearer auth, validates body, and delegates POST /api/mobile/v1/surfaces/hark-panel-app', async () => {
+    const calls: MobileHarkPanelAppCommand[] = []
+    server = new MobileSyncServer({
+      defaultPort: 0,
+      hostName: 'Test',
+      onHarkPanelApp: async (cmd): Promise<MobileHarkPanelAppResult> => {
+        calls.push(cmd)
+        if (cmd.cardId === 'missing') {
+          return { ok: false, status: 404, code: 'not_found', message: 'Hark account not found' }
+        }
+        if (cmd.action === undefined) {
+          return { ok: true, result: { ok: true, data: { cups: 2 } } }
+        }
+        return { ok: true, result: { ok: true, data: { cups: 3, input: cmd.input }, savedCopy: true } }
+      }
+    })
+    const { base, deviceToken } = await pair(server)
+
+    // Unauthenticated rejected with 401
+    expect(
+      (
+        await fetch(`${base}/api/mobile/v1/surfaces/hark-panel-app`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accountId: 'acc_hark', cardId: 'water_1' })
+        })
+      ).status
+    ).toBe(401)
+
+    // Invalid payloads rejected with 400
+    for (const badBody of [
+      {},
+      { accountId: '', cardId: 'water_1' },
+      { accountId: 'acc_hark', cardId: '' },
+      { accountId: 'acc_hark', cardId: 'water_1', action: '  ' }
+    ]) {
+      const res = await fetch(`${base}/api/mobile/v1/surfaces/hark-panel-app`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(badBody)
+      })
+      expect(res.status).toBe(400)
+      expect(await res.json()).toMatchObject({ ok: false, code: 'invalid_request' })
+    }
+    expect(calls).toEqual([])
+
+    // Load panel app state (no action)
+    const loadRes = await fetch(`${base}/api/mobile/v1/surfaces/hark-panel-app`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ accountId: 'acc_hark', cardId: 'water_1' })
+    })
+    expect(loadRes.status).toBe(200)
+    expect(await loadRes.json()).toEqual({ ok: true, result: { ok: true, data: { cups: 2 } } })
+
+    // Run panel app action with input
+    const actRes = await fetch(`${base}/api/mobile/v1/surfaces/hark-panel-app`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        accountId: 'acc_hark',
+        cardId: 'water_1',
+        action: 'log',
+        input: { oz: 12 }
+      })
+    })
+    expect(actRes.status).toBe(200)
+    expect(await actRes.json()).toEqual({
+      ok: true,
+      result: { ok: true, data: { cups: 3, input: { oz: 12 } }, savedCopy: true }
+    })
+
+    // 404 propagates cleanly
+    const notFoundRes = await fetch(`${base}/api/mobile/v1/surfaces/hark-panel-app`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ accountId: 'acc_hark', cardId: 'missing' })
+    })
+    expect(notFoundRes.status).toBe(404)
+    expect(await notFoundRes.json()).toEqual({
+      ok: false,
+      code: 'not_found',
+      message: 'Hark account not found'
+    })
+
+    expect(calls).toEqual([
+      { accountId: 'acc_hark', cardId: 'water_1' },
+      { accountId: 'acc_hark', cardId: 'water_1', action: 'log', input: { oz: 12 } },
+      { accountId: 'acc_hark', cardId: 'missing' }
+    ])
+  })
+
+  it('requires bearer auth, enforces strict https://assets.hark.com allowlist, and caches GET /api/mobile/v1/surfaces/hark-stylesheet', async () => {
+    const realFetch = globalThis.fetch
+    let upstreamCalls = 0
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === 'https://assets.hark.com/assets/widget-v3.css') {
+        upstreamCalls += 1
+        return new Response('.hark-card { color: #111; }', {
+          status: 200,
+          headers: { 'content-type': 'text/css' }
+        })
+      }
+      return realFetch(input, init)
+    })
+
+    server = new MobileSyncServer({
+      defaultPort: 0,
+      hostName: 'Test'
+    })
+    const { base, deviceToken } = await pair(server)
+
+    // Unauthenticated rejected with 401
+    expect(
+      (
+        await realFetch(
+          `${base}/api/mobile/v1/surfaces/hark-stylesheet?url=${encodeURIComponent('https://assets.hark.com/assets/widget-v3.css')}`
+        )
+      ).status
+    ).toBe(401)
+
+    // Disallowed origins / SSRF targets rejected with 400
+    for (const badUrl of [
+      '',
+      'http://assets.hark.com/assets/widget-v3.css',
+      'https://evil.example.com/assets/widget-v3.css',
+      'https://assets.hark.com.evil.com/assets/widget-v3.css',
+      'https://127.0.0.1/assets/widget-v3.css',
+      'https://169.254.169.254/latest/meta-data',
+      'https://user:pass@assets.hark.com/assets/widget-v3.css',
+      'https://assets.hark.com/'
+    ]) {
+      const res = await realFetch(
+        `${base}/api/mobile/v1/surfaces/hark-stylesheet?url=${encodeURIComponent(badUrl)}`,
+        { headers: { Authorization: `Bearer ${deviceToken}` } }
+      )
+      expect(res.status).toBe(400)
+      expect(await res.json()).toMatchObject({ ok: false, code: 'invalid_request' })
+    }
+    expect(upstreamCalls).toBe(0)
+
+    // Valid assets.hark.com URL succeeds and is cached in memory
+    const targetUrl = 'https://assets.hark.com/assets/widget-v3.css'
+    const first = await realFetch(
+      `${base}/api/mobile/v1/surfaces/hark-stylesheet?url=${encodeURIComponent(targetUrl)}`,
+      { headers: { Authorization: `Bearer ${deviceToken}` } }
+    )
+    expect(first.status).toBe(200)
+    expect(await first.json()).toEqual({ ok: true, text: '.hark-card { color: #111; }' })
+    expect(upstreamCalls).toBe(1)
+
+    const second = await realFetch(
+      `${base}/api/mobile/v1/surfaces/hark-stylesheet?url=${encodeURIComponent(targetUrl)}`,
+      { headers: { Authorization: `Bearer ${deviceToken}` } }
+    )
+    expect(second.status).toBe(200)
+    expect(await second.json()).toEqual({ ok: true, text: '.hark-card { color: #111; }' })
+    expect(upstreamCalls).toBe(1)
+    fetchSpy.mockRestore()
+  })
+
+  it('blocks SSRF/private IPs and oversized payloads in fetchSafePanelDataJson while allowing safe public HTTPS JSON', async () => {
+    const publicLookup = async () => [{ address: '93.184.216.34', family: 4 }]
+    const privateLookup = async () => [{ address: '10.0.0.5', family: 4 }]
+
+    await expect(
+      fetchSafePanelDataJson('http://cdn.example.com/state.json', { lookupImpl: publicLookup })
+    ).rejects.toThrow(/public HTTPS/i)
+    await expect(
+      fetchSafePanelDataJson('https://127.0.0.1/state.json', { lookupImpl: publicLookup })
+    ).rejects.toThrow(/public HTTPS/i)
+    await expect(
+      fetchSafePanelDataJson('https://169.254.169.254/latest/meta-data', { lookupImpl: publicLookup })
+    ).rejects.toThrow(/public HTTPS/i)
+    await expect(
+      fetchSafePanelDataJson('https://internal.example.com/state.json', { lookupImpl: privateLookup })
+    ).rejects.toThrow(/private or loopback/i)
+
+    const okData = await fetchSafePanelDataJson('https://cdn.example.com/state.json', {
+      lookupImpl: publicLookup,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ items: ['Milk', 'Eggs'] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+    })
+    expect(okData).toEqual({ items: ['Milk', 'Eggs'] })
+
+    await expect(
+      fetchSafePanelDataJson('https://cdn.example.com/huge.json', {
+        lookupImpl: publicLookup,
+        maxBytes: 32,
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ huge: 'x'.repeat(200) }), { status: 200 })
+      })
+    ).rejects.toThrow(/exceeds/i)
   })
 })

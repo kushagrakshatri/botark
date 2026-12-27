@@ -7,6 +7,7 @@ import {
   MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS,
   MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES,
   MOBILE_SURFACE_INLINE_TEXT_MAX_BYTES,
+  MOBILE_SURFACE_PANEL_BODY_MAX_BYTES,
   MOBILE_SURFACE_WIDGET_HTML_MAX_BYTES,
   MOBILE_SYNC_CHANNELS,
   type DirectHermesCredential,
@@ -17,6 +18,10 @@ import {
   type MobileExecuteIdeaCardResult,
   type MobileHarkCardActionCommand,
   type MobileHarkCardActionResult,
+  type MobileHarkPanelAppCommand,
+  type MobileHarkPanelAppResult,
+  type MobileHarkPanelPayload,
+  type MobileHarkWeather,
   type MobileManageCommand,
   type MobileManageResult,
   type MobileRelayCommand,
@@ -42,7 +47,7 @@ import {
   type MobileWorkspaceSnapshotPatch,
   type MobileWorkspaceSnapshotUpdate
 } from '@shared/mobileSync'
-import { capUtf8String } from '@shared/harkHomeCards'
+import { capUtf8String, validateHarkAssetUrl } from '@shared/harkHomeCards'
 import type { TranscriptExportFormat } from '@shared/transcriptExport'
 import { getHermesAccount, listHermesAccountRecords } from '../hermes/hermesStore'
 import { stopMobileLiveRun } from '../mcp/liveRunsIpc'
@@ -53,6 +58,7 @@ import {
   MOBILE_DECISION_DECIDE_UNCONFIRMED,
   MOBILE_EXECUTE_IDEA_CARD_UNCONFIRMED,
   MOBILE_HARK_CARD_ACTION_UNCONFIRMED,
+  MOBILE_HARK_PANEL_APP_UNCONFIRMED,
   MOBILE_MANAGE_UNCONFIRMED,
   MOBILE_ROOM_CREATE_UNCONFIRMED,
   MOBILE_SEND_UNCONFIRMED,
@@ -92,6 +98,10 @@ const pendingSurfaceFilePreviews = new Map<
 const pendingHarkCardActions = new Map<
   string,
   { contents: WebContents; finish: (result: MobileHarkCardActionResult) => void }
+>()
+const pendingHarkPanelApps = new Map<
+  string,
+  { contents: WebContents; finish: (result: MobileHarkPanelAppResult) => void }
 >()
 const pendingManages = new Map<
   string,
@@ -208,6 +218,7 @@ const ALLOWED_SURFACE_PROVIDERS = new Set(['hark', 'muse', 'botark'])
 const ALLOWED_SURFACE_GROUP_STATUSES = new Set(['ok', 'error', 'not_connected'])
 const ALLOWED_SURFACE_ACTION_KINDS = new Set(['execute_idea_card', 'open_bot', 'open_url', 'preview_file'])
 const ALLOWED_SURFACE_CARD_KINDS = new Set([
+  'weather',
   'widget',
   'suggestion',
   'project',
@@ -265,6 +276,64 @@ function validateSurfaceFileRef(raw: unknown): MobileSurfaceFileRef | undefined 
   return Object.keys(out).length > 0 ? out : undefined
 }
 
+function validateSurfacePanel(raw: unknown): MobileHarkPanelPayload | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const r = raw as Record<string, unknown>
+  const cardId = typeof r['cardId'] === 'string' ? r['cardId'].trim() : ''
+  const renderId = typeof r['renderId'] === 'string' ? r['renderId'].trim() : ''
+  const rawBody = typeof r['body'] === 'string' ? r['body'] : ''
+  const runtimeVersion =
+    typeof r['runtimeVersion'] === 'number' &&
+    Number.isFinite(r['runtimeVersion']) &&
+    r['runtimeVersion'] > 0
+      ? r['runtimeVersion']
+      : undefined
+  const frameScriptUrl = validateHarkAssetUrl(r['frameScriptUrl'])
+  if (!cardId || !renderId || !rawBody || runtimeVersion === undefined || !frameScriptUrl) {
+    return undefined
+  }
+  const body = capUtf8String(rawBody, MOBILE_SURFACE_PANEL_BODY_MAX_BYTES).value
+  let styleSheet: MobileHarkPanelPayload['styleSheet']
+  if (r['styleSheet'] && typeof r['styleSheet'] === 'object' && !Array.isArray(r['styleSheet'])) {
+    const ss = r['styleSheet'] as Record<string, unknown>
+    const sha = typeof ss['sha'] === 'string' ? ss['sha'].trim() : ''
+    const url = validateHarkAssetUrl(ss['url'])
+    if (sha && url) styleSheet = { sha, url }
+  }
+  return {
+    cardId,
+    renderId,
+    body,
+    app: r['app'] === true,
+    runtimeVersion,
+    ...(styleSheet ? { styleSheet } : {}),
+    frameScriptUrl
+  }
+}
+
+function validateSurfaceWeather(raw: unknown): MobileHarkWeather | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const r = raw as Record<string, unknown>
+  const location = typeof r['location'] === 'string' ? r['location'] : ''
+  const temp = typeof r['temp'] === 'string' ? r['temp'] : ''
+  const condition = typeof r['condition'] === 'string' ? r['condition'] : ''
+  if (!temp && !condition) return undefined
+  return {
+    location,
+    temp,
+    condition,
+    ...(typeof r['feelsLike'] === 'string' && r['feelsLike'] ? { feelsLike: r['feelsLike'] } : {}),
+    ...(typeof r['wind'] === 'string' && r['wind'] ? { wind: r['wind'] } : {}),
+    ...(typeof r['humidity'] === 'string' && r['humidity'] ? { humidity: r['humidity'] } : {}),
+    ...(typeof r['sunset'] === 'string' && r['sunset'] ? { sunset: r['sunset'] } : {}),
+    ...(typeof r['icon'] === 'string' && r['icon'] ? { icon: r['icon'] } : {}),
+    ...(typeof r['advice'] === 'string' && r['advice'] ? { advice: r['advice'] } : {}),
+    ...(typeof r['refreshedAt'] === 'number' && Number.isFinite(r['refreshedAt'])
+      ? { refreshedAt: r['refreshedAt'] }
+      : {})
+  }
+}
+
 function validateSurfaceItem(raw: unknown): MobileSurfaceItem | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const r = raw as Record<string, unknown>
@@ -298,6 +367,10 @@ function validateSurfaceItem(raw: unknown): MobileSurfaceItem | null {
   if (typeof r['widgetHtml'] === 'string' && r['widgetHtml']) {
     out.widgetHtml = capUtf8String(r['widgetHtml'], MOBILE_SURFACE_WIDGET_HTML_MAX_BYTES).value
   }
+  const panel = validateSurfacePanel(r['panel'])
+  if (panel) out.panel = panel
+  const weather = validateSurfaceWeather(r['weather'])
+  if (weather) out.weather = weather
   if (typeof r['refreshable'] === 'boolean') out.refreshable = r['refreshable']
   const actions = validateSurfaceActions(r['actions'])
   if (actions) out.actions = actions
@@ -527,6 +600,61 @@ export function validateHarkCardActionCommandResult(
     ok: false,
     status: status as 400 | 404 | 500 | 502 | 503,
     code: code as Extract<MobileHarkCardActionResult, { ok: false }>['code'],
+    message
+  }
+}
+
+/** Strict validator for untrusted renderer replies to a Hark panel-app request. */
+export function validateHarkPanelAppCommandResult(
+  raw: unknown
+): MobileHarkPanelAppResult | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  if (typeof rec['ok'] !== 'boolean') return null
+  if (rec['ok'] === true) {
+    const inner = rec['result']
+    if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return null
+    const r = inner as Record<string, unknown>
+    if (r['ok'] === true) {
+      if (r['savedCopy'] !== undefined && typeof r['savedCopy'] !== 'boolean') return null
+      return {
+        ok: true,
+        result: {
+          ok: true,
+          data: r['data'],
+          ...(r['savedCopy'] === true ? { savedCopy: true } : {})
+        }
+      }
+    }
+    if (r['ok'] === false && typeof r['reason'] === 'string' && r['reason']) {
+      if (r['message'] !== undefined && typeof r['message'] !== 'string') return null
+      return {
+        ok: true,
+        result: {
+          ok: false,
+          reason: r['reason'],
+          ...(typeof r['message'] === 'string' ? { message: r['message'] } : {})
+        }
+      }
+    }
+    return null
+  }
+  const status = rec['status']
+  const code = rec['code']
+  const message = rec['message']
+  if (
+    typeof status !== 'number' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_STATUSES.has(status) ||
+    typeof code !== 'string' ||
+    !ALLOWED_EXECUTE_IDEA_ERROR_CODES.has(code) ||
+    typeof message !== 'string'
+  ) {
+    return null
+  }
+  return {
+    ok: false,
+    status: status as 400 | 404 | 500 | 502 | 503,
+    code: code as Extract<MobileHarkPanelAppResult, { ok: false }>['code'],
     message
   }
 }
@@ -934,6 +1062,38 @@ function dispatchHarkCardActionToRenderer(
   })
 }
 
+function dispatchHarkPanelAppToRenderer(
+  command: MobileHarkPanelAppCommand
+): Promise<MobileHarkPanelAppResult> {
+  const win = getPrimaryRendererWindow()
+  const unavailable: MobileHarkPanelAppResult = {
+    ok: false,
+    status: 503,
+    code: 'unavailable',
+    message: 'Desktop renderer is unavailable'
+  }
+  if (!win) return Promise.resolve(unavailable)
+  const contents = win.webContents
+  const id = randomUUID()
+  return new Promise((resolve) => {
+    const onDestroyed = () => finish(MOBILE_HARK_PANEL_APP_UNCONFIRMED)
+    const timer = setTimeout(onDestroyed, SEND_RETRY_TTL_MS).unref()
+    const finish = (result: MobileHarkPanelAppResult) => {
+      clearTimeout(timer)
+      pendingHarkPanelApps.delete(id)
+      contents.removeListener('destroyed', onDestroyed)
+      resolve(result)
+    }
+    pendingHarkPanelApps.set(id, { contents, finish })
+    contents.once('destroyed', onDestroyed)
+    try {
+      contents.send(MOBILE_SYNC_CHANNELS.harkPanelAppCommand, id, command)
+    } catch {
+      finish(unavailable)
+    }
+  })
+}
+
 function dispatchManageToRenderer(command: MobileManageCommand): Promise<MobileManageResult> {
   const win = getPrimaryRendererWindow()
   const unavailable: MobileManageResult = {
@@ -1039,6 +1199,7 @@ function ensureServer(): MobileSyncServer {
       onExecuteIdeaCard: dispatchExecuteIdeaCardToRenderer,
       onSurfaceFilePreview: dispatchSurfaceFilePreviewToRenderer,
       onHarkCardAction: dispatchHarkCardActionToRenderer,
+      onHarkPanelApp: dispatchHarkPanelAppToRenderer,
       onManage: dispatchManageToRenderer,
       refreshSnapshot: requestRendererSnapshot,
       onStateChange: broadcastState
@@ -1154,6 +1315,14 @@ export function registerMobileSyncIpc(): void {
     if (pending?.contents !== event.sender) return
     const validated = validateHarkCardActionCommandResult(result)
     pending.finish(validated ?? MOBILE_HARK_CARD_ACTION_UNCONFIRMED)
+  })
+
+  ipcMain.on(MOBILE_SYNC_CHANNELS.harkPanelAppCommandResult, (event, requestId: string, result: unknown) => {
+    if (typeof requestId !== 'string') return
+    const pending = pendingHarkPanelApps.get(requestId)
+    if (pending?.contents !== event.sender) return
+    const validated = validateHarkPanelAppCommandResult(result)
+    pending.finish(validated ?? MOBILE_HARK_PANEL_APP_UNCONFIRMED)
   })
 
   ipcMain.on(MOBILE_SYNC_CHANNELS.manageCommandResult, (event, requestId: string, result: unknown) => {

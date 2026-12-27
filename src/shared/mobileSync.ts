@@ -1,4 +1,12 @@
 import type { GeminiSearchWidget } from './gemini'
+import {
+  HARK_PANEL_BODY_MAX_BYTES,
+  validateHarkAssetUrl,
+  type HarkPanelAppResult,
+  type HarkPanelPayload,
+  type HarkWeatherCard,
+  type HarkWidgetStyleSheet
+} from './harkHomeCards'
 import type {
   HermesApprovalView,
   MuseMediaPartView,
@@ -112,6 +120,10 @@ export const MOBILE_SYNC_CHANNELS = {
   surfaceFilePreviewCommandResult: 'bothub:mobile-sync:surface-file-preview-command-result',
   harkCardActionCommand: 'bothub:mobile-sync:hark-card-action-command',
   harkCardActionCommandResult: 'bothub:mobile-sync:hark-card-action-command-result',
+  harkPanelAppCommand: 'bothub:mobile-sync:hark-panel-app-command',
+  harkPanelAppCommandResult: 'bothub:mobile-sync:hark-panel-app-command-result',
+  harkStyleSheetCommand: 'bothub:mobile-sync:hark-stylesheet-command',
+  harkStyleSheetCommandResult: 'bothub:mobile-sync:hark-stylesheet-command-result',
   manageCommand: 'bothub:mobile-sync:manage-command',
   manageCommandResult: 'bothub:mobile-sync:manage-command-result'
 } as const
@@ -1685,6 +1697,7 @@ export type MobileSurfaceProvider = 'hark' | 'muse' | 'botark'
 export type MobileSurfaceActionKind = 'execute_idea_card' | 'open_bot' | 'open_url' | 'preview_file'
 export type MobileSurfaceGroupStatus = 'ok' | 'error' | 'not_connected'
 export type MobileSurfaceCardKind =
+  | 'weather'
   | 'widget'
   | 'suggestion'
   | 'project'
@@ -1695,6 +1708,10 @@ export type MobileSurfaceCardKind =
   | 'memory'
   | 'skill'
   | 'connector'
+
+export type MobileHarkPanelStyleSheet = HarkWidgetStyleSheet
+export type MobileHarkPanelPayload = HarkPanelPayload
+export type MobileHarkWeather = HarkWeatherCard
 
 export interface MobileSurfaceItemAction {
   id: string
@@ -1714,6 +1731,8 @@ export interface MobileSurfaceFileRef {
 }
 
 export const MOBILE_SURFACE_WIDGET_HTML_MAX_BYTES = 32 * 1024
+export const MOBILE_SURFACE_PANEL_BODY_MAX_BYTES = HARK_PANEL_BODY_MAX_BYTES
+export const MOBILE_HARK_STYLESHEET_MAX_BYTES = 512 * 1024
 export const MOBILE_SURFACE_INLINE_TEXT_MAX_BYTES = 64 * 1024
 export const MOBILE_SURFACE_FILE_PREVIEW_MAX_TEXT_BYTES = 256 * 1024
 export const MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS = 2 * 1024 * 1024
@@ -1733,6 +1752,8 @@ export interface MobileSurfaceItem {
   actionKind?: MobileSurfaceActionKind
   cardKind?: MobileSurfaceCardKind
   widgetHtml?: string
+  panel?: MobileHarkPanelPayload
+  weather?: MobileHarkWeather
   refreshable?: boolean
   actions?: MobileSurfaceItemAction[]
   fileRef?: MobileSurfaceFileRef
@@ -2076,6 +2097,126 @@ export function validateMobileHarkCardActionInput(
       ...(prompt ? { prompt } : {})
     }
   }
+}
+
+export interface MobileHarkPanelAppCommand {
+  accountId: string
+  cardId: string
+  action?: string
+  input?: unknown
+}
+
+export type MobileHarkPanelAppErrorCode =
+  | 'invalid_request'
+  | 'not_found'
+  | 'unavailable'
+  | 'failed'
+
+export type MobileHarkPanelAppResult =
+  | {
+      ok: true
+      result: HarkPanelAppResult
+    }
+  | {
+      ok: false
+      status: 400 | 404 | 500 | 502 | 503
+      code: MobileHarkPanelAppErrorCode
+      message: string
+    }
+
+const MOBILE_HARK_PANEL_INPUT_MAX_BYTES = 64 * 1024
+
+export function validateMobileHarkPanelAppInput(
+  raw: unknown
+):
+  | { ok: true; command: MobileHarkPanelAppCommand }
+  | { ok: false; code: 'invalid_request'; message: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'invalid_request', message: 'JSON object expected' }
+  }
+  const body = raw as Record<string, unknown>
+
+  const rawAccountId = body['accountId']
+  const accountId = typeof rawAccountId === 'string' ? rawAccountId.trim() : ''
+  if (!accountId || accountId.length > 128 || accountId !== rawAccountId) {
+    return { ok: false, code: 'invalid_request', message: 'accountId must be a non-empty string' }
+  }
+
+  const rawCardId = body['cardId']
+  const cardId = typeof rawCardId === 'string' ? rawCardId.trim() : ''
+  if (!cardId || cardId.length > 256 || cardId !== rawCardId) {
+    return { ok: false, code: 'invalid_request', message: 'cardId must be a non-empty string' }
+  }
+
+  let action: string | undefined
+  if (body['action'] !== undefined) {
+    const rawAction = body['action']
+    const trimmedAction = typeof rawAction === 'string' ? rawAction.trim() : ''
+    if (!trimmedAction || trimmedAction.length > 256 || trimmedAction !== rawAction) {
+      return { ok: false, code: 'invalid_request', message: 'action must be a non-empty string' }
+    }
+    action = trimmedAction
+  }
+
+  const hasInput = Object.prototype.hasOwnProperty.call(body, 'input') && body['input'] !== undefined
+  if (hasInput) {
+    try {
+      const encoded = JSON.stringify(body['input'])
+      if (encoded !== undefined && encoded.length > MOBILE_HARK_PANEL_INPUT_MAX_BYTES) {
+        return { ok: false, code: 'invalid_request', message: 'input payload is too large' }
+      }
+    } catch {
+      return { ok: false, code: 'invalid_request', message: 'input must be JSON-serializable' }
+    }
+  }
+
+  return {
+    ok: true,
+    command: {
+      accountId,
+      cardId,
+      ...(action !== undefined ? { action } : {}),
+      ...(hasInput ? { input: body['input'] } : {})
+    }
+  }
+}
+
+export interface MobileHarkStyleSheetCommand {
+  url: string
+}
+
+export type MobileHarkStyleSheetErrorCode = 'invalid_request' | 'unavailable' | 'failed'
+
+export type MobileHarkStyleSheetResult =
+  | {
+      ok: true
+      text: string
+    }
+  | {
+      ok: false
+      status: 400 | 500 | 502 | 503
+      code: MobileHarkStyleSheetErrorCode
+      message: string
+    }
+
+export function validateMobileHarkStyleSheetInput(
+  raw: unknown
+):
+  | { ok: true; command: MobileHarkStyleSheetCommand }
+  | { ok: false; code: 'invalid_request'; message: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'invalid_request', message: 'Invalid stylesheet parameters' }
+  }
+  const rec = raw as Record<string, unknown>
+  const url = validateHarkAssetUrl(rec['url'])
+  if (!url) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      message: 'url must be a valid https://assets.hark.com/... stylesheet URL'
+    }
+  }
+  return { ok: true, command: { url } }
 }
 
 export interface PairingUriParts {

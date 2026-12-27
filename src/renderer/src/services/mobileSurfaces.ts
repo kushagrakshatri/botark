@@ -1,7 +1,11 @@
 import {
   capUtf8String,
   filterCleanHarkProjects,
-  parseHarkHomeCards
+  isSafeExternalHttpsUrl,
+  mapHarkPanelAppOutcome,
+  parseHarkHomeCardsResponse,
+  parseHarkWeather,
+  type HarkWeatherCard
 } from '@shared/harkHomeCards'
 import { harkProjects } from '@shared/harkProjects'
 import type { HarkRpcRequest, MuseConnectorView, MuseFileEntryView, MuseSchedule } from '@shared/ipc'
@@ -13,11 +17,14 @@ import {
   MOBILE_SURFACE_WIDGET_HTML_MAX_BYTES,
   validateMobileExecuteIdeaCardInput,
   validateMobileHarkCardActionInput,
+  validateMobileHarkPanelAppInput,
   validateMobileSurfaceFilePreviewInput,
   type MobileExecuteIdeaCardCommand,
   type MobileExecuteIdeaCardResult,
   type MobileHarkCardActionCommand,
   type MobileHarkCardActionResult,
+  type MobileHarkPanelAppCommand,
+  type MobileHarkPanelAppResult,
   type MobileSurfaceFilePreviewCommand,
   type MobileSurfaceFilePreviewKind,
   type MobileSurfaceFilePreviewResult,
@@ -351,23 +358,100 @@ function buildBoundedPreviewResult(input: {
   }
 }
 
+function cleanWeatherCard(weather: HarkWeatherCard): HarkWeatherCard {
+  const location = cleanText(weather.location, MAX_TITLE_CHARS)
+  const temp = cleanText(weather.temp, 64)
+  const condition = cleanText(weather.condition, MAX_SUBTITLE_CHARS)
+  const feelsLike = cleanOptionalText(weather.feelsLike, 64)
+  const wind = cleanOptionalText(weather.wind, 64)
+  const humidity = cleanOptionalText(weather.humidity, 64)
+  const sunset = cleanOptionalText(weather.sunset, 64)
+  const icon = cleanOptionalText(weather.icon, 64)
+  const advice = cleanOptionalText(weather.advice, MAX_BODY_CHARS)
+  return {
+    location,
+    temp,
+    condition,
+    ...(feelsLike ? { feelsLike } : {}),
+    ...(wind ? { wind } : {}),
+    ...(humidity ? { humidity } : {}),
+    ...(sunset ? { sunset } : {}),
+    ...(icon ? { icon } : {}),
+    ...(advice ? { advice } : {}),
+    ...(weather.refreshedAt !== undefined ? { refreshedAt: weather.refreshedAt } : {})
+  }
+}
+
 async function fetchHarkHomeItems(
   surface: ConnectedAgentSurface,
   timeoutMs: number
 ): Promise<MobileSurfaceItem[]> {
-  const raw = await callHarkRpc(
-    {
-      accountId: surface.accountId,
-      op: 'call',
-      method: 'GET',
-      path: '/home/cards',
-      query: { widgetRuntimeVersion: '3.1.0' }
-    },
-    timeoutMs,
-    'Hark home cards'
-  )
-  const parsedCards = parseHarkHomeCards(raw)
+  const timezone =
+    Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Los_Angeles'
+  const [cardsResult, weatherResult] = await Promise.allSettled([
+    callHarkRpc(
+      {
+        accountId: surface.accountId,
+        op: 'call',
+        method: 'GET',
+        path: '/home/cards',
+        query: { widgetRuntimeVersion: '3.1.0' }
+      },
+      timeoutMs,
+      'Hark home cards'
+    ),
+    callHarkRpc(
+      {
+        accountId: surface.accountId,
+        op: 'call',
+        method: 'GET',
+        path: '/home/weather',
+        query: { timezone }
+      },
+      timeoutMs,
+      'Hark home weather'
+    )
+  ])
+
+  if (cardsResult.status === 'rejected') {
+    throw cardsResult.reason
+  }
+
+  const { cards: parsedCards } = parseHarkHomeCardsResponse(cardsResult.value)
   const items: MobileSurfaceItem[] = []
+
+  if (weatherResult.status === 'fulfilled') {
+    const parsedWeather = parseHarkWeather(weatherResult.value)
+    if (parsedWeather) {
+      const weather = cleanWeatherCard(parsedWeather)
+      const weatherBody = cleanOptionalText(
+        [
+          weather.temp,
+          weather.condition,
+          weather.feelsLike ? `Feels like ${weather.feelsLike}` : '',
+          weather.sunset ? `Sunset ${weather.sunset}` : ''
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        MAX_BODY_CHARS
+      )
+      items.push({
+        id: 'hark_weather',
+        title: weather.location || weather.condition || 'Weather',
+        ...(weather.condition ? { subtitle: weather.condition } : {}),
+        ...(weatherBody ? { body: weatherBody } : {}),
+        ...(weather.temp ? { badge: weather.temp } : {}),
+        ...(weather.refreshedAt !== undefined ? { updatedAt: weather.refreshedAt } : {}),
+        cardKind: 'weather',
+        weather,
+        provider: 'hark',
+        accountId: surface.accountId,
+        botId: surface.botId,
+        actionKind: 'open_bot'
+      })
+    }
+  }
+
   for (const card of parsedCards) {
     const id = cleanText(card.id, 128)
     const title = cleanText(card.title, MAX_TITLE_CHARS)
@@ -407,6 +491,7 @@ async function fetchHarkHomeItems(
       ...(card.timestampMs !== undefined ? { updatedAt: card.timestampMs } : {}),
       cardKind: card.cardKind,
       ...(widgetHtml ? { widgetHtml } : {}),
+      ...(card.cardKind === 'widget' && card.panel ? { panel: card.panel } : {}),
       ...(card.refreshable ? { refreshable: true } : {}),
       ...(actions.length > 0 ? { actions } : {}),
       provider: 'hark',
@@ -1463,6 +1548,87 @@ export async function runMobileHarkCardAction(
     return {
       ok: true,
       message: kind === 'dismiss' ? 'Card dismissed' : 'Card refreshed'
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'failed',
+      message: formatSurfaceError(err)
+    }
+  }
+}
+
+const HARK_PANEL_APP_TIMEOUT_MS = 15_000
+
+/**
+ * Loads or invokes an interactive Hark panel app (`GET` / `POST /panel/:cardId`)
+ * on behalf of an authenticated mobile companion client (`POST /api/mobile/v1/surfaces/hark-panel-app`).
+ */
+export async function runMobileHarkPanelApp(
+  command: MobileHarkPanelAppCommand,
+  options: FetchMobileSurfacesOptions = {}
+): Promise<MobileHarkPanelAppResult> {
+  const validated = validateMobileHarkPanelAppInput(command)
+  if (!validated.ok) {
+    return { ok: false, status: 400, code: 'invalid_request', message: validated.message }
+  }
+  const { accountId, cardId, action, input } = validated.command
+  const account = useBotStore.getState().accounts[accountId]
+  if (!account || account.platformId !== 'hark') {
+    return { ok: false, status: 404, code: 'not_found', message: 'Hark account not found on the desktop' }
+  }
+  if (account.status === 'offline') {
+    return { ok: false, status: 503, code: 'unavailable', message: 'Hark account is not connected' }
+  }
+
+  const timeoutMs = options.timeoutMs ?? HARK_PANEL_APP_TIMEOUT_MS
+  const path = `/panel/${encodeURIComponent(cardId)}`
+  const isLoad = action === undefined
+
+  try {
+    let raw = await callHarkRpc(
+      isLoad
+        ? { accountId, op: 'call', method: 'GET', path }
+        : {
+            accountId,
+            op: 'call',
+            method: 'POST',
+            path,
+            body: { action, ...(input !== undefined ? { input } : {}) }
+          },
+      timeoutMs,
+      isLoad ? 'Hark panel load' : 'Hark panel action'
+    )
+
+    if (isLoad) {
+      const obj = asObj(raw)
+      if (obj && typeof obj['data_url'] === 'string') {
+        const dataUrl = obj['data_url'].trim()
+        if (!isSafeExternalHttpsUrl(dataUrl)) {
+          return {
+            ok: false,
+            status: 502,
+            code: 'failed',
+            message: 'Panel data_url must be a public HTTPS address'
+          }
+        }
+        const fetchedData = await callHarkRpc(
+          { accountId, op: 'fetchPanelData', url: dataUrl },
+          timeoutMs,
+          'Hark panel data_url'
+        )
+        raw = {
+          outcome: 'saved',
+          data: fetchedData,
+          ...(typeof obj['duration_ms'] === 'number' ? { duration_ms: obj['duration_ms'] } : {})
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      result: mapHarkPanelAppOutcome(raw)
     }
   } catch (err) {
     return {

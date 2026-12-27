@@ -18,6 +18,7 @@ import {
   applyMobileSnapshotPatch,
   buildPairingUri,
   isMobileSurfaceSection,
+  MOBILE_HARK_STYLESHEET_MAX_BYTES,
   MOBILE_LIVE_RUNS_MAX_ENTRIES,
   MOBILE_ROOM_CONCLUSION_MESSAGE_ID_MAX_CHARS,
   MOBILE_SURFACE_FILE_PREVIEW_MAX_IMAGE_BASE64_CHARS,
@@ -48,6 +49,8 @@ import {
   validateMobileDecisionDecideInput,
   validateMobileExecuteIdeaCardInput,
   validateMobileHarkCardActionInput,
+  validateMobileHarkPanelAppInput,
+  validateMobileHarkStyleSheetInput,
   validateMobileManageId,
   validateMobileRoomCreateInput,
   validateMobileRoomPinInput,
@@ -61,6 +64,10 @@ import {
   type MobileExecuteIdeaCardResult,
   type MobileHarkCardActionCommand,
   type MobileHarkCardActionResult,
+  type MobileHarkPanelAppCommand,
+  type MobileHarkPanelAppResult,
+  type MobileHarkStyleSheetCommand,
+  type MobileHarkStyleSheetResult,
   type MobileLiveRunStopResult,
   type MobileManageCommand,
   type MobileManageResult,
@@ -90,6 +97,11 @@ import {
   type PairedMobileDeviceView
 } from '@shared/mobileSync'
 import { capUtf8String } from '@shared/harkHomeCards'
+import {
+  fetchHarkStyleSheet,
+  HARK_STYLESHEET_TIMEOUT_MS,
+  HarkPanelFetchError
+} from '../hark/harkPanelFetch'
 import {
   clampTranscriptContentBytes,
   isTranscriptExportFormat,
@@ -266,6 +278,10 @@ export interface MobileSyncServerOptions {
   onSurfaceFilePreview?: (command: MobileSurfaceFilePreviewCommand) => Promise<MobileSurfaceFilePreviewResult>
   /** Perform a Hark home card action (`POST /api/mobile/v1/surfaces/hark-card-action`). */
   onHarkCardAction?: (command: MobileHarkCardActionCommand) => Promise<MobileHarkCardActionResult>
+  /** Load/invoke an interactive Hark panel app (`POST /api/mobile/v1/surfaces/hark-panel-app`). */
+  onHarkPanelApp?: (command: MobileHarkPanelAppCommand) => Promise<MobileHarkPanelAppResult>
+  /** Optional override for fetching a Hark widget stylesheet (`GET /api/mobile/v1/surfaces/hark-stylesheet`). */
+  onHarkStyleSheet?: (command: MobileHarkStyleSheetCommand) => Promise<MobileHarkStyleSheetResult>
   /** Manage room/bot lifecycle (pin/rename/delete room, delete bot). */
   onManage?: (command: MobileManageCommand) => Promise<MobileManageResult>
   sendAckTimeoutMs?: number
@@ -335,6 +351,20 @@ export const MOBILE_HARK_CARD_ACTION_UNCONFIRMED = {
   status: 503,
   code: 'unavailable',
   message: 'Desktop did not confirm the Hark card action'
+} as const
+
+export const MOBILE_HARK_PANEL_APP_UNCONFIRMED = {
+  ok: false,
+  status: 503,
+  code: 'unavailable',
+  message: 'Desktop did not confirm the Hark panel app request'
+} as const
+
+export const MOBILE_HARK_STYLESHEET_UNCONFIRMED = {
+  ok: false,
+  status: 503,
+  code: 'unavailable',
+  message: 'Desktop did not confirm the Hark stylesheet request'
 } as const
 
 export const MOBILE_MANAGE_UNCONFIRMED = {
@@ -1960,6 +1990,55 @@ export class MobileSyncServer {
         return
       }
 
+      if (method === 'POST' && pathname === '/api/mobile/v1/surfaces/hark-panel-app') {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        let body: Record<string, unknown>
+        try {
+          body = await readJsonBody(req)
+        } catch (error) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'invalid_request',
+            message: error instanceof Error ? error.message : 'Invalid JSON body'
+          })
+          return
+        }
+        const parsed = validateMobileHarkPanelAppInput(body)
+        if (!parsed.ok) {
+          sendJson(res, 400, { ok: false, code: parsed.code, message: parsed.message })
+          return
+        }
+        const result = await this.runHarkPanelApp(parsed.command)
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else {
+          sendJson(res, 200, { ok: true, result: result.result })
+        }
+        return
+      }
+
+      if (method === 'GET' && pathname === '/api/mobile/v1/surfaces/hark-stylesheet') {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, code: 'unavailable', message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        const parsed = validateMobileHarkStyleSheetInput({ url: searchParams.get('url') })
+        if (!parsed.ok) {
+          sendJson(res, 400, { ok: false, code: parsed.code, message: parsed.message })
+          return
+        }
+        const result = await this.getHarkStyleSheet(parsed.command)
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, code: result.code, message: result.message })
+        } else {
+          sendJson(res, 200, { ok: true, text: result.text })
+        }
+        return
+      }
+
       const liveRunStopMatch = /^\/api\/mobile\/v1\/live-runs\/([^/]+)\/stop$/.exec(pathname)
       if (method === 'POST' && liveRunStopMatch) {
         if (!this.devices.has(device.deviceId) || !this.server) {
@@ -2770,6 +2849,114 @@ export class MobileSyncServer {
     return {
       ok: true,
       ...(typeof raw.message === 'string' && raw.message.trim() ? { message: raw.message.trim() } : {})
+    }
+  }
+
+  private async runHarkPanelApp(
+    command: MobileHarkPanelAppCommand
+  ): Promise<MobileHarkPanelAppResult> {
+    const dispatch = this.options.onHarkPanelApp
+    if (!dispatch) return { ok: false, status: 503, code: 'unavailable', message: 'Desktop is unavailable' }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<MobileHarkPanelAppResult>((resolve) => {
+      timer = setTimeout(
+        () => resolve(MOBILE_HARK_PANEL_APP_UNCONFIRMED),
+        Math.max(this.options.surfacesTimeoutMs ?? SURFACES_TIMEOUT_MS, HARK_STYLESHEET_TIMEOUT_MS)
+      )
+      timer.unref?.()
+    })
+    let raw: MobileHarkPanelAppResult
+    try {
+      raw = await Promise.race([
+        Promise.resolve()
+          .then(() => dispatch(command))
+          .catch((): MobileHarkPanelAppResult => MOBILE_HARK_PANEL_APP_UNCONFIRMED),
+        timeout
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    if (!raw || typeof raw !== 'object') return MOBILE_HARK_PANEL_APP_UNCONFIRMED
+    if (!raw.ok) {
+      const status =
+        raw.status === 400 || raw.status === 404 || raw.status === 500 || raw.status === 502
+          ? raw.status
+          : 503
+      const code =
+        status === 400
+          ? 'invalid_request'
+          : status === 404
+            ? 'not_found'
+            : status === 500 || status === 502
+              ? 'failed'
+              : 'unavailable'
+      return {
+        ok: false,
+        status,
+        code,
+        message: typeof raw.message === 'string' ? raw.message : 'Failed to execute Hark panel app'
+      }
+    }
+    return { ok: true, result: raw.result }
+  }
+
+  private async getHarkStyleSheet(
+    command: MobileHarkStyleSheetCommand
+  ): Promise<MobileHarkStyleSheetResult> {
+    if (this.options.onHarkStyleSheet) {
+      const dispatch = this.options.onHarkStyleSheet
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<MobileHarkStyleSheetResult>((resolve) => {
+        timer = setTimeout(
+          () => resolve(MOBILE_HARK_STYLESHEET_UNCONFIRMED),
+          this.options.surfacesTimeoutMs ?? HARK_STYLESHEET_TIMEOUT_MS
+        )
+        timer.unref?.()
+      })
+      let raw: MobileHarkStyleSheetResult
+      try {
+        raw = await Promise.race([
+          Promise.resolve()
+            .then(() => dispatch(command))
+            .catch((): MobileHarkStyleSheetResult => MOBILE_HARK_STYLESHEET_UNCONFIRMED),
+          timeout
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+      if (!raw || typeof raw !== 'object') return MOBILE_HARK_STYLESHEET_UNCONFIRMED
+      if (!raw.ok) {
+        const status = raw.status === 400 || raw.status === 500 || raw.status === 502 ? raw.status : 503
+        const code = status === 400 ? 'invalid_request' : status === 503 ? 'unavailable' : 'failed'
+        return {
+          ok: false,
+          status,
+          code,
+          message: typeof raw.message === 'string' ? raw.message : 'Failed to load stylesheet'
+        }
+      }
+      return {
+        ok: true,
+        text: capUtf8String(typeof raw.text === 'string' ? raw.text : '', MOBILE_HARK_STYLESHEET_MAX_BYTES).value
+      }
+    }
+
+    try {
+      const text = await fetchHarkStyleSheet(command.url, {
+        timeoutMs: this.options.surfacesTimeoutMs ?? HARK_STYLESHEET_TIMEOUT_MS,
+        maxBytes: MOBILE_HARK_STYLESHEET_MAX_BYTES
+      })
+      return { ok: true, text }
+    } catch (error) {
+      if (error instanceof HarkPanelFetchError && error.code === 'invalid_url') {
+        return { ok: false, status: 400, code: 'invalid_request', message: error.message }
+      }
+      return {
+        ok: false,
+        status: 502,
+        code: 'failed',
+        message: error instanceof Error ? error.message : 'Failed to fetch Hark stylesheet'
+      }
     }
   }
 

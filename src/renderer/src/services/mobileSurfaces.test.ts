@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { HARK_PANEL_FRAME_SCRIPT_URL } from '@shared/harkHomeCards'
 import type { HarkRpcRequest, MuseRpcRequest } from '@shared/ipc'
 import type { ScheduleItem } from '@shared/schedules'
 import type {
@@ -6,6 +7,8 @@ import type {
   MobileExecuteIdeaCardResult,
   MobileHarkCardActionCommand,
   MobileHarkCardActionResult,
+  MobileHarkPanelAppCommand,
+  MobileHarkPanelAppResult,
   MobileRelayCommand,
   MobileSurfaceFilePreviewCommand,
   MobileSurfaceFilePreviewResult,
@@ -20,7 +23,8 @@ import {
   executeMobileIdeaCard,
   fetchMobileSurfaces,
   previewMobileSurfaceFile,
-  runMobileHarkCardAction
+  runMobileHarkCardAction,
+  runMobileHarkPanelApp
 } from './mobileSurfaces'
 import { startMobileSyncBridge } from './mobileSyncBridge'
 
@@ -132,6 +136,10 @@ describe('mobileSurfaces', () => {
             return {
               ok: true,
               data: {
+                widgetStyleSheet: {
+                  sha: 'sha_v1',
+                  url: 'https://assets.hark.com/assets/widget-v1.css'
+                },
                 cards: [
                   {
                     id: 'hc_chrome',
@@ -193,6 +201,19 @@ describe('mobileSurfaces', () => {
                     }
                   }
                 ]
+              }
+            }
+          }
+          if (req.op === 'call' && req.path === '/home/weather') {
+            return {
+              ok: true,
+              data: {
+                location: 'Santa Clara, CA',
+                temp: '58°F',
+                condition: 'Partly Cloudy',
+                feelsLike: '56°F',
+                sunset: '4:56 PM',
+                refreshedAt: AT
               }
             }
           }
@@ -374,16 +395,43 @@ describe('mobileSurfaces', () => {
     expect(res.files.map((g) => g.key)).toEqual(['botark_artifacts', 'hark_files', 'muse_files'])
     expect(res.memory.map((g) => g.key)).toEqual(['muse_memory', 'muse_skills', 'muse_connectors', 'hark_connectors'])
 
-    // Verify Hark home cards decoded widget v1 cleanly and filtered out chrome/raw stubs.
+    // Verify Hark home cards prepended native weather, decoded widget v1 + panel cleanly, and filtered out chrome/raw stubs.
     const harkHome = res.home.find((g) => g.key === 'hark_home')!
-    expect(harkHome.items.map((i) => i.id)).toEqual(['hc_widget', 'hc_1'])
+    expect(harkHome.items.map((i) => i.id)).toEqual(['hark_weather', 'hc_widget', 'hc_1'])
     expect(harkHome.items[0]).toMatchObject({
+      id: 'hark_weather',
+      title: 'Santa Clara, CA',
+      subtitle: 'Partly Cloudy',
+      badge: '58°F',
+      cardKind: 'weather',
+      weather: {
+        location: 'Santa Clara, CA',
+        temp: '58°F',
+        condition: 'Partly Cloudy',
+        feelsLike: '56°F',
+        sunset: '4:56 PM',
+        refreshedAt: AT
+      }
+    })
+    expect(harkHome.items[1]).toMatchObject({
       id: 'hc_widget',
       title: 'Santa Clara County, CA',
       body: '56°F · Moderate Rain · Sunset 4:56 PM',
       badge: 'Weather',
       cardKind: 'widget',
       widgetHtml: '<div class="temp">56°F</div>',
+      panel: {
+        cardId: 'hc_widget',
+        renderId: `hc_widget:${AT}`,
+        body: '<div class="temp">56°F</div>',
+        app: false,
+        runtimeVersion: 3,
+        styleSheet: {
+          sha: 'sha_v1',
+          url: 'https://assets.hark.com/assets/widget-v1.css'
+        },
+        frameScriptUrl: HARK_PANEL_FRAME_SCRIPT_URL
+      },
       refreshable: true,
       actions: [
         {
@@ -776,6 +824,136 @@ describe('mobileSurfaces', () => {
     ).toMatchObject({ ok: false, status: 400, code: 'invalid_request' })
   })
 
+  it('does not fail Hark home cards when /home/weather fails', async () => {
+    installBridge({
+      harkRpc: async (req) => {
+        if (req.op === 'call' && req.path === '/home/weather') {
+          return { ok: false, status: 503, message: 'Weather unavailable' }
+        }
+        if (req.op === 'call' && req.path === '/home/cards') {
+          return {
+            ok: true,
+            data: {
+              cards: [
+                {
+                  id: 'w_only',
+                  kind: 'widget',
+                  presentation: {
+                    v: 1,
+                    header: { title: 'Water' },
+                    body: 'export default () => <Text>3 cups</Text>',
+                    fallback: { title: 'Water', text: '3 cups' },
+                    actions: []
+                  }
+                }
+              ]
+            }
+          }
+        }
+        return { ok: true, data: {} }
+      }
+    })
+
+    const res = await fetchMobileSurfaces('home')
+    const harkHome = res.home.find((g) => g.key === 'hark_home')!
+    expect(harkHome.status).toBe('ok')
+    expect(harkHome.items.map((i) => i.id)).toEqual(['w_only'])
+  })
+
+  it('loads Hark panel app state (including data_url + SSRF guard) and runs panel actions', async () => {
+    const mocks = installBridge({
+      harkRpc: async (req) => {
+        if (req.op === 'call' && req.method === 'GET' && req.path === '/panel/water_direct') {
+          return { ok: true, data: { outcome: 'saved', data: { cups: 2 } } }
+        }
+        if (req.op === 'call' && req.method === 'GET' && req.path === '/panel/water_url') {
+          return {
+            ok: true,
+            data: { data_url: 'https://cdn.hark.com/panel-state/water.json', duration_ms: 15 }
+          }
+        }
+        if (req.op === 'call' && req.method === 'GET' && req.path === '/panel/water_ssrf') {
+          return {
+            ok: true,
+            data: { data_url: 'https://169.254.169.254/latest/meta-data' }
+          }
+        }
+        if (req.op === 'fetchPanelData' && req.url === 'https://cdn.hark.com/panel-state/water.json') {
+          return { ok: true, data: { cups: 5, goal: 8 } }
+        }
+        if (req.op === 'call' && req.method === 'POST' && req.path === '/panel/water_url') {
+          const body = req.body as { action?: string; input?: unknown }
+          if (body.action === 'log') {
+            return { ok: true, data: { outcome: 'saved', data: { cups: 6 }, copy: true } }
+          }
+          if (body.action === 'refuse') {
+            return { ok: true, data: { outcome: 'refused', refusal: 'Too many drinks' } }
+          }
+          return { ok: true, data: { outcome: 'failed', reason: 'unanswered' } }
+        }
+        return { ok: false, message: `Unexpected: ${JSON.stringify(req)}` }
+      }
+    })
+
+    expect(
+      await runMobileHarkPanelApp({ accountId: 'acc_hark', cardId: 'water_direct' })
+    ).toEqual({ ok: true, result: { ok: true, data: { cups: 2 } } })
+
+    expect(
+      await runMobileHarkPanelApp({ accountId: 'acc_hark', cardId: 'water_url' })
+    ).toEqual({ ok: true, result: { ok: true, data: { cups: 5, goal: 8 } } })
+    expect(mocks.harkRpc).toHaveBeenCalledWith({
+      accountId: 'acc_hark',
+      op: 'fetchPanelData',
+      url: 'https://cdn.hark.com/panel-state/water.json'
+    })
+
+    // SSRF data_url rejected before fetchPanelData is ever called
+    expect(
+      await runMobileHarkPanelApp({ accountId: 'acc_hark', cardId: 'water_ssrf' })
+    ).toMatchObject({ ok: false, status: 502, code: 'failed' })
+    expect(mocks.harkRpc).not.toHaveBeenCalledWith(
+      expect.objectContaining({ op: 'fetchPanelData', url: 'https://169.254.169.254/latest/meta-data' })
+    )
+
+    // POST action with input + savedCopy
+    expect(
+      await runMobileHarkPanelApp({
+        accountId: 'acc_hark',
+        cardId: 'water_url',
+        action: 'log',
+        input: { amount: 1 }
+      })
+    ).toEqual({ ok: true, result: { ok: true, data: { cups: 6 }, savedCopy: true } })
+    expect(mocks.harkRpc).toHaveBeenCalledWith({
+      accountId: 'acc_hark',
+      op: 'call',
+      method: 'POST',
+      path: '/panel/water_url',
+      body: { action: 'log', input: { amount: 1 } }
+    })
+
+    // Refused and failed outcome mapping
+    expect(
+      await runMobileHarkPanelApp({ accountId: 'acc_hark', cardId: 'water_url', action: 'refuse' })
+    ).toEqual({ ok: true, result: { ok: false, reason: 'refused', message: 'Too many drinks' } })
+    expect(
+      await runMobileHarkPanelApp({ accountId: 'acc_hark', cardId: 'water_url', action: 'boom' })
+    ).toEqual({ ok: true, result: { ok: false, reason: 'unreachable' } })
+
+    // Input & account validation
+    expect(await runMobileHarkPanelApp({ accountId: '', cardId: 'water_url' })).toMatchObject({
+      ok: false,
+      status: 400,
+      code: 'invalid_request'
+    })
+    expect(await runMobileHarkPanelApp({ accountId: 'acc_muse', cardId: 'water_url' })).toMatchObject({
+      ok: false,
+      status: 404,
+      code: 'not_found'
+    })
+  })
+
   it('wires markRoomGoalDone, onSurfacesCommand, onExecuteIdeaCardCommand, onSurfaceFilePreviewCommand, and onHarkCardActionCommand through startMobileSyncBridge', async () => {
     installBridge({})
     let onCommand: ((cmd: MobileRelayCommand) => void) | undefined
@@ -788,6 +966,9 @@ describe('mobileSurfaces', () => {
       | undefined
     let onHarkCardAction:
       | ((cmd: MobileHarkCardActionCommand) => Promise<MobileHarkCardActionResult> | MobileHarkCardActionResult)
+      | undefined
+    let onHarkPanelApp:
+      | ((cmd: MobileHarkPanelAppCommand) => Promise<MobileHarkPanelAppResult> | MobileHarkPanelAppResult)
       | undefined
 
     ;(window as unknown as { electron: Record<string, unknown> }).electron['mobileSync'] = {
@@ -844,6 +1025,12 @@ describe('mobileSurfaces', () => {
       ) => {
         onHarkCardAction = cb
         return () => undefined
+      },
+      onHarkPanelAppCommand: (
+        cb: (cmd: MobileHarkPanelAppCommand) => Promise<MobileHarkPanelAppResult> | MobileHarkPanelAppResult
+      ) => {
+        onHarkPanelApp = cb
+        return () => undefined
       }
     }
 
@@ -884,6 +1071,7 @@ describe('mobileSurfaces', () => {
       expect(onExecuteIdea).toBeDefined()
       expect(onFilePreview).toBeDefined()
       expect(onHarkCardAction).toBeDefined()
+      expect(onHarkPanelApp).toBeDefined()
 
       onCommand!({ kind: 'markRoomGoalDone', roomId: 'room_goal' })
       const updatedBoard = useRooms.getState().rooms.find((r) => r.id === 'room_goal')?.board

@@ -1052,6 +1052,16 @@ export type HarkRpcRequest =
       query?: Record<string, string | undefined>
       body?: unknown
     }
+  | {
+      accountId: string
+      op: 'fetchStyleSheet'
+      url: string
+    }
+  | {
+      accountId: string
+      op: 'fetchPanelData'
+      url: string
+    }
 
 export type HarkRpcResponse =
   | { ok: true; data: unknown }

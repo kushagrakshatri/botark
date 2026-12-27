@@ -78,7 +78,8 @@ import {
   executeMobileIdeaCard,
   fetchMobileSurfaces,
   previewMobileSurfaceFile,
-  runMobileHarkCardAction
+  runMobileHarkCardAction,
+  runMobileHarkPanelApp
 } from './mobileSurfaces'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
@@ -846,6 +847,9 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
   const unsubscribeHarkCardAction = mobileSync.onHarkCardActionCommand?.((command) =>
     runMobileHarkCardAction(command)
   )
+  const unsubscribeHarkPanelApp = mobileSync.onHarkPanelAppCommand?.((command) =>
+    runMobileHarkPanelApp(command)
+  )
   const unsubscribeManage = mobileSync.onManageCommand?.((command) =>
     handleCompanionManageCommand(command, () => {
       cancelSnapshotPush()
@@ -986,6 +990,7 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     unsubscribeExecuteIdeaCard?.()
     unsubscribeSurfaceFilePreview?.()
     unsubscribeHarkCardAction?.()
+    unsubscribeHarkPanelApp?.()
     unsubscribeManage?.()
     unsubCommands()
     unsubState()

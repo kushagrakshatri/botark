@@ -51,6 +51,7 @@ import { harkWebViewUrlAfterSignIn } from './harkWebView'
 import { reloadAccountWebViews } from '../webViewIpc'
 import { harkCreateProjectBody, harkProjectId } from '@shared/harkProjects'
 import { mapHarkToolCalls } from '@shared/harkTools'
+import { fetchHarkStyleSheet, fetchSafePanelDataJson } from './harkPanelFetch'
 
 function mapHarkTools(msg: HarkChatMessage): MuseToolCallView[] | undefined {
   return mapHarkToolCalls(msg.toolCalls)
@@ -398,6 +399,20 @@ async function runHarkRpc(req: HarkRequest, signal?: AbortSignal): Promise<HarkR
           query: req.query,
           body: req.body
         })
+        return { ok: true, data }
+      }
+      case 'fetchStyleSheet': {
+        if (typeof req.url !== 'string' || !req.url.trim()) {
+          return { ok: false, status: 400, message: 'url required' }
+        }
+        const text = await fetchHarkStyleSheet(req.url)
+        return { ok: true, data: { text } }
+      }
+      case 'fetchPanelData': {
+        if (typeof req.url !== 'string' || !req.url.trim()) {
+          return { ok: false, status: 400, message: 'url required' }
+        }
+        const data = await fetchSafePanelDataJson(req.url)
         return { ok: true, data }
       }
       default:
