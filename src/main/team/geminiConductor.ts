@@ -17,7 +17,7 @@ export interface GeminiConductorConfig {
   apiKey?: string | (() => string | undefined | Promise<string | undefined>)
   /** Base URL for Gemini API; defaults to https://generativelanguage.googleapis.com. */
   baseUrl?: string
-  /** Thinking level sent in thinkingConfig; defaults to 'LOW'. */
+  /** Thinking level sent in thinkingConfig; defaults to 'MEDIUM'. */
   thinkingLevel?: 'LOW' | 'MEDIUM' | 'HIGH'
   /** Request timeout in milliseconds; defaults to 30_000. */
   timeoutMs?: number
@@ -81,7 +81,7 @@ interface GeminiGenerateContentResponse {
 
 /**
  * Default conductor provider backed by the Gemini API with structured JSON output
- * and thinking level `low`. Model id is configurable (default: `gemini-helium`).
+ * and thinking level `medium`. Model id is configurable (default: `gemini-helium`).
  */
 export class GeminiConductorProvider implements ConductorProvider {
   readonly name: string
@@ -96,7 +96,7 @@ export class GeminiConductorProvider implements ConductorProvider {
     this.model = (config.model || process.env.BOTARK_CONDUCTOR_MODEL || DEFAULT_CONDUCTOR_MODEL).trim()
     this.name = `gemini:${this.model}`
     this.baseUrl = (config.baseUrl || DEFAULT_GEMINI_BASE_URL).replace(/\/+$/, '').replace(/\/v1beta$/, '')
-    this.thinkingLevel = config.thinkingLevel ?? 'LOW'
+    this.thinkingLevel = config.thinkingLevel ?? 'MEDIUM'
     this.timeoutMs = config.timeoutMs ?? 30_000
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch
     const rawKey = config.apiKey

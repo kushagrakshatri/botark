@@ -123,7 +123,7 @@ describe('GeminiConductorProvider & untrusted data fencing', () => {
     expect(prompt).toContain(']]]]><![CDATA[>')
   })
 
-  it('calls Gemini API with default model gemini-helium, thinking LOW, and structured JSON schema', async () => {
+  it('calls Gemini API with default model gemini-helium, thinking MEDIUM, and structured JSON schema', async () => {
     const requests: Array<{ url: string; body: Record<string, unknown>; headers: Record<string, string> }> = []
     const fetchStub = vi.fn(async (input: string | URL, init?: RequestInit) => {
       requests.push({
@@ -191,7 +191,7 @@ describe('GeminiConductorProvider & untrusted data fencing', () => {
     expect(requests[0]!.headers['x-goog-api-key']).toBe('test-key-123')
     const genCfg = requests[0]!.body.generationConfig as Record<string, unknown>
     expect(genCfg.responseMimeType).toBe('application/json')
-    expect(genCfg.thinkingConfig).toEqual({ thinkingLevel: 'LOW' })
+    expect(genCfg.thinkingConfig).toEqual({ thinkingLevel: 'MEDIUM' })
     expect(genCfg.responseSchema).toEqual(buildConductorResponseSchema(ROSTER))
   })
 })
