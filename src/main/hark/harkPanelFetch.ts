@@ -187,10 +187,12 @@ export async function fetchSafePanelDataJson(
   }
 }
 
+export type HarkFetchImpl = (input: string, init?: RequestInit) => Promise<Response>
+
 export interface FetchHarkStyleSheetOptions {
   timeoutMs?: number
   maxBytes?: number
-  fetchImpl?: typeof fetch
+  fetchImpl?: HarkFetchImpl
   bypassCache?: boolean
 }
 
@@ -199,8 +201,9 @@ export function clearHarkStyleSheetCache(): void {
 }
 
 /**
- * Fetches and caches a Hark widget stylesheet strictly from `https://assets.hark.com/...`.
- * Enforces 512KB max size, 15s timeout, and no redirects.
+ * Fetches and caches a Hark widget stylesheet from allowlisted Hark hosts
+ * (`assets.hark.com`, `app.hark.com`, `api.hark.com`; relative `/` paths resolve
+ * against `https://app.hark.com`). Enforces 512KB max size, 15s timeout, and no redirects.
  */
 export async function fetchHarkStyleSheet(
   rawUrl: string,
@@ -210,7 +213,7 @@ export async function fetchHarkStyleSheet(
   if (!validUrl) {
     throw new HarkPanelFetchError(
       'invalid_url',
-      'Stylesheet URL must be on https://assets.hark.com'
+      'Stylesheet URL must be on https://assets.hark.com, https://app.hark.com, or https://api.hark.com'
     )
   }
   if (!options.bypassCache) {
@@ -221,10 +224,13 @@ export async function fetchHarkStyleSheet(
   const timeoutMs = options.timeoutMs ?? HARK_STYLESHEET_TIMEOUT_MS
   const maxBytes = options.maxBytes ?? HARK_STYLESHEET_MAX_BYTES
   const doFetch = options.fetchImpl ?? globalThis.fetch
+  const host = new URL(validUrl).hostname.toLowerCase()
+  const isAuthenticatedHost = host === 'app.hark.com' || host === 'api.hark.com'
 
   const res = await doFetch(validUrl, {
     method: 'GET',
     redirect: 'error',
+    ...(isAuthenticatedHost ? { credentials: 'include' as const } : {}),
     headers: { Accept: 'text/css, text/plain;q=0.9, */*;q=0.1' },
     signal: AbortSignal.timeout(timeoutMs)
   })

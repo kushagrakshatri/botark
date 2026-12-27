@@ -2284,7 +2284,7 @@ export function validateMobileHarkStyleSheetInput(
     return {
       ok: false,
       code: 'invalid_request',
-      message: 'url must be a valid https://assets.hark.com/... stylesheet URL'
+      message: 'url must be a valid Hark stylesheet URL (assets.hark.com, app.hark.com, or api.hark.com)'
     }
   }
   return { ok: true, command: { url } }

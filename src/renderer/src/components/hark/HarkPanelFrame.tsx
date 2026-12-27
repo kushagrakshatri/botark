@@ -57,18 +57,19 @@ function usePanelColorScheme(): 'light' | 'dark' {
   return scheme
 }
 
-async function loadHarkStyleSheetText(accountId: string, url: string): Promise<string> {
+async function loadHarkStyleSheetText(accountId: string, url: string): Promise<string | null> {
   const validUrl = validateHarkAssetUrl(url)
-  if (!validUrl) return ''
+  if (!validUrl) return null
   const cached = rendererStyleSheetCache.get(validUrl)
   if (cached !== undefined) return cached
   const hark = getBridge()?.hark
-  if (!hark?.rpc) return ''
+  if (!hark?.rpc) return null
   const res = await hark.rpc({ accountId, op: 'fetchStyleSheet', url: validUrl })
-  if (!res.ok) return ''
+  if (!res.ok) return null
   const dataObj = asObj(res.data)
   const text = typeof dataObj?.['text'] === 'string' ? dataObj['text'] : ''
-  if (text) rendererStyleSheetCache.set(validUrl, text)
+  if (!text) return null
+  rendererStyleSheetCache.set(validUrl, text)
   return text
 }
 
@@ -224,10 +225,10 @@ export function HarkPanelFrame({
         const url =
           (typeof msg['url'] === 'string' && msg['url'].trim()) || panel.styleSheet?.url || ''
         void loadHarkStyleSheetText(accountId, url)
-          .catch(() => '')
+          .catch(() => null)
           .then((text) => {
             if (!mountedRef.current) return
-            postToFrame({ type: 'styleSheet', id, text })
+            postToFrame({ type: 'styleSheet', id, text: text || null })
           })
         return
       }

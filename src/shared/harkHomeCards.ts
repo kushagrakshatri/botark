@@ -10,6 +10,8 @@ const MAX_ACTION_URL_CHARS = 1_000
 const MAX_ACTION_PROMPT_CHARS = 4_000
 const MAX_ACTION_LABEL_CHARS = 120
 const MAX_ASSET_URL_CHARS = 2_048
+const HARK_APP_ORIGIN = 'https://app.hark.com'
+const HARK_ASSET_HOSTS = new Set(['assets.hark.com', 'app.hark.com', 'api.hark.com'])
 
 const CHROME_CARD_KINDS = new Set(['create_panel', 'invite_friends', 'setup'])
 const CHROME_TITLES = new Set(['create a new panel'])
@@ -99,17 +101,24 @@ export interface ParsedHarkHomeCardsResponse {
   widgetStyleSheet?: HarkWidgetStyleSheet
 }
 
-/** Validates that a URL strictly points to `https://assets.hark.com/...`. */
+/**
+ * Validates that a URL points to an allowlisted Hark host (`assets.hark.com`,
+ * `app.hark.com`, or `api.hark.com`) over HTTPS. Single-leading-slash relative
+ * paths (e.g. `/api/...`, `/assets/...`) are resolved against `https://app.hark.com`.
+ */
 export function validateHarkAssetUrl(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
   const trimmed = raw.trim()
   if (!trimmed || trimmed.length > MAX_ASSET_URL_CHARS || CONTROL_CHARS_RE.test(trimmed)) {
     return undefined
   }
+  if (trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
+    return undefined
+  }
   try {
-    const parsed = new URL(trimmed)
+    const parsed = trimmed.startsWith('/') ? new URL(trimmed, HARK_APP_ORIGIN) : new URL(trimmed)
     if (parsed.protocol !== 'https:') return undefined
-    if (parsed.hostname.toLowerCase() !== 'assets.hark.com') return undefined
+    if (!HARK_ASSET_HOSTS.has(parsed.hostname.toLowerCase())) return undefined
     if (parsed.port && parsed.port !== '443') return undefined
     if (parsed.username || parsed.password) return undefined
     if (!parsed.pathname || parsed.pathname === '/') return undefined
@@ -442,7 +451,9 @@ function extractAttribution(header: Record<string, unknown> | null): string | un
 export function parseHarkHomeCardsResponse(raw: unknown): ParsedHarkHomeCardsResponse {
   const root = asObj(raw)
   const list = Array.isArray(raw) ? raw : Array.isArray(root?.['cards']) ? root['cards'] : []
-  const widgetStyleSheet = parseHarkWidgetStyleSheet(root?.['widgetStyleSheet'])
+  const widgetStyleSheet = parseHarkWidgetStyleSheet(
+    root?.['widgetStyleSheet'] ?? root?.['widget_style_sheet'] ?? root?.['styleSheet']
+  )
   const out: ParsedHarkHomeCard[] = []
 
   for (const item of list) {
@@ -495,7 +506,11 @@ export function parseHarkHomeCardsResponse(raw: unknown): ParsedHarkHomeCardsRes
         const renderId =
           explicitRenderId || (timestampMs !== undefined ? `${id}:${timestampMs}` : id)
         const cardStyleSheet =
-          parseHarkWidgetStyleSheet(widgetSource['styleSheet']) ?? widgetStyleSheet
+          parseHarkWidgetStyleSheet(
+            widgetSource['styleSheet'] ??
+              widgetSource['widgetStyleSheet'] ??
+              widgetSource['widget_style_sheet']
+          ) ?? widgetStyleSheet
         panel = {
           cardId: id,
           renderId,

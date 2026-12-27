@@ -30,6 +30,7 @@ vi.mock('node:timers/promises', () => ({
 }))
 
 import { registerHarkIpc } from './harkIpc'
+import { clearHarkStyleSheetCache } from './harkPanelFetch'
 
 const renderer = (id: number) => Object.assign(new EventEmitter(), { id })
 registerHarkIpc()
@@ -40,6 +41,7 @@ const replyWatch = { accountId, op: 'pollReply', botId: 'bot', conversationId: '
 
 afterEach(() => {
   vi.useRealTimers()
+  clearHarkStyleSheetCache()
   fetch.mockReset()
   send.mockClear()
 })
@@ -134,4 +136,65 @@ it('advances observeProject fallback poll cursor on frameless responses and stop
   const callsAfter401 = fetch.mock.calls.length
   await vi.advanceTimersByTimeAsync(120_000)
   expect(fetch.mock.calls.length).toBe(callsAfter401)
+})
+
+it('uses authenticated session fetch for app.hark.com/api.hark.com/relative stylesheets and plain fetch for assets.hark.com', async () => {
+  const globalFetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+    new Response('.assets-css {}', { status: 200, headers: { 'content-type': 'text/css' } })
+  )
+  fetch.mockResolvedValueOnce(
+    new Response('.app-css {}', { status: 200, headers: { 'content-type': 'text/css' } })
+  )
+  fetch.mockResolvedValueOnce(
+    new Response('.api-css {}', { status: 200, headers: { 'content-type': 'text/css' } })
+  )
+
+  try {
+    const sender = { sender: renderer(1) }
+
+    // Relative path resolves to https://app.hark.com/... and uses authenticated session fetch
+    const relRes = await handler(sender, {
+      accountId,
+      op: 'fetchStyleSheet',
+      url: '/api/widget-styles/water.css'
+    })
+    expect(relRes).toEqual({ ok: true, data: { text: '.app-css {}' } })
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(fetch.mock.calls[0]?.[0]).toBe('https://app.hark.com/api/widget-styles/water.css')
+    expect(globalFetchSpy).not.toHaveBeenCalled()
+
+    // https://api.hark.com/... uses authenticated session fetch
+    const apiRes = await handler(sender, {
+      accountId,
+      op: 'fetchStyleSheet',
+      url: 'https://api.hark.com/v1/widget-styles/water.css'
+    })
+    expect(apiRes).toEqual({ ok: true, data: { text: '.api-css {}' } })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch.mock.calls[1]?.[0]).toBe('https://api.hark.com/v1/widget-styles/water.css')
+    expect(globalFetchSpy).not.toHaveBeenCalled()
+
+    // https://assets.hark.com/... stays on plain global fetch
+    const assetsRes = await handler(sender, {
+      accountId,
+      op: 'fetchStyleSheet',
+      url: 'https://assets.hark.com/assets/water.css'
+    })
+    expect(assetsRes).toEqual({ ok: true, data: { text: '.assets-css {}' } })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(globalFetchSpy).toHaveBeenCalledTimes(1)
+    expect(globalFetchSpy.mock.calls[0]?.[0]).toBe('https://assets.hark.com/assets/water.css')
+
+    // Disallowed hosts and protocol-relative URLs are rejected
+    for (const badUrl of [
+      'https://evil.com/water.css',
+      '//evil.com/water.css',
+      'http://assets.hark.com/water.css'
+    ]) {
+      const badRes = await handler(sender, { accountId, op: 'fetchStyleSheet', url: badUrl })
+      expect(badRes).toMatchObject({ ok: false, status: 400 })
+    }
+  } finally {
+    globalFetchSpy.mockRestore()
+  }
 })

@@ -773,14 +773,18 @@ describe('Mobile Sync: Room goal actions + Unified Agent Surfaces endpoints', ()
     ])
   })
 
-  it('requires bearer auth, enforces strict https://assets.hark.com allowlist, and caches GET /api/mobile/v1/surfaces/hark-stylesheet', async () => {
+  it('requires bearer auth, enforces Hark host allowlist + relative paths, and caches GET /api/mobile/v1/surfaces/hark-stylesheet', async () => {
     const realFetch = globalThis.fetch
-    let upstreamCalls = 0
+    const upstreamHits = new Map<string, number>()
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-      if (url === 'https://assets.hark.com/assets/widget-v3.css') {
-        upstreamCalls += 1
-        return new Response('.hark-card { color: #111; }', {
+      if (
+        url === 'https://assets.hark.com/assets/widget-v3.css' ||
+        url === 'https://app.hark.com/api/widget-styles/v3.css' ||
+        url === 'https://api.hark.com/v1/widget-styles/v3.css'
+      ) {
+        upstreamHits.set(url, (upstreamHits.get(url) ?? 0) + 1)
+        return new Response(`.css-from { content: "${url}"; }`, {
           status: 200,
           headers: { 'content-type': 'text/css' }
         })
@@ -803,25 +807,30 @@ describe('Mobile Sync: Room goal actions + Unified Agent Surfaces endpoints', ()
       ).status
     ).toBe(401)
 
-    // Disallowed origins / SSRF targets rejected with 400
+    // Disallowed origins / protocol-relative / SSRF targets rejected with 400
     for (const badUrl of [
       '',
+      '/',
+      '//evil.com/assets/widget-v3.css',
+      '//assets.hark.com/assets/widget-v3.css',
       'http://assets.hark.com/assets/widget-v3.css',
+      'https://evil.com/assets/widget-v3.css',
       'https://evil.example.com/assets/widget-v3.css',
       'https://assets.hark.com.evil.com/assets/widget-v3.css',
       'https://127.0.0.1/assets/widget-v3.css',
       'https://169.254.169.254/latest/meta-data',
       'https://user:pass@assets.hark.com/assets/widget-v3.css',
-      'https://assets.hark.com/'
+      'https://assets.hark.com/',
+      'https://app.hark.com:8443/api/widget-styles/v3.css'
     ]) {
       const res = await realFetch(
         `${base}/api/mobile/v1/surfaces/hark-stylesheet?url=${encodeURIComponent(badUrl)}`,
         { headers: { Authorization: `Bearer ${deviceToken}` } }
       )
-      expect(res.status).toBe(400)
+      expect(res.status, `expected 400 for ${badUrl}`).toBe(400)
       expect(await res.json()).toMatchObject({ ok: false, code: 'invalid_request' })
     }
-    expect(upstreamCalls).toBe(0)
+    expect(upstreamHits.size).toBe(0)
 
     // Valid assets.hark.com URL succeeds and is cached in memory
     const targetUrl = 'https://assets.hark.com/assets/widget-v3.css'
@@ -830,16 +839,48 @@ describe('Mobile Sync: Room goal actions + Unified Agent Surfaces endpoints', ()
       { headers: { Authorization: `Bearer ${deviceToken}` } }
     )
     expect(first.status).toBe(200)
-    expect(await first.json()).toEqual({ ok: true, text: '.hark-card { color: #111; }' })
-    expect(upstreamCalls).toBe(1)
+    expect(await first.json()).toEqual({ ok: true, text: `.css-from { content: "${targetUrl}"; }` })
+    expect(upstreamHits.get(targetUrl)).toBe(1)
 
     const second = await realFetch(
       `${base}/api/mobile/v1/surfaces/hark-stylesheet?url=${encodeURIComponent(targetUrl)}`,
       { headers: { Authorization: `Bearer ${deviceToken}` } }
     )
     expect(second.status).toBe(200)
-    expect(await second.json()).toEqual({ ok: true, text: '.hark-card { color: #111; }' })
-    expect(upstreamCalls).toBe(1)
+    expect(await second.json()).toEqual({ ok: true, text: `.css-from { content: "${targetUrl}"; }` })
+    expect(upstreamHits.get(targetUrl)).toBe(1)
+
+    // Relative /api/widget-styles/... resolves to https://app.hark.com/... and shares cache with absolute app.hark.com URL
+    const relRes = await realFetch(
+      `${base}/api/mobile/v1/surfaces/hark-stylesheet?url=${encodeURIComponent('/api/widget-styles/v3.css')}`,
+      { headers: { Authorization: `Bearer ${deviceToken}` } }
+    )
+    expect(relRes.status).toBe(200)
+    expect(await relRes.json()).toEqual({
+      ok: true,
+      text: '.css-from { content: "https://app.hark.com/api/widget-styles/v3.css"; }'
+    })
+    expect(upstreamHits.get('https://app.hark.com/api/widget-styles/v3.css')).toBe(1)
+
+    const appRes = await realFetch(
+      `${base}/api/mobile/v1/surfaces/hark-stylesheet?url=${encodeURIComponent('https://app.hark.com/api/widget-styles/v3.css')}`,
+      { headers: { Authorization: `Bearer ${deviceToken}` } }
+    )
+    expect(appRes.status).toBe(200)
+    expect(upstreamHits.get('https://app.hark.com/api/widget-styles/v3.css')).toBe(1)
+
+    // https://api.hark.com/... is also accepted
+    const apiRes = await realFetch(
+      `${base}/api/mobile/v1/surfaces/hark-stylesheet?url=${encodeURIComponent('https://api.hark.com/v1/widget-styles/v3.css')}`,
+      { headers: { Authorization: `Bearer ${deviceToken}` } }
+    )
+    expect(apiRes.status).toBe(200)
+    expect(await apiRes.json()).toEqual({
+      ok: true,
+      text: '.css-from { content: "https://api.hark.com/v1/widget-styles/v3.css"; }'
+    })
+    expect(upstreamHits.get('https://api.hark.com/v1/widget-styles/v3.css')).toBe(1)
+
     fetchSpy.mockRestore()
   })
 

@@ -9,7 +9,8 @@ import {
   mapHarkPanelAppOutcome,
   parseHarkHomeCards,
   parseHarkHomeCardsResponse,
-  parseHarkWeather
+  parseHarkWeather,
+  validateHarkAssetUrl
 } from './harkHomeCards'
 
 describe('parseHarkHomeCards', () => {
@@ -541,7 +542,7 @@ describe('parseHarkHomeCards', () => {
       new TextEncoder().encode(parsed.cards[1]!.panel!.body).byteLength
     ).toBeLessThanOrEqual(HARK_PANEL_BODY_MAX_BYTES)
 
-    // Rejects non-assets.hark.com stylesheet origins
+    // Rejects non-allowlisted stylesheet origins and protocol-relative URLs
     const badOrigin = parseHarkHomeCardsResponse({
       widgetStyleSheet: {
         sha: 'deadbeef',
@@ -563,6 +564,84 @@ describe('parseHarkHomeCards', () => {
     })
     expect(badOrigin.widgetStyleSheet).toBeUndefined()
     expect(badOrigin.cards[0]!.panel?.styleSheet).toBeUndefined()
+
+    // Supports relative paths, widget_style_sheet, and styleSheet top-level keys
+    const relativeParsed = parseHarkHomeCardsResponse({
+      widget_style_sheet: {
+        sha: 'relsha1',
+        url: '/api/widget-styles/v3.css'
+      },
+      cards: [
+        {
+          id: 'card_rel',
+          kind: 'widget',
+          presentation: {
+            v: 1,
+            header: { title: 'Water' },
+            body: '<VStack />',
+            fallback: { title: 'Water', text: '0 / 3' },
+            actions: []
+          }
+        }
+      ]
+    })
+    expect(relativeParsed.widgetStyleSheet).toEqual({
+      sha: 'relsha1',
+      url: 'https://app.hark.com/api/widget-styles/v3.css'
+    })
+    expect(relativeParsed.cards[0]!.panel?.styleSheet).toEqual({
+      sha: 'relsha1',
+      url: 'https://app.hark.com/api/widget-styles/v3.css'
+    })
+
+    const aliasParsed = parseHarkHomeCardsResponse({
+      styleSheet: {
+        sha: 'aliassha1',
+        url: 'https://api.hark.com/widget-styles/v3.css'
+      },
+      cards: []
+    })
+    expect(aliasParsed.widgetStyleSheet).toEqual({
+      sha: 'aliassha1',
+      url: 'https://api.hark.com/widget-styles/v3.css'
+    })
+  })
+})
+
+describe('validateHarkAssetUrl', () => {
+  it('accepts relative Hark paths and https URLs on assets/app/api.hark.com while rejecting unsafe URLs', () => {
+    expect(validateHarkAssetUrl('/api/widget-styles/abc.css')).toBe(
+      'https://app.hark.com/api/widget-styles/abc.css'
+    )
+    expect(validateHarkAssetUrl('/assets/panel.css')).toBe('https://app.hark.com/assets/panel.css')
+    expect(validateHarkAssetUrl('https://assets.hark.com/assets/panel.css')).toBe(
+      'https://assets.hark.com/assets/panel.css'
+    )
+    expect(validateHarkAssetUrl('https://app.hark.com/api/widget-styles/abc.css')).toBe(
+      'https://app.hark.com/api/widget-styles/abc.css'
+    )
+    expect(validateHarkAssetUrl('https://api.hark.com/v1/widget-styles/abc.css')).toBe(
+      'https://api.hark.com/v1/widget-styles/abc.css'
+    )
+
+    for (const bad of [
+      '',
+      '/',
+      'https://app.hark.com/',
+      'https://assets.hark.com/',
+      'https://evil.com/assets/panel.css',
+      '//evil.com/assets/panel.css',
+      '//assets.hark.com/assets/panel.css',
+      '/\\evil.com/assets/panel.css',
+      'http://assets.hark.com/assets/panel.css',
+      'http://app.hark.com/api/widget-styles/abc.css',
+      'https://assets.hark.com.evil.com/assets/panel.css',
+      'https://user:pass@app.hark.com/api/widget-styles/abc.css',
+      'https://app.hark.com:8443/api/widget-styles/abc.css',
+      'relative/no-slash.css'
+    ]) {
+      expect(validateHarkAssetUrl(bad), `expected reject for ${bad}`).toBeUndefined()
+    }
   })
 })
 
