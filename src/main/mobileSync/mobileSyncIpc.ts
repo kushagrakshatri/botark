@@ -1,3 +1,4 @@
+import { getTeamEngine, setTeamEngineMobileObserver } from '../team/teamIpc'
 import { nativeDisplayCopy } from '../nativeDisplayCopy'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -1571,9 +1572,41 @@ function ensureServer(): MobileSyncServer {
       storePath: defaultMobileSyncDevicesPath(app.getPath('userData')),
       appVersion: app.getVersion(),
       getDirectCredentials: collectDirectHermesCredentials,
-      onCommand: dispatchCommandToRenderer,
+      getTeamRoomState: (roomId) => getTeamEngine()?.getState(roomId) ?? null,
+      onCommand: (command) => {
+        const team = getTeamEngine()
+        if (team && 'roomId' in command && typeof command.roomId === 'string') {
+          const teamState = team.getState(command.roomId)
+          if (teamState) {
+            if (command.kind === 'stopRoom') {
+              void team.handleIntent({ type: 'freeze_room', roomId: command.roomId, reason: 'Stopped from mobile' })
+            } else if (command.kind === 'markRoomGoalDone') {
+              void team.handleIntent({ type: 'mark_done', roomId: command.roomId, reason: 'Marked done from mobile' })
+            } else if (command.kind === 'continueRoomGoal') {
+              void team.handleIntent({ type: 'continue_goal', roomId: command.roomId })
+            }
+          }
+        }
+        dispatchCommandToRenderer(command)
+      },
       onSendMessage: (command) => dispatchSendToRenderer(MOBILE_SYNC_CHANNELS.sendCommand, command),
-      onSendRoomMessage: (command) => dispatchSendToRenderer(MOBILE_SYNC_CHANNELS.sendRoomCommand, command),
+      onSendRoomMessage: async (command) => {
+        const team = getTeamEngine()
+        const teamState = team?.getState(command.roomId)
+        if (team && teamState) {
+          const text = command.text.trim()
+          if (!text) return { ok: false, status: 400, message: 'Message text is required' }
+          void team.handleIntent({
+            type: 'user_message',
+            roomId: command.roomId,
+            messageId: command.clientMessageId,
+            author: 'User',
+            text
+          })
+          return { ok: true, messageId: command.clientMessageId }
+        }
+        return dispatchSendToRenderer(MOBILE_SYNC_CHANNELS.sendRoomCommand, command)
+      },
       onSendConclusion: dispatchSendConclusionToRenderer,
       onCreateRoom: dispatchCreateRoomToRenderer,
       onDecideDecision: dispatchDecideDecisionToRenderer,
@@ -1592,6 +1625,9 @@ function ensureServer(): MobileSyncServer {
       onManage: dispatchManageToRenderer,
       refreshSnapshot: requestRendererSnapshot,
       onStateChange: broadcastState
+    })
+    setTeamEngineMobileObserver((state) => {
+      syncServer?.syncTeamRoomState(state)
     })
   }
   return syncServer

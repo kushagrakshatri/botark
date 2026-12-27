@@ -1,4 +1,13 @@
 import {
+  TEAM_ENGINE_CHANNELS,
+  type TeamAdapterCallbackEvent,
+  type TeamCancelTurnCommand,
+  type TeamExecuteTurnCommand,
+  type TeamMemberInfo,
+  type TeamRoomState,
+  type TeamUserIntent
+} from '@shared/teamEngine'
+import {
   CREDENTIAL_VAULT_CHANNEL,
   CREDENTIAL_VAULT_DECISIONS_CHANGED_CHANNEL,
   CREDENTIAL_VAULT_OPEN_WEB_SESSION_CHANNEL,
@@ -828,6 +837,30 @@ const bridge: BotHubBridge = {
     deleteSecret: (key) => ipcRenderer.invoke(VAULT_CHANNELS.deleteSecret, key),
     clearAll: () => ipcRenderer.invoke(VAULT_CHANNELS.clearAll),
     hardenPermissions: () => ipcRenderer.invoke(VAULT_CHANNELS.hardenPermissions)
+  },
+  team: {
+    getState: (roomId: string) => ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.getState, roomId),
+    listStates: () => ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.listStates),
+    syncRoster: (roomId: string, members: TeamMemberInfo[], brief?: string) =>
+      ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.syncRoster, roomId, members, brief),
+    sendIntent: (intent: TeamUserIntent) => ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.intent, intent),
+    reportAdapterEvent: (event: TeamAdapterCallbackEvent) =>
+      ipcRenderer.send(TEAM_ENGINE_CHANNELS.adapterEvent, event),
+    onStateChanged: (listener: (state: TeamRoomState) => void) => {
+      const handler = (_event: unknown, state: TeamRoomState) => listener(state)
+      ipcRenderer.on(TEAM_ENGINE_CHANNELS.stateChanged, handler)
+      return () => ipcRenderer.removeListener(TEAM_ENGINE_CHANNELS.stateChanged, handler)
+    },
+    onExecuteTurn: (listener: (cmd: TeamExecuteTurnCommand) => void) => {
+      const handler = (_event: unknown, cmd: TeamExecuteTurnCommand) => listener(cmd)
+      ipcRenderer.on(TEAM_ENGINE_CHANNELS.executeTurn, handler)
+      return () => ipcRenderer.removeListener(TEAM_ENGINE_CHANNELS.executeTurn, handler)
+    },
+    onCancelTurn: (listener: (cmd: TeamCancelTurnCommand) => void) => {
+      const handler = (_event: unknown, cmd: TeamCancelTurnCommand) => listener(cmd)
+      ipcRenderer.on(TEAM_ENGINE_CHANNELS.cancelTurn, handler)
+      return () => ipcRenderer.removeListener(TEAM_ENGINE_CHANNELS.cancelTurn, handler)
+    }
   },
   transcriptExport: {
     save: (request) => ipcRenderer.invoke(TRANSCRIPT_EXPORT_CHANNEL, request)

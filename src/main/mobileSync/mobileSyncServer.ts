@@ -10,6 +10,11 @@
  * - Optionally exports AES-256-GCM encrypted Hermes direct-connect credentials (or standalone `.botark-sync` AirDrop bundle)
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import {
+  overlayTeamStateOnMobileRoom,
+  overlayTeamStatesOnMobileRooms
+} from '../team/projection'
+import type { TeamRoomState } from '@shared/teamEngine'
 import { hostname, networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -277,6 +282,8 @@ export interface MobileSyncServerOptions {
   onStopLiveRun?: (runId: string) => Promise<MobileLiveRunStopResult>
   /** Read-only prompt template library (`GET /prompt-templates`); absent/throwing yields an empty list. */
   listPromptTemplates?: () => readonly MobilePromptTemplate[]
+  /** Optional main-process TeamEngine lookup so mobile rooms always reflect authoritative engine state. */
+  getTeamRoomState?: (roomId: string) => TeamRoomState | null
   /** Render a whitelisted transcript export (`GET /bots/:id/export`, `GET /rooms/:id/export`). */
   onExportTranscript?: (command: MobileTranscriptExportCommand) => Promise<MobileTranscriptExportResult>
   /** Fetch normalized Workspace agent surfaces (`GET /api/mobile/v1/surfaces`). */
@@ -862,6 +869,12 @@ export class MobileSyncServer {
       return decision
     })
     const activeRuns = capActiveRuns(snapshot.activeRuns)
+    const rooms =
+      snapshot.rooms !== undefined
+        ? this.options.getTeamRoomState
+          ? overlayTeamStatesOnMobileRooms(snapshot.rooms, this.options.getTeamRoomState)
+          : snapshot.rooms
+        : undefined
     this.latestSnapshot = {
       version: 1,
       updatedAtMs: Date.now(),
@@ -872,7 +885,7 @@ export class MobileSyncServer {
       accounts: snapshot.accounts,
       messages: snapshot.messages,
       approvals: snapshot.approvals,
-      ...(snapshot.rooms !== undefined ? { rooms: snapshot.rooms } : {}),
+      ...(rooms !== undefined ? { rooms } : {}),
       ...(nextDecisions !== undefined ? { decisions: nextDecisions } : {}),
       ...(activeRuns !== undefined ? { activeRuns } : {})
     }
@@ -909,8 +922,13 @@ export class MobileSyncServer {
       }
       return decision
     })
+    const overlaidRooms =
+      applied.rooms !== undefined && this.options.getTeamRoomState
+        ? overlayTeamStatesOnMobileRooms(applied.rooms, this.options.getTeamRoomState)
+        : applied.rooms
     this.latestSnapshot = {
       ...applied,
+      ...(overlaidRooms !== undefined ? { rooms: overlaidRooms } : {}),
       hostName: this.hostLabel,
       updatedAtMs: Date.now(),
       ...(decisions !== undefined ? { decisions } : {})
@@ -918,6 +936,25 @@ export class MobileSyncServer {
     this.syncRevision = patch.revision
     this.rememberKnownDecisions()
     this.broadcastSnapshot(decisions !== undefined && cappedPatch.decisions ? { ...cappedPatch, decisions } : cappedPatch)
+  }
+
+  /** Push a main-process TeamEngine room state update directly to connected mobile clients. */
+  syncTeamRoomState(engineState: TeamRoomState): void {
+    const rooms = this.latestSnapshot.rooms
+    if (!rooms || rooms.length === 0) return
+    const idx = rooms.findIndex(
+      (r) => r.id === engineState.roomId && r.mode === 'team' && !r.coordinatorId
+    )
+    if (idx < 0) return
+    const nextRoom = overlayTeamStateOnMobileRoom(rooms[idx]!, engineState)
+    const nextRooms = [...rooms]
+    nextRooms[idx] = nextRoom
+    this.latestSnapshot = {
+      ...this.latestSnapshot,
+      rooms: nextRooms,
+      updatedAtMs: Date.now()
+    }
+    this.broadcastSnapshot()
   }
 
   private rememberKnownDecisions(): void {

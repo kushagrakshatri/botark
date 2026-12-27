@@ -45,6 +45,11 @@ import { registerTodayIpc } from './today/todayIpc'
 import { registerTranscriptExportIpc } from './transcriptExportIpc'
 import { clearNotificationBadge, registerNotificationsIpc } from './notifications/notificationsIpc'
 import { notifyOutboxRendererUnavailable, registerOutboxIpc } from './outbox/outboxIpc'
+import {
+  disposeTeamEngine,
+  notifyTeamRendererUnavailable,
+  registerTeamEngineIpc
+} from './team/teamIpc'
 import { registerPromptTemplatesIpc } from './promptTemplates/promptTemplatesIpc'
 import {
   notifySchedulesRendererUnavailable,
@@ -211,6 +216,7 @@ function createMainWindow(): BrowserWindow {
       settingsRequests.rendererUnavailable()
       notifySchedulesRendererUnavailable()
       notifyOutboxRendererUnavailable()
+      notifyTeamRendererUnavailable()
     }
   })
 
@@ -258,6 +264,7 @@ function createMainWindow(): BrowserWindow {
   // Self-heal if Chromium's renderer process crashes or runs out of memory.
   win.webContents.on('render-process-gone', (_event, details) => {
     settingsRequests.rendererUnavailable()
+    notifyTeamRendererUnavailable()
     console.error('[bothub] renderer gone:', details.reason, 'exitCode=', details.exitCode)
     if (!quitting && !win.isDestroyed() && details.reason !== 'clean-exit') {
       setTimeout(() => {
@@ -297,6 +304,7 @@ app.on('before-quit', (event) => {
   if (shutdownStarted) return
   shutdownStarted = true
   stopSchedules()
+  disposeTeamEngine()
   disposeCredentialBroker()
   stopGrokAccountWatch('*')
   closeCelsiusWatcher('*')
@@ -377,6 +385,7 @@ app.whenReady().then(async () => {
   registerNotificationsIpc(() => mainWindow)
   registerSchedulesIpc(() => mainWindow)
   registerOutboxIpc(() => mainWindow)
+  registerTeamEngineIpc(() => mainWindow)
   registerPromptTemplatesIpc(() => mainWindow)
   startSchedules()
   mainWindow = createMainWindow()

@@ -501,6 +501,7 @@ export interface BotHubBridge {
   readonly schedules?: SchedulesBridge
   readonly outbox?: OutboxBridge
   readonly promptTemplates?: PromptTemplatesBridge
+  readonly team?: import('./teamEngine').TeamEngineBridge
   readonly vault?: VaultBridge
   readonly transcriptExport?: import('./transcriptExport').TranscriptExportBridge
 }

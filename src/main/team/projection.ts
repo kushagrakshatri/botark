@@ -1,0 +1,143 @@
+import type {
+  MobileSyncedRoom,
+  MobileSyncedRoomBoard,
+  MobileSyncedRoomBoardItemStatus,
+  MobileSyncedRoomBoardPhase,
+  MobileSyncedRoomMessage
+} from '@shared/mobileSync'
+import type { TeamItemStatus, TeamRoomState } from '@shared/teamEngine'
+import { getInFlightItems } from './reducer'
+
+function mapItemStatusToMobile(status: TeamItemStatus): MobileSyncedRoomBoardItemStatus {
+  switch (status) {
+    case 'pending':
+    case 'running':
+    case 'background':
+    case 'done':
+    case 'failed':
+    case 'skipped':
+      return status
+    case 'stuck':
+    case 'no_output':
+      return 'failed'
+  }
+}
+
+function mapPhaseToMobile(state: TeamRoomState): MobileSyncedRoomBoardPhase {
+  switch (state.phase) {
+    case 'done':
+      return 'done'
+    case 'executing':
+    case 'waiting_user':
+    case 'frozen':
+    case 'idle':
+      return 'executing'
+  }
+}
+
+export function projectTeamStateToMobileBoard(
+  state: TeamRoomState
+): MobileSyncedRoomBoard | undefined {
+  if (!state.taskId) return undefined
+  const checkpointReasons: string[] = []
+  if (state.frozen) {
+    checkpointReasons.push(state.frozenReason || 'Room frozen')
+  } else if (state.pendingApproval) {
+    checkpointReasons.push(`${state.pendingApproval.ownerName}: ${state.pendingApproval.summary}`)
+  } else if (state.waitingUserReason) {
+    checkpointReasons.push(state.waitingUserReason)
+  }
+
+  return {
+    taskId: state.taskId,
+    brief: state.brief,
+    phase: mapPhaseToMobile(state),
+    wave: state.wave,
+    items: state.items.slice(-32).map((item) => ({
+      id: item.id,
+      ownerBotId: item.ownerBotId,
+      ownerName: item.ownerName,
+      summary: item.summary,
+      status: mapItemStatusToMobile(item.status),
+      ...(item.artifactUrls[0] ? { artifactUrl: item.artifactUrls[0] } : {}),
+      updatedAt: item.updatedAt
+    })),
+    decisions: state.decisions.slice(-24),
+    openQuestions: state.openQuestions.slice(-24),
+    ...(checkpointReasons.length > 0
+      ? {
+          checkpoint: {
+            kind: state.pendingApproval || state.phase === 'waiting_user' ? ('needs_user' as const) : ('checkpoint' as const),
+            at: state.updatedAt,
+            reasons: checkpointReasons.slice(0, 10)
+          }
+        }
+      : {}),
+    updatedAt: state.updatedAt
+  }
+}
+
+function mapTeamMessageToMobile(msg: TeamRoomState['messages'][number]): MobileSyncedRoomMessage {
+  return {
+    id: msg.id,
+    author: msg.author,
+    text: msg.text,
+    ...(msg.authorBotId ? { authorBotId: msg.authorBotId } : {}),
+    ...(msg.notice ? { notice: true } : {}),
+    ...(msg.references?.length ? { references: msg.references } : {}),
+    createdAt: msg.createdAt
+  }
+}
+
+/**
+ * Overlays authoritative main-process TeamEngine state onto a MobileSyncedRoom
+ * so Android/iOS companion clients always reflect main-process engine state.
+ */
+export function overlayTeamStateOnMobileRoom(
+  room: MobileSyncedRoom,
+  engineState: TeamRoomState
+): MobileSyncedRoom {
+  if (room.mode !== 'team' || room.coordinatorId) return room
+  const inFlight = getInFlightItems(engineState)
+  const activeSpeakers = [...new Set(inFlight.map((i) => i.ownerName))]
+  const board = projectTeamStateToMobileBoard(engineState)
+
+  const engineMsgIds = new Set(engineState.messages.map((m) => m.id))
+  const mergedMessages =
+    engineState.messages.length > 0
+      ? [
+          ...room.messages.filter((m) => !engineMsgIds.has(m.id)),
+          ...engineState.messages.map(mapTeamMessageToMobile)
+        ]
+          .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+          .slice(-60)
+      : room.messages
+
+  return {
+    ...room,
+    goal: engineState.brief || room.goal,
+    isFinal: engineState.phase === 'done',
+    running: inFlight.length > 0 && !engineState.frozen,
+    speaker: activeSpeakers.length > 0 ? activeSpeakers.join(', ') : undefined,
+    activeSpeakers: activeSpeakers.length > 0 ? activeSpeakers : undefined,
+    ...(board ? { board } : {}),
+    messages: mergedMessages,
+    updatedAtMs: Math.max(room.updatedAtMs, engineState.updatedAt)
+  }
+}
+
+export function overlayTeamStatesOnMobileRooms(
+  rooms: readonly MobileSyncedRoom[] | undefined,
+  getState: (roomId: string) => TeamRoomState | null
+): MobileSyncedRoom[] | undefined {
+  if (!rooms) return undefined
+  let changed = false
+  const next = rooms.map((room) => {
+    if (room.mode !== 'team' || room.coordinatorId) return room
+    const engineState = getState(room.id)
+    if (!engineState || engineState.seq === 0) return room
+    changed = true
+    return overlayTeamStateOnMobileRoom(room, engineState)
+  })
+  return changed ? next : [...rooms]
+}
