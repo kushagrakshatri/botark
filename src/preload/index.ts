@@ -846,13 +846,32 @@ const bridge: BotHubBridge = {
     sendIntent: (intent: TeamUserIntent) => ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.intent, intent),
     reportAdapterEvent: (event: TeamAdapterCallbackEvent) =>
       ipcRenderer.send(TEAM_ENGINE_CHANNELS.adapterEvent, event),
+    ackExecuteTurn: (attemptId: string, result: { accepted: boolean; error?: string }) =>
+      ipcRenderer.send(TEAM_ENGINE_CHANNELS.executeTurnAck, attemptId, result),
+    notifyRendererReady: (mounted: boolean) =>
+      ipcRenderer.send(TEAM_ENGINE_CHANNELS.rendererReady, mounted),
+    updateAvailability: (unavailableKeys: string[]) =>
+      ipcRenderer.send(TEAM_ENGINE_CHANNELS.updateAvailability, unavailableKeys),
+    getConductorSettings: () => ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.getConductorSettings),
+    setConductorSettings: (settings) =>
+      ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.setConductorSettings, settings),
     onStateChanged: (listener: (state: TeamRoomState) => void) => {
       const handler = (_event: unknown, state: TeamRoomState) => listener(state)
       ipcRenderer.on(TEAM_ENGINE_CHANNELS.stateChanged, handler)
       return () => ipcRenderer.removeListener(TEAM_ENGINE_CHANNELS.stateChanged, handler)
     },
     onExecuteTurn: (listener: (cmd: TeamExecuteTurnCommand) => void) => {
-      const handler = (_event: unknown, cmd: TeamExecuteTurnCommand) => listener(cmd)
+      const handler = (_event: unknown, cmd: TeamExecuteTurnCommand) => {
+        try {
+          listener(cmd)
+          ipcRenderer.send(TEAM_ENGINE_CHANNELS.executeTurnAck, cmd.attemptId, { accepted: true })
+        } catch (err) {
+          ipcRenderer.send(TEAM_ENGINE_CHANNELS.executeTurnAck, cmd.attemptId, {
+            accepted: false,
+            error: err instanceof Error ? err.message : String(err)
+          })
+        }
+      }
       ipcRenderer.on(TEAM_ENGINE_CHANNELS.executeTurn, handler)
       return () => ipcRenderer.removeListener(TEAM_ENGINE_CHANNELS.executeTurn, handler)
     },

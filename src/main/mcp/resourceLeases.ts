@@ -376,6 +376,18 @@ export function normalizeLeaseScope(raw: unknown): string | undefined {
   return s && s.length <= 160 && /^[a-z0-9:/_.-]+$/.test(s) ? s : undefined
 }
 
+/** Parses a normalized room scope ("room:<roomId>" or "room:<roomId>/task:<taskId>"). */
+export function parseLeaseRoomScope(scope: string | undefined): { roomId: string; taskId?: string } | null {
+  const norm = normalizeLeaseScope(scope)
+  if (!norm) return null
+  const match = /^room:([a-z0-9_.-]+)(?:\/task:([a-z0-9_.-]+))?$/i.exec(norm)
+  if (!match) return null
+  return {
+    roomId: match[1]!,
+    ...(match[2] ? { taskId: match[2] } : {})
+  }
+}
+
 export function toPublicLease(lease: Pick<ResourceLease, 'key' | 'holder' | 'reason' | 'expiresAt'> & Partial<ResourceLease>) {
   return {
     key: lease.key,

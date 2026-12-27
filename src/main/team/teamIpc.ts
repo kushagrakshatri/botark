@@ -2,24 +2,52 @@ import { app, ipcMain, type BrowserWindow, type IpcMainEvent, type IpcMainInvoke
 import { join } from 'node:path'
 import {
   TEAM_ENGINE_CHANNELS,
-  type TeamAdapterCallbackEvent,
+  type ConductorSettings,
   type TeamCancelTurnCommand,
   type TeamExecuteTurnCommand,
   type TeamMemberInfo,
-  type TeamRoomState,
-  type TeamUserIntent
+  type TeamRoomState
 } from '@shared/teamEngine'
 import { credentials as geminiCredentials, listAccounts as listGeminiAccounts } from '../gemini/geminiStore'
+import {
+  createConductorProvider,
+  loadConductorSettings,
+  saveConductorSettings
+} from './conductorSettings'
 import { TeamEngine, type TeamAdapterTransport } from './engine'
 import { JsonlEventLog } from './eventLog'
-import { GeminiConductorProvider } from './geminiConductor'
+import {
+  validateConductorSettingsPatch,
+  validateTeamAdapterEvent,
+  validateTeamMembers,
+  validateTeamUserIntent
+} from './ipcValidation'
+import { KeyedThrottler } from './throttle'
 
 const TEAM_EVENTS_DIR = 'team-events'
+const CONDUCTOR_SETTINGS_FILE = 'team-conductor-settings.json'
+const STATE_EMIT_THROTTLE_MS = 250
+const EXECUTE_TURN_ACK_TIMEOUT_MS = 3_000
 
 let registered = false
 let windowProvider: (() => BrowserWindow | null) | null = null
 let engine: TeamEngine | null = null
 let mobileObserver: ((state: TeamRoomState) => void) | null = null
+let mobileDeletedObserver: ((roomId: string) => void) | null = null
+let rendererBridgeMounted = false
+const unavailableMemberKeys = new Set<string>()
+const pendingExecuteTurnAcks = new Map<
+  string,
+  {
+    resolve: (res: { accepted: boolean; error?: string }) => void
+    timer: ReturnType<typeof setTimeout>
+  }
+>()
+let stateThrottler: KeyedThrottler<TeamRoomState> | null = null
+
+function memberAvailabilityKey(member: Pick<TeamMemberInfo, 'accountId' | 'agentId'>): string {
+  return member.agentId ? `${member.accountId}::${member.agentId}` : member.accountId
+}
 
 function sendToMainWindow(channel: string, payload: unknown): boolean {
   const win = windowProvider?.()
@@ -58,18 +86,81 @@ async function resolveDefaultGeminiApiKey(): Promise<string | undefined> {
   return undefined
 }
 
-function createDesktopTransport(): TeamAdapterTransport {
+function conductorSettingsPath(): string {
+  return join(app.getPath('userData'), CONDUCTOR_SETTINGS_FILE)
+}
+
+function rejectAllPendingExecuteAcks(reason: string): void {
+  for (const [attemptId, entry] of pendingExecuteTurnAcks.entries()) {
+    clearTimeout(entry.timer)
+    pendingExecuteTurnAcks.delete(attemptId)
+    entry.resolve({ accepted: false, error: reason })
+  }
+}
+
+export function createDesktopTransport(opts?: {
+  ackTimeoutMs?: number
+  isMounted?: () => boolean
+  send?: (channel: string, payload: unknown) => boolean
+  isMemberUnavailable?: (member: TeamMemberInfo) => boolean
+}): TeamAdapterTransport {
+  const ackTimeoutMs = opts?.ackTimeoutMs ?? EXECUTE_TURN_ACK_TIMEOUT_MS
+  const isMounted = opts?.isMounted ?? (() => rendererBridgeMounted)
+  const send = opts?.send ?? sendToMainWindow
+  const isUnavailable =
+    opts?.isMemberUnavailable ??
+    ((member: TeamMemberInfo) =>
+      member.available === false ||
+      unavailableMemberKeys.has(member.botId) ||
+      unavailableMemberKeys.has(member.accountId) ||
+      unavailableMemberKeys.has(memberAvailabilityKey(member)))
+
   return {
+    isMemberAvailable(member: TeamMemberInfo): boolean {
+      return !isUnavailable(member)
+    },
     async dispatchTurn(cmd: TeamExecuteTurnCommand) {
-      const sent = sendToMainWindow(TEAM_ENGINE_CHANNELS.executeTurn, cmd)
+      if (!isMounted()) {
+        return { accepted: false, error: 'Desktop renderer team bridge is not mounted' }
+      }
+      const sent = send(TEAM_ENGINE_CHANNELS.executeTurn, cmd)
       if (!sent) {
         return { accepted: false, error: 'Desktop renderer is not available to execute turn' }
       }
-      return { accepted: true }
+      return new Promise<{ accepted: boolean; error?: string }>((resolve) => {
+        const timer = setTimeout(() => {
+          pendingExecuteTurnAcks.delete(cmd.attemptId)
+          resolve({
+            accepted: false,
+            error: 'Desktop renderer did not acknowledge turn execution'
+          })
+        }, ackTimeoutMs)
+        timer.unref?.()
+        pendingExecuteTurnAcks.set(cmd.attemptId, { resolve, timer })
+      })
     },
     async cancelTurn(cmd: TeamCancelTurnCommand) {
-      return sendToMainWindow(TEAM_ENGINE_CHANNELS.cancelTurn, cmd)
+      return send(TEAM_ENGINE_CHANNELS.cancelTurn, cmd)
     }
+  }
+}
+
+export function acknowledgeDesktopExecuteTurn(
+  attemptId: string,
+  result: { accepted: boolean; error?: string }
+): boolean {
+  const pending = pendingExecuteTurnAcks.get(attemptId)
+  if (!pending) return false
+  clearTimeout(pending.timer)
+  pendingExecuteTurnAcks.delete(attemptId)
+  pending.resolve(result)
+  return true
+}
+
+export function setDesktopRendererBridgeMounted(mounted: boolean): void {
+  rendererBridgeMounted = mounted
+  if (!mounted) {
+    rejectAllPendingExecuteAcks('Desktop renderer disconnected before acknowledging turn')
   }
 }
 
@@ -77,24 +168,50 @@ export function getTeamEngine(): TeamEngine | null {
   return engine
 }
 
+export function getTeamConductorSettings(): ConductorSettings {
+  return loadConductorSettings(conductorSettingsPath())
+}
+
+export function updateTeamConductorSettings(patch: Partial<ConductorSettings>): ConductorSettings {
+  const next = saveConductorSettings(conductorSettingsPath(), patch)
+  if (engine) {
+    engine.setConductor(
+      createConductorProvider(next, { resolveGeminiApiKey: resolveDefaultGeminiApiKey })
+    )
+  }
+  return next
+}
+
 export function ensureTeamEngine(): TeamEngine {
   if (!engine) {
     const dir = join(app.getPath('userData'), TEAM_EVENTS_DIR)
     const eventLog = new JsonlEventLog(dir)
-    const conductor = new GeminiConductorProvider({
-      apiKey: resolveDefaultGeminiApiKey
+    const settings = loadConductorSettings(conductorSettingsPath())
+    const conductor = createConductorProvider(settings, {
+      resolveGeminiApiKey: resolveDefaultGeminiApiKey
     })
     engine = new TeamEngine({
       eventLog,
       conductor,
       transport: createDesktopTransport()
     })
-    engine.subscribe((state) => {
+    stateThrottler = new KeyedThrottler<TeamRoomState>(STATE_EMIT_THROTTLE_MS, (_roomId, state) => {
       sendToMainWindow(TEAM_ENGINE_CHANNELS.stateChanged, state)
       try {
         mobileObserver?.(state)
       } catch (err) {
         console.error('[team-ipc] mobile observer error', err)
+      }
+    })
+    engine.subscribe((state) => {
+      stateThrottler?.push(state.roomId, state)
+    })
+    engine.onRoomDeleted((roomId) => {
+      stateThrottler?.clearKey(roomId)
+      try {
+        mobileDeletedObserver?.(roomId)
+      } catch (err) {
+        console.error('[team-ipc] mobile deleted observer error', err)
       }
     })
   }
@@ -105,6 +222,12 @@ export function setTeamEngineMobileObserver(
   listener: ((state: TeamRoomState) => void) | null
 ): void {
   mobileObserver = listener
+}
+
+export function setTeamEngineMobileDeletedObserver(
+  listener: ((roomId: string) => void) | null
+): void {
+  mobileDeletedObserver = listener
 }
 
 export function registerTeamEngineIpc(getWindow: () => BrowserWindow | null): void {
@@ -131,12 +254,13 @@ export function registerTeamEngineIpc(getWindow: () => BrowserWindow | null): vo
       if (typeof roomId !== 'string' || !roomId.trim()) {
         throw new Error('roomId is required')
       }
-      if (!Array.isArray(members)) {
-        throw new Error('members must be an array')
+      const validMembers = validateTeamMembers(members)
+      if (!validMembers) {
+        throw new Error('Invalid team roster members')
       }
       return ensureTeamEngine().syncRoster(
         roomId,
-        members as TeamMemberInfo[],
+        validMembers,
         typeof brief === 'string' ? brief : undefined
       )
     }
@@ -146,10 +270,31 @@ export function registerTeamEngineIpc(getWindow: () => BrowserWindow | null): vo
     TEAM_ENGINE_CHANNELS.intent,
     async (event, raw: unknown): Promise<TeamRoomState> => {
       assertDesktopSender(event)
-      if (!raw || typeof raw !== 'object' || typeof (raw as { type?: unknown }).type !== 'string') {
+      const validIntent = validateTeamUserIntent(raw)
+      if (!validIntent) {
         throw new Error('Invalid team intent')
       }
-      return ensureTeamEngine().handleIntent(raw as TeamUserIntent)
+      return ensureTeamEngine().handleIntent(validIntent)
+    }
+  )
+
+  ipcMain.handle(
+    TEAM_ENGINE_CHANNELS.getConductorSettings,
+    (event): ConductorSettings => {
+      assertDesktopSender(event)
+      return getTeamConductorSettings()
+    }
+  )
+
+  ipcMain.handle(
+    TEAM_ENGINE_CHANNELS.setConductorSettings,
+    (event, raw: unknown): ConductorSettings => {
+      assertDesktopSender(event)
+      const patch = validateConductorSettingsPatch(raw)
+      if (!patch) {
+        throw new Error('Invalid conductor settings')
+      }
+      return updateTeamConductorSettings(patch)
     }
   )
 
@@ -159,26 +304,71 @@ export function registerTeamEngineIpc(getWindow: () => BrowserWindow | null): vo
     } catch {
       return
     }
-    if (!raw || typeof raw !== 'object' || typeof (raw as { type?: unknown }).type !== 'string') {
-      return
-    }
+    const valid = validateTeamAdapterEvent(raw)
+    if (!valid) return
     void ensureTeamEngine()
-      .handleAdapterEvent(raw as TeamAdapterCallbackEvent)
+      .handleAdapterEvent(valid)
       .catch((err) => {
         console.error('[team-ipc] adapter event error', err)
       })
   })
+
+  ipcMain.on(TEAM_ENGINE_CHANNELS.executeTurnAck, (event, attemptId: unknown, result: unknown) => {
+    try {
+      assertDesktopSender(event)
+    } catch {
+      return
+    }
+    if (typeof attemptId !== 'string' || !attemptId) return
+    const rec = result && typeof result === 'object' ? (result as Record<string, unknown>) : null
+    const accepted = rec?.accepted === true
+    const error = typeof rec?.error === 'string' ? rec.error : undefined
+    acknowledgeDesktopExecuteTurn(attemptId, { accepted, ...(error ? { error } : {}) })
+  })
+
+  ipcMain.on(TEAM_ENGINE_CHANNELS.rendererReady, (event, mounted: unknown) => {
+    try {
+      assertDesktopSender(event)
+    } catch {
+      return
+    }
+    setDesktopRendererBridgeMounted(Boolean(mounted))
+  })
+
+  ipcMain.on(TEAM_ENGINE_CHANNELS.updateAvailability, (event, rawKeys: unknown) => {
+    try {
+      assertDesktopSender(event)
+    } catch {
+      return
+    }
+    if (!Array.isArray(rawKeys)) return
+    unavailableMemberKeys.clear()
+    for (const key of rawKeys.slice(0, 256)) {
+      if (typeof key === 'string' && key.trim()) {
+        unavailableMemberKeys.add(key.trim())
+      }
+    }
+  })
 }
 
 /**
- * Called when the renderer reloads or crashes. The engine keeps its state and
- * event log intact across reloads and immediately sweeps expired items.
+ * Called when the renderer reloads or crashes.
+ * Marks the renderer bridge unmounted, fails any un-acked executeTurn calls, and
+ * immediately reaps orphaned live attempts into visible `stuck` state with Retry/Skip.
  */
 export function notifyTeamRendererUnavailable(): void {
-  engine?.reapAllRooms()
+  setDesktopRendererBridgeMounted(false)
+  unavailableMemberKeys.clear()
+  void engine?.handleRendererUnavailable().catch((err) => {
+    console.error('[team-ipc] handleRendererUnavailable failed', err)
+  })
 }
 
 export function disposeTeamEngine(): void {
+  setDesktopRendererBridgeMounted(false)
+  stateThrottler?.dispose()
+  stateThrottler = null
+  unavailableMemberKeys.clear()
   engine?.dispose()
   engine = null
 }
@@ -188,11 +378,14 @@ export function resetTeamEngineForTests(): void {
   registered = false
   windowProvider = null
   mobileObserver = null
+  mobileDeletedObserver = null
   for (const ch of [
     TEAM_ENGINE_CHANNELS.getState,
     TEAM_ENGINE_CHANNELS.listStates,
     TEAM_ENGINE_CHANNELS.syncRoster,
-    TEAM_ENGINE_CHANNELS.intent
+    TEAM_ENGINE_CHANNELS.intent,
+    TEAM_ENGINE_CHANNELS.getConductorSettings,
+    TEAM_ENGINE_CHANNELS.setConductorSettings
   ]) {
     try {
       ipcMain.removeHandler(ch)
@@ -200,9 +393,16 @@ export function resetTeamEngineForTests(): void {
       /* not registered */
     }
   }
-  try {
-    ipcMain.removeAllListeners(TEAM_ENGINE_CHANNELS.adapterEvent)
-  } catch {
-    /* ignore */
+  for (const ch of [
+    TEAM_ENGINE_CHANNELS.adapterEvent,
+    TEAM_ENGINE_CHANNELS.executeTurnAck,
+    TEAM_ENGINE_CHANNELS.rendererReady,
+    TEAM_ENGINE_CHANNELS.updateAvailability
+  ]) {
+    try {
+      ipcMain.removeAllListeners(ch)
+    } catch {
+      /* ignore */
+    }
   }
 }

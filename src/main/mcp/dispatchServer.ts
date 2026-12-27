@@ -44,7 +44,16 @@ import {
   toPublicRoomView
 } from './dispatchRooms'
 import { sharedMcpJsonSchemaValidator } from './mcpValidator'
-import { normalizeLeaseScope, canonicalLeaseKey, isLeaseKind, MAX_APPROVAL_ACTION_CHARS, normalizeAction, ResourceLeaseRegistry, toPublicLease } from './resourceLeases'
+import {
+  normalizeLeaseScope,
+  canonicalLeaseKey,
+  isLeaseKind,
+  MAX_APPROVAL_ACTION_CHARS,
+  normalizeAction,
+  ResourceLeaseRegistry,
+  toPublicLease,
+  type ResourceLease
+} from './resourceLeases'
 
 const LOOPBACK_HOST = '127.0.0.1'
 const MAX_REQUEST_BODY_BYTES = 256 * 1024
@@ -358,6 +367,21 @@ export interface DispatchServerDeps {
   activeRuns?: ActiveRunsRegistry
   /** Enforced resource leases shared by every dispatch caller. */
   leases?: ResourceLeaseRegistry
+  /** Hooks for bridging MCP resource leases and action approvals into TeamEngine. */
+  onLeaseAcquired?: (lease: ResourceLease) => void
+  onLeaseReleased?: (lease: ResourceLease) => void
+  onActionApprovalRequested?: (info: {
+    lease: ResourceLease
+    action: string
+    callerLabel: string
+    callerId: string
+    approvalId: string
+  }) => void
+  onActionApprovalSettled?: (info: {
+    lease: ResourceLease
+    approvalId: string
+    resolution: DispatchApprovalResolution
+  }) => void
   /** Snapshot of local collaboration rooms (excluding PeerSync multi-owner rooms). */
   listRooms?: () => Promise<DispatchRoomSnapshot[]>
   /**
@@ -1538,30 +1562,46 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       const action = typeof args['action'] === 'string' ? args['action'] : ''
       if (name === 'request_action_approval') {
         const key = canonicalLeaseKey(kind, target)!
-        if (!normalizeAction(action)) {
+        const normalizedAct = normalizeAction(action)
+        if (!normalizedAct) {
           return jsonResult({ error: 'invalid_action', message: `action must be non-empty and at most ${MAX_APPROVAL_ACTION_CHARS} characters; describe exactly what you will do.` }, true)
         }
-        if (!leases.isCurrent(kind, target, holder.id, fencingToken)) {
+        const currentLease = leases.current(kind, target)
+        if (!currentLease || !leases.isCurrent(kind, target, holder.id, fencingToken)) {
           emitAudit({ ...auditBase, target: key, decision: 'denied', outcome: 'error', errorCategory: 'invalid_request' })
           return jsonResult({ approved: false, reason: 'no_current_lease' })
         }
+        const approvalId = `appr_${randomUUID()}`
+        deps.onActionApprovalRequested?.({
+          lease: currentLease,
+          action: normalizedAct,
+          callerLabel: caller.tokenLabel,
+          callerId: holder.id,
+          approvalId
+        })
         const resolution: DispatchApprovalResolution = deps.requestApproval
           ? await deps.requestApproval({
+              id: approvalId,
               tokenId: caller.tokenId,
               tokenLabel: caller.tokenLabel,
               clientAddress,
               tool: name,
               category: 'manage',
               target: key,
-              summary: `${caller.tokenLabel} wants to: ${normalizeAction(action)} (holds lock ${key})`,
+              summary: `${caller.tokenLabel} wants to: ${normalizedAct} (holds lock ${key})`,
               timeoutMs: confirmTimeoutMs
             }).catch(() => 'denied' as const)
           : 'denied'
+        deps.onActionApprovalSettled?.({
+          lease: currentLease,
+          approvalId,
+          resolution
+        })
         if (resolution !== 'approved') {
           emitAudit({ ...auditBase, target: key, decision: resolution === 'timeout' ? 'timeout' : 'denied', outcome: 'error', errorCategory: resolution === 'timeout' ? 'timeout' : 'declined' })
           return jsonResult({ approved: false, reason: resolution })
         }
-        const approval = leases.grantApproval({ kind, target, holderId: holder.id, fencingToken, action, id: `appr_${randomUUID()}` })
+        const approval = leases.grantApproval({ kind, target, holderId: holder.id, fencingToken, action, id: approvalId })
         if (!approval) {
           emitAudit({ ...auditBase, target: key, decision: 'approved', outcome: 'error', errorCategory: 'invalid_request' })
           // Either the lease changed while the card was open, or the approval could not be stored durably.
@@ -1577,7 +1617,11 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         return jsonResult(result.authorized ? { authorized: true } : { authorized: false, reason: result.reason })
       }
       if (name === 'release_resource') {
+        const beforeRelease = leases.current(kind, target)
         const released = leases.release({ kind, target, holder, fencingToken })
+        if (released && beforeRelease) {
+          deps.onLeaseReleased?.(beforeRelease)
+        }
         emitAudit({ ...auditBase, target: canonicalLeaseKey(kind, target)!, decision: 'allow', outcome: released ? 'ok' : 'error', ...(released ? {} : { errorCategory: 'not_found' }) })
         return jsonResult({ released })
       }
@@ -1606,6 +1650,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         emitAudit({ ...auditBase, target: result.heldBy.key, summary: `Lease held by ${result.heldBy.holder.label}`, decision: 'allow', outcome: 'ok' })
         return jsonResult({ granted: false, held_by: toPublicLease(result.heldBy) })
       }
+      deps.onLeaseAcquired?.(result.lease)
       emitAudit({ ...auditBase, target: result.lease.key, summary: result.renewed ? 'Lease renewed' : 'Lease granted', decision: 'allow', outcome: 'ok' })
       return jsonResult({ granted: true, renewed: result.renewed, ...toPublicLease(result.lease) })
     }

@@ -62,6 +62,8 @@ import {
 } from './dispatchServer'
 import { registerLiveRunsIpc, resetLiveRunsIpcForTests } from './liveRunsIpc'
 import { createFileLeaseStore, ResourceLeaseRegistry } from './resourceLeases'
+import { createTeamEngineMcpLeaseHooks } from '../team/mcpBridge'
+import { getTeamEngine } from '../team/teamIpc'
 import {
   loadDispatchMcpConfig,
   sanitizeDispatchMiniAppIds,
@@ -78,6 +80,14 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
 const MIN_ENV_TOKEN_LEN = 16
 const LAST_USED_PERSIST_INTERVAL_MS = 30_000
 
+const teamMcpLeaseHooks = createTeamEngineMcpLeaseHooks({
+  getEngine: getTeamEngine,
+  onTeamApprovalDecided: (approvalId, approved) => {
+    void getApprovals()
+      .decide(approvalId, approved ? 'allow_once' : 'deny')
+      .catch(() => undefined)
+  }
+})
 let leaseRegistry: ResourceLeaseRegistry | undefined
 /** One lease registry per app run, persisted in userData so leases survive connector and app restarts. */
 function getLeaseRegistry(): ResourceLeaseRegistry {
@@ -761,6 +771,7 @@ async function startConnectorInternal(
       getMiniAppName: (appId) => getMiniAppService().store.get(appId)?.name,
       activeRuns: getActiveRunsRegistry(),
       leases: getLeaseRegistry(),
+      ...teamMcpLeaseHooks,
       listRooms: listRendererRooms,
       getRoomMessages: getRendererRoomMessages,
       stopRun: stopRendererRun,

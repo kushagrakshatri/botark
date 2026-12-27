@@ -5,6 +5,7 @@ import { listGrokAuthAccountIds } from '@adapters/grokbot/tokenStore'
 import { adapterRegistry } from '@adapters/registry'
 import { SecurityVaultCenter } from '@/components/info/SecurityVaultCard'
 import { NotificationSettingsCard } from '@/components/settings/NotificationSettingsCard'
+import { TeamConductorSettingsCard } from '@/components/settings/TeamConductorSettingsCard'
 import { Button } from '@/components/ui/Button'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { getBridge } from '@/lib/bridge'
@@ -459,6 +460,8 @@ export function GeneralSettingsSection({
       </div>
 
       <NotificationSettingsCard />
+
+      <TeamConductorSettingsCard />
 
       {/* Sidebar Section / Group Management */}
       <div className="overflow-hidden rounded-2xl border border-line bg-surface shadow-soft">

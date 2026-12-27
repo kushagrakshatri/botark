@@ -9,6 +9,8 @@ export const DISPATCH_APPROVAL_SUMMARY_MAX_CHARS = 800
 export type DispatchApprovalResolution = 'approved' | 'denied' | 'timeout' | 'revoked'
 
 export interface DispatchApprovalRequest {
+  /** Optional explicit decision id so external coordinators (e.g. TeamEngine) can share the same id. */
+  id?: string
   tokenId: string
   tokenLabel: string
   clientAddress: string
@@ -47,7 +49,7 @@ export class DispatchApprovalCoordinator {
     }
     const now = Date.now()
     const timeoutMs = Math.max(1, request.timeoutMs ?? this.timeoutMs)
-    const id = `dispatch:${randomUUID()}`
+    const id = request.id?.trim() || `dispatch:${randomUUID()}`
     const summary = redactDispatchSummary(request.summary, DISPATCH_APPROVAL_SUMMARY_MAX_CHARS)
     const view: DispatchApprovalDecisionView = {
       id,
