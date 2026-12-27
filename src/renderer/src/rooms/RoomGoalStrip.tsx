@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Check, ChevronDown, ChevronUp, CircleDashed, Crown, ExternalLink, Loader2, Target, XCircle } from 'lucide-react'
+import { Check, ChevronDown, ChevronUp, CircleDashed, ExternalLink, Loader2, OctagonX, Sparkles, Target, XCircle } from 'lucide-react'
 import { ArkConsensusSealSvg } from '@/components/ui/ArkGlyphs'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
@@ -17,10 +17,10 @@ import type { CollabRoom, RoomBoardItem, RoomBoardPhase, RoomMember } from './mo
 import { focusRoomMessage } from './roomFocus'
 import {
   continueRoomGoal,
+  freezeRoom,
   markRoomGoalDone,
   resolveRoomPendingApproval,
   retryRoomBoardMember,
-  setRoomTaskLead,
   skipRoomBoardMemberAndResume,
   useRooms
 } from './roomStore'
@@ -270,6 +270,12 @@ function teamPhaseLabel(phase: RoomBoardPhase): string {
 }
 
 function teamStatusChip(item: RoomBoardItem): { label: string; className: string } {
+  if (item.noOutput) {
+    return {
+      label: desktopCopy('无结果', 'No result'),
+      className: 'bg-status-error/10 text-status-error'
+    }
+  }
   if (item.timedOut) {
     return {
       label: desktopCopy('已超时', 'Timed out'),
@@ -334,9 +340,6 @@ function TeamBoardStrip({ room }: { room: CollabRoom }) {
     setToggle({ roomId: room.id, collapsed: next })
   }
 
-  const leadMember = board?.leadBotId
-    ? room.members.find((m) => m.botId === board.leadBotId)
-    : undefined
   const artifacts = (board?.items ?? [])
     .filter((item): item is typeof item & { artifactUrl: string } => Boolean(item.artifactUrl))
     .map((item) => ({ ownerName: item.ownerName, url: item.artifactUrl }))
@@ -362,11 +365,13 @@ function TeamBoardStrip({ room }: { room: CollabRoom }) {
               <span className="inline-flex shrink-0 items-center rounded-full bg-hover px-2 py-0.5 text-[11px] font-medium text-ink-secondary tabular-nums">
                 {desktopCopy('第 {0} 波 · {1}', 'Wave {0} · {1}', [
                   board.wave,
-                  board.checkpoint
-                    ? board.checkpoint.kind === 'needs_user'
-                      ? desktopCopy('等你决定', 'Waiting for you')
-                      : desktopCopy('本轮结束 · 任务继续', 'Round ended · work continues')
-                    : teamPhaseLabel(board.phase)
+                  board.frozen
+                    ? desktopCopy('已冻结', 'Frozen')
+                    : board.checkpoint
+                      ? board.checkpoint.kind === 'needs_user'
+                        ? desktopCopy('等你决定', 'Waiting for you')
+                        : desktopCopy('本轮结束 · 任务继续', 'Round ended · work continues')
+                      : teamPhaseLabel(board.phase)
                 ])}
               </span>
             )}
@@ -425,30 +430,33 @@ function TeamBoardStrip({ room }: { room: CollabRoom }) {
             </div>
           )}
 
-          <label
+          <span
+            data-testid="team-board-conductor-badge"
+            title={board?.conductorFlag || desktopCopy('由主进程指挥官调度', 'Orchestrated by main-process Conductor')}
             className="inline-flex shrink-0 items-center gap-1 rounded-full border border-line bg-main px-2 py-0.5 text-[11px] text-ink-secondary"
-            onClick={(e) => e.stopPropagation()}
           >
-            <Crown aria-hidden className="size-3 text-accent-600" />
-            <span className="font-medium">{desktopCopy('主控', 'Lead')}:</span>
-            <select
-              aria-label={desktopCopy('选择团队主控', 'Select task lead')}
-              value={leadMember?.botId ?? ''}
-              onChange={(e) => {
-                if (e.target.value) setRoomTaskLead(room.id, e.target.value)
+            <Sparkles aria-hidden className="size-3 text-accent-600" />
+            <span className="font-medium">
+              {board?.conductorFallback
+                ? desktopCopy('指挥官（兜底）', 'Conductor (fallback)')
+                : desktopCopy('指挥官', 'Conductor')}
+            </span>
+          </span>
+
+          {board && !board.frozen && board.phase !== 'done' && (
+            <button
+              type="button"
+              data-testid="freeze-room-btn"
+              onClick={(e) => {
+                e.stopPropagation()
+                void freezeRoom(room.id)
               }}
-              className="bg-transparent text-[11px] font-medium text-ink outline-none"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-status-error/30 bg-status-error/10 px-2 py-0.5 text-[11px] font-medium text-status-error transition-colors hover:bg-status-error/15"
             >
-              {!leadMember && (
-                <option value="">{desktopCopy('待选举', 'Pending')}</option>
-              )}
-              {room.members.map((m) => (
-                <option key={m.botId} value={m.botId}>
-                  {m.name}
-                </option>
-              ))}
-            </select>
-          </label>
+              <OctagonX aria-hidden className="size-3" />
+              {desktopCopy('冻结房间', 'Freeze')}
+            </button>
+          )}
         </div>
 
         {board?.pendingApproval && (

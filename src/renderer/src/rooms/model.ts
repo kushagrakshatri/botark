@@ -24,30 +24,21 @@ import { TEAM_WORKING_RULES_PLAIN, TEAM_WORKING_RULES_PROTOCOL } from './teamCoo
 import { formatTaskArtifactsForPrompt } from './roomArtifactRuntime'
 import {
   normalizeMentionName,
-  parseTeamControlDirectives,
   resolveTeamMemberTarget,
-  shortMentionAliases,
-  type ParsedTeamDirectives,
-  type StructuredTeamActionKind,
-  type TeamNeedsUserMetadata
+  shortMentionAliases
 } from './teamProtocol'
 
 export { advanceRoomMemory } from './roomMemory'
 export type { RoomMemory, RoomPromptBudget, RoomPromptBudgetPreset, TurnPromptOptions } from './roomMemory'
 export {
   normalizeMentionName,
-  parseTeamControlDirectives,
-  resolveTeamMemberTarget,
-  type ParsedTeamDirectives,
-  type StructuredTeamActionKind,
-  type TeamNeedsUserMetadata
+  resolveTeamMemberTarget
 }
 export {
   applyReplyUpdatesToBoard,
   BACKGROUND_ITEM_TTL_MS,
   boardItemMatchesCorrelation,
   completeBackgroundBoardItem,
-  electTaskLead,
   extractBoardUpdates,
   findBackgroundBoardItems,
   formatTeamBoardBlock,
@@ -55,15 +46,13 @@ export {
   MAX_LEAD_HISTORY,
   normalizeLeadHistory,
   normalizeRoomBoard,
-  parseLeadNomination,
   reapExpiredBackgroundItems,
   recordLeadHistory,
   stripTeamControlLines,
   summarizeReplyForBoard,
   upsertBoardItem,
   type BoardItemCorrelation,
-  type ExtractedBoardUpdates,
-  type LeadPitch
+  type ExtractedBoardUpdates
 } from './teamBoard'
 
 export interface RoomMember {
@@ -162,6 +151,10 @@ export interface RoomBoardItem {
   expiresAt?: number
   /** Optional: true when a background item was reaped after expiring. */
   timedOut?: boolean
+  /** Optional: true when the peer ended its turn without usable output. */
+  noOutput?: boolean
+  /** Optional: authoritative adapter turn lifecycle signal. */
+  lifecycle?: 'interim' | 'completed' | 'unknown'
   /** Optional: true when the peer explicitly opted out via [PASS]. */
   passed?: boolean
 }
@@ -214,8 +207,18 @@ export interface RoomBoard {
   resumeDispatch?: { taskId: string; triggerId: string; leadBotId: string; round: number }
   /** Optional, additive: non-blocking verification warnings attached when [FINAL] closed with unverified claims or open items. */
   verificationNotes?: string[]
-  /** Optional, additive: visible receipt of the Lead's most recent wave dispatch attempt. */
+  /** Optional, additive: visible receipt of the most recent wave dispatch attempt. */
   lastDispatch?: RoomBoardDispatchReceipt
+  /** Optional: true when the room is frozen by user intent. */
+  frozen?: boolean
+  /** Optional: reason the room was frozen. */
+  frozenReason?: string
+  /** Optional: current TeamEngine epoch number. */
+  epoch?: number
+  /** Optional: latest conductor flag/reason. */
+  conductorFlag?: string
+  /** Optional: true when the latest conductor decision used deterministic fallback. */
+  conductorFallback?: boolean
   updatedAt: number
 }
 
@@ -438,99 +441,6 @@ function directHandoff(text: string, members: ReadonlyArray<RoomMember>): RoomMe
   }
 }
 
-const LEAD_ATTRIBUTION_BEFORE_RE =
-  /(?:^|[\s(,:;—–-])(?:per|by|from|via|thanks(?: to)?|thank you|cc|(?:verified|confirmed|flagged|noted|reported|found|checked|reviewed|drafted|handled|owned|claimed|sent|submitted|audited|caught|spotted|shared)\s+by|agreed\s+with|according\s+to)\s*$/iu
-const LEAD_HOLD_AFTER_RE =
-  /^[*_]*[\s,:;—–-]*(?:(?:please|can|should|will|to)\s+)?(?:hold\b|stand(?:ing)?\s+by\b|stay\s+off\b|wait\b|pause\b|don['’]t\s+(?:send|act|run|post|reply)\b|do\s+not\s+(?:send|act|run|post|reply)\b|no\s+action\s+needed\b)/iu
-const LEAD_DEFERRED_START_RE =
-  /^(?:(?:after|once|when)\b[^:\r\n]{0,80}:|(?:next(?:\s+step)?|later|upcoming|scheduled|pending|if\s+needed|on\s+(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?))\s*:)/iu
-const LEAD_ASK_USER_BEFORE_RE =
-  /(?:^|[\s,;—–-])(?:(?:do\s+you\s+)?want|would\s+you\s+(?:like|want)|should|shall|let\s+me\s+know\s+if\s+you\s+want)\s+$/iu
-const LEAD_SCHEDULED_AFTER_RE =
-  /\b(?:scheduled\s+for|standing\s+by|retries?\b[^.\r\n]{0,60}\b(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b)/iu
-
-function sentenceBounds(text: string, index: number): { start: number; end: number } {
-  const lineStart = text.lastIndexOf('\n', index - 1) + 1
-  const nextNl = text.indexOf('\n', index)
-  const lineEnd = nextNl >= 0 ? nextNl : text.length
-  const line = text.slice(lineStart, lineEnd)
-  const rel = index - lineStart
-  let startRel = 0
-  let endRel = line.length
-  const boundaryRe = /[.!?。！？](?=\s|$)/gu
-  for (const m of line.matchAll(boundaryRe)) {
-    const after = m.index + m[0].length
-    if (after <= rel) startRel = after
-    else {
-      endRel = after
-      break
-    }
-  }
-  return { start: lineStart + startRel, end: lineStart + endRel }
-}
-
-function stripLeadingListAndEmphasis(text: string): string {
-  return text
-    .replace(/^[\p{Zs}\t]*(?:[-*+•]|\d+[.)])[\p{Zs}\t]+/u, '')
-    .replace(/^[\p{Zs}\t]*[*_]+/u, '')
-    .trimStart()
-}
-
-function actionableTeamLeadMentionIds(text: string, roster: ReadonlyArray<RoomMember>): string[] {
-  const segments = splitMentionSegments(text, roster)
-  const seen = new Set<string>()
-  const result: string[] = []
-  let offset = 0
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i]!
-    const start = offset
-    const end = offset + seg.text.length
-    offset = end
-    if (!seg.member) continue
-    const { start: sentStart, end: sentEnd } = sentenceBounds(text, start)
-    const sentenceBefore = text.slice(sentStart, start)
-    const sentenceAfter = text.slice(end, sentEnd)
-    const cleanSentence = stripLeadingListAndEmphasis(text.slice(sentStart, sentEnd)).replace(/[*_]+/g, '')
-    const semiBeforeIdx = sentenceBefore.lastIndexOf(';')
-    const clauseBefore = semiBeforeIdx >= 0 ? sentenceBefore.slice(semiBeforeIdx + 1) : sentenceBefore
-    const nextSegStart = i + 1 < segments.length && segments[i + 1]!.member ? end : undefined
-    let clauseAfter = nextSegStart !== undefined ? '' : sentenceAfter
-    const semiAfterIdx = clauseAfter.indexOf(';')
-    if (semiAfterIdx >= 0) clauseAfter = clauseAfter.slice(0, semiAfterIdx)
-    // Trim clauseAfter at the start of the next mention in the same sentence so a hold on peer B
-    // never suppresses an actionable assignment to peer A.
-    let nextMentionOffset = end
-    for (let j = i + 1; j < segments.length; j++) {
-      if (segments[j]!.member) {
-        if (nextMentionOffset < sentEnd) {
-          clauseAfter = text.slice(end, Math.min(nextMentionOffset, end + clauseAfter.length))
-        }
-        break
-      }
-      nextMentionOffset += segments[j]!.text.length
-    }
-
-    const beforeNoEmphasis = clauseBefore.replace(/[*_]+$/u, '')
-    const isParenthetical = /\([*_]*[\p{Zs}\t]*$/u.test(clauseBefore) && /^[\p{Zs}\t]*[*_]*\)/u.test(sentenceAfter)
-    const isAttribution = LEAD_ATTRIBUTION_BEFORE_RE.test(beforeNoEmphasis)
-    const isHold = LEAD_HOLD_AFTER_RE.test(clauseAfter)
-    const isDeferredStart =
-      LEAD_DEFERRED_START_RE.test(cleanSentence) ||
-      LEAD_DEFERRED_START_RE.test(stripLeadingListAndEmphasis(clauseBefore).replace(/[*_]+/g, ''))
-    const isAskUser = LEAD_ASK_USER_BEFORE_RE.test(beforeNoEmphasis)
-    const isScheduled = LEAD_SCHEDULED_AFTER_RE.test(clauseAfter)
-
-    if (isParenthetical || isAttribution || isHold || isDeferredStart || isAskUser || isScheduled) {
-      continue
-    }
-    if (!seen.has(seg.member.botId)) {
-      seen.add(seg.member.botId)
-      result.push(seg.member.botId)
-    }
-  }
-  return result
-}
-
 export type RoomReply =
   | { kind: 'tool'; text: string }
   | { kind: 'final'; text: string }
@@ -549,24 +459,19 @@ export function classifyRoomReply(reply: string, speakerId: string, roster: Room
   if (isToolRequest(reply)) return { kind: 'tool', text: reply }
   const isCoordinator = speakerId === room.coordinatorId
   const isTeam = !room.coordinatorId && room.mode === 'team'
-  const isTeamLead = isTeam && Boolean(room.board?.leadBotId) && speakerId === room.board?.leadBotId
-  const canDelegate = isCoordinator || isTeamLead || (!room.coordinatorId && room.mode === 'auto')
-  const canFinalize = isCoordinator || isTeamLead || (!room.coordinatorId && !isTeam)
 
-  const directives = parseTeamControlDirectives(reply, roster)
-  let text = directives.displayText
-  const passFields = directives.passed
-    ? { passed: true as const, ...(directives.passReason ? { passReason: directives.passReason } : {}) }
-    : {}
-  const needsUserFields = directives.needsUser ? { needsUser: directives.needsUser } : {}
+  // Team v3: NO text-matching rules decide control flow in Team rooms.
+  // [HANDOFF]/[FINAL]/[CHECKPOINT]/[LEAD] in agent messages are plain content;
+  // only the main-process TeamEngine + Conductor drives routing.
+  if (isTeam) {
+    return { kind: 'post', text: reply, botIds: [] }
+  }
 
-  // Explicit [HANDOFF] or structured dispatch ALWAYS wins over [FINAL] and [CHECKPOINT].
-  if (
-    canFinalize &&
-    !directives.hasExplicitHandoff &&
-    directives.structuredAction !== 'needs_user' &&
-    (directives.structuredAction === 'final' || isFinal(reply))
-  ) {
+  const canDelegate = isCoordinator || (!room.coordinatorId && room.mode === 'auto')
+  const canFinalize = isCoordinator || !room.coordinatorId
+
+  let text = reply
+  if (canFinalize && isFinal(reply)) {
     const body = stripFinalPrefix(text)
     if (!body.trim() && !hasMedia) return { kind: 'post', text: body, botIds: [] }
     const target = canDelegate ? directHandoff(body, roster) : undefined
@@ -576,29 +481,27 @@ export function classifyRoomReply(reply: string, speakerId: string, roster: Room
     text = body
   }
 
-  if (room.coordinatorId && !isCoordinator) return { kind: 'post', text, botIds: [room.coordinatorId], ...passFields }
-  if (isTeam && !isTeamLead) return { kind: 'post', text, botIds: [], ...passFields }
-  if (!canDelegate) return { kind: 'post', text, botIds: [], ...passFields }
+  if (room.coordinatorId && !isCoordinator) return { kind: 'post', text, botIds: [room.coordinatorId] }
+  if (!canDelegate) return { kind: 'post', text, botIds: [] }
 
-  if (directives.structuredAction === 'needs_user' && !directives.hasExplicitHandoff) {
-    return { kind: 'post', text, botIds: [], ...needsUserFields, ...passFields }
+  // Non-team legacy auto/coordinator rooms still allow explicit first-line JSON [HANDOFF] ["botId"]
+  const legacyHandoffMatch = /^[\p{Zs}\t]*\[HANDOFF\][\p{Zs}\t]+(\[[^\r\n]+\])[\p{Zs}\t]*(?:\r?\n)?/iu.exec(text)
+  if (legacyHandoffMatch) {
+    try {
+      const parsed: unknown = JSON.parse(legacyHandoffMatch[1]!)
+      if (Array.isArray(parsed) && parsed.every((id): id is string => typeof id === 'string')) {
+        const rosterIds = new Set(roster.map((m) => m.botId))
+        const validIds = [...new Set(parsed.filter((id) => rosterIds.has(id)))]
+        const cleaned = text.slice(legacyHandoffMatch[0].length).replace(/^\r?\n/, '')
+        return { kind: 'post', text: cleaned, botIds: validIds }
+      }
+    } catch {
+      /* ignore malformed JSON */
+    }
   }
 
-  const botIds = directives.hasExplicitHandoff
-    ? directives.handoffBotIds.filter((id) => roster.some((m) => m.botId === id))
-    : isTeam && isTeamLead
-      ? actionableTeamLeadMentionIds(text, roster)
-      : mentions(text, roster).map((m) => m.botId)
-
-  return {
-    kind: 'post',
-    text,
-    botIds,
-    ...(directives.hasExplicitHandoff ? { explicitHandoff: true } : {}),
-    ...(directives.unresolvedTargets.length > 0 ? { unresolvedTargets: directives.unresolvedTargets } : {}),
-    ...needsUserFields,
-    ...passFields
-  }
+  const botIds = mentions(text, roster).map((m) => m.botId)
+  return { kind: 'post', text, botIds }
 }
 
 function messageWithReferences(message: RoomMessage, text = message.text): string {

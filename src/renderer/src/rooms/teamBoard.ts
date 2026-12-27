@@ -1,8 +1,5 @@
 import { createId } from '@shared/id'
 import {
-  mentions,
-  normalizeMentionName,
-  refusesRoomFrame,
   type CollabRoom,
   type RoomBoard,
   type RoomBoardCheckpoint,
@@ -10,8 +7,7 @@ import {
   type RoomBoardItem,
   type RoomBoardItemStatus,
   type RoomBoardPendingApproval,
-  type RoomBoardPhase,
-  type RoomMember
+  type RoomBoardPhase
 } from './model'
 import { sanitizeArtifactPath, sanitizeArtifactUrl, sliceSafe } from './roomMemory'
 import { applyClaims, normalizeClaims } from './teamCoordination'
@@ -61,129 +57,6 @@ export function recordLeadHistory(history: readonly string[] | undefined, botId:
   if (!botId) return history ? [...history].slice(-MAX_LEAD_HISTORY) : []
   const next = [...(history ?? []), botId]
   return next.length > MAX_LEAD_HISTORY ? next.slice(-MAX_LEAD_HISTORY) : next
-}
-
-/**
- * Parses an optional `[LEAD] @ExactName` or `[LEAD] ["<botId>"]` nomination line
- * from a kickoff pitch, returning the nominated member's `botId`.
- */
-export function parseLeadNomination(
-  text: string,
-  members: ReadonlyArray<RoomMember>
-): string | undefined {
-  if (!text || !members.length) return undefined
-  const memberById = new Map(members.map((m) => [m.botId, m]))
-  const memberByName = new Map(members.map((m) => [normalizeMentionName(m.name), m]))
-  const prose = stripFences(text)
-  for (const rawLine of prose.split(/\r?\n/)) {
-    const match = LEAD_LINE_RE.exec(rawLine)
-    if (!match) continue
-    const payload = match[1]!.trim()
-    if (!payload) continue
-
-    // 1. JSON array form: [LEAD] ["bot_id"]
-    if (payload.startsWith('[')) {
-      const endBracket = payload.indexOf(']')
-      const jsonSlice = endBracket >= 0 ? payload.slice(0, endBracket + 1) : payload
-      try {
-        const parsed: unknown = JSON.parse(jsonSlice)
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            if (typeof item === 'string' && memberById.has(item)) return item
-          }
-        }
-      } catch {
-        /* fall through to mention/name parsing */
-      }
-    }
-
-    // 2. @ExactName mention form: [LEAD] @ExactName (optionally followed by rationale)
-    const mentioned = mentions(payload, members)
-    if (mentioned.length > 0) return mentioned[0]!.botId
-
-    // 3. Bare botId or bare member name
-    const firstToken = cleanTrailingPunct(payload.replace(/^[@＠]/u, '').split(/[\s—–-]+/u, 1)[0] ?? '')
-    if (firstToken && memberById.has(firstToken)) return firstToken
-    const normalizedWhole = normalizeMentionName(cleanTrailingPunct(payload.replace(/^[@＠]/u, '')))
-    const wholeMatch = memberByName.get(normalizedWhole)
-    if (wholeMatch) return wholeMatch.botId
-    const tokenMatch = memberByName.get(normalizeMentionName(firstToken))
-    if (tokenMatch) return tokenMatch.botId
-  }
-  return undefined
-}
-
-export interface LeadPitch {
-  botId: string
-  text: string
-}
-
-/**
- * Elects the peer Lead for a task from eligible online members:
- * - Counts valid `[LEAD]` nominations from Wave 1 pitches.
- * - Ignores self-only nominations when peers nominated someone else; self-nomination
- *   counts normally if no peer nominated anyone.
- * - On tie (or zero nominations), picks the least-recently-led candidate (never-led first).
- * - Only when vote count and recency are still tied, gently prefers non-`refusesRoomFrame`
- *   members so Hark can still be elected whenever explicitly nominated or mentioned.
- */
-export function electTaskLead(
-  members: ReadonlyArray<RoomMember>,
-  pitches: ReadonlyArray<LeadPitch>,
-  onlineBotIds?: ReadonlySet<string> | ReadonlyArray<string>,
-  leadHistory?: ReadonlyArray<string>
-): RoomMember | undefined {
-  if (!members.length) return undefined
-  const onlineSet =
-    onlineBotIds === undefined
-      ? undefined
-      : onlineBotIds instanceof Set
-        ? onlineBotIds
-        : new Set(onlineBotIds)
-  const eligible =
-    onlineSet && onlineSet.size > 0
-      ? members.filter((m) => onlineSet.has(m.botId))
-      : [...members]
-  const pool = eligible.length > 0 ? eligible : [...members]
-  const poolIds = new Set(pool.map((m) => m.botId))
-
-  const peerVotes = new Map<string, number>()
-  const selfVotes = new Map<string, number>()
-  let totalPeerVotes = 0
-
-  for (const pitch of pitches) {
-    const nominatedId = parseLeadNomination(pitch.text, members)
-    if (!nominatedId || !poolIds.has(nominatedId)) continue
-    if (nominatedId === pitch.botId) {
-      selfVotes.set(nominatedId, (selfVotes.get(nominatedId) ?? 0) + 1)
-    } else {
-      peerVotes.set(nominatedId, (peerVotes.get(nominatedId) ?? 0) + 1)
-      totalPeerVotes++
-    }
-  }
-
-  const effectiveVotes = (botId: string): number =>
-    totalPeerVotes > 0 ? (peerVotes.get(botId) ?? 0) : (selfVotes.get(botId) ?? 0)
-
-  const history = leadHistory ?? []
-  const recencyIndex = (botId: string): number => history.lastIndexOf(botId)
-
-  const ranked = pool.map((member, index) => ({
-    member,
-    index,
-    votes: effectiveVotes(member.botId),
-    recency: recencyIndex(member.botId),
-    plainOnly: refusesRoomFrame(member.platform) ? 1 : 0
-  }))
-
-  ranked.sort((a, b) => {
-    if (b.votes !== a.votes) return b.votes - a.votes
-    if (a.recency !== b.recency) return a.recency - b.recency
-    if (a.plainOnly !== b.plainOnly) return a.plainOnly - b.plainOnly
-    return a.index - b.index
-  })
-
-  return ranked[0]?.member
 }
 
 export interface ExtractedBoardUpdates {

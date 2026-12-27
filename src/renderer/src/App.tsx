@@ -15,7 +15,7 @@ import { ToastHost } from '@/components/ui/ToastHost'
 import { openSettingsFromMenu, useGlobalShortcuts } from '@/lib/shortcuts'
 import { getBridge } from '@/lib/bridge'
 import { startMcpAutoStart } from '@/services/mcpAutoStart'
-import { useRooms } from '@/rooms/roomStore'
+import { startTeamEngineBridge, useRooms } from '@/rooms/roomStore'
 import { applySlackConnection } from '@/rooms/slackRooms'
 import { startAdapterBridge } from '@/services/adapterBridge'
 import { startDesktopNotifications } from '@/services/desktopNotifications'
@@ -93,6 +93,7 @@ export default function App() {
 
   useEffect(() => {
     const stop = startAdapterBridge()
+    const stopTeamEngine = startTeamEngineBridge()
     const stopNotifications = startDesktopNotifications()
     const stopMobileSync = startMobileSyncBridge()
     const stopDispatchRuntime = startDispatchRuntimeBridge()
@@ -214,6 +215,7 @@ export default function App() {
       stopDispatchRuntime()
       stopMobileSync()
       stopNotifications()
+      stopTeamEngine()
       stop()
     }
   }, [])

@@ -6,7 +6,15 @@ import { useBotStore } from '@/store/botStore'
 import type { Bot, BotAccount, ChatOptionWidget, ChatRichWidget, ChatToolCall } from '@/types'
 import type { CollabRoom, RoomMember, RoomMessage } from './model'
 import { createShardedRoomStorage } from './roomStorage'
-import { flushRoomPersistence, stopRoom, submitBrief, useRooms } from './roomStore'
+import type { TeamCancelTurnCommand, TeamEngineBridge, TeamExecuteTurnCommand, TeamRoomState } from '@shared/teamEngine'
+import { MockConductor } from '../../../main/team/conductor'
+import { TeamEngine } from '../../../main/team/engine'
+import { MemoryEventLog } from '../../../main/team/eventLog'
+import { clearTeamViewRuntimeForTests, setTeamBridgeOverrideForTests } from './teamEngineView'
+import { flushRoomPersistence, resetTeamEngineViewSeqForTests, startTeamEngineBridge, stopRoom, submitBrief, useRooms } from './roomStore'
+
+let activeTestTeamCleanup: (() => void) | undefined
+let activeTestEngine: TeamEngine | undefined
 
 function setupTeamRoom(opts: {
   mode?: CollabRoom['mode']
@@ -137,6 +145,48 @@ function setupTeamRoom(opts: {
     }
   })
 
+  if ((opts.mode ?? 'team') === 'team') {
+    const stateListeners = new Set<(state: TeamRoomState) => void>()
+    const executeListeners = new Set<(cmd: TeamExecuteTurnCommand) => void>()
+    const cancelListeners = new Set<(cmd: TeamCancelTurnCommand) => void>()
+    const conductor = new MockConductor([
+      { action: 'dispatch', to: ['bot_muse', 'bot_hark'], asks: { bot_muse: 'Find hotels', bot_hark: 'Review' }, flag: 'Go' },
+      { action: 'wait', to: [], asks: {}, flag: 'Wait for sibling' },
+      { action: 'finish', to: [], asks: {}, flag: 'Done' }
+    ])
+    const engine = new TeamEngine({
+      eventLog: new MemoryEventLog(),
+      conductor,
+      transport: {
+        async dispatchTurn(cmd) {
+          for (const l of executeListeners) l(cmd)
+          return { accepted: true }
+        },
+        async cancelTurn(cmd) {
+          for (const l of cancelListeners) l(cmd)
+          return true
+        }
+      },
+      config: { reapIntervalMs: 0 }
+    })
+    engine.subscribe((st) => {
+      for (const l of stateListeners) l(st)
+    })
+    activeTestEngine = engine
+    const bridge: TeamEngineBridge = {
+      getState: async (rid) => engine.getState(rid),
+      listStates: async () => engine.listStates(),
+      syncRoster: async (rid, members, brief) => engine.syncRoster(rid, members, brief),
+      sendIntent: async (intent) => engine.handleIntent(intent),
+      reportAdapterEvent: (ev) => { void engine.handleAdapterEvent(ev) },
+      onStateChanged: (l) => { stateListeners.add(l); return () => stateListeners.delete(l) },
+      onExecuteTurn: (l) => { executeListeners.add(l); return () => executeListeners.delete(l) },
+      onCancelTurn: (l) => { cancelListeners.add(l); return () => cancelListeners.delete(l) }
+    }
+    setTeamBridgeOverrideForTests(bridge)
+    activeTestTeamCleanup = startTeamEngineBridge()
+  }
+
   return {
     room,
     emitMuseStream: (event: MuseMainEvent & { sessionId?: string }) => museStreamListener?.(event)
@@ -150,6 +200,13 @@ describe('Team Room richWidgets and option widgets preservation', () => {
 
   afterEach(() => {
     for (const room of useRooms.getState().rooms) stopRoom(room.id)
+    activeTestTeamCleanup?.()
+    activeTestTeamCleanup = undefined
+    activeTestEngine?.dispose()
+    activeTestEngine = undefined
+    setTeamBridgeOverrideForTests(null)
+    clearTeamViewRuntimeForTests()
+    resetTeamEngineViewSeqForTests()
     flushRoomPersistence()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()

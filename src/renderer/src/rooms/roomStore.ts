@@ -12,13 +12,11 @@ import { isSupersededTurnError, SEND_HARD_TIMEOUT_MS, SEND_TIMEOUT_TEXT, SendTim
 import { registerLocalRoomsProvider } from '@/lib/workspaceNavigation'
 import type { Bot } from '@/types'
 import {
-  applyReplyUpdatesToBoard,
   BACKGROUND_ITEM_TTL_MS,
   classifyRoomReply,
   completeBackgroundBoardItem,
   findBackgroundBoardItems,
   cleanRoomReplyText,
-  electTaskLead,
   freshRoomSession,
   isFinal,
   isHumanRoomMessage,
@@ -26,29 +24,19 @@ import {
   normalizeLeadHistory,
   normalizeMentionName,
   normalizeRoomBoard,
-  parseTeamControlDirectives,
-  reapExpiredBackgroundItems,
-  recordLeadHistory,
   refusesRoomFrame,
   roomBriefKey,
   roomFailureNotice,
   roomNoticeMember,
   roomRecipient,
-  splitMentionSegments,
   stripFinalPrefix,
-  summarizeReplyForBoard,
   isDefaultCollabPlatform,
   supportsCollabRooms,
   turnPrompt,
-  upsertBoardItem,
   type BoardItemCorrelation,
   type CollabRoom,
-  type LeadPitch,
   type RoomBoard,
-  type RoomBoardDispatchReceipt,
   type RoomBoardItem,
-  type RoomBoardPendingApproval,
-  type RoomBoardPhase,
   type RoomMember,
   type RoomMessage,
   type RoomReference,
@@ -56,6 +44,15 @@ import {
 } from './model'
 
 export type { TeamRoutingMode } from './model'
+import {
+  activeSpeakersFromTeamState,
+  applyTeamEngineStateToCollabRoom,
+  cancelRendererTeamTurn,
+  executeRendererTeamTurn,
+  getTeamBridge,
+  toTeamMemberInfo
+} from './teamEngineView'
+import type { TeamRoomState } from '@shared/teamEngine'
 import {
   buildBranchConclusionMessage,
   canBranchRoom,
@@ -78,19 +75,7 @@ import {
   isGenericRoomTitle
 } from './roomTitle'
 import { requestedTool } from './toolRequests'
-import { capabilityEvidence, carryOverClaims, classifyTeamBrief, pickRoutedResponder } from './teamCoordination'
-import { checkpointMarker, evaluateFinalGate } from './teamBoard'
-import { fetchOpenDispatchWork, hasRecordedTaskEvidence } from './roomOpenWork'
-import { recordReplyArtifacts, roomArtifactStore } from './roomArtifactRuntime'
-
-
-function safeListRoomArtifacts(roomId: string): ReturnType<ReturnType<typeof roomArtifactStore>['listByRoom']> {
-  try {
-    return roomArtifactStore().listByRoom(roomId)
-  } catch {
-    return []
-  }
-}
+import { recordReplyArtifacts } from './roomArtifactRuntime'
 
 export interface RoomTurnProgress {
   turn: number
@@ -202,9 +187,6 @@ export const useRooms = create<RoomState>()(
                 const promptBudget = r.promptBudget !== undefined ? normalizeRoomPromptBudget(r.promptBudget) : undefined
                 const branchOrigin = r.branchOrigin !== undefined ? normalizeRoomBranchOrigin(r.branchOrigin) : undefined
                 let board = r.board !== undefined ? normalizeRoomBoard(r.board) : undefined
-                if (board) {
-                  board = reapExpiredBackgroundItems(board, Date.now(), { requireSessionId: true })
-                }
                 if (board?.resumeDispatch) {
                   board = { ...board, checkpoint: { kind: 'needs_user', at: Date.now(), reasons: [
                     'An automatic continuation was interrupted. Its remote action may still be running; check the agent before explicitly continuing.'
@@ -421,9 +403,6 @@ useBotStore.subscribe((state, prev) => {
   if (state.bots !== prev.bots) {
     reconcileRooms()
   }
-  if (state.accounts !== prev.accounts) {
-    for (const room of useRooms.getState().rooms) if (room.board?.checkpoint?.resumeRound !== undefined) void resumeSettledTeam(room.id)
-  }
 })
 
 interface RoomRunTimeouts {
@@ -497,35 +476,6 @@ export function isRoomMemberUnavailable(member: RoomMember): boolean {
 const roomById = (id: string) => useRooms.getState().rooms.find((r) => r.id === id)
 
 const forwardedSpontaneousRefs = new Set<string>()
-
-const TEAM_PROGRESS_MAX_CHARS = 360
-const TEAM_PROGRESS_REJECT_RE =
-  /\[(?:FINAL|HANDOFF|TOOL|NEEDS[ _-]?YOU|DECISION|ARTIFACT|QUESTION)\]|(?:https?|grok(?:att|store|doc)):\/\/|\r?\n|\b(?:done|finished|confirmed|verified|sent|found|attached|here (?:is|are)|closed)\b/i
-const TEAM_PROGRESS_GERUND_VERBS =
-  '(?:working\\s+on|checking|looking(?:\\s+(?:into|at|up|for))?|searching|researching|submitting|setting\\s+up|reviewing|auditing|inspecting|tracing|verifying|investigating|pulling|gathering|analy[sz]ing|testing|building|packaging|staging|running|starting|preparing|drafting|retrying|fetching|opening|loading|reading|comparing|compiling|scheduling|creating|generating)'
-const TEAM_PROGRESS_BASE_VERBS =
-  '(?:work\\s+on|check|look(?:\\s+(?:into|at|up|for))?|search|research|submit|set\\s+up|review|audit|inspect|trace|verify|investigate|pull|gather|analy[sz]e|test|build|package|stage|run|start|prepare|draft|retry|fetch|open|load|read|compare|compile|schedule|create|generate)'
-const TEAM_PROGRESS_OPENING_RE = new RegExp(
-  `^(?:(?:ok(?:ay)?|sure|got it|copy that|roger|alright)[,.\\s—–-]+)?(?:${TEAM_PROGRESS_GERUND_VERBS}|on it|one moment|hang on|i(?:['’]m|\\s+am)\\s+(?:${TEAM_PROGRESS_GERUND_VERBS}|on it)|(?:let me|i(?:['’]ll|\\s+will))\\s+${TEAM_PROGRESS_BASE_VERBS})\\b`,
-  'i'
-)
-
-// A provider can finish an acknowledgement bubble while its actual work is ongoing.
-export function isTeamProgressOnly(text: string, hasPayload = false): boolean {
-  const body = text.trim()
-  if (!body || hasPayload) return false
-  if (
-    /^[\p{Zs}\t]*\[(?:HANDOFF|TEAM_ACTION|PASS)\]/imu.test(body) ||
-    /^[\p{Zs}\t]*```(?:json[\p{Zs}\t]+)?botark-team\b/imu.test(body)
-  ) {
-    return false
-  }
-  if (checkpointMarker(body) === 'checkpoint' || /^\[TOOL\]|^status:/i.test(body)) return true
-  if (/^\[(?:FINAL|HANDOFF|NEEDS[ _-]?YOU|DECISION|ARTIFACT|QUESTION)\]/im.test(body)) return false
-  if (/^progress:/i.test(body)) return true
-  if (body.length > TEAM_PROGRESS_MAX_CHARS || TEAM_PROGRESS_REJECT_RE.test(body)) return false
-  return TEAM_PROGRESS_OPENING_RE.test(body)
-}
 
 function isBackgroundItemExpired(item: RoomBoardItem, now: number): boolean {
   return (item.expiresAt ?? item.updatedAt + BACKGROUND_ITEM_TTL_MS) <= now
@@ -619,7 +569,6 @@ export function appendSpontaneousBotMessage(
   const body = text.trim()
   const hasPayload = hasRoomPayload(payload)
   if (!body && !hasPayload) return
-  const progressOnly = isTeamProgressOnly(body, hasPayload)
   const state = useRooms.getState()
   const candidateRooms = state.rooms.filter((room) => {
     if (correlation?.roomId && room.id !== correlation.roomId) return false
@@ -630,7 +579,6 @@ export function appendSpontaneousBotMessage(
   for (const room of candidateRooms) {
     if (!room.board) continue
     for (const item of findBackgroundBoardItems(room.board, botId, correlation)) {
-      if (progressOnly) continue
       if (!correlation?.sessionId && !(correlation?.roomId && correlation.itemId && correlation.attemptId)) continue
       if (correlation.sessionId && !item.sessionId && !correlation.attemptId) continue
       backgroundMatches.push({ roomId: room.id, item })
@@ -700,7 +648,6 @@ export function appendSpontaneousBotMessage(
       }
       return { ...next, board: completed !== next.board && completed.checkpoint?.resumeRound !== undefined ? { ...completed, checkpoint: { ...completed.checkpoint, resumeTriggerId: post.id } } : completed }
     })
-    if (completionTarget?.roomId === room.id) void resumeSettledTeam(room.id)
   }
 }
 
@@ -845,11 +792,12 @@ function recordHandoff(roomId: string, post: RoomMessage, botId: string) {
 }
 
 export function stopRoom(id: string) {
+  const room = roomById(id)
+  if (room?.mode === 'team' && !room.coordinatorId) {
+    void freezeRoom(id, 'Stopped by user')
+    return
+  }
   for (const [key, entry] of pendingLateRoomReplies) if (entry.roomId === id) pendingLateRoomReplies.delete(key)
-  update(id, (r) => {
-    if (r.board?.resumeDispatch && runs.has(id)) return { ...r, board: { ...r.board, checkpoint: { kind: 'needs_user', at: Date.now(), reasons: ['Automatic continuation stopped; verify remote work before continuing.'] } } }
-    return r.board?.checkpoint?.resumeRound !== undefined ? { ...r, board: { ...r.board, checkpoint: { ...r.board.checkpoint, resumeRound: undefined } } } : r
-  })
   const run = runs.get(id)
   runs.delete(id)
   run?.controller.abort()
@@ -862,14 +810,6 @@ export function stopRoom(id: string) {
     liveReplies: { ...s.liveReplies, [id]: undefined },
     turnProgress: { ...s.turnProgress, [id]: undefined },
     roundLimitPauses: { ...s.roundLimitPauses, [id]: undefined }
-  }))
-}
-
-function setRoomActiveSpeakers(id: string, names: readonly string[]) {
-  const unique = [...new Set(names.filter(Boolean))]
-  useRooms.setState((s) => ({
-    activeSpeakers: { ...s.activeSpeakers, [id]: unique.length ? unique : undefined },
-    speakers: { ...s.speakers, [id]: unique.length ? unique.join(', ') : undefined }
   }))
 }
 
@@ -892,30 +832,121 @@ function removeRoomActiveSpeakerPatch(
   }
 }
 
-export function setRoomTaskLead(roomId: string, botId: string): void {
-  update(roomId, (r) => {
-    const member = r.members.find((m) => m.botId === botId)
-    if (!member) return r
-    const now = Date.now()
-    const leadHistory = recordLeadHistory(r.leadHistory, botId)
-    const board: RoomBoard = r.board
-      ? { ...r.board, leadBotId: botId, updatedAt: now }
-      : {
-          taskId: createId('task'),
-          brief: r.brief || r.title,
-          leadBotId: botId,
-          phase: 'executing',
-          wave: 1,
-          items: [],
-          decisions: [],
-          openQuestions: [],
-          updatedAt: now
+const lastAppliedTeamSeq = new Map<string, number>()
+
+export function applyTeamEngineState(engineState: TeamRoomState): void {
+  const prevSeq = lastAppliedTeamSeq.get(engineState.roomId) ?? -1
+  if (engineState.seq > 0 && engineState.seq < prevSeq) {
+    // Never overwrite a newer pushed engine state with an older IPC response
+    return
+  }
+  if (engineState.seq > 0) {
+    lastAppliedTeamSeq.set(engineState.roomId, engineState.seq)
+  }
+  const speakers = activeSpeakersFromTeamState(engineState)
+  useRooms.setState((s) => ({
+    rooms: s.rooms.map((r) =>
+      r.id === engineState.roomId
+        ? withRoomUnread(r, advanceRoomMemory(applyTeamEngineStateToCollabRoom(r, engineState)))
+        : r
+    ),
+    activeSpeakers: { ...s.activeSpeakers, [engineState.roomId]: speakers.length ? speakers : undefined },
+    speakers: { ...s.speakers, [engineState.roomId]: speakers.length ? speakers.join(', ') : undefined },
+    ...(engineState.frozen ? { liveReplies: { ...s.liveReplies, [engineState.roomId]: undefined } } : {})
+  }))
+}
+
+export function resetTeamEngineViewSeqForTests(): void {
+  lastAppliedTeamSeq.clear()
+}
+
+/**
+ * Connects the renderer roomStore view to the main-process TeamEngine over IPC:
+ * - Hydrates existing team room states on startup / renderer reload
+ * - Subscribes to engine state updates
+ * - Executes / cancels adapter turns requested by the main-process engine
+ */
+export function startTeamEngineBridge(): () => void {
+  const bridge = getTeamBridge()
+  if (!bridge) return () => undefined
+
+  const unsubs: Array<() => void> = []
+  unsubs.push(bridge.onStateChanged((state) => applyTeamEngineState(state)))
+  unsubs.push(
+    bridge.onExecuteTurn((cmd) => {
+      void executeRendererTeamTurn(
+        cmd,
+        (ev) => bridge.reportAdapterEvent(ev),
+        (roomId, liveReply) => {
+          useRooms.setState((s) => ({
+            liveReplies: { ...s.liveReplies, [roomId]: liveReply }
+          }))
         }
-    return { ...r, board, leadHistory }
+      )
+    })
+  )
+  unsubs.push(bridge.onCancelTurn((cmd) => cancelRendererTeamTurn(cmd)))
+
+  void bridge
+    .listStates()
+    .then((states) => {
+      for (const state of states) applyTeamEngineState(state)
+    })
+    .catch(() => undefined)
+
+  return () => {
+    for (const unsub of unsubs) unsub()
+  }
+}
+
+async function ensureTeamRosterSynced(room: CollabRoom): Promise<boolean> {
+  const bridge = getTeamBridge()
+  if (!bridge) return false
+  await bridge.syncRoster(room.id, toTeamMemberInfo(room.members), room.brief || undefined)
+  return true
+}
+
+/**
+ * Freeze Room: one intent that stops new dispatches, cancels in-flight work where
+ * the adapter supports cancel, bumps epoch, and voids pending approvals.
+ */
+export async function freezeRoom(roomId: string, reason = 'Frozen by user'): Promise<void> {
+  const bridge = getTeamBridge()
+  if (bridge) {
+    const next = await bridge.sendIntent({ type: 'freeze_room', roomId, reason })
+    applyTeamEngineState(next)
+    return
+  }
+  update(roomId, (r) => {
+    if (!r.board) return r
+    const { pendingApproval: _voided, ...rest } = r.board
+    return {
+      ...r,
+      board: {
+        ...rest,
+        frozen: true,
+        frozenReason: reason,
+        checkpoint: { kind: 'checkpoint', at: Date.now(), reasons: [reason] },
+        updatedAt: Date.now()
+      }
+    }
   })
+  useRooms.setState((s) => ({
+    speakers: { ...s.speakers, [roomId]: undefined },
+    activeSpeakers: { ...s.activeSpeakers, [roomId]: undefined },
+    liveReplies: { ...s.liveReplies, [roomId]: undefined }
+  }))
 }
 
 export function markRoomGoalDone(roomId: string): void {
+  const bridge = getTeamBridge()
+  if (bridge) {
+    void bridge
+      .sendIntent({ type: 'mark_done', roomId, reason: 'Marked done by user' })
+      .then((next) => applyTeamEngineState(next))
+      .catch(() => undefined)
+    return
+  }
   update(roomId, (r) => {
     if (!r.board) return r
     const { checkpoint: _cleared, pendingApproval: _clearedApproval, ...rest } = r.board
@@ -931,346 +962,64 @@ export function markRoomGoalDone(roomId: string): void {
 }
 
 export async function continueRoomGoal(roomId: string): Promise<void> {
-  if (runs.has(roomId)) return
   const room = roomById(roomId)
-  if (!room || room.mode !== 'team' || room.coordinatorId || !room.board) return
-  const lead = room.board.leadBotId
-    ? room.members.find((m) => m.botId === room.board!.leadBotId)
-    : undefined
-  if (!lead) return
-  update(roomId, (r) => {
-    if (!r.board) return r
-    const { checkpoint: _cleared, pendingApproval: _clearedApproval, ...rest } = r.board
-    return {
-      ...r,
-      board: {
-        ...rest,
-        phase: r.board.phase === 'done' ? 'executing' : r.board.phase,
-        updatedAt: Date.now()
-      }
-    }
-  })
-  await submitBrief(roomId, 'Continue from checkpoint and finish with [FINAL].')
+  if (!room || room.mode !== 'team' || room.coordinatorId) return
+  const bridge = getTeamBridge()
+  if (!bridge) {
+    setError(roomId, 'Team engine unavailable')
+    return
+  }
+  await ensureTeamRosterSynced(room)
+  const next = await bridge.sendIntent({ type: 'continue_goal', roomId })
+  applyTeamEngineState(next)
 }
 
 export async function resolveRoomPendingApproval(
   id: string,
   decision: { approvalId: string; approved: boolean; option?: string; note?: string }
 ): Promise<boolean> {
-  if (runs.has(id)) return false
   const room = roomById(id)
-  const board = room?.board
-  const pending = board?.pendingApproval
-  if (!room || room.mode !== 'team' || room.coordinatorId || !board || !pending) return false
-  if (pending.id !== decision.approvalId || pending.taskId !== board.taskId) return false
-
-  const owner = room.members.find((m) => m.botId === pending.ownerBotId)
-  if (!owner || !isMemberHealthyForTeamWave(owner)) {
-    const notice: RoomMessage = {
-      id: createId('post'),
-      author: 'BotArk',
-      notice: true,
-      text: `Cannot apply decision: ${pending.ownerName} is offline or unavailable.`,
-      createdAt: Date.now()
-    }
-    update(id, (r) => ({ ...r, messages: [...r.messages, notice] }))
-    return false
-  }
-
-  const option = decision.option?.trim() || ''
-  const note = decision.note?.trim() || ''
-  const text = decision.approved
-    ? `Approved${option ? `: ${option}` : ''}${note ? ` — ${note}` : ''}`
-    : `Denied${note ? ` — ${note}` : ''}`
-  const now = Date.now()
-  const userMessage: RoomMessage = {
-    id: createId('post'),
-    author: 'User',
-    text,
-    createdAt: now
-  }
-  const nextWave = board.wave + 1
-  setError(id)
-  update(id, (r) => {
-    if (!r.board) return r
-    const {
-      pendingApproval: _clearedApproval,
-      checkpoint: _clearedCheckpoint,
-      resumeDispatch: _clearedResume,
-      ...rest
-    } = r.board
-    return advanceRoomMemory({
-      ...r,
-      finalId: undefined,
-      messages: [...r.messages, userMessage],
-      board: {
-        ...rest,
-        leadBotId: owner.botId,
-        phase: 'executing',
-        wave: nextWave,
-        openQuestions: [],
-        updatedAt: now
-      },
-      leadHistory: recordLeadHistory(r.leadHistory, owner.botId)
-    })
-  })
-
-  const run = createRoomRun(id, roomSlackDestination(room))
-  try {
-    await runTeamLeadLoop(id, run, {
-      initialLeadBotId: owner.botId,
-      initialTrigger: userMessage,
-      startWave: nextWave,
-      startRound: 0
-    })
-  } catch (e) {
-    if (!run.controller.signal.aborted) setError(id, e instanceof Error ? e.message : String(e))
-  } finally {
-    if (runs.get(id) === run) {
-      runs.delete(id)
-      emitRoomRun({ type: 'end', roomId: id })
-      useRooms.setState((s) => ({
-        speakers: { ...s.speakers, [id]: undefined },
-        activeSpeakers: { ...s.activeSpeakers, [id]: undefined },
-        liveReplies: { ...s.liveReplies, [id]: undefined },
-        turnProgress: { ...s.turnProgress, [id]: undefined }
-      }))
-    }
-    run.finish()
-    void resumeSettledTeam(id)
-  }
+  if (!room || room.mode !== 'team' || room.coordinatorId) return false
+  const bridge = getTeamBridge()
+  if (!bridge) return false
+  await ensureTeamRosterSynced(room)
+  const next = decision.approved
+    ? await bridge.sendIntent({
+        type: 'approve',
+        roomId: id,
+        approvalId: decision.approvalId,
+        ...(decision.option ? { option: decision.option } : {}),
+        ...(decision.note ? { note: decision.note } : {})
+      })
+    : await bridge.sendIntent({
+        type: 'deny',
+        roomId: id,
+        approvalId: decision.approvalId,
+        ...(decision.note ? { note: decision.note } : {})
+      })
+  applyTeamEngineState(next)
   return true
 }
 
 export async function retryRoomBoardMember(roomId: string, botId: string): Promise<boolean> {
-  if (runs.has(roomId)) return false
   const room = roomById(roomId)
-  const board = room?.board
-  if (!room || room.mode !== 'team' || room.coordinatorId || !board) return false
-  const member = room.members.find((m) => m.botId === botId)
-  if (!member || !isMemberHealthyForTeamWave(member)) {
-    const label = member?.name ?? botId
-    const reason = `Cannot retry ${label}: offline or unavailable.`
-    setError(roomId, reason)
-    const notice: RoomMessage = {
-      id: createId('post'),
-      author: 'BotArk',
-      notice: true,
-      text: reason,
-      createdAt: Date.now()
-    }
-    update(roomId, (r) => ({ ...r, messages: [...r.messages, notice] }))
-    return false
-  }
-
-  const now = Date.now()
-  const existingItem =
-    board.items.findLast((i) => i.ownerBotId === botId && (i.status === 'failed' || i.status === 'background')) ??
-    board.items.findLast((i) => i.ownerBotId === botId)
-  const nextWave = board.wave
-  const trigger: RoomMessage =
-    room.messages.findLast((m) => m.handoffBotIds?.includes(botId)) ??
-    room.messages.findLast((m) => !m.notice) ??
-    room.messages.at(-1) ?? {
-      id: board.taskId,
-      author: 'User',
-      text: board.brief || room.title,
-      createdAt: now
-    }
-
-  setError(roomId)
-  update(roomId, (r) => {
-    if (!r.board) return r
-    const { checkpoint: _clearedCheckpoint, ...rest } = r.board
-    const cleanedItems = existingItem
-      ? rest.items.filter((i) => !(i.ownerBotId === botId && i.status === 'background' && i.id !== existingItem.id))
-      : rest.items.filter((i) => !(i.ownerBotId === botId && i.status === 'background'))
-    return {
-      ...r,
-      board: upsertBoardItem(
-        {
-          ...rest,
-          items: cleanedItems,
-          phase: r.board.phase === 'done' ? 'executing' : r.board.phase,
-          updatedAt: now
-        },
-        {
-          ...(existingItem ? { itemId: existingItem.id } : {}),
-          ownerBotId: member.botId,
-          ownerName: member.name,
-          summary: 'Retrying task',
-          status: 'running',
-          wave: nextWave,
-          startedAt: now,
-          timedOut: false,
-          passed: false,
-          updatedAt: now
-        }
-      )
-    }
-  })
-
-  const run = createRoomRun(roomId, roomSlackDestination(room))
-  const { signal } = run.controller
-  let succeeded = false
-  try {
-    if (member.botId === board.leadBotId) {
-      await runTeamLeadLoop(roomId, run, {
-        initialLeadBotId: member.botId,
-        initialTrigger: trigger,
-        startWave: nextWave,
-        startRound: 0
-      })
-      succeeded = true
-    } else {
-      setRoomActiveSpeakers(roomId, [member.name])
-      useRooms.setState((s) => ({
-        turnProgress: { ...s.turnProgress, [roomId]: { turn: 1, limit: room.limit } }
-      }))
-      const outcome = await executeTeamMemberTurn(roomId, member, trigger, signal, {
-        isLeadTurn: false
-      })
-      signal.throwIfAborted()
-      if (outcome.ok) {
-        succeeded = true
-        const latest = roomById(roomId)
-        const latestBoard = latest?.board
-        const lead = latestBoard?.leadBotId
-          ? latest?.members.find((m) => m.botId === latestBoard.leadBotId)
-          : undefined
-        if (
-          latest &&
-          latestBoard &&
-          lead &&
-          lead.botId !== member.botId &&
-          isMemberHealthyForTeamWave(lead) &&
-          !hasLiveCurrentWaveBackground(latestBoard, Date.now())
-        ) {
-          await runTeamLeadLoop(roomId, run, {
-            initialLeadBotId: lead.botId,
-            initialTrigger: outcome.post,
-            startWave: latestBoard.wave,
-            startRound: 0
-          })
-        }
-      }
-    }
-  } catch (e) {
-    if (!signal.aborted) setError(roomId, e instanceof Error ? e.message : String(e))
-  } finally {
-    if (runs.get(roomId) === run) {
-      runs.delete(roomId)
-      emitRoomRun({ type: 'end', roomId })
-      useRooms.setState((s) => ({
-        speakers: { ...s.speakers, [roomId]: undefined },
-        activeSpeakers: { ...s.activeSpeakers, [roomId]: undefined },
-        liveReplies: { ...s.liveReplies, [roomId]: undefined },
-        turnProgress: { ...s.turnProgress, [roomId]: undefined }
-      }))
-    }
-    run.finish()
-    void resumeSettledTeam(roomId)
-  }
-  return succeeded
+  if (!room || room.mode !== 'team' || room.coordinatorId) return false
+  const bridge = getTeamBridge()
+  if (!bridge) return false
+  await ensureTeamRosterSynced(room)
+  const next = await bridge.sendIntent({ type: 'retry_peer', roomId, botId })
+  applyTeamEngineState(next)
+  return true
 }
 
 export async function skipRoomBoardMemberAndResume(roomId: string, botId: string): Promise<boolean> {
   const room = roomById(roomId)
-  const board = room?.board
-  if (!room || room.mode !== 'team' || room.coordinatorId || !board) return false
-  const hasTarget = board.items.some(
-    (item) =>
-      item.ownerBotId === botId &&
-      (item.status === 'background' || item.status === 'failed' || item.status === 'pending')
-  )
-  if (!hasTarget) return false
-
-  const now = Date.now()
-  const memberName =
-    room.members.find((m) => m.botId === botId)?.name ??
-    board.items.find((i) => i.ownerBotId === botId)?.ownerName ??
-    botId
-  const notice: RoomMessage = {
-    id: createId('post'),
-    author: 'BotArk',
-    notice: true,
-    text: `Skipped ${memberName} — continuing without them.`,
-    createdAt: now
-  }
-
-  update(roomId, (r) => {
-    if (!r.board) return r
-    const nextItems: RoomBoardItem[] = r.board.items.map((item) => {
-      if (
-        item.ownerBotId !== botId ||
-        (item.status !== 'background' && item.status !== 'failed' && item.status !== 'pending')
-      ) {
-        return item
-      }
-      const { timedOut: _t, expiresAt: _e, required: _r, ...rest } = item
-      return {
-        ...rest,
-        status: 'skipped' as const,
-        summary: 'Skipped by user',
-        updatedAt: now
-      }
-    })
-    return {
-      ...r,
-      messages: [...r.messages, notice],
-      board: {
-        ...r.board,
-        items: nextItems,
-        updatedAt: now
-      }
-    }
-  })
-
-  const latest = roomById(roomId)
-  const nextBoard = latest?.board
-  const lead = nextBoard?.leadBotId
-    ? latest?.members.find((m) => m.botId === nextBoard.leadBotId)
-    : undefined
-  if (
-    latest &&
-    nextBoard &&
-    !runs.has(roomId) &&
-    !hasLiveCurrentWaveBackground(nextBoard, Date.now()) &&
-    lead &&
-    lead.botId !== botId &&
-    isMemberHealthyForTeamWave(lead) &&
-    nextBoard.phase !== 'done'
-  ) {
-    update(roomId, (r) => {
-      if (!r.board) return r
-      const { checkpoint: _clearedCheckpoint, ...rest } = r.board
-      return { ...r, board: { ...rest, updatedAt: Date.now() } }
-    })
-    const run = createRoomRun(roomId, roomSlackDestination(latest))
-    try {
-      await runTeamLeadLoop(roomId, run, {
-        initialLeadBotId: lead.botId,
-        initialTrigger: notice,
-        startWave: nextBoard.wave,
-        startRound: 0
-      })
-    } catch (e) {
-      if (!run.controller.signal.aborted) setError(roomId, e instanceof Error ? e.message : String(e))
-    } finally {
-      if (runs.get(roomId) === run) {
-        runs.delete(roomId)
-        emitRoomRun({ type: 'end', roomId })
-        useRooms.setState((s) => ({
-          speakers: { ...s.speakers, [roomId]: undefined },
-          activeSpeakers: { ...s.activeSpeakers, [roomId]: undefined },
-          liveReplies: { ...s.liveReplies, [roomId]: undefined },
-          turnProgress: { ...s.turnProgress, [roomId]: undefined }
-        }))
-      }
-      run.finish()
-      void resumeSettledTeam(roomId)
-    }
-  }
+  if (!room || room.mode !== 'team' || room.coordinatorId) return false
+  const bridge = getTeamBridge()
+  if (!bridge) return false
+  await ensureTeamRosterSynced(room)
+  const next = await bridge.sendIntent({ type: 'skip_peer', roomId, botId })
+  applyTeamEngineState(next)
   return true
 }
 
@@ -2087,22 +1836,7 @@ async function memberReply(
     const finalBubble = (member.platform === 'grok' || member.platform === 'meta-muse') &&
       cleanedTail && cleanedTail !== reply.text && isFinal(cleanedTail) && !/^\[FINAL\](?:\s|$)/i.test(reply.text.trimStart()) ? cleanedTail : undefined
     const sessionRotated = Boolean(requestedSessionId && finalSessionId && finalSessionId !== requestedSessionId)
-    const hasRichPayload = Boolean(reply.media.length || reply.widgets.length || reply.richWidgets.length)
-    const tailText = cleanedTail ?? reply.text
-    const hasExplicitDispatch =
-      /^[\p{Zs}\t]*\[(?:HANDOFF|TEAM_ACTION)\]/imu.test(tailText) ||
-      /^[\p{Zs}\t]*```(?:json[\p{Zs}\t]+)?botark-team\b/imu.test(tailText)
-    let progressOnly: boolean
-    if (lastBubble?.turnLifecycle === 'interim') {
-      progressOnly = true
-    } else if (lastBubble?.turnLifecycle === 'completed' && member.platform !== 'grok') {
-      progressOnly =
-        !hasExplicitDispatch &&
-        !hasRichPayload &&
-        (checkpointMarker(tailText) === 'checkpoint' || /^[\p{Zs}\t]*(?:progress|status):/iu.test(tailText))
-    } else {
-      progressOnly = isTeamProgressOnly(tailText, hasRichPayload)
-    }
+    const progressOnly = lastBubble?.turnLifecycle === 'interim'
     return { ...reply, finalBubble, progressOnly, sessionId: finalSessionId, hermesSessionKey, sessionRotated }
   }
   const hermesSessionKey = member.platform === 'hermes'
@@ -2251,14 +1985,6 @@ async function memberReply(
     if (dispatched) {
       const completed = buildReply(sessionId)
       if (completed) {
-        if (room.mode === 'team' && !room.coordinatorId &&
-            (completed.progressOnly || error instanceof SendTimeoutError)) {
-          if (completed.sessionId) update(room.id, (r) => ({ ...r, members: r.members.map((m) => m.botId === member.botId ? { ...m, sessionId: completed.sessionId } : m) }))
-          // A timeout cannot tell whether a partial bubble is the turn's last reply.
-          // Keep the accepted remote action alive and wait for the correlated result.
-          throw new RoomTurnError(SEND_TIMEOUT_TEXT, true)
-        }
-        if (error instanceof SendTimeoutError && checkpointMarker(completed.text) === 'checkpoint') throw new RoomTurnError(SEND_TIMEOUT_TEXT, true)
         if (error instanceof SendTimeoutError) cancel()
         pendingLateRoomReplies.delete(conversationId)
         return completed
@@ -2726,1224 +2452,6 @@ async function runRoomLoop(
   }
 }
 
-const REVIEW_WAVE_RE = /\b(?:review|critique|audit|verify|check|inspect)\b|审阅|评审|复核|核实|挑刺/iu
-
-function isMemberHealthyForTeamWave(member: RoomMember): boolean {
-  if (activeAccounts.has(turnLockKey(member)) || isAccountBusyInStore(member.accountId)) return false
-  const state = useBotStore.getState()
-  const bot = state.bots.find((b) => b.id === member.botId && b.accountIds.includes(member.accountId))
-  const adapter = adapterRegistry.get(member.platform)
-  if (!bot || !adapter) return false
-  const account = state.accounts[member.accountId]
-  if (account?.pending) return false
-  const adapterStatus = adapter.getStatus(member.accountId)
-  const storeStatus = account?.status
-  if (adapterStatus === 'busy' || storeStatus === 'busy') return false
-  if (adapterStatus === 'offline' || adapterStatus === 'error') return false
-  if (storeStatus === 'offline' || storeStatus === 'error') return false
-  return (
-    adapterStatus === 'online' ||
-    adapterStatus === 'attention' ||
-    storeStatus === 'online' ||
-    storeStatus === 'attention'
-  )
-}
-
-type TeamTurnOutcome =
-  | {
-      ok: true
-      member: RoomMember
-      post: RoomMessage
-      classified: ReturnType<typeof classifyRoomReply>
-      reply: Awaited<ReturnType<typeof memberReply>>
-    }
-  | { ok: false; member: RoomMember; kind: 'background'; delivered: true }
-  | { ok: false; member: RoomMember; kind: 'failed'; delivered: false; error: string }
-  | { ok: false; member: RoomMember; kind: 'superseded' }
-
-async function executeTeamMemberTurn(
-  id: string,
-  member: RoomMember,
-  trigger: RoomMessage,
-  signal: AbortSignal,
-  opts: {
-    isLeadTurn: boolean
-    waveStartCursor?: number
-    timeouts?: RoomRunTimeouts
-  }
-): Promise<TeamTurnOutcome> {
-  const pendingKey = JSON.stringify([id, turnLockKey(member)])
-  const postId = createId('post')
-  const turnStartedAt = Date.now()
-  let pending: ReturnType<typeof memberReply> | undefined
-  let reply: Awaited<ReturnType<typeof memberReply>>
-
-  try {
-    const previous = pendingTurns.get(pendingKey)
-    if (previous) {
-      const settled = await waitForPreviousTurn(
-        previous,
-        signal,
-        opts.timeouts?.predecessorGraceMs ?? ROOM_PREDECESSOR_GRACE_MS
-      )
-      if (!settled) {
-        throw new RoomTurnError(`@${member.name} 上一轮仍未结束，请停止后重试`, false)
-      }
-    }
-    signal.throwIfAborted()
-    const active = roomById(id)
-    if (!active) return { ok: false, member, kind: 'superseded' }
-    const currentMember = active.members.find((m) => m.botId === member.botId)
-    if (!currentMember) return { ok: false, member, kind: 'superseded' }
-
-    emitRoomRun({ type: 'phase', roomId: id, phase: 'streaming', botId: currentMember.botId })
-    pending = memberReply(active, currentMember, trigger, postId, signal, {
-      prepMs: opts.timeouts?.prepMs ?? ROOM_PREP_TIMEOUT_MS,
-      turnMs: opts.timeouts?.turnMs ?? ROOM_TURN_TIMEOUT_MS
-    })
-    pendingTurns.set(pendingKey, pending)
-    reply = await pending
-  } catch (error) {
-    if (signal.aborted) signal.throwIfAborted()
-    if (isSupersededTurnError(error)) {
-      useRooms.setState((s) => ({
-        ...removeRoomActiveSpeakerPatch(s, id, member.name),
-        liveReplies: s.liveReplies[id]?.authorBotId === member.botId
-          ? { ...s.liveReplies, [id]: undefined }
-          : s.liveReplies
-      }))
-      return { ok: false, member, kind: 'superseded' }
-    }
-    const detail = error instanceof Error ? error.message : String(error)
-    const delivered = error instanceof RoomTurnError && error.delivered
-    if (delivered) {
-      // Slow cloud agent received the message but timed out waiting for a reply:
-      // isolate as 'background' without failing siblings or pausing outboxes.
-      const now = Date.now()
-      useRooms.setState((s) => ({
-        rooms: s.rooms.map((r) => {
-          if (r.id !== id || !r.board) return r
-          const sessionId = r.members.find((m) => m.botId === member.botId)?.sessionId
-          const parked = upsertBoardItem(r.board, {
-            ownerBotId: member.botId,
-            ownerName: member.name,
-            summary: 'Working in background (delivered, awaiting reply)',
-            status: 'background',
-            taskId: r.board.taskId,
-            wave: r.board.wave,
-            startedAt: turnStartedAt,
-            expiresAt: now + BACKGROUND_ITEM_TTL_MS,
-            ...(sessionId ? { sessionId } : {}),
-            updatedAt: now
-          })
-          return {
-            ...r,
-            board: sessionId
-              ? {
-                  ...parked,
-                  items: parked.items.map((item) =>
-                    item.ownerBotId === member.botId && item.status === 'background'
-                      ? { ...item, sessionId, wave: item.wave ?? r.board!.wave, startedAt: item.startedAt ?? turnStartedAt, expiresAt: item.expiresAt ?? now + BACKGROUND_ITEM_TTL_MS }
-                      : item
-                  )
-                }
-              : parked
-          }
-        }),
-        ...removeRoomActiveSpeakerPatch(s, id, member.name),
-        liveReplies: s.liveReplies[id]?.authorBotId === member.botId
-          ? { ...s.liveReplies, [id]: undefined }
-          : s.liveReplies
-      }))
-      for (const [key, entry] of pendingLateRoomReplies) {
-        if (entry.roomId !== id || entry.botId !== member.botId) continue
-        pendingLateRoomReplies.delete(key)
-        if (entry.taskId !== roomById(id)?.board?.taskId || !entry.reply) continue
-        const { sessionId, text, refId, payload } = entry.reply
-        if (isTeamProgressOnly(text, hasRoomPayload(payload))) continue
-        forwardCorrelatedRoomReply(entry.accountId, sessionId, text, refId, undefined, payload)
-      }
-      return { ok: false, member, kind: 'background', delivered: true }
-    }
-
-    for (const [key, entry] of pendingLateRoomReplies) if (entry.roomId === id && entry.botId === member.botId) pendingLateRoomReplies.delete(key)
-    // Failure isolation: mark ONLY this peer failed and append a compact notice without aborting siblings.
-    const notice: RoomMessage = {
-      id: createId('post'),
-      author: 'BotArk',
-      notice: true,
-      text: roomFailureNotice(member.name, false),
-      createdAt: Date.now()
-    }
-    useRooms.setState((s) => ({
-      rooms: s.rooms.map((r) => {
-        if (r.id !== id) return r
-        return {
-          ...r,
-          messages: [...r.messages, notice],
-          ...(r.board
-            ? {
-                board: upsertBoardItem(r.board, {
-                  ownerBotId: member.botId,
-                  ownerName: member.name,
-                  summary: detail || 'Failed',
-                  status: 'failed'
-                })
-              }
-            : {})
-        }
-      }),
-      ...removeRoomActiveSpeakerPatch(s, id, member.name),
-      liveReplies: s.liveReplies[id]?.authorBotId === member.botId
-        ? { ...s.liveReplies, [id]: undefined }
-        : s.liveReplies
-    }))
-    return { ok: false, member, kind: 'failed', delivered: false, error: detail }
-  } finally {
-    if (pending && pendingTurns.get(pendingKey) === pending) pendingTurns.delete(pendingKey)
-  }
-
-  signal.throwIfAborted()
-  const latest = roomById(id)
-  if (!latest) return { ok: false, member, kind: 'superseded' }
-
-  const finalBubble =
-    reply.finalBubble && reply.text.endsWith(reply.finalBubble) ? reply.finalBubble : undefined
-  const hasRichPayload = reply.media.length > 0 || reply.richWidgets.length > 0 || reply.widgets.length > 0
-  const classified = classifyRoomReply(
-    finalBubble ?? reply.text,
-    member.botId,
-    latest.members,
-    latest,
-    hasRichPayload
-  )
-  // A terminal marker is a request to close the goal, not proof that work is complete.
-  const isTeamRoom = !latest.coordinatorId && latest.mode === 'team'
-  const requestedFinal = opts.isLeadTurn && classified.kind === 'final'
-  const finalGate =
-    requestedFinal && isTeamRoom && latest.board
-      ? await (async () => {
-          const board = latest.board!
-          const finalText = stripFinalPrefix(classified.text)
-          const open = await fetchOpenDispatchWork({ roomId: latest.id, taskId: board.taskId, memberNames: latest.members.map((m) => m.name) })
-          return evaluateFinalGate(board, member.botId, finalText, {
-            waitingOnUser: open.waitingOnUser,
-            inFlight: open.inFlight,
-            connectorUnavailable: !open.available,
-            hasRecordedEvidence: hasRecordedTaskEvidence(latest.id, board, finalText)
-          })
-        })()
-      : undefined
-  signal.throwIfAborted()
-  const done = requestedFinal && (!finalGate || finalGate.ok)
-  if (requestedFinal && !done && classified.kind === 'final') {
-    Object.assign(classified, { kind: 'post', text: (finalGate?.kind === 'needs_user' ? '[NEEDS YOU]\n' : '[CHECKPOINT]\n') + stripFinalPrefix(classified.text), botIds: [] })
-  }
-  const structuredNeedsUser = classified.kind === 'post' ? classified.needsUser : undefined
-  const rawDirectives =
-    !done && opts.isLeadTurn && isTeamRoom && !structuredNeedsUser
-      ? parseTeamControlDirectives(finalBubble ?? reply.text, latest.members)
-      : undefined
-  const explicitCheckpoint =
-    finalGate && !finalGate.ok
-      ? finalGate.kind
-      : !done && opts.isLeadTurn && isTeamRoom
-        ? structuredNeedsUser
-          ? 'needs_user'
-          : checkpointMarker(finalBubble ?? reply.text) ??
-            (rawDirectives?.structuredAction === 'checkpoint' ? 'checkpoint' : undefined)
-        : undefined
-  const toolRequest = classified.kind === 'tool'
-  const peerPassed = !opts.isLeadTurn && isTeamRoom && classified.kind === 'post' && classified.passed === true
-  const passSummary = peerPassed
-    ? classified.passReason
-      ? `Passed: ${classified.passReason}`
-      : 'Passed (no relevant access/delta)'
-    : undefined
-  const targets = classified.kind === 'post' ? classified.botIds : []
-  const hasHandoffTargets = targets.some((bid) => bid !== member.botId && latest.members.some((m) => m.botId === bid))
-  let postText = finalBubble
-    ? [
-        done ? '[FINAL]' : '',
-        reply.text.slice(0, -finalBubble.length).trimEnd(),
-        done ? stripFinalPrefix(classified.text) : classified.text
-      ]
-        .filter(Boolean)
-        .join('\n\n')
-    : classified.text
-  if (peerPassed && passSummary) {
-    const withoutPassLine = postText
-      .split(/\r?\n/)
-      .filter((line) => !/^[\p{Zs}\t]*\[PASS\](?:[\p{Zs}\t:：—–-]+.*)?$/iu.test(line))
-      .join('\n')
-      .trim()
-    if (!withoutPassLine) postText = passSummary
-  } else if (!postText.trim() && structuredNeedsUser?.question) {
-    postText = structuredNeedsUser.question
-  }
-
-  const post: RoomMessage = {
-    id: postId,
-    author: member.name,
-    authorBotId: member.botId,
-    ...(done ? { final: true } : {}),
-    ...(toolRequest || (hasRichPayload && !stripFinalPrefix(postText).trim())
-      ? { localOnly: true }
-      : {}),
-    ...(reply.media.length ? { media: reply.media } : {}),
-    ...(reply.mediaSource ? { mediaSource: reply.mediaSource } : {}),
-    ...(reply.richWidgets.length ? { richWidgets: reply.richWidgets } : {}),
-    ...(reply.widgets.length ? { widgets: reply.widgets } : {}),
-    ...(reply.tools.length ? { tools: reply.tools } : {}),
-    text: postText,
-    createdAt: Date.now()
-  }
-  const appendPost = Boolean(post.text || post.media?.length || post.richWidgets?.length || post.widgets?.length || targets.length)
-  const hasSession = Boolean(reply.sessionId || reply.hermesSessionKey)
-
-  // Atomic merge via setState updater so concurrent wave replies never clobber sibling updates.
-  useRooms.setState((s) => ({
-    rooms: s.rooms.map((r) => {
-      if (r.id !== id) return r
-      const nextMessages = appendPost ? [...r.messages, post] : r.messages
-      const cursor = reply.sessionRotated
-        ? 0
-        : hasSession
-          ? (opts.waveStartCursor ?? nextMessages.length)
-          : 0
-      const briefKey = hasSession && !reply.sessionRotated ? roomBriefKey(r) : undefined
-      const members = r.members.map((m) =>
-        m.botId === member.botId
-          ? {
-              ...m,
-              cursor,
-              briefKey,
-              sessionId: reply.sessionId,
-              hermesSessionKey: reply.hermesSessionKey
-            }
-          : m
-      )
-      let board = r.board
-      if (board) {
-        if (peerPassed && passSummary) {
-          board = upsertBoardItem(board, {
-            ownerBotId: member.botId,
-            ownerName: member.name,
-            summary: passSummary,
-            status: 'skipped',
-            passed: true,
-            required: false,
-            updatedAt: Date.now()
-          })
-        } else {
-          board = applyReplyUpdatesToBoard(board, member.botId, member.name, post.text, 'done')
-        }
-        if (done) {
-          const {
-            checkpoint: _closed,
-            pendingApproval: _closedApproval,
-            verificationNotes: _prevNotes,
-            ...rest
-          } = board
-          const verificationNotes = finalGate && !finalGate.ok && finalGate.reasons.length > 0
-            ? finalGate.reasons
-            : undefined
-          board = {
-            ...rest,
-            phase: 'done',
-            ...(verificationNotes ? { verificationNotes } : {}),
-            updatedAt: Date.now()
-          }
-        } else if (explicitCheckpoint === 'needs_user' || (explicitCheckpoint === 'checkpoint' && !hasHandoffTargets)) {
-          const { verificationNotes: _prevNotes, pendingApproval: _prevApproval, ...rest } = board
-          const now = Date.now()
-          const open = board.items
-            .filter((i) => i.ownerBotId !== member.botId && (i.status === 'running' || i.status === 'background' || i.status === 'pending' || i.status === 'failed'))
-            .map((i) => `${i.ownerName}: ${i.status}`)
-          const extraReasons = [
-            ...(structuredNeedsUser?.question ? [structuredNeedsUser.question] : []),
-            ...(rawDirectives?.checkpointReason ? [rawDirectives.checkpointReason] : [])
-          ]
-          const baseReasons = finalGate && !finalGate.ok
-            ? finalGate.reasons
-            : explicitCheckpoint === 'needs_user' && board.openQuestions.length > 0
-              ? [...open, ...board.openQuestions]
-              : open
-          const reasons = [...new Set([...baseReasons, ...extraReasons])]
-          const pendingApproval: RoomBoardPendingApproval | undefined =
-            explicitCheckpoint === 'needs_user'
-              ? {
-                  id: createId('appr'),
-                  taskId: board.taskId,
-                  ownerBotId: member.botId,
-                  ownerName: member.name,
-                  summary:
-                    structuredNeedsUser?.question ||
-                    reasons[0] ||
-                    summarizeReplyForBoard(post.text, 'Waiting for your decision'),
-                  ...(structuredNeedsUser?.actionLabel ? { actionLabel: structuredNeedsUser.actionLabel } : {}),
-                  ...(structuredNeedsUser?.options?.length ? { options: structuredNeedsUser.options } : {}),
-                  createdAt: now
-                }
-              : undefined
-          board = {
-            ...rest,
-            checkpoint: { kind: explicitCheckpoint, at: now, reasons },
-            ...(pendingApproval ? { pendingApproval } : {}),
-            updatedAt: now
-          }
-        } else if (opts.isLeadTurn && (board.checkpoint || board.pendingApproval)) {
-          const { checkpoint: _cleared, pendingApproval: _clearedApproval, ...rest } = board
-          board = { ...rest, updatedAt: Date.now() }
-        }
-        recordReplyArtifacts({ roomId: r.id, taskId: board.taskId, botId: member.botId, botName: member.name, text: post.text })
-      }
-      return withRoomUnread(
-        r,
-        advanceRoomMemory({
-          ...r,
-          ...(done ? { finalId: post.id } : opts.isLeadTurn ? { finalId: undefined } : {}),
-          messages: nextMessages,
-          members,
-          ...(board ? { board } : {})
-        })
-      )
-    }),
-    ...removeRoomActiveSpeakerPatch(s, id, member.name),
-    liveReplies: s.liveReplies[id]?.authorBotId === member.botId
-      ? { ...s.liveReplies, [id]: undefined }
-      : s.liveReplies
-  }))
-
-  return { ok: true, member, post, classified, reply }
-}
-
-function parkTeamContinuation(id: string, round: number): void {
-  update(id, (r) => r.board && r.board.phase !== 'done' && r.board.checkpoint?.kind !== 'needs_user'
-    ? { ...r, board: { ...r.board, checkpoint: { kind: 'checkpoint', at: Date.now(),
-      reasons: r.board.checkpoint?.reasons ?? ['Waiting for correlated background replies'], resumeRound: round } } }
-    : r)
-}
-
-/** Write a recovery intent before sending. On reload an ambiguous send is never blindly replayed. */
-async function resumeSettledTeam(id: string): Promise<void> {
-  if (runs.has(id) || useRooms.getState().roundLimitPauses[id]) return
-  const room = roomById(id)
-  const board = room?.board
-  const round = board?.checkpoint?.resumeRound
-  const lead = room?.members.find((m) => m.botId === board?.leadBotId)
-  const trigger = room?.messages.find((message) => message.id === board?.checkpoint?.resumeTriggerId) ?? room?.messages.at(-1)
-  if (!room || room.mode !== 'team' || room.coordinatorId || !board || !lead || !isMemberHealthyForTeamWave(lead) || !trigger || round === undefined || board.phase === 'done' ||
-      board.resumeDispatch || board.checkpoint?.kind !== 'checkpoint' ||
-      hasLiveCurrentWaveBackground(board, Date.now())) return
-  update(id, (r) => r.board ? { ...r, board: {
-    ...r.board, checkpoint: undefined, resumeDispatch: { taskId: board.taskId, triggerId: trigger.id, leadBotId: lead.botId, round }
-  } } : r)
-  if (!flushRoomPersistence()) {
-    update(id, (r) => r.board ? { ...r, board: { ...r.board, checkpoint: { kind: 'needs_user', at: Date.now(), reasons: ['Cannot save automatic continuation safely; no action dispatched. Check storage before continuing.'] } } } : r)
-    return
-  }
-  const run = createRoomRun(id, roomSlackDestination(room))
-  let settled = false
-  try {
-    await runTeamLeadLoop(id, run, { initialLeadBotId: lead.botId, initialTrigger: trigger, startWave: board.wave, startRound: round })
-    settled = true
-  } catch (e) {
-    if (!run.controller.signal.aborted) setError(id, e instanceof Error ? e.message : String(e))
-  } finally {
-    if (runs.get(id) === run) {
-      if (settled) update(id, (r) => r.board?.taskId === board.taskId ? { ...r, board: { ...r.board, resumeDispatch: undefined } } : r)
-      else update(id, (r) => r.board?.taskId === board.taskId ? { ...r, board: { ...r.board, checkpoint: { kind: 'needs_user', at: Date.now(), reasons: ['Automatic continuation interrupted; verify remote work before continuing.'] } } } : r)
-      flushRoomPersistence()
-      runs.delete(id)
-      emitRoomRun({ type: 'end', roomId: id })
-      setRoomActiveSpeakers(id, [])
-      useRooms.setState((st) => ({ turnProgress: { ...st.turnProgress, [id]: undefined }, liveReplies: { ...st.liveReplies, [id]: undefined } }))
-    }
-    run.finish()
-    void resumeSettledTeam(id)
-  }
-}
-
-async function runTeamLeadLoop(
-  id: string,
-  run: RoomRun,
-  options: {
-    initialLeadBotId: string
-    initialTrigger: RoomMessage
-    startWave: number
-    startRound: number
-    limitOverride?: number
-    timeouts?: RoomRunTimeouts
-  }
-): Promise<void> {
-  const { signal } = run.controller
-  const destination = run.slackDestination
-  const effectiveLimit = (room: CollabRoom) => options.limitOverride ?? room.limit
-  let waveCount = options.startWave
-  let roundStep = options.startRound
-  let currentTrigger = options.initialTrigger
-  let consecutiveAllSkipped = 0
-  let noHandoffRetry = false
-  let unresolvedRetry = false
-
-  const reapRoomBoard = (now = Date.now()): CollabRoom | undefined => {
-    const cur = roomById(id)
-    if (!cur?.board) return cur
-    const reaped = reapExpiredBackgroundItems(cur.board, now)
-    if (reaped !== cur.board) {
-      update(id, (r) => (r.board ? { ...r, board: reapExpiredBackgroundItems(r.board, now) } : r))
-      return roomById(id)
-    }
-    return cur
-  }
-
-  while (true) {
-    signal.throwIfAborted()
-    const current = reapRoomBoard()
-    if (!current) break
-    const activeLeadId = current.board?.leadBotId ?? options.initialLeadBotId
-    const lead = current.members.find((m) => m.botId === activeLeadId)
-    if (!lead) break
-
-    const limit = effectiveLimit(current)
-    if (roundStep >= limit) {
-      const mergedPause = mergeRoundLimitPause(id, {
-        limit,
-        pending: [{ botId: lead.botId, triggerId: currentTrigger.id }]
-      })
-      pauseRoomOutboxForRoundLimit(id)
-      setError(id, formatRoundLimitError(id, limit, mergedPause.pending))
-      break
-    }
-
-    roundStep++
-    useRooms.setState((s) => ({
-      turnProgress: { ...s.turnProgress, [id]: { turn: roundStep, limit } }
-    }))
-    setRoomActiveSpeakers(id, [lead.name])
-    update(id, (r) =>
-      r.board
-        ? {
-            ...r,
-            board: upsertBoardItem(r.board, {
-              ownerBotId: lead.botId,
-              ownerName: lead.name,
-              summary: 'Coordinating next step',
-              status: 'running'
-            })
-          }
-        : r
-    )
-
-    const outcome = await executeTeamMemberTurn(id, lead, currentTrigger, signal, {
-      isLeadTurn: true,
-      timeouts: options.timeouts
-    })
-
-    if (!outcome.ok) {
-      if (outcome.kind === 'failed') {
-        setError(id, `@${lead.name}：${outcome.error}`)
-      } else if (outcome.kind === 'background') {
-        parkTeamContinuation(id, roundStep)
-      }
-      break
-    }
-
-    const { post, classified } = outcome
-    if (classified.kind === 'final') break
-
-    if (classified.kind === 'tool') {
-      const latest = roomById(id)
-      if (!latest) break
-      let parsedTool: { name: string; args: Record<string, unknown> } | undefined
-      let parseError: unknown
-      try {
-        signal.throwIfAborted()
-        parsedTool = requestedTool(post.text)
-        if (!parsedTool) throw new Error('无效的工具请求')
-      } catch (error) {
-        signal.throwIfAborted()
-        parsedTool = undefined
-        parseError = error
-      }
-      if (!parsedTool) {
-        const executed = await executeWorkspaceTool(
-          id, latest, lead, undefined, {}, signal, destination, parseError ?? new Error('无效的工具请求')
-        )
-        currentTrigger = executed.result
-        continue
-      }
-      if (roundStep >= effectiveLimit(latest)) {
-        mergeRoundLimitPause(id, {
-          limit: effectiveLimit(latest),
-          pending: [],
-          pendingTool: { botId: lead.botId, name: parsedTool.name, args: parsedTool.args, postId: post.id }
-        })
-        pauseRoomOutboxForRoundLimit(id)
-        setError(id, `已达 ${effectiveLimit(latest)} 轮上限，工具 ${parsedTool.name} 尚未执行。`)
-        break
-      }
-      const executed = await executeWorkspaceTool(
-        id, latest, lead, parsedTool.name, parsedTool.args, signal, destination
-      )
-      currentTrigger = executed.result
-      continue
-    }
-
-    // Lead dispatched one or more peers for the next parallel wave.
-    const latest = reapRoomBoard()
-    if (!latest) break
-    if (latest.board?.checkpoint?.kind === 'needs_user') break
-    const targetIds = [...new Set(classified.botIds)].filter((bid) => bid !== lead.botId)
-    const targetMembers = targetIds
-      .map((bid) => latest.members.find((m) => m.botId === bid))
-      .filter((m): m is RoomMember => Boolean(m))
-    const unresolvedTargets = classified.unresolvedTargets?.length ? classified.unresolvedTargets : undefined
-
-    if (targetMembers.length === 0) {
-      if (unresolvedTargets?.length) {
-        const now = Date.now()
-        update(id, (r) =>
-          r.board
-            ? {
-                ...r,
-                board: {
-                  ...r.board,
-                  lastDispatch: {
-                    wave: r.board.wave,
-                    at: now,
-                    dispatched: [],
-                    skipped: [],
-                    unresolved: unresolvedTargets
-                  },
-                  updatedAt: now
-                }
-              }
-            : r
-        )
-        if (!unresolvedRetry) {
-          unresolvedRetry = true
-          const rosterGuide = latest.members
-            .filter((m) => m.botId !== lead.botId)
-            .map((m) => `@${m.name} = ${JSON.stringify(m.botId)}`)
-            .join(', ')
-          currentTrigger = {
-            ...post,
-            text: `${post.text}\n\nYour handoff target(s) could not be resolved: ${unresolvedTargets.join(', ')}. Retry now using valid roster bot IDs or names (${rosterGuide}), or deliver verified [FINAL] / [NEEDS YOU].`
-          }
-          continue
-        }
-        const reason = `Dispatch failed: unresolved targets ${unresolvedTargets.join(', ')}`
-        const notice: RoomMessage = {
-          id: createId('post'),
-          author: 'BotArk',
-          notice: true,
-          text: reason,
-          createdAt: now
-        }
-        update(id, (r) => ({
-          ...r,
-          messages: [...r.messages, notice],
-          ...(r.board
-            ? {
-                board: {
-                  ...r.board,
-                  checkpoint: { kind: 'checkpoint', at: now, reasons: [reason] },
-                  updatedAt: now
-                }
-              }
-            : {})
-        }))
-        break
-      }
-      if (hasLiveCurrentWaveBackground(latest.board, Date.now())) {
-        parkTeamContinuation(id, roundStep)
-        break
-      }
-      // A plain progress response or malformed dispatch is not a terminal outcome.
-      // Prompt once for an actionable continuation, then stop visibly rather than spin.
-      if (!noHandoffRetry && !latest.board?.checkpoint) {
-        noHandoffRetry = true
-        currentTrigger = { ...post, text: post.text + '\n\nContinue this goal now: dispatch required work, deliver verified [FINAL], or state [NEEDS YOU] if blocked on the user.' }
-        continue
-      }
-      update(id, (r) => r.board ? { ...r, board: { ...r.board, checkpoint: { kind: 'checkpoint', at: Date.now(), reasons: r.board.checkpoint?.reasons.length ? r.board.checkpoint.reasons : ['Lead returned no actionable next step'] } } } : r)
-      break
-    }
-    noHandoffRetry = false
-    unresolvedRetry = false
-
-    const latestLimit = effectiveLimit(latest)
-    if (roundStep >= latestLimit) {
-      const pending = targetMembers.map((m) => ({
-        botId: m.botId,
-        triggerId: post.id,
-        handoffId: post.id
-      }))
-      const mergedPause = mergeRoundLimitPause(id, { limit: latestLimit, pending })
-      pauseRoomOutboxForRoundLimit(id)
-      setError(id, formatRoundLimitError(id, latestLimit, mergedPause.pending))
-      break
-    }
-
-    for (const target of targetMembers) {
-      recordHandoff(id, post, target.botId)
-    }
-
-    const dispatchNow = Date.now()
-    const healthyTargets: RoomMember[] = []
-    const skippedTargets: RoomMember[] = []
-    const skippedReceipts: RoomBoardDispatchReceipt['skipped'] = []
-    const staleBgIdsToReplace = new Map<string, string>()
-
-    for (const target of targetMembers) {
-      const liveCurrentWaveBg = latest.board?.items.find(
-        (item) =>
-          item.status === 'background' &&
-          item.ownerBotId === target.botId &&
-          (item.taskId === undefined || item.taskId === latest.board?.taskId) &&
-          (item.wave === undefined || item.wave >= latest.board!.wave) &&
-          !isBackgroundItemExpired(item, dispatchNow)
-      )
-      if (liveCurrentWaveBg) {
-        skippedReceipts.push({
-          botId: target.botId,
-          name: target.name,
-          reason: 'already running in background'
-        })
-        continue
-      }
-      // If Lead explicitly dispatches a peer whose previous background item is from an earlier wave,
-      // clear/replace the stale item and dispatch that peer cleanly.
-      const staleBg = latest.board?.items.find(
-        (item) => item.status === 'background' && item.ownerBotId === target.botId
-      )
-      if (staleBg) staleBgIdsToReplace.set(target.botId, staleBg.id)
-
-      if (isMemberHealthyForTeamWave(target)) {
-        healthyTargets.push(target)
-      } else {
-        skippedTargets.push(target)
-        skippedReceipts.push({
-          botId: target.botId,
-          name: target.name,
-          reason: 'offline or busy'
-        })
-      }
-    }
-
-    waveCount++
-    roundStep++
-    const nextPhase: RoomBoardPhase = REVIEW_WAVE_RE.test(post.text) ? 'reviewing' : 'executing'
-    const dispatchReceipt: RoomBoardDispatchReceipt = {
-      wave: waveCount,
-      at: dispatchNow,
-      dispatched: healthyTargets.map((m) => ({ botId: m.botId, name: m.name })),
-      skipped: skippedReceipts,
-      ...(unresolvedTargets?.length ? { unresolved: unresolvedTargets } : {})
-    }
-    update(id, (r) => {
-      if (!r.board) return r
-      let board: RoomBoard = {
-        ...r.board,
-        wave: waveCount,
-        phase: nextPhase,
-        lastDispatch: dispatchReceipt,
-        updatedAt: dispatchNow
-      }
-      for (const skipped of skippedTargets) {
-        board = upsertBoardItem(board, {
-          ownerBotId: skipped.botId,
-          ownerName: skipped.name,
-          summary: 'Assigned, but offline — not done',
-          status: 'skipped',
-          required: true,
-          wave: waveCount,
-          updatedAt: dispatchNow
-        })
-      }
-      for (const target of healthyTargets) {
-        const replaceId = staleBgIdsToReplace.get(target.botId)
-        board = upsertBoardItem(board, {
-          ...(replaceId ? { itemId: replaceId } : {}),
-          ownerBotId: target.botId,
-          ownerName: target.name,
-          summary: nextPhase === 'reviewing' ? 'Peer critique wave' : 'Executing assigned task',
-          status: 'running',
-          wave: waveCount,
-          timedOut: false,
-          passed: false,
-          updatedAt: dispatchNow
-        })
-      }
-      return { ...r, board }
-    })
-
-    if (healthyTargets.length === 0) {
-      if (hasLiveCurrentWaveBackground(latest.board, dispatchNow)) {
-        parkTeamContinuation(id, roundStep)
-        break
-      }
-      if (classified.explicitHandoff) {
-        const skipSummary = skippedReceipts.map((s) => `${s.name} (${s.reason})`).join(', ')
-        const notice: RoomMessage = {
-          id: createId('post'),
-          author: 'BotArk',
-          notice: true,
-          text: skipSummary ? `No targets could be dispatched: ${skipSummary}` : 'No targets could be dispatched.',
-          createdAt: dispatchNow
-        }
-        update(id, (r) => ({ ...r, messages: [...r.messages, notice] }))
-      }
-      consecutiveAllSkipped++
-      if (consecutiveAllSkipped >= 2) break
-      currentTrigger = post
-      continue
-    }
-    consecutiveAllSkipped = 0
-
-    const preWaveCursor = roomById(id)?.messages.length ?? 0
-    useRooms.setState((s) => ({
-      turnProgress: { ...s.turnProgress, [id]: { turn: roundStep, limit: latestLimit } }
-    }))
-    setRoomActiveSpeakers(id, healthyTargets.map((m) => m.name))
-
-    // Run ALL dispatched peers concurrently and return control to the Elected Lead ONLY ONCE after all settle.
-    const settled = await Promise.allSettled(
-      healthyTargets.map((peer) =>
-        executeTeamMemberTurn(id, peer, post, signal, {
-          isLeadTurn: false,
-          waveStartCursor: preWaveCursor,
-          timeouts: options.timeouts
-        })
-      )
-    )
-    signal.throwIfAborted()
-
-    let lastReplyPost: RoomMessage | undefined
-    for (const res of settled) {
-      if (res.status === 'fulfilled' && res.value.ok) {
-        lastReplyPost = res.value.post
-      }
-    }
-    currentTrigger = lastReplyPost ?? post
-  }
-}
-
-async function runTeamModeBrief(
-  id: string,
-  run: RoomRun,
-  room: CollabRoom,
-  message: RoomMessage,
-  text: string,
-  timeouts?: RoomRunTimeouts,
-  onAccepted?: () => void,
-  routingMode: TeamRoutingMode = 'auto'
-): Promise<void> {
-  const { signal } = run.controller
-  const healthyMembers: RoomMember[] = []
-  const skippedMembers: RoomMember[] = []
-  for (const member of room.members) {
-    if (isMemberHealthyForTeamWave(member)) healthyMembers.push(member)
-    else skippedMembers.push(member)
-  }
-  if (healthyMembers.length === 0) {
-    setError(id, '当前没有在线可用的成员')
-    return
-  }
-
-  const healthyIds = new Set(healthyMembers.map((m) => m.botId))
-  const now = Date.now()
-  let initialBoard: RoomBoard = {
-    taskId: message.id,
-    brief: text,
-    phase: 'kickoff',
-    wave: 1,
-    items: skippedMembers.map((m) => ({
-      id: createId('item'),
-      ownerBotId: m.botId,
-      ownerName: m.name,
-      summary: 'Offline or unavailable — skipped',
-      status: 'skipped',
-      updatedAt: now
-    })),
-    decisions: [],
-    openQuestions: [],
-    updatedAt: now
-  }
-  const priorBoard = room.board ? reapExpiredBackgroundItems(room.board, now) : undefined
-  const liveClaims = carryOverClaims(priorBoard?.claims, now)
-  if (liveClaims.length) initialBoard = { ...initialBoard, claims: liveClaims }
-
-  const mentioned = mentions(text, room.members)
-  const mentionedHealthy = mentioned.filter((m) => healthyIds.has(m.botId))
-
-  // Short go-aheads and status questions on an ongoing task go to one member, not a full kickoff.
-  const trimmedText = text.trimStart()
-  const explicitNewTask = /^\s*\[(?:NEW TASK|NEW GOAL)\]/i.test(trimmedText)
-  const effectiveMode: TeamRoutingMode = explicitNewTask ? 'new_goal' : routingMode
-
-  const leadSegments = mentionedHealthy.length === 1 && mentioned.length === 1
-    ? splitMentionSegments(trimmedText, room.members)
-    : []
-  const directMentionPrefix =
-    leadSegments[0]?.member && leadSegments[0].member.botId === mentionedHealthy[0]?.botId
-      ? trimmedText.slice(leadSegments[0].text.length).replace(/^[\s,:，：]+/u, '')
-      : text
-  const recentMessages = room.messages.filter((m) => m.id !== message.id)
-
-  const preservePriorGoalOnInitialBoard = (board: RoomBoard): void => {
-    const keptItems = board.items.filter((item) => item.status !== 'skipped')
-    initialBoard = {
-      ...initialBoard,
-      items: [
-        ...keptItems,
-        ...initialBoard.items.filter(
-          (item) => !keptItems.some((k) => k.ownerBotId === item.ownerBotId && k.status === 'background')
-        )
-      ],
-      taskId: board.taskId,
-      brief: board.brief,
-      decisions: board.decisions,
-      openQuestions: board.openQuestions,
-      wave: board.wave + 1
-    }
-  }
-
-  let briefKind: ReturnType<typeof classifyTeamBrief>
-  let routed: RoomMember | undefined
-  let directLead: RoomMember | undefined
-  let preserveGoal = false
-  let forceTeamWave = false
-
-  if (effectiveMode === 'new_goal') {
-    briefKind = 'full'
-    directLead = mentioned.length === 1 && mentionedHealthy.length === 1 ? mentionedHealthy[0] : undefined
-  } else if (effectiveMode === 'team') {
-    briefKind = priorBoard ? 'followup' : 'full'
-    preserveGoal = Boolean(priorBoard)
-    forceTeamWave = true
-  } else if (effectiveMode === 'continue') {
-    if (!priorBoard) {
-      briefKind = 'full'
-      directLead = mentioned.length === 1 && mentionedHealthy.length === 1 ? mentionedHealthy[0] : undefined
-    } else {
-      briefKind = 'followup'
-      preserveGoal = true
-      const approvalOwnerId = priorBoard.pendingApproval?.ownerBotId
-      if (approvalOwnerId) {
-        const approvalOwner = healthyMembers.find((m) => m.botId === approvalOwnerId)
-        if (!approvalOwner || (mentioned.length > 0 && !mentioned.some((m) => m.botId === approvalOwnerId))) {
-          update(id, (r) => ({
-            ...r,
-            board: {
-              ...priorBoard,
-              checkpoint: {
-                kind: 'needs_user',
-                at: Date.now(),
-                reasons: ['The agent owning the proposed action is unavailable; no action was dispatched.']
-              }
-            }
-          }))
-          return
-        }
-        directLead = approvalOwner
-        routed = approvalOwner
-      } else if (mentioned.length === 1 && mentionedHealthy.length === 1) {
-        directLead = mentionedHealthy[0]
-      } else {
-        const leadCandidate = priorBoard.leadBotId
-          ? healthyMembers.find((m) => m.botId === priorBoard.leadBotId)
-          : undefined
-        directLead =
-          leadCandidate ??
-          pickRoutedResponder(
-            'followup',
-            healthyMembers,
-            priorBoard,
-            recentMessages,
-            capabilityEvidence(priorBoard, safeListRoomArtifacts(room.id)),
-            text
-          )
-        routed = directLead
-      }
-    }
-  } else {
-    briefKind = classifyTeamBrief(directMentionPrefix, priorBoard, recentMessages)
-    // A status question is not consent to a pending operation. Keep the human
-    // checkpoint intact rather than starting another turn that might replay it.
-    if (
-      (priorBoard?.checkpoint?.kind === 'needs_user' || priorBoard?.pendingApproval) &&
-      (briefKind === 'quick' || (priorBoard?.resumeDispatch && briefKind === 'followup'))
-    ) {
-      const notice: RoomMessage = {
-        id: createId('post'),
-        author: 'BotArk',
-        notice: true,
-        text:
-          'Waiting for your decision: ' +
-          (priorBoard.checkpoint?.reasons.join('; ') ||
-            priorBoard.pendingApproval?.summary ||
-            'The previous action still needs your approval.'),
-        createdAt: Date.now()
-      }
-      update(id, (r) => ({ ...r, messages: [...r.messages, notice], board: priorBoard }))
-      return
-    }
-
-    // Strict owner routing while a scoped pendingApproval is open.
-    if (priorBoard?.pendingApproval && (briefKind === 'continue' || briefKind === 'followup')) {
-      const approvalOwnerId = priorBoard.pendingApproval.ownerBotId
-      const approvalOwner = healthyMembers.find((m) => m.botId === approvalOwnerId)
-      if (
-        !approvalOwner ||
-        (briefKind === 'continue' && mentioned.length > 0 && !mentioned.some((m) => m.botId === approvalOwnerId))
-      ) {
-        update(id, (r) => ({
-          ...r,
-          board: {
-            ...priorBoard,
-            checkpoint: {
-              kind: 'needs_user',
-              at: Date.now(),
-              reasons: ['The agent owning the proposed action is unavailable; no action was dispatched.']
-            }
-          }
-        }))
-        return
-      }
-      directLead = approvalOwner
-      routed = approvalOwner
-      preserveGoal = true
-    } else {
-      routed =
-        briefKind === 'full'
-          ? undefined
-          : pickRoutedResponder(
-              briefKind,
-              healthyMembers,
-              priorBoard,
-              recentMessages,
-              capabilityEvidence(priorBoard, safeListRoomArtifacts(room.id)),
-              text
-            )
-
-      // Case A: User explicitly @mentions exactly one healthy member, or a routed follow-up -> one Lead.
-      directLead =
-        briefKind === 'continue' && priorBoard?.leadBotId
-          ? routed
-          : mentioned.length === 1 && mentionedHealthy.length === 1
-            ? mentionedHealthy[0]
-            : routed
-      // An unavailable owner cannot implicitly transfer an approval to another agent.
-      if (
-        briefKind === 'continue' &&
-        priorBoard?.leadBotId &&
-        (!directLead || (mentioned.length > 0 && !mentioned.some((member) => member.botId === priorBoard.leadBotId)))
-      ) {
-        update(id, (r) => ({
-          ...r,
-          board: {
-            ...priorBoard,
-            checkpoint: {
-              kind: 'needs_user',
-              at: Date.now(),
-              reasons: ['The agent owning the proposed action is unavailable; no action was dispatched.']
-            }
-          }
-        }))
-        return
-      }
-      preserveGoal = briefKind !== 'full' && Boolean(priorBoard)
-    }
-  }
-
-  if (directLead && !forceTeamWave) {
-    const lead = directLead
-    if (preserveGoal && priorBoard?.items.some((item) => item.ownerBotId === lead.botId && item.status === 'background')) {
-      update(id, (r) => ({
-        ...r,
-        board: {
-          ...priorBoard,
-          leadBotId: lead.botId,
-          checkpoint:
-            priorBoard.checkpoint?.kind === 'needs_user' && briefKind !== 'continue'
-              ? priorBoard.checkpoint
-              : {
-                  kind: 'checkpoint',
-                  at: Date.now(),
-                  reasons: ['The lead is still working; your follow-up will be included when it returns.'],
-                  resumeRound: 0
-                }
-        }
-      }))
-      return
-    }
-    // A routed follow-up continues the same goal: keep its task id (so its artifacts stay in scope),
-    // its brief, decisions and open questions, instead of turning "yup go ahead" into the new goal.
-    if (preserveGoal && priorBoard) {
-      preservePriorGoalOnInitialBoard(priorBoard)
-    }
-    initialBoard = upsertBoardItem(
-      { ...initialBoard, leadBotId: lead.botId, phase: 'executing', wave: initialBoard.wave },
-      {
-        ownerBotId: lead.botId,
-        ownerName: lead.name,
-        summary: routed
-          ? briefKind === 'continue'
-            ? 'Continuing the task (routed go-ahead)'
-            : briefKind === 'followup'
-              ? 'Continuing the same goal (follow-up)'
-              : 'Answering status question (routed)'
-          : 'Elected Lead (direct @mention)',
-        status: 'running',
-        updatedAt: now
-      }
-    )
-    update(id, (r) => ({
-      ...r,
-      board: initialBoard,
-      leadHistory: recordLeadHistory(r.leadHistory, lead.botId)
-    }))
-    onAccepted?.()
-    await runTeamLeadLoop(id, run, {
-      initialLeadBotId: lead.botId,
-      initialTrigger: message,
-      startWave: initialBoard.wave,
-      startRound: 0,
-      timeouts
-    })
-    return
-  }
-
-  // A substantive follow-up (or explicit 'team' wave) keeps the old goal.
-  if (preserveGoal && priorBoard) {
-    preservePriorGoalOnInitialBoard(priorBoard)
-  }
-  const hasLiveCurrentWaveBg = (botId: string) =>
-    Boolean(
-      priorBoard &&
-        preserveGoal &&
-        priorBoard.items.some(
-          (item) =>
-            item.ownerBotId === botId &&
-            item.status === 'background' &&
-            (item.taskId === undefined || item.taskId === priorBoard.taskId) &&
-            (item.wave === undefined || item.wave >= priorBoard.wave) &&
-            !isBackgroundItemExpired(item, now)
-        )
-    )
-  const waveBaseMembers = forceTeamWave
-    ? healthyMembers
-    : mentionedHealthy.length >= 2
-      ? mentionedHealthy
-      : healthyMembers
-  const kickoffParticipants = waveBaseMembers.filter((member) =>
-    forceTeamWave
-      ? !hasLiveCurrentWaveBg(member.botId)
-      : !initialBoard.items.some((item) => item.ownerBotId === member.botId && item.status === 'background')
-  )
-  if (!kickoffParticipants.length) {
-    update(id, (r) => ({
-      ...r,
-      board: {
-        ...initialBoard,
-        checkpoint: { kind: 'checkpoint', at: Date.now(), reasons: ['All available members have pending background work.'] }
-      }
-    }))
-    return
-  }
-  for (const member of kickoffParticipants) {
-    initialBoard = upsertBoardItem(initialBoard, {
-      ownerBotId: member.botId,
-      ownerName: member.name,
-      summary: forceTeamWave ? 'Team wave input' : 'Kickoff pitch',
-      status: 'running',
-      wave: initialBoard.wave,
-      updatedAt: now
-    })
-  }
-  if (forceTeamWave && priorBoard?.leadBotId && room.members.some((m) => m.botId === priorBoard.leadBotId)) {
-    initialBoard = { ...initialBoard, leadBotId: priorBoard.leadBotId, phase: 'executing' }
-  }
-  update(id, (r) => ({ ...r, board: initialBoard }))
-  onAccepted?.()
-
-  const preWaveCursor = roomById(id)?.messages.length ?? 0
-  useRooms.setState((s) => ({
-    turnProgress: { ...s.turnProgress, [id]: { turn: 1, limit: room.limit } }
-  }))
-  setRoomActiveSpeakers(id, kickoffParticipants.map((m) => m.name))
-
-  const settled = await Promise.allSettled(
-    kickoffParticipants.map((member) =>
-      executeTeamMemberTurn(id, member, message, signal, {
-        isLeadTurn: false,
-        waveStartCursor: preWaveCursor,
-        timeouts
-      })
-    )
-  )
-  signal.throwIfAborted()
-
-  const pitches: LeadPitch[] = []
-  const hardFailedIds = new Set<string>()
-  let lastKickoffPost: RoomMessage | undefined
-  for (const res of settled) {
-    if (res.status === 'fulfilled') {
-      if (res.value.ok) {
-        pitches.push({ botId: res.value.member.botId, text: res.value.post.text })
-        lastKickoffPost = res.value.post
-      } else if (res.value.kind === 'failed') {
-        hardFailedIds.add(res.value.member.botId)
-      }
-    }
-  }
-
-  const latest = roomById(id)
-  if (!latest) return
-  const eligibleIds = kickoffParticipants
-    .filter((m) => !hardFailedIds.has(m.botId))
-    .map((m) => m.botId)
-  const leadCandidates = eligibleIds.length > 0 ? eligibleIds : kickoffParticipants.map((m) => m.botId)
-  const priorLeadMember =
-    forceTeamWave && priorBoard?.leadBotId
-      ? latest.members.find(
-          (m) =>
-            m.botId === priorBoard.leadBotId &&
-            healthyIds.has(m.botId) &&
-            !hardFailedIds.has(m.botId)
-        )
-      : undefined
-  const electedLead =
-    priorLeadMember ?? electTaskLead(latest.members, pitches, leadCandidates, latest.leadHistory)
-  if (!electedLead) return
-
-  update(id, (r) => ({
-    ...r,
-    leadHistory: recordLeadHistory(r.leadHistory, electedLead.botId),
-    ...(r.board
-      ? {
-          board: {
-            ...r.board,
-            leadBotId: electedLead.botId,
-            phase: 'executing',
-            updatedAt: Date.now()
-          }
-        }
-      : {})
-  }))
-
-  await runTeamLeadLoop(id, run, {
-    initialLeadBotId: electedLead.botId,
-    initialTrigger: lastKickoffPost ?? message,
-    startWave: initialBoard.wave,
-    startRound: 1,
-    timeouts
-  })
-}
-
 /**
  * Resumes a room paused at its round cap for another `extraRounds` turns
  * (defaulting to `room.limit`) without appending a new human brief or resetting
@@ -4014,28 +2522,8 @@ export async function continueRoom(id: string, extraRounds?: number): Promise<vo
   const limitOverride = typeof extraRounds === 'number' && Number.isFinite(extraRounds)
     ? Math.max(1, Math.min(24, Math.round(extraRounds)))
     : undefined
-  if (room.mode === 'team' && !room.coordinatorId && room.board?.leadBotId && fallbackTrigger) {
-    try {
-      await runTeamLeadLoop(id, run, {
-        initialLeadBotId: room.board.leadBotId,
-        initialTrigger: fallbackTrigger,
-        startWave: room.board.wave,
-        startRound: 0,
-        limitOverride
-      })
-    } finally {
-      if (runs.get(id) === run) {
-        runs.delete(id)
-        emitRoomRun({ type: 'end', roomId: id })
-        useRooms.setState((s) => ({
-          speakers: { ...s.speakers, [id]: undefined },
-          activeSpeakers: { ...s.activeSpeakers, [id]: undefined },
-          liveReplies: { ...s.liveReplies, [id]: undefined },
-          turnProgress: { ...s.turnProgress, [id]: undefined }
-        }))
-      }
-      run.finish()
-    }
+  if (room.mode === 'team' && !room.coordinatorId) {
+    await continueRoomGoal(id)
     return
   }
   await runRoomLoop(id, run, queue, { limitOverride, pendingTool: pause?.pendingTool })
@@ -4117,6 +2605,55 @@ export async function submitBrief(
   const room = roomById(id)
   const text = input.trim() || (references.length ? '请查看随附资料。' : '')
   if (!room || !text) return
+  if (room.mode === 'team' && !room.coordinatorId) {
+    setError(id)
+    if (room.members.length === 0) {
+      setError(id, '群聊没有可对话的成员')
+      return
+    }
+    const bridge = getTeamBridge()
+    if (!bridge) {
+      setError(id, 'Main-process team engine is not available')
+      return
+    }
+    const message: RoomMessage = {
+      id: messageId,
+      author,
+      text,
+      createdAt: Date.now(),
+      ...(references.length ? { references } : {}),
+      ...(scheduleId ? { scheduleId } : {})
+    }
+    update(id, (r) => {
+      const isFirstHuman =
+        isHumanRoomMessage(message) &&
+        !r.messages.some((m) => !m.notice && isHumanRoomMessage(m))
+      const derivedTitle =
+        isFirstHuman && isGenericRoomTitle(r.title, r.members)
+          ? deriveRoomTitleFromPrompt(input, 48, r.members)
+          : ''
+      return advanceRoomMemory({
+        ...r,
+        ...(derivedTitle ? { title: derivedTitle } : {}),
+        brief: routingMode === 'new_goal' || !r.brief ? text : r.brief,
+        finalId: undefined,
+        messages: r.messages.some((m) => m.id === message.id) ? r.messages : [...r.messages, message]
+      })
+    })
+    onAccepted?.()
+    await ensureTeamRosterSynced(roomById(id) ?? room)
+    const next = await bridge.sendIntent({
+      type: 'user_message',
+      roomId: id,
+      messageId,
+      author,
+      text,
+      ...(routingMode ? { routingMode } : {}),
+      ...(references.length ? { references } : {})
+    })
+    applyTeamEngineState(next)
+    return
+  }
   stopRoom(id)
   void useOutboxStore.getState().clearRoom(id).catch(() => undefined)
   setError(id)
@@ -4147,10 +2684,6 @@ export async function submitBrief(
     })
     if (room.members.length === 0) {
       setError(id, '群聊没有可对话的成员')
-      return
-    }
-    if (room.mode === 'team' && !room.coordinatorId) {
-      await runTeamModeBrief(id, run, roomById(id) ?? room, message, text, timeouts, onAccepted, routingMode)
       return
     }
     const coordinator = room.members.find((m) => m.botId === room.coordinatorId)
@@ -4188,6 +2721,5 @@ export async function submitBrief(
       }))
     }
     run.finish()
-    void resumeSettledTeam(id)
   }
 }
