@@ -69,7 +69,7 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
   switch (event.type) {
     case "message": {
       const message = event.message
-      if (forwardCorrelatedRoomReply(accountId, message.sessionId, message.text, message.id)) break
+      if (forwardCorrelatedRoomReply(accountId, message.sessionId, message.text, message.id, message.conversationId)) break
       const bot = getEventBot(store.bots, accountId, message.conversationId, message.sessionId)
       if (!bot) return
       watchdog.touch(bot.id)
@@ -256,6 +256,7 @@ export function startAdapterBridge(): () => void {
           return
         }
         if (event.type === "stream") {
+          if (event.done && event.text && forwardCorrelatedRoomReply(event.accountId, event.sessionId, event.text, event.messageId, event.conversationId)) return
           // Route strictly to `(accountId, selectedAgentId)` or explicit `conversationId`
           const targets = event.conversationId
             ? store.bots.filter(

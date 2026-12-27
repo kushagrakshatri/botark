@@ -568,7 +568,13 @@ export function appendSpontaneousBotMessage(
 /** Route late adapter events by the parked room session, not the active direct-chat bot.
  * If more than one room/attempt matches, do not forward to any.
  */
-export function forwardCorrelatedRoomReply(accountId: string, sessionId: string | undefined, text: string, refId: string): boolean {
+const pendingLateRoomReplies = new Map<string, { roomId: string; botId: string; accountId: string; taskId: string; sessionId?: string; reply?: { sessionId: string; text: string; refId: string } }>()
+export function forwardCorrelatedRoomReply(accountId: string, sessionId: string | undefined, text: string, refId: string, conversationId?: string): boolean {
+  const active = conversationId ? pendingLateRoomReplies.get(conversationId) : undefined
+  if (active && active.accountId === accountId && sessionId && (!active.sessionId || active.sessionId === sessionId)) {
+    active.reply = { sessionId, text, refId }
+    return true
+  }
   if (!sessionId || !text.trim()) return false
   const matches = useRooms.getState().rooms.flatMap((room) => room.board ? room.members
     .filter((member) => member.accountId === accountId)
@@ -685,6 +691,7 @@ function recordHandoff(roomId: string, post: RoomMessage, botId: string) {
 }
 
 export function stopRoom(id: string) {
+  for (const [key, entry] of pendingLateRoomReplies) if (entry.roomId === id) pendingLateRoomReplies.delete(key)
   update(id, (r) => r.board?.checkpoint?.resumeRound !== undefined ? { ...r, board: { ...r.board, checkpoint: { ...r.board.checkpoint, resumeRound: undefined } } } : r)
   const run = runs.get(id)
   runs.delete(id)
@@ -1445,6 +1452,9 @@ async function memberReply(
   }
   activeAccounts.add(lockKey)
   const conversationId = 'room-turn-' + createId('turn')
+  if (room.mode === 'team' && !room.coordinatorId && room.board) pendingLateRoomReplies.set(conversationId, {
+    roomId: room.id, botId: member.botId, accountId: member.accountId, taskId: room.board.taskId, sessionId: member.sessionId
+  })
   let accepted = false
   let dispatched = false
   let sessionId = member.sessionId
@@ -1631,6 +1641,8 @@ async function memberReply(
     signal.addEventListener('abort', cancel, { once: true })
     dispatched = true
     requestedSessionId = sessionId
+    const pendingLate = pendingLateRoomReplies.get(conversationId)
+    if (pendingLate) pendingLate.sessionId = sessionId
     const receipt = await withTimeout(new Promise<SendReceipt>((resolve, reject) => {
       if (signal.aborted) {
         reject(signal.reason ?? new Error('Aborted'))
@@ -1676,9 +1688,14 @@ async function memberReply(
     if (room.mode === 'team' && !room.coordinatorId && !reply.media.length && !reply.widgets.length && !reply.richWidgets.length && /^(?:\[STATUS\](?:\s|$)|progress:|(?:working on it|checking|looking into|searching|researching|submitting|starting|preparing|drafting)\b)/i.test(reply.text.trim()) && !/\[(?:FINAL|HANDOFF|NEEDS YOU|TOOL)\]/i.test(reply.text) && reply.text.trim().length <= 160) {
       throw new RoomTurnError('Progress update received; awaiting result', true)
     }
+    pendingLateRoomReplies.delete(conversationId)
     return reply
   } catch (error) {
     if (signal.aborted || error instanceof RoomTurnError || isSupersededTurnError(error)) throw error
+    if (pendingLateRoomReplies.get(conversationId)?.reply?.sessionId && !sessionId) {
+      sessionId = pendingLateRoomReplies.get(conversationId)!.reply!.sessionId
+      update(room.id, (r) => ({ ...r, members: r.members.map((m) => m.botId === member.botId ? { ...m, sessionId } : m) }))
+    }
     if (dispatched) {
       const completed = buildReply(sessionId)
       if (completed) {
@@ -1698,6 +1715,7 @@ async function memberReply(
     const delivered = accepted || (error instanceof AdapterError && error.code === 'no-reply')
     throw new RoomTurnError(error instanceof Error ? error.message : String(error), delivered)
   } finally {
+    if (signal.aborted) pendingLateRoomReplies.delete(conversationId)
     unsubscribe()
     unsubscribeLive?.()
     activeAccounts.delete(lockKey)
@@ -2269,9 +2287,18 @@ async function executeTeamMemberTurn(
           ? { ...s.liveReplies, [id]: undefined }
           : s.liveReplies
       }))
+      for (const [key, entry] of pendingLateRoomReplies) {
+        if (entry.roomId !== id || entry.botId !== member.botId) continue
+        pendingLateRoomReplies.delete(key)
+        if (entry.taskId !== roomById(id)?.board?.taskId || !entry.reply) continue
+        const { sessionId, text, refId } = entry.reply
+        if (/^(?:\[STATUS\]|\[CHECKPOINT\]|progress:|(?:working on it|checking|looking into|searching|researching|submitting|starting|preparing|drafting)\b)/i.test(text.trim())) continue
+        forwardCorrelatedRoomReply(entry.accountId, sessionId, text, refId)
+      }
       return { ok: false, member, kind: 'background', delivered: true }
     }
 
+    for (const [key, entry] of pendingLateRoomReplies) if (entry.roomId === id && entry.botId === member.botId) pendingLateRoomReplies.delete(key)
     // Failure isolation: mark ONLY this peer failed and append a compact notice without aborting siblings.
     const notice: RoomMessage = {
       id: createId('post'),

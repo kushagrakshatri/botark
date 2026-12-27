@@ -813,6 +813,21 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(afterDupes.messages.filter((m) => m.sourceMessageId === 'late_first')).toHaveLength(1)
   })
 
+  it('retains a callback arriving before the timeout parks its exact conversation', async () => {
+    let leadCalls = 0
+    setupTeamRoom({ roster: makeRoster().slice(0, 3), handler: async (member, message) => {
+      if (member.botId === 'bot_dot') {
+        return ++leadCalls === 1 ? '[HANDOFF] ["bot_hark"]\nCheck the account.' : '[FINAL]\nAccount details checked.'
+      }
+      expect(forwardCorrelatedRoomReply(member.accountId, message.sessionId, 'Account details are ready.', 'early_callback', message.conversationId)).toBe(true)
+      throw new AdapterError('no-reply', 'Timed out waiting for provider')
+    } })
+    await submitBrief('room_team', '@Dot investigate')
+    expect(useRooms.getState().rooms[0]?.board?.phase).toBe('done')
+    expect(useRooms.getState().rooms[0]?.messages.filter((m) => m.sourceMessageId === 'early_callback')).toHaveLength(1)
+    expect(leadCalls).toBe(2)
+  })
+
   it('re-prompts a lead once when it sends only a progress update and no handoff', async () => {
     let calls = 0
     setupTeamRoom({ roster: makeRoster().slice(0, 2), handler: async () =>
