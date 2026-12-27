@@ -13,7 +13,20 @@ import type {
   PlatformId,
   SendReceipt
 } from '@adapters/types'
+import { DotAdapter } from '@adapters/dot/DotAdapter'
+import type { DotMainEvent } from '@shared/ipc'
 import { createId } from '@shared/id'
+import { advanceRoomMemory } from './roomMemory'
+import {
+  classifyRoomReply,
+  isFinal,
+  roomFailureNotice,
+  stripFinalPrefix,
+  type CollabRoom,
+  type RoomBoard,
+  type RoomMember
+} from './model'
+import { createMobileSnapshotBuilder } from '@/services/mobileSnapshotBuilder'
 import type {
   TeamAdapterCallbackEvent,
   TeamCancelTurnCommand,
@@ -35,6 +48,7 @@ import {
 } from './teamEngineView'
 import {
   addRoom,
+  appendSpontaneousBotMessage,
   continueRoomGoal,
   freezeRoom,
   markRoomGoalDone,
@@ -464,5 +478,222 @@ describe('Team v3 renderer view + main-process TeamEngine integration', () => {
     await flushAsync(20)
     expect(engine.getState(room.id)?.phase).toBe('done')
     vi.restoreAllMocks()
+  })
+})
+
+describe('Restored live behavior tests (non-team rooms, DotAdapter lifecycle, localization, artifacts, mobile)', () => {
+  it('localizes room failure notices for English while preserving Chinese copy', () => {
+    const prevLocale = usePrefsStore.getState().locale
+    try {
+      usePrefsStore.setState({ locale: 'en' })
+      expect(roomFailureNotice('Hark', true)).toBe('Hark received the message but hasn’t replied yet.')
+      expect(roomFailureNotice('Hark', false)).toBe('The message wasn’t delivered to Hark.')
+      usePrefsStore.setState({ locale: 'zh' })
+      expect(roomFailureNotice('Hark', true)).toBe('Hark 已收到消息，本轮还没有回复。')
+      expect(roomFailureNotice('Hark', false)).toBe('Hark 本轮未送达。')
+    } finally {
+      usePrefsStore.setState({ locale: prevLocale })
+    }
+  })
+
+  it('ignores plain English slash-pairs in artifact extraction while preserving real file paths and URLs', () => {
+    const members: RoomMember[] = [
+      { botId: 'bot_dot', accountId: 'acc_dot', platform: 'dot', name: 'Dot', cursor: 0 },
+      { botId: 'bot_grok', accountId: 'acc_grok', platform: 'grok', name: 'Grok', cursor: 0 }
+    ]
+    const room: CollabRoom = {
+      id: 'room_art',
+      title: 'Artifact Hygiene',
+      brief: 'Clean up artifact extraction',
+      members,
+      mode: 'auto',
+      limit: 8,
+      messages: [
+        {
+          id: 'm1',
+          author: 'Dot',
+          authorBotId: 'bot_dot',
+          text: [
+            'We can meet in the morning/afternoon/evening to pick words/names and draft/build the spec.',
+            'Also verify yes/no and read/write tradeoffs.',
+            'Real files: src/renderer/src/rooms/roomMemory.ts, ./scripts/verify, docs/architecture/team-mode, build.gradle, release.apk.',
+            'PR link: https://github.com/org/botark/pull/42'
+          ].join('\n')
+        }
+      ]
+    }
+
+    const withMem = advanceRoomMemory(room, { now: 1234 })
+    const refs = withMem.memory!.artifacts.map((a) => a.ref)
+
+    expect(refs).not.toContain('morning/afternoon/evening')
+    expect(refs).not.toContain('words/names')
+    expect(refs).not.toContain('draft/build')
+    expect(refs).not.toContain('yes/no')
+    expect(refs).not.toContain('read/write')
+
+    expect(refs).toContain('src/renderer/src/rooms/roomMemory.ts')
+    expect(refs).toContain('./scripts/verify')
+    expect(refs).toContain('docs/architecture/team-mode')
+    expect(refs).toContain('build.gradle')
+    expect(refs).toContain('release.apk')
+    expect(refs).toContain('https://github.com/org/botark/pull/42')
+  })
+
+  it('emits authoritative turnLifecycle from DotAdapter (stillBusy -> interim, settled -> completed)', () => {
+    let emitDot!: (event: DotMainEvent) => void
+    vi.stubGlobal('window', {
+      electron: {
+        dot: {
+          onEvent: (listener: (event: DotMainEvent) => void) => {
+            emitDot = listener
+            return () => {}
+          },
+          rpc: vi.fn(),
+          authStatus: vi.fn()
+        }
+      }
+    })
+    const dotAdapter = new DotAdapter()
+    const seen: IncomingMessage[] = []
+    dotAdapter.onMessage((m) => seen.push(m))
+
+    emitDot({
+      type: 'stream',
+      accountId: 'acc_dot',
+      conversationId: 'conv_1',
+      dotId: 'dot_room_1',
+      messageId: 'm_interim',
+      text: 'Working step 1...\nStep 2...',
+      done: true,
+      stillBusy: true
+    })
+    emitDot({
+      type: 'stream',
+      accountId: 'acc_dot',
+      conversationId: 'conv_1',
+      dotId: 'dot_room_1',
+      messageId: 'm_done',
+      text: 'All steps finished.',
+      done: true,
+      stillBusy: false
+    })
+
+    expect(seen).toHaveLength(2)
+    expect(seen[0]).toMatchObject({ id: 'm_interim', turnLifecycle: 'interim' })
+    expect(seen[1]).toMatchObject({ id: 'm_done', turnLifecycle: 'completed' })
+  })
+
+  it('isolates correlated spontaneous replies and keeps duplicate callbacks idempotent in non-team (auto) rooms', () => {
+    const members: RoomMember[] = [
+      { botId: 'bot_hark', accountId: 'acc_hark', platform: 'hark', name: 'Hark', cursor: 0 },
+      { botId: 'bot_grok', accountId: 'acc_grok', platform: 'grok', name: 'Grok', cursor: 0 }
+    ]
+    const makeBgBoard = (taskId: string, itemId: string, attemptId: string): RoomBoard => ({
+      taskId,
+      brief: 'Investigate',
+      phase: 'executing',
+      wave: 2,
+      items: [
+        {
+          id: itemId,
+          ownerBotId: 'bot_hark',
+          ownerName: 'Hark',
+          summary: 'Working in background',
+          status: 'background',
+          taskId,
+          attemptId,
+          updatedAt: 10
+        }
+      ],
+      decisions: [],
+      openQuestions: [],
+      updatedAt: 10
+    })
+
+    useRooms.setState({
+      rooms: [
+        { id: 'room_a', title: 'Auto A', brief: '', members, mode: 'auto', limit: 8, messages: [], board: makeBgBoard('task_a', 'item_a', 'attempt_a') },
+        { id: 'room_b', title: 'Auto B', brief: '', members, mode: 'auto', limit: 8, messages: [], board: makeBgBoard('task_b', 'item_b', 'attempt_b') }
+      ],
+      speakers: {},
+      activeSpeakers: {},
+      liveReplies: {},
+      turnProgress: {},
+      errors: {},
+      roundLimitPauses: {},
+      slackDestinations: {}
+    })
+
+    // Uncorrelated spontaneous message does not complete background items in either room
+    appendSpontaneousBotMessage('bot_hark', 'Uncorrelated note', 'late_uncorr')
+    expect(useRooms.getState().rooms.find((r) => r.id === 'room_a')?.board?.items[0]?.status).toBe('background')
+    expect(useRooms.getState().rooms.find((r) => r.id === 'room_b')?.board?.items[0]?.status).toBe('background')
+
+    // Correlated callback completes ONLY room_a and stays idempotent on replay
+    appendSpontaneousBotMessage('bot_hark', 'Room A result ready.', 'late_room_a', {
+      roomId: 'room_a',
+      taskId: 'task_a',
+      itemId: 'item_a',
+      attemptId: 'attempt_a'
+    })
+    expect(useRooms.getState().rooms.find((r) => r.id === 'room_a')?.board?.items[0]?.status).toBe('done')
+    expect(useRooms.getState().rooms.find((r) => r.id === 'room_b')?.board?.items[0]?.status).toBe('background')
+
+    const countBeforeDup = useRooms.getState().rooms.find((r) => r.id === 'room_a')!.messages.length
+    appendSpontaneousBotMessage('bot_hark', 'Room A result ready.', 'late_room_a', {
+      roomId: 'room_a',
+      taskId: 'task_a',
+      itemId: 'item_a',
+      attemptId: 'attempt_a'
+    })
+    expect(useRooms.getState().rooms.find((r) => r.id === 'room_a')!.messages.length).toBe(countBeforeDup)
+  })
+
+  it('builds mobile sync snapshots cleanly for team rooms without leaking internal attemptId/taskId on board items', () => {
+    const room = addRoom('Mobile Wire Room', ['bot_dot', 'bot_grok'], 'team', 8)
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) =>
+        r.id === room.id
+          ? {
+              ...r,
+              board: {
+                taskId: 't_mob',
+                brief: 'Wire check',
+                phase: 'executing',
+                wave: 1,
+                items: [
+                  {
+                    id: 'i_1',
+                    ownerBotId: 'bot_dot',
+                    ownerName: 'Dot',
+                    summary: 'Working',
+                    status: 'running',
+                    taskId: 't_mob',
+                    attemptId: 'att_internal',
+                    updatedAt: 100
+                  }
+                ],
+                decisions: [],
+                openQuestions: [],
+                updatedAt: 100
+              }
+            }
+          : r
+      )
+    }))
+
+    const buildSnapshot = createMobileSnapshotBuilder()
+    const snap = buildSnapshot()
+    const synced = snap.rooms?.find((r) => r.id === room.id)
+    expect(synced?.mode).toBe('team')
+    expect(synced?.board?.items.every((item) => !('attemptId' in item) && !('taskId' in item))).toBe(true)
+
+    // Non-team [FINAL] helper sanity check
+    expect(isFinal('[FINAL]\nAll set')).toBe(true)
+    expect(stripFinalPrefix('[FINAL]\nAll set')).toBe('All set')
+    expect(
+      classifyRoomReply('[FINAL]\nAll set', 'bot_dot', room.members, { ...room, mode: 'auto' })
+    ).toEqual({ kind: 'final', text: '[FINAL]\nAll set' })
   })
 })

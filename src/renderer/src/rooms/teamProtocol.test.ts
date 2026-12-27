@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
   classifyRoomReply,
+  isFinal,
   normalizeMentionName,
   resolveTeamMemberTarget,
+  stripFinalPrefix,
   type CollabRoom,
   type RoomMember
 } from './model'
@@ -44,8 +46,47 @@ describe('resolveTeamMemberTarget (display / mention resolution)', () => {
     expect(resolveTeamMemberTarget('Muse · Alpha', ambiguousRoster)?.botId).toBe('bot_a')
   })
 
-  it('normalizes mention names consistently', () => {
+  it('normalizes mention names consistently (including full-width @ and variant middle dots)', () => {
     expect(normalizeMentionName('  Muse  ·  Alpha ')).toBe('muse·alpha')
+    expect(resolveTeamMemberTarget('@Muse • Muse', arkBotRoster)?.botId).toBe('bot_muse')
+    expect(resolveTeamMemberTarget('＠Muse・Muse', arkBotRoster)?.botId).toBe('bot_muse')
+  })
+})
+
+describe('Non-team (auto) room reply classification still live', () => {
+  const autoRoom: CollabRoom = {
+    id: 'room_auto',
+    title: 'Auto Room',
+    brief: 'Audit both files',
+    members: arkBotRoster,
+    messages: [],
+    mode: 'auto',
+    limit: 8
+  }
+
+  it('recognizes [FINAL] on its own line after a short intro sentence while ignoring fenced and quoted examples', () => {
+    const introFinal = "I'll audit both files alone.\n\n[FINAL]\nBoth modules are clean and consistent."
+    expect(isFinal(introFinal)).toBe(true)
+    expect(stripFinalPrefix(introFinal)).toBe("I'll audit both files alone.\n\nBoth modules are clean and consistent.")
+    expect(classifyRoomReply(introFinal, 'bot_dot', arkBotRoster, autoRoom)).toEqual({
+      kind: 'final',
+      text: introFinal
+    })
+
+    const fencedFinal = 'Here is the protocol format:\n```\n[FINAL]\nDone.\n```'
+    expect(isFinal(fencedFinal)).toBe(false)
+    expect(stripFinalPrefix(fencedFinal)).toBe(fencedFinal)
+
+    const quotedFinal = '> [FINAL]\n> Quoted example only.'
+    expect(isFinal(quotedFinal)).toBe(false)
+
+    const handoffThenFinal = '[HANDOFF] ["bot_muse"]\n[FINAL]\n@Muse please review.'
+    expect(isFinal(handoffThenFinal)).toBe(false)
+    expect(classifyRoomReply(handoffThenFinal, 'bot_dot', arkBotRoster, autoRoom)).toEqual({
+      kind: 'post',
+      text: '[FINAL]\n@Muse please review.',
+      botIds: ['bot_muse']
+    })
   })
 })
 
