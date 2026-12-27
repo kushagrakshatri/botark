@@ -52,8 +52,147 @@ import { reloadAccountWebViews } from '../webViewIpc'
 import { harkCreateProjectBody, harkProjectId } from '@shared/harkProjects'
 import { validateHarkAssetUrl } from '@shared/harkHomeCards'
 import { mapHarkToolCalls } from '@shared/harkTools'
-import { fetchHarkStyleSheet, fetchSafePanelDataJson, type HarkFetchImpl } from './harkPanelFetch'
+import { asObj } from '@shared/parse'
+import {
+  fetchHarkStyleSheet,
+  fetchSafePanelDataJson,
+  isAuthenticatedHarkStyleHost,
+  type HarkFetchImpl
+} from './harkPanelFetch'
 import { logSurfaceShape } from '../surfacesDebugLog'
+
+const SAFE_DIAG_TOKEN_RE = /^[a-z0-9_.:-]{1,40}$/i
+const ALLOWED_PANEL_EVENTS = new Set(['mount', 'ready', 'styleSheet', 'layout', 'failed'])
+
+export interface HarkWidgetCardDiagnostic {
+  id_len: number
+  kind: string
+  hasPresentation: boolean
+  v?: number
+  hasBody: boolean
+  bodyLen: number
+  requiredRuntimeVersion?: number
+  app: boolean
+  hasErrorCard: boolean
+  errorCardKind?: string
+  hasFailureDetail: boolean
+  actionsCount: number
+  styleSheetUrlValid: boolean
+}
+
+export function summarizeHarkWidgetCards(
+  data: unknown
+): Array<{ shapeSource: Record<string, unknown>; summary: HarkWidgetCardDiagnostic }> {
+  const root = asObj(data)
+  const list = Array.isArray(data) ? data : Array.isArray(root?.['cards']) ? root['cards'] : []
+  const topStyleSheet = asObj(
+    root?.['widgetStyleSheet'] ?? root?.['widget_style_sheet'] ?? root?.['styleSheet']
+  )
+  const out: Array<{ shapeSource: Record<string, unknown>; summary: HarkWidgetCardDiagnostic }> = []
+
+  for (const item of list) {
+    const card = asObj(item)
+    if (!card) continue
+    const rawKind = typeof card['kind'] === 'string' ? card['kind'].trim() : ''
+    if (rawKind.toLowerCase() !== 'widget') continue
+
+    const payload = asObj(card['payload']) ?? {}
+    const presentation = asObj(card['presentation']) ?? asObj(payload['presentation'])
+    const widgetSource = presentation ?? payload
+
+    const id_len = typeof card['id'] === 'string' ? card['id'].length : 0
+    const rawV = widgetSource['v'] ?? payload['v'] ?? card['v']
+    const v = typeof rawV === 'number' && Number.isFinite(rawV) ? rawV : undefined
+    const rawBody =
+      (typeof widgetSource['body'] === 'string' ? widgetSource['body'] : '') ||
+      (typeof payload['body'] === 'string' ? payload['body'] : '') ||
+      (typeof card['body'] === 'string' ? card['body'] : '')
+    const rawRuntime =
+      widgetSource['requiredRuntimeVersion'] ??
+      payload['requiredRuntimeVersion'] ??
+      card['requiredRuntimeVersion']
+    const requiredRuntimeVersion =
+      typeof rawRuntime === 'number' && Number.isFinite(rawRuntime) ? rawRuntime : undefined
+    const app =
+      widgetSource['app'] === true || payload['app'] === true || card['app'] === true
+
+    const rawErrorCard =
+      card['errorCard'] ??
+      widgetSource['errorCard'] ??
+      payload['errorCard'] ??
+      card['error_card'] ??
+      widgetSource['error_card'] ??
+      payload['error_card']
+    const errorCardObj = asObj(rawErrorCard)
+    const hasErrorCard = Boolean(rawErrorCard)
+    const rawErrorCardKind =
+      errorCardObj?.['kind'] ??
+      errorCardObj?.['code'] ??
+      errorCardObj?.['type'] ??
+      errorCardObj?.['reason']
+    const errorCardKind =
+      typeof rawErrorCardKind === 'string' && rawErrorCardKind.trim()
+        ? SAFE_DIAG_TOKEN_RE.test(rawErrorCardKind.trim())
+          ? rawErrorCardKind.trim()
+          : 'other'
+        : undefined
+
+    const rawFailureDetail =
+      card['failureDetail'] ??
+      widgetSource['failureDetail'] ??
+      payload['failureDetail'] ??
+      card['failure_detail'] ??
+      widgetSource['failure_detail'] ??
+      payload['failure_detail'] ??
+      errorCardObj?.['failureDetail'] ??
+      errorCardObj?.['failure_detail'] ??
+      errorCardObj?.['detail'] ??
+      errorCardObj?.['message']
+    const hasFailureDetail = Boolean(rawFailureDetail)
+
+    const rawActions = Array.isArray(widgetSource['actions'])
+      ? widgetSource['actions']
+      : Array.isArray(payload['actions'])
+        ? payload['actions']
+        : Array.isArray(card['actions'])
+          ? card['actions']
+          : []
+
+    const cardStyleSheet =
+      asObj(
+        widgetSource['styleSheet'] ??
+          widgetSource['widgetStyleSheet'] ??
+          widgetSource['widget_style_sheet'] ??
+          payload['styleSheet'] ??
+          payload['widgetStyleSheet'] ??
+          card['styleSheet'] ??
+          card['widgetStyleSheet']
+      ) ?? topStyleSheet
+    const styleSheetUrlValid = Boolean(
+      cardStyleSheet && validateHarkAssetUrl(cardStyleSheet['url'])
+    )
+
+    out.push({
+      shapeSource: card,
+      summary: {
+        id_len,
+        kind: 'widget',
+        hasPresentation: presentation !== null,
+        ...(v !== undefined ? { v } : {}),
+        hasBody: rawBody.trim().length > 0,
+        bodyLen: rawBody.length,
+        ...(requiredRuntimeVersion !== undefined ? { requiredRuntimeVersion } : {}),
+        app,
+        hasErrorCard,
+        ...(errorCardKind !== undefined ? { errorCardKind } : {}),
+        hasFailureDetail,
+        actionsCount: rawActions.length,
+        styleSheetUrlValid
+      }
+    })
+  }
+  return out
+}
 
 function mapHarkTools(msg: HarkChatMessage): MuseToolCallView[] | undefined {
   return mapHarkToolCalls(msg.toolCalls)
@@ -403,6 +542,14 @@ async function runHarkRpc(req: HarkRequest, signal?: AbortSignal): Promise<HarkR
         })
         if (/^\/?home\/cards\/?$/i.test(req.path.trim())) {
           logSurfaceShape('hark:/home/cards', data, { method: req.method ?? 'GET' })
+          const widgetSummaries = summarizeHarkWidgetCards(data)
+          for (let i = 0; i < widgetSummaries.length; i++) {
+            const entry = widgetSummaries[i]!
+            logSurfaceShape('hark:/home/cards:widget', entry.shapeSource, {
+              idx: i,
+              ...entry.summary
+            })
+          }
         }
         return { ok: true, data }
       }
@@ -421,7 +568,7 @@ async function runHarkRpc(req: HarkRequest, signal?: AbortSignal): Promise<HarkR
         }
         const host = new URL(validUrl).hostname.toLowerCase()
         let fetchImpl: HarkFetchImpl | undefined
-        if (host === 'app.hark.com' || host === 'api.hark.com') {
+        if (isAuthenticatedHarkStyleHost(host)) {
           const ses = await preparedSessionForAccount(req.accountId)
           fetchImpl = ses.fetch.bind(ses)
         }
@@ -456,6 +603,39 @@ async function runHarkRpc(req: HarkRequest, signal?: AbortSignal): Promise<HarkR
         }
         const data = await fetchSafePanelDataJson(req.url)
         return { ok: true, data }
+      }
+      case 'logPanelEvent': {
+        const eventName =
+          typeof req.event === 'string' && ALLOWED_PANEL_EVENTS.has(req.event)
+            ? req.event
+            : 'unknown'
+        const rawWhat = typeof req.what === 'string' ? req.what.trim() : ''
+        const safeWhat = rawWhat
+          ? SAFE_DIAG_TOKEN_RE.test(rawWhat)
+            ? rawWhat
+            : `len_${rawWhat.length}`
+          : undefined
+        const safeHeight =
+          typeof req.height === 'number' && Number.isFinite(req.height)
+            ? Math.round(req.height)
+            : undefined
+        const safeUseProtocolFrame =
+          typeof req.useProtocolFrame === 'boolean' ? req.useProtocolFrame : undefined
+        const safeHasStyleSheet =
+          typeof req.hasStyleSheet === 'boolean' ? req.hasStyleSheet : undefined
+        const safeBodyLen =
+          typeof req.bodyLen === 'number' && Number.isFinite(req.bodyLen)
+            ? Math.round(req.bodyLen)
+            : undefined
+        logSurfaceShape('hark:panelEvent', { event: eventName }, {
+          event: eventName,
+          ...(safeWhat !== undefined ? { what: safeWhat } : {}),
+          ...(safeHeight !== undefined ? { height: safeHeight } : {}),
+          ...(safeUseProtocolFrame !== undefined ? { useProtocolFrame: safeUseProtocolFrame } : {}),
+          ...(safeHasStyleSheet !== undefined ? { hasStyleSheet: safeHasStyleSheet } : {}),
+          ...(safeBodyLen !== undefined ? { bodyLen: safeBodyLen } : {})
+        })
+        return { ok: true, data: null }
       }
       default:
         return { ok: false, status: 400, message: `Unknown op` }

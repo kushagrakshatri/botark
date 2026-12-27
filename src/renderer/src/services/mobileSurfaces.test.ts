@@ -1504,6 +1504,11 @@ describe('mobileSurfaces', () => {
     })
     expect(mocks.museRpc).toHaveBeenCalledWith({
       accountId: 'acc_muse',
+      method: 'feed.prompt.update',
+      params: { free_text: 'AI news', prompt: 'AI news' }
+    })
+    expect(mocks.museRpc).toHaveBeenCalledWith({
+      accountId: 'acc_muse',
       method: 'api.ideas.feedback',
       params: { id: 'i1', feedback: 'helpful' }
     })

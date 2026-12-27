@@ -2666,7 +2666,7 @@ export async function runMobileMuseFeedAction(
           muse.rpc({
             accountId: req.accountId,
             method: 'feed.prompt.update',
-            params: { prompt: req.prompt! }
+            params: { free_text: req.prompt!, prompt: req.prompt! }
           }),
           timeoutMs,
           'Muse feed prompt update'

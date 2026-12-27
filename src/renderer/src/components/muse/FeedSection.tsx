@@ -41,6 +41,10 @@ function parseTimestampMs(raw: unknown): number | undefined {
 }
 
 const PROMPT_KEYS = [
+  'free_text',
+  'full_prompt',
+  'freeText',
+  'fullPrompt',
   'prompt',
   'text',
   'content',
@@ -69,10 +73,17 @@ const DIRECT_UNIT_ARRAY_KEYS = [
   'feedUnits'
 ] as const
 
-const GROUPED_COLLECTION_KEYS = ['sections', 'groups', 'batches', 'days', 'buckets'] as const
+const GROUPED_COLLECTION_KEYS = [
+  'editions',
+  'sections',
+  'groups',
+  'batches',
+  'days',
+  'buckets'
+] as const
 const ALL_COLLECTION_KEYS = [...DIRECT_UNIT_ARRAY_KEYS, ...GROUPED_COLLECTION_KEYS] as const
 const WRAPPER_OBJECT_KEYS = ['data', 'result', 'feed', 'payload', 'response'] as const
-const UNIT_SUB_OBJECT_KEYS = ['content', 'payload', 'card', 'data', 'unit'] as const
+const UNIT_SUB_OBJECT_KEYS = ['content', 'payload', 'card', 'data', 'unit', 'item', 'article'] as const
 const TEXT_SPAN_KEYS = [
   'text',
   'value',
@@ -80,6 +91,15 @@ const TEXT_SPAN_KEYS = [
   'markdown',
   'plain_text',
   'plainText',
+  'body',
+  'summary',
+  'blurb',
+  'paragraphs',
+  'blocks',
+  'segments',
+  'spans',
+  'children',
+  'headline',
   'label',
   'name',
   'title'
@@ -91,13 +111,21 @@ const URL_FIELD_KEYS = [
   'canonical_url',
   'canonicalUrl',
   'source_url',
-  'sourceUrl'
+  'sourceUrl',
+  'target_url',
+  'targetUrl',
+  'action_url',
+  'actionUrl',
+  'uri',
+  'cta',
+  'action',
+  'source'
 ] as const
 
 function safeText(val: unknown, depth = 0): string {
   if (typeof val === 'string') return val.trim()
   if (typeof val === 'number' && Number.isFinite(val)) return String(val)
-  if (depth >= 4 || val == null) return ''
+  if (depth >= 5 || val == null) return ''
   if (Array.isArray(val)) {
     const parts: string[] = []
     for (const item of val) {
@@ -128,7 +156,7 @@ function safeUrl(val: unknown, depth = 0): string {
     const trimmed = val.trim()
     return /^https?:\/\//i.test(trimmed) ? trimmed : ''
   }
-  if (depth >= 3 || val == null) return ''
+  if (depth >= 5 || val == null) return ''
   if (Array.isArray(val)) {
     for (const item of val) {
       const found = safeUrl(item, depth + 1)
@@ -168,32 +196,83 @@ function extractPromptText(val: unknown, depth = 0): string {
   return ''
 }
 
-function collectFeedUnitObjects(raw: unknown): Record<string, unknown>[] {
-  const out: Record<string, unknown>[] = []
+interface FeedUnitContext {
+  generatedAtMs?: number
+  editionTitle?: string
+  localDate?: string
+}
+
+interface CollectedFeedUnit {
+  unit: Record<string, unknown>
+  context: FeedUnitContext
+}
+
+function isObjectCollectionArray(value: unknown): value is unknown[] {
+  if (!Array.isArray(value)) return false
+  if (value.length === 0) return true
+  return value.some((entry) => entry !== null && typeof entry === 'object')
+}
+
+function mergeContainerContext(
+  obj: Record<string, unknown>,
+  parent: FeedUnitContext
+): FeedUnitContext {
+  const generatedAtMs =
+    parseTimestampMs(
+      obj['generated_at_ms'] ??
+        obj['generatedAtMs'] ??
+        obj['generated_at'] ??
+        obj['generatedAt']
+    ) ?? parent.generatedAtMs
+  const ownTitle = safeText(obj['title'] ?? obj['edition_title'] ?? obj['editionTitle'])
+  const editionTitle = ownTitle || parent.editionTitle
+  const ownLocalDate =
+    typeof obj['local_date'] === 'string' && obj['local_date'].trim()
+      ? obj['local_date'].trim()
+      : typeof obj['localDate'] === 'string' && obj['localDate'].trim()
+        ? obj['localDate'].trim()
+        : ''
+  const localDate = ownLocalDate || parent.localDate
+  if (
+    generatedAtMs === parent.generatedAtMs &&
+    editionTitle === parent.editionTitle &&
+    localDate === parent.localDate
+  ) {
+    return parent
+  }
+  return {
+    ...(generatedAtMs !== undefined ? { generatedAtMs } : {}),
+    ...(editionTitle ? { editionTitle } : {}),
+    ...(localDate ? { localDate } : {})
+  }
+}
+
+function extractFeedUnits(raw: unknown): CollectedFeedUnit[] {
+  const out: CollectedFeedUnit[] = []
   const visited = new WeakSet<object>()
 
-  const walk = (node: unknown, depth: number): void => {
-    if (depth >= 6 || node == null || typeof node !== 'object') return
+  const walk = (node: unknown, depth: number, context: FeedUnitContext): void => {
+    if (depth > 6 || node == null || typeof node !== 'object') return
     if (visited.has(node)) return
     visited.add(node)
 
     if (Array.isArray(node)) {
       for (const item of node) {
         if (Array.isArray(item)) {
-          walk(item, depth + 1)
+          walk(item, depth + 1, context)
           continue
         }
         const obj = asObj(item)
         if (!obj) continue
         let isContainer = false
         for (const key of ALL_COLLECTION_KEYS) {
-          if (Array.isArray(obj[key])) {
+          if (isObjectCollectionArray(obj[key])) {
             isContainer = true
-            walk(obj[key], depth + 1)
+            walk(obj[key], depth + 1, mergeContainerContext(obj, context))
           }
         }
         if (!isContainer) {
-          out.push(obj)
+          out.push({ unit: obj, context })
         }
       }
       return
@@ -203,38 +282,37 @@ function collectFeedUnitObjects(raw: unknown): Record<string, unknown>[] {
     if (!obj) return
     let foundCollection = false
     for (const key of ALL_COLLECTION_KEYS) {
-      if (Array.isArray(obj[key])) {
+      if (isObjectCollectionArray(obj[key])) {
         foundCollection = true
-        walk(obj[key], depth + 1)
+        walk(obj[key], depth + 1, mergeContainerContext(obj, context))
       }
     }
     if (!foundCollection) {
       for (const key of WRAPPER_OBJECT_KEYS) {
         if (asObj(obj[key])) {
-          walk(obj[key], depth + 1)
+          walk(obj[key], depth + 1, mergeContainerContext(obj, context))
         }
       }
     }
   }
 
-  walk(raw, 0)
+  walk(raw, 0, {})
   return out
 }
 
 function collectUnitSources(o: Record<string, unknown>): Record<string, unknown>[] {
-  const sources: Record<string, unknown>[] = [o]
+  const sources: Record<string, unknown>[] = []
   const seen = new Set<Record<string, unknown>>([o])
-  for (const key of UNIT_SUB_OBJECT_KEYS) {
-    const sub = asObj(o[key])
-    if (sub && !seen.has(sub)) {
-      seen.add(sub)
-      sources.push(sub)
-      for (const innerKey of UNIT_SUB_OBJECT_KEYS) {
-        const deeper = asObj(sub[innerKey])
-        if (deeper && !seen.has(deeper)) {
-          seen.add(deeper)
-          sources.push(deeper)
-        }
+  const queue: Array<{ obj: Record<string, unknown>; depth: number }> = [{ obj: o, depth: 0 }]
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    sources.push(current.obj)
+    if (current.depth >= 5) continue
+    for (const key of UNIT_SUB_OBJECT_KEYS) {
+      const sub = asObj(current.obj[key])
+      if (sub && !seen.has(sub)) {
+        seen.add(sub)
+        queue.push({ obj: sub, depth: current.depth + 1 })
       }
     }
   }
@@ -280,11 +358,11 @@ function pickUrl(sources: readonly Record<string, unknown>[], keys: readonly str
 function extractMediaHandle(sources: readonly Record<string, unknown>[]): string {
   const direct = pickId(sources, ['media_handle', 'mediaHandle'])
   if (direct) return direct
-  for (const key of ['media', 'images'] as const) {
+  for (const key of ['media', 'images', 'image'] as const) {
     for (const src of sources) {
-      const arr = src[key]
-      if (!Array.isArray(arr) || arr.length === 0) continue
-      for (const entry of arr) {
+      const raw = src[key]
+      const entries = Array.isArray(raw) ? raw : raw && typeof raw === 'object' ? [raw] : []
+      for (const entry of entries) {
         const obj = asObj(entry)
         if (!obj) continue
         const handle = safeId(
@@ -298,7 +376,21 @@ function extractMediaHandle(sources: readonly Record<string, unknown>[]): string
 }
 
 function extractReaction(sources: readonly Record<string, unknown>[]): string {
-  const raw = pickText(sources, ['reaction', 'user_reaction', 'userReaction']).toLowerCase()
+  let raw = pickText(sources, ['reaction', 'user_reaction', 'userReaction']).toLowerCase()
+  if (!raw) {
+    for (const key of ['reaction', 'user_reaction', 'userReaction'] as const) {
+      for (const src of sources) {
+        const obj = asObj(src[key])
+        if (!obj) continue
+        const candidate = safeText(obj['type'] ?? obj['kind'] ?? obj['state'] ?? obj['status']).toLowerCase()
+        if (candidate) {
+          raw = candidate
+          break
+        }
+      }
+      if (raw) break
+    }
+  }
   if (raw) {
     if (raw === 'none' || raw === 'neutral') return ''
     if (raw === 'like' || raw === 'liked' || raw === 'love' || raw === 'loved' || raw === 'thumbs_up') {
@@ -319,24 +411,38 @@ function extractReaction(sources: readonly Record<string, unknown>[]): string {
 function extractSourceLabel(sources: readonly Record<string, unknown>[]): string {
   const direct = pickText(sources, [
     'source',
+    'attribution',
     'publisher',
     'author',
     'domain',
     'topic',
     'category',
-    'provider'
+    'provider',
+    'source_name',
+    'sourceName',
+    'site_name',
+    'siteName',
+    'byline'
   ])
   if (direct) return direct
-  for (const src of sources) {
-    const arr = src['sources']
-    if (!Array.isArray(arr) || arr.length === 0) continue
-    for (const entry of arr) {
-      const obj = asObj(entry)
-      if (!obj) continue
-      const label = safeText(
-        obj['name'] ?? obj['publisher'] ?? obj['source'] ?? obj['domain'] ?? obj['title']
-      )
-      if (label) return label
+  for (const key of ['sources', 'attributions', 'citations'] as const) {
+    for (const src of sources) {
+      const raw = src[key]
+      const entries = Array.isArray(raw) ? raw : raw && typeof raw === 'object' ? [raw] : []
+      for (const entry of entries) {
+        const obj = asObj(entry)
+        if (!obj) continue
+        const label = safeText(
+          obj['name'] ??
+            obj['publisher'] ??
+            obj['source'] ??
+            obj['brand'] ??
+            obj['domain'] ??
+            obj['title'] ??
+            obj['label']
+        )
+        if (label) return label
+      }
     }
   }
   return ''
@@ -344,15 +450,25 @@ function extractSourceLabel(sources: readonly Record<string, unknown>[]): string
 
 function extractTimestampMs(sources: readonly Record<string, unknown>[]): number | undefined {
   for (const key of [
+    'updated_at_ms',
+    'updatedAtMs',
     'updated_at',
     'updatedAt',
+    'created_at_ms',
+    'createdAtMs',
     'created_at',
     'createdAt',
+    'published_at_ms',
+    'publishedAtMs',
     'published_at',
     'publishedAt',
-    'timestamp',
+    'generated_at_ms',
+    'generatedAtMs',
+    'generated_at',
+    'generatedAt',
     'timestamp_ms',
-    'timestampMs'
+    'timestampMs',
+    'timestamp'
   ] as const) {
     for (const src of sources) {
       if (key in src) {
@@ -386,15 +502,15 @@ function museRpcFailure(raw: unknown): string | undefined {
 
 /**
  * Defensively parses Muse `feed.list` payloads across flat, nested (`data`/`result`/`feed`),
- * and grouped (`sections`/`groups`/`batches`/`days`/`buckets`) shapes without ever coercing
- * objects to `[object Object]`.
+ * and grouped (`days[].editions[].units[]`, `sections`/`groups`/`batches`/`days`/`buckets`)
+ * shapes without ever coercing objects to `[object Object]`.
  */
 export function parseMuseFeedResponse(raw: unknown): MuseFeedUnit[] {
-  const list = collectFeedUnitObjects(raw)
+  const list = extractFeedUnits(raw)
   const out: MuseFeedUnit[] = []
   const seen = new Set<string>()
   for (let i = 0; i < list.length; i++) {
-    const o = list[i]!
+    const { unit: o, context } = list[i]!
     const sources = collectUnitSources(o)
 
     const id = pickId(sources, ['id', 'unit_id', 'unitId', 'uuid', 'card_id', 'cardId'])
@@ -402,8 +518,12 @@ export function parseMuseFeedResponse(raw: unknown): MuseFeedUnit[] {
     let summary = pickText(sources, [
       'summary',
       'body',
-      'text',
+      'blurb',
       'markdown',
+      'paragraphs',
+      'blocks',
+      'segments',
+      'text',
       'description',
       'snippet',
       'copy',
@@ -427,7 +547,7 @@ export function parseMuseFeedResponse(raw: unknown): MuseFeedUnit[] {
     if (!resolvedTitle || seen.has(resolvedId)) continue
     seen.add(resolvedId)
 
-    const source = extractSourceLabel(sources)
+    const source = extractSourceLabel(sources) || context.editionTitle || context.localDate || ''
     const url = pickUrl(sources, [
       'url',
       'link',
@@ -437,7 +557,11 @@ export function parseMuseFeedResponse(raw: unknown): MuseFeedUnit[] {
       'canonicalUrl',
       'href',
       'links',
-      'sources'
+      'citations',
+      'sources',
+      'cta',
+      'action',
+      'actions'
     ])
     const imageUrl = pickUrl(sources, [
       'image_url',
@@ -453,7 +577,7 @@ export function parseMuseFeedResponse(raw: unknown): MuseFeedUnit[] {
     ])
     const mediaHandle = extractMediaHandle(sources)
     const reaction = extractReaction(sources)
-    const updatedAtMs = extractTimestampMs(sources)
+    const updatedAtMs = extractTimestampMs(sources) ?? context.generatedAtMs
 
     out.push({
       id: resolvedId,
@@ -580,7 +704,7 @@ export function FeedSection({ accountId, botId }: { accountId: string; botId?: s
       const res = await muse.rpc({
         accountId,
         method: 'feed.prompt.update',
-        params: { prompt: nextPrompt }
+        params: { free_text: nextPrompt, prompt: nextPrompt }
       })
       const failure = museRpcFailure(res)
       if (failure) {

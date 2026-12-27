@@ -147,6 +147,7 @@ export function HarkPanelFrame({
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const readyRef = useRef(false)
   const readyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastLoggedHeightRef = useRef<number | null>(null)
   const mountedRef = useRef(true)
   const onActionRef = useRef(onAction)
   const onFailedRef = useRef(onFailed)
@@ -164,6 +165,31 @@ export function HarkPanelFrame({
   )
   const frameKey = useProtocolFrame ? HARK_PANEL_FRAME_URL : (srcDoc ?? '')
 
+  const logPanelEvent = useCallback(
+    (
+      event: 'mount' | 'ready' | 'styleSheet' | 'layout' | 'failed',
+      extra?: { what?: string; height?: number; hasStyleSheet?: boolean }
+    ) => {
+      const hark = getBridge()?.hark
+      if (!hark?.rpc) return
+      void hark
+        .rpc({
+          accountId,
+          op: 'logPanelEvent',
+          event,
+          ...(extra?.what !== undefined ? { what: extra.what } : {}),
+          ...(extra?.height !== undefined ? { height: extra.height } : {}),
+          useProtocolFrame,
+          hasStyleSheet: extra?.hasStyleSheet ?? Boolean(panel.styleSheet?.url),
+          bodyLen: panel.body.length
+        })
+        .catch(() => undefined)
+    },
+    [accountId, panel.body.length, panel.styleSheet?.url, useProtocolFrame]
+  )
+  const logPanelEventRef = useRef(logPanelEvent)
+  logPanelEventRef.current = logPanelEvent
+
   useEffect(() => {
     mountedRef.current = true
     return () => {
@@ -173,6 +199,8 @@ export function HarkPanelFrame({
 
   useEffect(() => {
     readyRef.current = false
+    lastLoggedHeightRef.current = null
+    logPanelEventRef.current('mount')
   }, [frameKey])
 
   useEffect(() => {
@@ -180,6 +208,7 @@ export function HarkPanelFrame({
     const timer = setTimeout(() => {
       if (!mountedRef.current || readyRef.current) return
       setFailed(true)
+      logPanelEventRef.current('failed', { what: 'timeout' })
       onFailedRef.current?.('timeout')
     }, PANEL_READY_TIMEOUT_MS)
     readyTimerRef.current = timer
@@ -232,6 +261,7 @@ export function HarkPanelFrame({
           clearTimeout(readyTimerRef.current)
           readyTimerRef.current = null
         }
+        logPanelEvent('ready')
         sendRender()
         return
       }
@@ -244,6 +274,10 @@ export function HarkPanelFrame({
             Math.min(MAX_PANEL_HEIGHT_PX, Math.ceil(rawHeight))
           )
           setHeight(clamped)
+          if (lastLoggedHeightRef.current !== clamped) {
+            lastLoggedHeightRef.current = clamped
+            logPanelEvent('layout', { height: clamped })
+          }
         }
         return
       }
@@ -256,6 +290,10 @@ export function HarkPanelFrame({
           .catch(() => null)
           .then((text) => {
             if (!mountedRef.current) return
+            logPanelEvent('styleSheet', {
+              what: text ? 'loaded' : 'empty',
+              hasStyleSheet: Boolean(text)
+            })
             postToFrame({ type: 'styleSheet', id, text: text || null })
           })
         return
@@ -294,13 +332,14 @@ export function HarkPanelFrame({
       if (type === 'failed') {
         const what = typeof msg['what'] === 'string' ? msg['what'] : undefined
         setFailed(true)
+        logPanelEvent('failed', { what: what ?? 'frame_failed' })
         onFailedRef.current?.(what)
       }
     }
 
     window.addEventListener('message', handleMessage)
     return () => window.removeEventListener('message', handleMessage)
-  }, [accountId, panel.cardId, panel.styleSheet?.url, postToFrame, sendRender])
+  }, [accountId, logPanelEvent, panel.cardId, panel.styleSheet?.url, postToFrame, sendRender])
 
   if (failed) return null
 

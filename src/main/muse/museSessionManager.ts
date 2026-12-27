@@ -111,6 +111,48 @@ import type { MuseAutoLoginRequest, MuseAutoLoginResult } from '@shared/museBatc
 import { applyMuseKeepAlive, MUSE_HEALTH_SCRIPT, museWakeScript } from './museKeepAlive'
 import { logSurfaceShape } from '../surfacesDebugLog'
 
+function findFirstMuseFeedUnit(raw: unknown): {
+  unit: unknown
+  daysCount: number
+  editionsCount: number
+  unitsCount: number
+} | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const root = raw as Record<string, unknown>
+  const nestedData =
+    root['data'] && typeof root['data'] === 'object' && !Array.isArray(root['data'])
+      ? (root['data'] as Record<string, unknown>)
+      : null
+  const days = Array.isArray(root['days'])
+    ? root['days']
+    : Array.isArray(nestedData?.['days'])
+      ? (nestedData['days'] as unknown[])
+      : null
+  if (!days) return null
+  let editionsCount = 0
+  let unitsCount = 0
+  let firstUnit: unknown
+  let found = false
+  for (const day of days) {
+    if (!day || typeof day !== 'object' || Array.isArray(day)) continue
+    const editions = (day as Record<string, unknown>)['editions']
+    if (!Array.isArray(editions)) continue
+    editionsCount += editions.length
+    for (const edition of editions) {
+      if (!edition || typeof edition !== 'object' || Array.isArray(edition)) continue
+      const units = (edition as Record<string, unknown>)['units']
+      if (!Array.isArray(units)) continue
+      unitsCount += units.length
+      if (!found && units.length > 0) {
+        firstUnit = units[0]
+        found = true
+      }
+    }
+  }
+  if (!found) return null
+  return { unit: firstUnit, daysCount: days.length, editionsCount, unitsCount }
+}
+
 const MUSE_ORIGIN = 'https://muse.ai'
 const QUOTA_POLL_MS = 60_000
 const QUOTA_INVITE_TIMEOUT_MS = 5_000
@@ -1487,7 +1529,19 @@ export class MuseSessionManager {
     signal.throwIfAborted()
     const result = viaNative ? viaNative.value : await abortable(signal, () => this.rpcRaw(accountId, method, params, signal))
     if (method === 'feed.list' || method === 'feed.prompt.get') {
-      logSurfaceShape(`muse:${method}`, result, { transport: viaNative ? 'native' : 'hook' })
+      const transport = viaNative ? 'native' : 'hook'
+      logSurfaceShape(`muse:${method}`, result, { transport })
+      if (method === 'feed.list') {
+        const first = findFirstMuseFeedUnit(result)
+        if (first) {
+          logSurfaceShape('muse:feed.list:unit0', first.unit, {
+            transport,
+            days: first.daysCount,
+            editions: first.editionsCount,
+            units: first.unitsCount
+          })
+        }
+      }
     }
     if (method === 'egress.approval.decide' && session && params && typeof params === 'object') {
       validateApprovalResponse(result)

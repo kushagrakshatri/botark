@@ -138,9 +138,12 @@ it('advances observeProject fallback poll cursor on frameless responses and stop
   expect(fetch.mock.calls.length).toBe(callsAfter401)
 })
 
-it('uses authenticated session fetch for app.hark.com/api.hark.com/relative stylesheets and plain fetch for assets.hark.com', async () => {
+it('uses authenticated session fetch for hark.com/app.hark.com/api.hark.com/relative stylesheets and plain fetch for assets.hark.com', async () => {
   const globalFetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
     new Response('.assets-css {}', { status: 200, headers: { 'content-type': 'text/css' } })
+  )
+  fetch.mockResolvedValueOnce(
+    new Response('.apex-css {}', { status: 200, headers: { 'content-type': 'text/css' } })
   )
   fetch.mockResolvedValueOnce(
     new Response('.app-css {}', { status: 200, headers: { 'content-type': 'text/css' } })
@@ -152,6 +155,17 @@ it('uses authenticated session fetch for app.hark.com/api.hark.com/relative styl
   try {
     const sender = { sender: renderer(1) }
 
+    // Apex https://hark.com/... uses authenticated session fetch
+    const apexRes = await handler(sender, {
+      accountId,
+      op: 'fetchStyleSheet',
+      url: 'https://hark.com/api/widget-styles/v3.json'
+    })
+    expect(apexRes).toEqual({ ok: true, data: { text: '.apex-css {}' } })
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(fetch.mock.calls[0]?.[0]).toBe('https://hark.com/api/widget-styles/v3.json')
+    expect(globalFetchSpy).not.toHaveBeenCalled()
+
     // Relative path resolves to https://app.hark.com/... and uses authenticated session fetch
     const relRes = await handler(sender, {
       accountId,
@@ -159,8 +173,8 @@ it('uses authenticated session fetch for app.hark.com/api.hark.com/relative styl
       url: '/api/widget-styles/water.css'
     })
     expect(relRes).toEqual({ ok: true, data: { text: '.app-css {}' } })
-    expect(fetch).toHaveBeenCalledTimes(1)
-    expect(fetch.mock.calls[0]?.[0]).toBe('https://app.hark.com/api/widget-styles/water.css')
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch.mock.calls[1]?.[0]).toBe('https://app.hark.com/api/widget-styles/water.css')
     expect(globalFetchSpy).not.toHaveBeenCalled()
 
     // https://api.hark.com/... uses authenticated session fetch
@@ -170,8 +184,8 @@ it('uses authenticated session fetch for app.hark.com/api.hark.com/relative styl
       url: 'https://api.hark.com/v1/widget-styles/water.css'
     })
     expect(apiRes).toEqual({ ok: true, data: { text: '.api-css {}' } })
-    expect(fetch).toHaveBeenCalledTimes(2)
-    expect(fetch.mock.calls[1]?.[0]).toBe('https://api.hark.com/v1/widget-styles/water.css')
+    expect(fetch).toHaveBeenCalledTimes(3)
+    expect(fetch.mock.calls[2]?.[0]).toBe('https://api.hark.com/v1/widget-styles/water.css')
     expect(globalFetchSpy).not.toHaveBeenCalled()
 
     // https://assets.hark.com/... stays on plain global fetch
@@ -181,7 +195,7 @@ it('uses authenticated session fetch for app.hark.com/api.hark.com/relative styl
       url: 'https://assets.hark.com/assets/water.css'
     })
     expect(assetsRes).toEqual({ ok: true, data: { text: '.assets-css {}' } })
-    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch).toHaveBeenCalledTimes(3)
     expect(globalFetchSpy).toHaveBeenCalledTimes(1)
     expect(globalFetchSpy.mock.calls[0]?.[0]).toBe('https://assets.hark.com/assets/water.css')
 
@@ -197,4 +211,81 @@ it('uses authenticated session fetch for app.hark.com/api.hark.com/relative styl
   } finally {
     globalFetchSpy.mockRestore()
   }
+})
+
+it('summarizes widget cards without leaking secrets and handles logPanelEvent', async () => {
+  const { summarizeHarkWidgetCards } = await import('./harkIpc')
+  const summaries = summarizeHarkWidgetCards({
+    widgetStyleSheet: { sha: 'a'.repeat(71), url: 'https://hark.com/styles/v3.json' },
+    cards: [
+      { id: 'proact_1', kind: 'proactivity_card', payload: { action: 'Do', sentence: 'Secret task' } },
+      {
+        id: 'widget_water_1',
+        kind: 'widget',
+        presentation: {
+          v: 1,
+          header: { title: 'Water Secret Title' },
+          body: 'export default function Water(){ return null }',
+          requiredRuntimeVersion: 3,
+          app: true,
+          actions: [{ id: 'a1', label: 'Add cup', type: 'prompt', prompt: 'Secret prompt' }]
+        }
+      },
+      {
+        id: 'widget_err_2',
+        kind: 'widget',
+        payload: {
+          v: 1,
+          errorCard: { kind: 'runtime_mismatch', detail: 'Secret stack trace' }
+        }
+      }
+    ]
+  })
+
+  expect(summaries).toHaveLength(2)
+  expect(summaries[0]?.summary).toEqual({
+    id_len: 'widget_water_1'.length,
+    kind: 'widget',
+    hasPresentation: true,
+    v: 1,
+    hasBody: true,
+    bodyLen: 'export default function Water(){ return null }'.length,
+    requiredRuntimeVersion: 3,
+    app: true,
+    hasErrorCard: false,
+    hasFailureDetail: false,
+    actionsCount: 1,
+    styleSheetUrlValid: true
+  })
+  expect(summaries[1]?.summary).toEqual({
+    id_len: 'widget_err_2'.length,
+    kind: 'widget',
+    hasPresentation: false,
+    v: 1,
+    hasBody: false,
+    bodyLen: 0,
+    app: false,
+    hasErrorCard: true,
+    errorCardKind: 'runtime_mismatch',
+    hasFailureDetail: true,
+    actionsCount: 0,
+    styleSheetUrlValid: true
+  })
+  const serialized = JSON.stringify(summaries.map((s) => s.summary))
+  expect(serialized).not.toContain('Water Secret Title')
+  expect(serialized).not.toContain('Secret prompt')
+  expect(serialized).not.toContain('Secret stack trace')
+
+  const sender = { sender: renderer(1) }
+  await expect(
+    handler(sender, {
+      accountId,
+      op: 'logPanelEvent',
+      event: 'layout',
+      height: 220,
+      useProtocolFrame: true,
+      hasStyleSheet: true,
+      bodyLen: 1024
+    })
+  ).resolves.toEqual({ ok: true, data: null })
 })

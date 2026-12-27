@@ -1062,6 +1062,16 @@ export type HarkRpcRequest =
       op: 'fetchPanelData'
       url: string
     }
+  | {
+      accountId: string
+      op: 'logPanelEvent'
+      event: 'mount' | 'ready' | 'styleSheet' | 'layout' | 'failed'
+      what?: string
+      height?: number
+      useProtocolFrame?: boolean
+      hasStyleSheet?: boolean
+      bodyLen?: number
+    }
 
 export type HarkRpcResponse =
   | { ok: true; data: unknown }

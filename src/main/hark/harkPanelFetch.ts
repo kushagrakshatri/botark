@@ -205,6 +205,11 @@ export const HARK_STYLESHEET_ACCEPT_HEADER =
 const MAX_STYLESHEET_REDIRECTS = 3
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 
+export function isAuthenticatedHarkStyleHost(hostname: string): boolean {
+  const host = hostname.toLowerCase()
+  return host === 'hark.com' || host === 'app.hark.com' || host === 'api.hark.com'
+}
+
 /**
  * Fetches and caches a Hark widget stylesheet (JSON manifest or CSS) from
  * `https://hark.com` or any `https://*.hark.com` subdomain (relative `/` paths
@@ -235,12 +240,12 @@ export async function fetchHarkStyleSheet(
   let res: Response | undefined
   for (let hop = 0; hop <= MAX_STYLESHEET_REDIRECTS; hop++) {
     const host = new URL(currentUrl).hostname.toLowerCase()
-    const isAuthenticatedHost = host === 'app.hark.com' || host === 'api.hark.com'
+    const isAuthenticatedHost = isAuthenticatedHarkStyleHost(host)
 
     res = await doFetch(currentUrl, {
       method: 'GET',
       redirect: 'manual',
-      ...(isAuthenticatedHost ? { credentials: 'include' as const } : {}),
+      credentials: isAuthenticatedHost ? 'include' : 'omit',
       headers: { Accept: HARK_STYLESHEET_ACCEPT_HEADER },
       signal: AbortSignal.timeout(timeoutMs)
     })

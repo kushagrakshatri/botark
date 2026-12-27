@@ -29,6 +29,35 @@ describe('parseMuseFeedPrompt', () => {
     expect(parseMuseFeedPrompt('  Plain string prompt  ')).toBe('Plain string prompt')
   })
 
+  it('extracts live Muse feed.prompt.get { prompt: { prompt_id, free_text, full_prompt } } shapes', () => {
+    expect(
+      parseMuseFeedPrompt({
+        prompt: {
+          prompt_id: '11111111-2222-3333-4444-555555555555',
+          slot_values: {},
+          free_text: 'Make me a feed about my interests in AI developer tools, Apple hardware, and local agents',
+          full_prompt: 'Full prompt text fallback',
+          enabled: true,
+          created_at_ms: 1798300000000,
+          updated_at_ms: 1798300500000
+        }
+      })
+    ).toBe('Make me a feed about my interests in AI developer tools, Apple hardware, and local agents')
+
+    expect(
+      parseMuseFeedPrompt({
+        prompt: {
+          prompt_id: '22222222-2222-3333-4444-555555555555',
+          free_text: '',
+          full_prompt: 'Fallback to full_prompt when free_text is empty'
+        }
+      })
+    ).toBe('Fallback to full_prompt when free_text is empty')
+
+    expect(parseMuseFeedPrompt({ prompt: { freeText: 'CamelCase freeText' } })).toBe('CamelCase freeText')
+    expect(parseMuseFeedPrompt({ prompt: { fullPrompt: 'CamelCase fullPrompt' } })).toBe('CamelCase fullPrompt')
+  })
+
   it('returns empty string instead of [object Object] when prompt objects have no string fields', () => {
     for (const raw of [
       null,
@@ -193,5 +222,93 @@ describe('parseMuseFeedResponse', () => {
     })
     expect(objectOnly).toEqual([])
     expect(JSON.stringify(objectOnly)).not.toContain('[object Object]')
+  })
+
+  it('parses exact live Muse days[].editions[].units[] schema with fallback metadata and rich text', () => {
+    const raw = {
+      prompt_id: '11111111-2222-3333-4444-555555555555',
+      days: [
+        {
+          local_date: '2026-12-26',
+          editions: [
+            {
+              kind: 'morning',
+              title: 'Morning Briefing',
+              generated_at_ms: 1798300800000,
+              run_id: 'run_1',
+              units: [
+                {
+                  unit_id: 'unit_rich_1',
+                  headline: 'Local AI Agents Hit Desktop Parity',
+                  blurb: 'Compact runtime improvements bring instant startup.',
+                  attribution: 'AI Weekly',
+                  citations: [{ url: 'https://aiweekly.example.com/local-agents' }],
+                  media: { handle: 'media_handle_99', url: 'https://cdn.example.com/agent.png' },
+                  liked: true
+                },
+                {
+                  id: 'unit_fallback_meta',
+                  content: {
+                    payload: {
+                      card: {
+                        title: 'Deeply Nested Unit',
+                        paragraphs: [
+                          { segments: [{ text: 'First paragraph.' }] },
+                          { blocks: [{ text: 'Second block.' }] }
+                        ],
+                        cta: { label: 'Read more', action: { url: 'https://example.com/deep' } }
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              kind: 'evening',
+              generated_at_ms: 1798330000000,
+              run_id: 'run_2',
+              units: [
+                {
+                  id: 'unit_date_fallback',
+                  title: 'Evening Roundup',
+                  summary: 'Falls back to local_date when edition title is omitted.'
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      pagination: { next_cursor: 'cur_2', prev_cursor: null }
+    }
+
+    const units = parseMuseFeedResponse(raw)
+    expect(units).toEqual([
+      {
+        id: 'unit_rich_1',
+        title: 'Local AI Agents Hit Desktop Parity',
+        summary: 'Compact runtime improvements bring instant startup.',
+        source: 'AI Weekly',
+        url: 'https://aiweekly.example.com/local-agents',
+        imageUrl: 'https://cdn.example.com/agent.png',
+        mediaHandle: 'media_handle_99',
+        reaction: 'like',
+        updatedAtMs: 1798300800000
+      },
+      {
+        id: 'unit_fallback_meta',
+        title: 'Deeply Nested Unit',
+        summary: 'First paragraph. Second block.',
+        source: 'Morning Briefing',
+        url: 'https://example.com/deep',
+        updatedAtMs: 1798300800000
+      },
+      {
+        id: 'unit_date_fallback',
+        title: 'Evening Roundup',
+        summary: 'Falls back to local_date when edition title is omitted.',
+        source: '2026-12-26',
+        updatedAtMs: 1798330000000
+      }
+    ])
   })
 })
