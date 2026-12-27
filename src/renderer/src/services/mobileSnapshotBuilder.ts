@@ -861,6 +861,7 @@ export function mapRoomBoardForMobile(
   ) {
     checkpoint = {
       kind: board.checkpoint.kind,
+      ...(board.checkpoint.ownerBotId ? { ownerBotId: clampBoardText(board.checkpoint.ownerBotId, 128) } : {}),
       at:
         typeof board.checkpoint.at === 'number' && Number.isFinite(board.checkpoint.at)
           ? board.checkpoint.at

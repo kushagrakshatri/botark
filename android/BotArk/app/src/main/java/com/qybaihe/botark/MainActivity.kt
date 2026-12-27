@@ -339,7 +339,7 @@ private fun BotArkRoot(
                 state = state,
                 roomId = activeRoomId!!,
                 onBack = { activeRoomId = null },
-                onSend = { roomId, text -> viewModel.sendRoomMessage(roomId, text) },
+                onSend = { roomId, text, intent -> viewModel.sendRoomMessage(roomId, text, intent) },
                 onStop = { roomId -> viewModel.stopRoom(roomId) },
                 onOpenRoom = { parentId -> activeRoomId = parentId },
                 onSendConclusion = { roomId, messageId, onSent ->

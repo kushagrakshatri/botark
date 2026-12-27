@@ -973,7 +973,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun sendRoomMessage(roomId: String, text: String) {
+    fun sendRoomMessage(roomId: String, text: String, intent: String? = null) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         val state = _uiState.value
@@ -994,7 +994,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         updateLocalRelayRoomMessage(roomId, clientMsgId) { userMsg }
         viewModelScope.launch {
             try {
-                val messageId = bridge.sendRoomMessage(desktop, roomId, trimmed, clientMsgId)
+                val messageId = bridge.sendRoomMessage(desktop, roomId, trimmed, clientMsgId, intent)
                 if (messageId != clientMsgId) updateLocalRelayRoomMessage(roomId, clientMsgId) { null }
             } catch (e: CancellationException) {
                 throw e

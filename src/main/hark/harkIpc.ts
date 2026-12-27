@@ -483,6 +483,8 @@ async function runHarkRpc(req: HarkRequest, signal?: AbortSignal): Promise<HarkR
               messageId: `hark_${msg.id}`,
               text,
               done,
+              ...(done && req.responseMessageId && msg.id === String(req.responseMessageId) && ['completed', 'succeeded'].includes(msg.jobStatus ?? '')
+                ? { roomTurnLifecycle: 'completed' as const } : {}),
               ...(tools ? { tools } : {}),
               ...(media ? { media } : {}),
               ...(richWidgets ? { richWidgets } : {})

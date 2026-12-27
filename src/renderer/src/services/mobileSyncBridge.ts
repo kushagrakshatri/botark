@@ -241,7 +241,7 @@ function queueCompanionRoomMessage(command: MobileRoomSendCommand): MobileSendRe
   if (room.members.length === 0) {
     return { ok: false, status: 409, message: 'Room has no members on the desktop' }
   }
-  void submitBrief(command.roomId, text, { author: 'User', messageId: command.clientMessageId })
+  void submitBrief(command.roomId, text, { author: 'User', messageId: command.clientMessageId, intent: command.intent })
   return { ok: true, messageId: command.clientMessageId }
 }
 

@@ -73,6 +73,7 @@ interface TeamHarnessOptions {
   limit?: number
   leadHistory?: string[]
   statuses?: Record<string, ConnectionStatus>
+  unknownLifecycle?: boolean
   handler: (
     member: RoomMember,
     message: OutgoingMessage
@@ -165,7 +166,8 @@ function setupTeamRoom(opts: TeamHarnessOptions) {
       return {
         messageId: incoming.id,
         acceptedAt: Date.now(),
-        sessionId: incoming.sessionId
+        sessionId: incoming.sessionId,
+        ...(!opts.unknownLifecycle ? { roomTurnLifecycle: 'completed' as const } : {})
       }
     }
   } as unknown as PlatformAdapter
@@ -302,7 +304,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
       handler: async (member) => {
         called.push(member.botId)
         return member.botId === 'bot_dot'
-          ? '[FINAL]\nClaim: swap the BotArk app\nSwapped; PID 91523.'
+          ? '[FINAL]\n[CLAIM] "swap the BotArk app"\nSwapped; PID 91523.'
           : '[FINAL]\nDone.'
       }
     })
@@ -314,7 +316,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
       rooms: st.rooms.map((r) => r.board ? { ...r, board: { ...r.board, items: [...r.board.items, { id: 'bg_grok', ownerBotId: 'bot_grok', ownerName: 'Grok Bot', summary: 'Long run', status: 'background', updatedAt: 1, sessionId: 'sess-g' }] } } : r)
     }))
     called.length = 0
-    await submitBrief('room_team', 'yup go ahead')
+    await submitBrief('room_team', 'yup go ahead', { intent: 'continue' })
     // The pending background item survives the go-ahead with its correlation intact.
     expect(useRooms.getState().rooms[0]!.board?.items.find((i) => i.id === 'bg_grok')).toMatchObject({ status: 'background', sessionId: 'sess-g' })
     expect(called).toEqual(['bot_dot'])
@@ -324,15 +326,16 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(useRooms.getState().rooms[0]!.board?.claims?.[0]).toMatchObject({ ownerBotId: 'bot_dot' })
 
     called.length = 0
-    await submitBrief('room_team', 'app swap done?')
-    expect(called).toEqual(['bot_dot'])
+    await submitBrief('room_team', 'app swap done?', { intent: 'status' })
+    expect(called).toEqual([])
     // The claim survives into the next brief so nobody else repeats the swap.
     expect(useRooms.getState().rooms[0]!.board?.claims?.[0]?.label).toBe('swap the BotArk app')
 
     called.length = 0
-    await submitBrief('room_team', 'what should we improve next for collaboration?')
-    // An open-ended brief still gets a full parallel kickoff.
-    expect(new Set(called)).toEqual(new Set(['bot_dot', 'bot_muse', 'bot_hark']))
+    await submitBrief('room_team', 'what should we improve next for collaboration?', { intent: 'new' })
+    // A new goal cannot discard unresolved old work. Use a separate thread.
+    expect(called).toEqual([])
+    expect(useRooms.getState().rooms[0]!.board?.taskId).toBe(planTask)
   })
 
   it('keeps substantive correction in the same goal, but starts unmistakably unrelated and explicit new tasks', async () => {
@@ -357,7 +360,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
       expect(board.decisions).toContain('Preserve remaining credits.')
       expect(called).toEqual(['bot_dot'])
     }
-    await submitBrief('room_team', 'what should I have for lunch?')
+    await submitBrief('room_team', 'what should I have for lunch?', { intent: 'new' })
     const lunchTaskId = useRooms.getState().rooms[0]!.board!.taskId
     expect(lunchTaskId).not.toBe(taskId)
     await submitBrief('room_team', '[NEW TASK] compare a different phone upgrade')
@@ -374,11 +377,11 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     const prior = useRooms.getState().rooms[0]!.board!
     expect(prior.checkpoint?.kind).toBe('needs_user')
     called.length = 0
-    await submitBrief('room_team', 'done yet?')
+    await submitBrief('room_team', 'done yet?', { intent: 'status' })
     expect(called).toEqual([])
     expect(useRooms.getState().rooms[0]!.board!.checkpoint).toEqual(prior.checkpoint)
     // Explicit approval goes only to the lead, never to a different named peer.
-    await submitBrief('room_team', '@Muse yes go ahead')
+    await submitBrief('room_team', '@Muse yes go ahead and complete the proposed action')
     expect(called).toEqual([])
     await submitBrief('room_team', 'yes go ahead')
     expect(called).toEqual(['bot_dot'])
@@ -538,10 +541,10 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     // Later, Hark's late reply arrives on the session the turn was sent on.
     const parkedSession = parkedHark?.sessionId
     expect(parkedSession).toBeTruthy()
-    expect(forwardCorrelatedRoomReply('acc_hark', parkedSession, "I'm checking the account now.", 'hark_progress_2')).toBe(true)
+    expect(forwardCorrelatedRoomReply('acc_hark', parkedSession, "I'm checking the account now.", 'hark_progress_2', parkedHark?.conversationId)).toBe(true)
     expect(useRooms.getState().rooms[0]!.board?.items.find((i) => i.ownerBotId === 'bot_hark')?.status).toBe('background')
     expect(leadCalls).toBe(2)
-    expect(forwardCorrelatedRoomReply('acc_hark', parkedSession, 'Late deep-research report ready at https://github.com/org/repo/pull/202\n[DECISION] Cache cloud lookups.', 'hark_late_msg_1')).toBe(true)
+    expect(forwardCorrelatedRoomReply('acc_hark', parkedSession, '[RESULT]\nLate deep-research report ready at https://github.com/org/repo/pull/202\n[DECISION] Cache cloud lookups.', 'hark_late_msg_1', parkedHark?.conversationId)).toBe(true)
 
     const afterLateReply = useRooms.getState().rooms[0]!
     const harkItem = afterLateReply.board?.items.find((i) => i.ownerBotId === 'bot_hark')
@@ -743,7 +746,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
 
     appendSpontaneousBotMessage(
       'bot_hark',
-      'Room A result ready.\n[DECISION] Keep room callbacks isolated.',
+      '[RESULT]\nRoom A result ready.\n[DECISION] Keep room callbacks isolated.',
       'late_room_a',
       { roomId: 'room_a', taskId: 'task_a', itemId: 'item_a', attemptId: 'attempt_a' }
     )
@@ -812,7 +815,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
 
     appendSpontaneousBotMessage(
       'bot_hark',
-      'Hark background work finished.',
+      '[RESULT]\nHark background work finished.',
       'late_hark_only',
       { roomId: 'room_shared', taskId: 'task_shared', itemId: 'item_hark', attemptId: 'attempt_hark' }
     )
@@ -846,7 +849,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
 
     appendSpontaneousBotMessage(
       'bot_hark',
-      'First late completion.',
+      '[RESULT]\nFirst late completion.',
       'late_first',
       { roomId: 'room_idempotent', itemId: 'item_idem', attemptId: 'attempt_idem' }
     )
@@ -856,7 +859,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
 
     appendSpontaneousBotMessage(
       'bot_hark',
-      'First late completion.',
+      '[RESULT]\nFirst late completion.',
       'late_first',
       { roomId: 'room_idempotent', itemId: 'item_idem', attemptId: 'attempt_idem' }
     )
@@ -868,7 +871,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     )
     appendSpontaneousBotMessage(
       'bot_hark',
-      'Second distinct late callback after the item is already done.',
+      '[RESULT]\nSecond distinct late callback after the item is already done.',
       'late_second',
       { roomId: 'room_idempotent', itemId: 'item_idem', attemptId: 'attempt_idem' }
     )
@@ -905,9 +908,12 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(h.harkRpc.mock.calls.some(([request]) => (request as {op?: string}).op === 'call')).toBe(false)
     expect(board.checkpoint?.resumeRound).toBeDefined()
     expect(leadCalls).toBe(2)
-    expect(forwardCorrelatedRoomReply('acc_hark', peer.sessionId, '[STATUS] Still checking', 'partial2')).toBe(true)
+    expect(forwardCorrelatedRoomReply('acc_hark', peer.sessionId, 'Done.\nhttps://example.test', 'partial2', peer.conversationId)).toBe(true)
     expect(leadCalls).toBe(2)
-    expect(forwardCorrelatedRoomReply('acc_hark', peer.sessionId, 'Account result is ready.', 'result')).toBe(true)
+    expect(forwardCorrelatedRoomReply('acc_hark', peer.sessionId, '[RESULT] stale', 'wrong', 'different_turn')).toBe(false)
+    expect(forwardCorrelatedRoomReply('acc_hark', peer.sessionId, '[RESULT] stale', 'wrong')).toBe(false)
+    expect(forwardCorrelatedRoomReply('acc_hark', peer.sessionId, '[RESULT]\nAccount result is ready.', 'partial2', peer.conversationId)).toBe(true)
+    expect(useRooms.getState().rooms[0]!.messages.filter(m => m.sourceMessageId === 'partial2')).toHaveLength(1)
     await vi.waitFor(() => expect(leadCalls).toBe(3))
     expect(useRooms.getState().rooms[0]!.board?.resumeDispatch).toBeDefined()
     // Rehydration of the very same storage uses the persisted intent to display explicit recovery.
@@ -926,9 +932,10 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     } })
     await submitBrief('room_team', '@Dot investigate')
     expect(flushRoomPersistence()).toBe(true)
-    const session = useRooms.getState().rooms[0]!.board!.items.find((i) => i.ownerBotId === 'bot_hark')!.sessionId
+    const parked = useRooms.getState().rooms[0]!.board!.items.find((i) => i.ownerBotId === 'bot_hark')!
+    const session = parked.sessionId
     h.storage.setItem.mockImplementation(() => { throw new Error('disk write failed') })
-    expect(forwardCorrelatedRoomReply('acc_hark', session, 'Account report is ready.', 'storage_result')).toBe(true)
+    expect(forwardCorrelatedRoomReply('acc_hark', session, '[RESULT]\nAccount report is ready.', 'storage_result', parked.conversationId)).toBe(true)
     expect(calls).toBe(2)
     await vi.waitFor(() => expect(useRooms.getState().rooms[0]!.board?.checkpoint).toMatchObject({ kind: 'needs_user' }))
   })
@@ -946,7 +953,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(flushRoomPersistence()).toBe(true)
     await useRooms.persist.rehydrate()
     expect(useRooms.getState().rooms[0]?.board?.checkpoint?.kind).toBe('needs_user')
-    await submitBrief('room_team', "What's the status?")
+    await submitBrief('room_team', "What's the status?", { intent: 'status' })
     expect(calls).toBe(0)
   })
 
@@ -956,7 +963,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
       if (member.botId === 'bot_dot') {
         return ++leadCalls === 1 ? '[HANDOFF] ["bot_hark"]\nCheck the account.' : '[FINAL]\nAccount details checked.'
       }
-      expect(forwardCorrelatedRoomReply(member.accountId, message.sessionId, 'Account details are ready.', 'early_callback', message.conversationId)).toBe(true)
+      expect(forwardCorrelatedRoomReply(member.accountId, message.sessionId, '[RESULT]\nAccount details are ready.', 'early_callback', message.conversationId)).toBe(true)
       throw new AdapterError('no-reply', 'Timed out waiting for provider')
     } })
     await submitBrief('room_team', '@Dot investigate')
@@ -992,7 +999,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     const roster = makeRoster().slice(0, 2)
     setupTeamRoom({
       roster,
-      handler: async () => '[FINAL]\nAll 3,310 tests passed and PR #77 is merged.'
+      handler: async () => '[FINAL] {"evidence":["https://github.com/example/repo/pull/77"]}\nAll 3,310 tests passed and PR #77 is merged.'
     })
 
     await submitBrief('room_team', '@Dot ship PR #77')
@@ -1006,7 +1013,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(room.board?.checkpoint?.reasons).toEqual(['done claim without recorded evidence'])
 
     // evaluateFinalGate itself still reports ok: false with the exact reason.
-    expect(evaluateFinalGate(room.board!, 'bot_dot', stripFinalPrefix(finalMsg.text))).toMatchObject({
+    expect(evaluateFinalGate(room.board!, 'bot_dot', '[FINAL] {"evidence":["https://github.com/example/repo/pull/77"]}')).toMatchObject({
       ok: false,
       reasons: ['done claim without recorded evidence']
     })
@@ -1204,7 +1211,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
 
     // Status ping stays blocked.
     called.length = 0
-    await submitBrief('room_team', 'done yet?')
+    await submitBrief('room_team', 'done yet?', { intent: 'status' })
     expect(called).toEqual([])
     expect(useRooms.getState().rooms[0]!.board?.checkpoint?.kind).toBe('needs_user')
 
@@ -1259,6 +1266,25 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(called).toEqual([])
   })
 
+  it('persists the peer decision owner and preserves that owner when Continue is clicked', async () => {
+    const called: string[] = []
+    setupTeamRoom({ roster: makeRoster().slice(0, 2), handler: async member => {
+      called.push(member.botId)
+      if (member.botId === 'bot_dot') return '[HANDOFF] ["bot_muse"]\nCheck input.'
+      if (called.length === 2) return '[NEEDS YOU]\n[QUESTION] Which option?'
+      return '[FINAL]\nOption applied.'
+    } })
+    await submitBrief('room_team', '@Dot investigate')
+    expect(useRooms.getState().rooms[0]!.board?.checkpoint).toMatchObject({kind: 'needs_user', ownerBotId: 'bot_muse'})
+    expect(normalizeRoomBoard(JSON.parse(JSON.stringify(useRooms.getState().rooms[0]!.board)))?.checkpoint?.ownerBotId).toBe('bot_muse')
+    expect(called).toEqual(['bot_dot', 'bot_muse'])
+    await submitBrief('room_team', '@Dot proceed with the other action')
+    expect(called).toEqual(['bot_dot', 'bot_muse'])
+    await continueRoomGoal('room_team')
+    expect(called).toEqual(['bot_dot', 'bot_muse', 'bot_muse'])
+    expect(useRooms.getState().rooms[0]!.board?.phase).toBe('done')
+  })
+
   it('strips unambiguous short-alias @mention prefixes cleanly in directMentionPrefix', async () => {
     const roster: RoomMember[] = [
       { botId: 'bot_dot', accountId: 'acc_dot', platform: 'dot', name: 'Dot · kushagrakshatri16@gmail.com', cursor: 0 },
@@ -1283,7 +1309,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
 
     // `@Dot done yet?` strips `@Dot` -> classified as `quick` -> blocked by needs_user!
     called.length = 0
-    await submitBrief('room_team', '@Dot done yet?')
+    await submitBrief('room_team', '@Dot done yet?', { intent: 'status' })
     expect(called).toEqual([])
 
     // `@Dot yes go ahead` strips `@Dot` -> classified as `continue` -> dispatches to Dot, preserving taskId!
@@ -1293,120 +1319,25 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
     expect(useRooms.getState().rooms[0]!.board?.taskId).toBe(taskId)
   })
 
-  it('filters non-actionable attribution, hold, and deferred mentions for Team Lead prose while preserving real handoffs and explicit [HANDOFF]', () => {
-    const roster: RoomMember[] = [
-      { botId: 'bot_hark', accountId: 'acc_hark', platform: 'hark', name: 'Hark · Kush', cursor: 0 },
-      { botId: 'bot_muse', accountId: 'acc_muse', platform: 'meta-muse', name: 'Muse · Muse', cursor: 0 },
-      { botId: 'bot_dot', accountId: 'acc_dot', platform: 'dot', name: 'Dot · kushagrakshatri16@gmail.com', cursor: 0 },
-      { botId: 'bot_grok', accountId: 'acc_grok', platform: 'grok', name: 'Grok Bot', cursor: 0 }
-    ]
-    const teamRoom: CollabRoom = {
-      id: 'room_guard',
-      title: 'Guard',
-      brief: 'AT&T unlock',
-      members: roster,
-      mode: 'team',
-      limit: 8,
-      messages: [],
-      board: {
-        taskId: 't1',
-        brief: 'AT&T unlock',
-        leadBotId: 'bot_hark',
-        phase: 'executing',
-        wave: 1,
-        items: [],
-        decisions: [],
-        openQuestions: [],
-        updatedAt: 1
-      }
+  it('never interprets prose mentions as handoffs or completion', () => {
+    const roster = makeRoster()
+    const room = { id: 'structured', mode: 'team', members: roster, board: { leadBotId: 'bot_dot' } } as CollabRoom
+    for (const text of ['@Muse please review', 'Thanks @Muse', 'Next: @Muse check it', '请 @Muse 检查']) {
+      expect(classifyRoomReply(text, 'bot_dot', roster, room)).toMatchObject({ kind: 'post', botIds: [] })
     }
-
-    // Real imperative & direct-question handoffs preserved (including short aliases).
-    expect(
-      classifyRoomReply(
-        '@Muse, please run 36-month totals... @Dot, can an existing account get the new-line price? @Grok, the Dec 21 recap is still missing.',
-        'bot_hark',
-        roster,
-        teamRoom
-      )
-    ).toMatchObject({ kind: 'post', botIds: ['bot_muse', 'bot_dot', 'bot_grok'] })
-
-    expect(
-      classifyRoomReply('@Grok Bot, any September SplitPay or Zelle from him?', 'bot_hark', roster, teamRoom)
-    ).toMatchObject({ kind: 'post', botIds: ['bot_grok'] })
-
-    // Actionable handoff + hold directive: routes ONLY to Grok, not Muse.
-    expect(
-      classifyRoomReply(
-        '@Grok Bot, post any AT&T payoff or SplitPay emails you found. @Muse hold the draft until I report.',
-        'bot_hark',
-        roster,
-        teamRoom
-      )
-    ).toMatchObject({ kind: 'post', botIds: ['bot_grok'] })
-
-    // Deferred, scheduled, asking-user, hold, and attribution mentions route to [].
-    for (const nonActionable of [
-      'Next: @Grok Bot retries the unlock Mon Dec 28 at 5:30 PM PT.',
-      'After he ports: @Grok Bot does cleanup, @Muse reviews.',
-      'Once he confirms: @Muse sends the message.',
-      'Later: @Dot verifies the credit.',
-      'When the unlock clears: @Grok Bot closes the ticket.',
-      'Want @Muse to draft the WhatsApp?',
-      'Should @Grok Bot retry tomorrow?',
-      'Confirmed by @Dot, verified by @Grok Bot, agreed with @Muse, noted by @Dot, flagged by @Grok (@Muse).',
-      'Per @Dot and from @Grok Bot, the payoff is $0.',
-      '@Muse stand by. @Dot stay off. @Grok wait.',
-      '@Grok Bot is scheduled for Mon Dec 28. @Muse is standing by.'
-    ]) {
-      expect(classifyRoomReply(nonActionable, 'bot_hark', roster, teamRoom), nonActionable).toMatchObject({
-        kind: 'post',
-        botIds: []
-      })
-    }
-
-    // Explicit [HANDOFF] always bypasses the prose filter.
-    expect(
-      classifyRoomReply('[HANDOFF] ["bot_muse"]\nWant @Muse to draft the WhatsApp?', 'bot_hark', roster, teamRoom)
-    ).toMatchObject({ kind: 'post', botIds: ['bot_muse'] })
-
-    // Auto mode is never altered by the Team Lead filter.
-    const autoRoom: CollabRoom = { ...teamRoom, mode: 'auto', board: undefined }
-    expect(
-      classifyRoomReply('Next: @Grok Bot retries Mon Dec 28.', 'bot_hark', roster, autoRoom)
-    ).toMatchObject({ kind: 'post', botIds: ['bot_grok'] })
+    expect(classifyRoomReply('[HANDOFF] ["bot_muse"]\nReview.', 'bot_dot', roster, room)).toMatchObject({ kind: 'post', botIds: ['bot_muse'] })
+    for (const text of ['Done.', 'Checking https://example.test\nthen report', 'Confirmed.', '完了', '[STATUS] Done.']) expect(isTeamProgressOnly(text)).toBe(true)
+    expect(isTeamProgressOnly('Done.', true)).toBe(true)
+    expect(isTeamProgressOnly('[RESULT]\nDone.')).toBe(false)
   })
 
-  it('detects all real Grok progress acks in isTeamProgressOnly without false positives on short completed answers', () => {
-    const realAcks = [
-      "Submitting the unlock request for `669-340-9846` on the live AT&T page now (4-digit passcode first, 6-digit fallback only if rejected; stopping immediately if both fail). I'll report the confirmation number or exact AT&T response in a couple of minutes.",
-      'Setting up the Monday, Dec 28 AT&T unlock retry routine and pulling together the drafts for Harsh now.',
-      'Reviewing `fix/team-continuity` (`1ebd58e`) for state-machine and restart races now.',
-      "I'm auditing the auth flow now.",
-      "Let me trace the restart race.",
-      'One moment, comparing the two bills.'
-    ]
-    for (const ack of realAcks) {
-      expect(isTeamProgressOnly(ack), ack).toBe(true)
-    }
-
-    const notProgress = [
-      'Confirmed: routine is active for Mon, Dec 28.',
-      "Done. The PIN's made and good until Dec 30.",
-      'Yes, August is still open.',
-      '[NEEDS YOU]\nNeed your passcode.',
-      '[FINAL]\nAll checks passed.',
-      'I have the relevant details.',
-      'Checking complete — found 2 issues.',
-      'Reviewing https://github.com/org/repo/pull/10 now.',
-      'Line 1\nLine 2'
-    ]
-    for (const msg of notProgress) {
-      expect(isTeamProgressOnly(msg), msg).toBe(false)
-    }
-
-    // Any rich payload prevents progress-only classification even if the text looks like an ack.
-    expect(isTeamProgressOnly('Checking the screenshot now.', true)).toBe(false)
+  it('unknown-provider prose and media do not confirm a terminal turn', async () => {
+    setupTeamRoom({ unknownLifecycle: true, roster: makeRoster().slice(0,2), handler: async () => 'Done.\nhttps://example.test' })
+    await submitBrief('room_team', '@Dot investigate')
+    const board = useRooms.getState().rooms[0]!.board!
+    expect(board.items[0]?.status).toBe('background')
+    expect(board.phase).not.toBe('done')
+    expect(forwardCorrelatedRoomReply('acc_dot', board.items[0]?.sessionId, '[RESULT] result', 'wrong_turn', 'unrelated')).toBe(false)
   })
 
   it('preserves media, widgets, and richWidgets on late correlated replies (including payload-only replies)', async () => {
@@ -1438,8 +1369,8 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
         parked.sessionId,
         'Checking the receipt attached.',
         'late_rich_1',
-        undefined,
-        { media, widgets, richWidgets }
+        parked.conversationId,
+        { media, widgets, richWidgets }, 'completed'
       )
     ).toBe(true)
 
@@ -1468,7 +1399,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
               status: 'background',
               taskId: r.board!.taskId,
               attemptId: 'att_payload_only',
-              sessionId: parked.sessionId,
+              sessionId: parked.sessionId, conversationId: 'payload_turn',
               updatedAt: Date.now()
             }
           ]
@@ -1476,7 +1407,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
       }))
     }))
     expect(
-      forwardCorrelatedRoomReply('acc_hark', parked.sessionId, '', 'late_payload_only', undefined, { media })
+      forwardCorrelatedRoomReply('acc_hark', parked.sessionId, '', 'late_payload_only', 'payload_turn', { media }, 'completed')
     ).toBe(true)
     const roomPayloadOnly = useRooms.getState().rooms[0]!
     const payloadOnlyMsg = roomPayloadOnly.messages.find((m) => m.sourceMessageId === 'late_payload_only')
@@ -1501,7 +1432,7 @@ describe('Team Mode: Parallel Wave Engine & Elected Peer Lead', () => {
             'Checking form attached.',
             'early_rich',
             message.conversationId,
-            { richWidgets }
+            { richWidgets }, 'completed'
           )
         ).toBe(true)
         throw new AdapterError('no-reply', 'Timed out waiting for provider')

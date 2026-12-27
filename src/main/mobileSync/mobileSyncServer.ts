@@ -2519,6 +2519,7 @@ export class MobileSyncServer {
           {
             roomId,
             text,
+            ...(['new', 'continue', 'status', 'reply'].includes(String(body['intent'])) ? { intent: body['intent'] as import('../../shared/teamControl').TeamBriefIntent } : {}),
             clientMessageId: id ?? `mobile_${randomUUID()}`
           },
           this.options.onSendRoomMessage

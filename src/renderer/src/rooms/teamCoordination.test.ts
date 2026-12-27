@@ -32,120 +32,17 @@ const board = (patch: Partial<RoomBoard> = {}): RoomBoard => ({
 })
 
 describe('classifyTeamBrief', () => {
-  it.each([
-    ['yup go ahead', 'continue'],
-    ['go ahead and do the steps', 'continue'],
-    ['yes go ahead and push', 'continue'],
-    ['app swap done?', 'quick'],
-    ['where is fhe link', 'quick'],
-    ['the link is broken, fix the app', 'full'],
-    ['where is the link?', 'quick'],
-    ['working in background?', 'quick'],
-    ["so what's the decision here? i think I have credits I mean that's the reason I got the phone", 'followup'],
-    ['why did you get stuc', 'quick'],
-    ["but that's exactly I want y'all to do : find a hack/strategize how to go about this", 'followup'],
-    ['fix it, refer to the chats i have had so far and fix the gaps', 'followup'],
-    ['[NEW TASK] fix this other app', 'full'],
-    ['what should I have for lunch?', 'full'],
-    ['actually, what should we have for lunch?', 'full'],
-    ['anything else to improve? specifically in terms of collaboration?', 'full'],
-    ['what do you all think about the platform?', 'full'],
-    ['yes, everyone weigh in', 'full']
-  ])('%s -> %s', (text, kind) => {
-    expect(classifyTeamBrief(text, true)).toBe(kind)
-  })
-
-  it('always runs a full kickoff for the first brief in a room', () => {
-    expect(classifyTeamBrief('yup go ahead', false)).toBe('full')
-    expect(classifyTeamBrief('done?', false)).toBe('full')
-  })
-
-  it('defaults open-goal conversational replies to followup while preserving continue, quick, and explicit fresh goals', () => {
-    const open = board({
-      brief: 'Unlock Harsh AT&T phone 669-340-9846 and settle SplitWise',
-      phase: 'executing',
-      leadBotId: 'bot_dot',
-      checkpoint: { kind: 'needs_user', at: 1, reasons: ['Which app should I check?'] }
-    })
-    const openFollowups = [
-      'Whatsapp',
-      'there. you go: 123456',
-      'try 1234 or 5678',
-      'got the SplitWise settled with him',
-      "just received the code, that code went to Panya's number",
-      "he's asking for wireless code now, what is that?",
-      "so what's the decision here? i think I have credits I mean that's the reason I got the phone",
-      'yes retry the unlock and draft a message for Harsh, check his recent Whatsapp',
-      "even his old number didn't work",
-      'still the same AT&T error',
-      'also my passcode is 4321',
-      "it's asking for a 6-digit PIN now",
-      "that's the wrong number",
-      'send it to Harsh',
-      'text him the draft',
-      'retry it now',
-      'check his recent Whatsapp messages'
-    ]
-    for (const msg of openFollowups) {
-      expect(classifyTeamBrief(msg, open), msg).toBe('followup')
+  it('routes solely on explicit intent, independent of prose and prior phase', () => {
+    for (const prior of [board({ phase: 'executing' }), board({ phase: 'done' })]) {
+      for (const text of ['yes go ahead', 'done?', 'what should we eat?', '继续', '@all weigh in']) {
+        expect(classifyTeamBrief(text, prior)).toBe('followup')
+        expect(classifyTeamBrief(text, prior, [], 'new')).toBe('full')
+        expect(classifyTeamBrief(text, prior, [], 'status')).toBe('quick')
+        expect(classifyTeamBrief(text, prior, [], 'continue')).toBe('continue')
+      }
+      expect(classifyTeamBrief('[NEW TASK] eat lunch', prior)).toBe('full')
     }
-    expect(classifyTeamBrief('yup go ahead', open)).toBe('continue')
-    expect(classifyTeamBrief('done yet?', open)).toBe('quick')
-    expect(classifyTeamBrief("what's the decision?", open)).toBe('quick')
-    expect(classifyTeamBrief("so what's the next step?", open)).toBe('quick')
-    expect(classifyTeamBrief('why did you get stuc', open)).toBe('quick')
-    expect(classifyTeamBrief('[NEW TASK] plan a trip to Japan', open)).toBe('full')
-    expect(classifyTeamBrief('@all weigh in on this', open)).toBe('full')
-    expect(classifyTeamBrief('what should we improve next for collaboration?', open)).toBe('full')
-  })
-
-  it('routes post-done referential and topic-overlapping follow-ups while keeping unrelated questions as full kickoffs', () => {
-    const doneBoard = board({
-      brief: 'Unlock Harsh AT&T phone 669-340-9846 and settle SplitWise',
-      phase: 'done',
-      leadBotId: 'bot_dot',
-      items: [
-        { id: 'i1', ownerBotId: 'bot_grok', ownerName: 'Grok Bot', summary: 'Submitted AT&T unlock request and checked Panya code', status: 'done', updatedAt: 2 }
-      ]
-    })
-    const recentMessages: Array<Pick<RoomMessage, 'text' | 'authorBotId'>> = [
-      { authorBotId: 'bot_dot', text: 'Drafted the WhatsApp message for Harsh about SplitWise and the 6-digit wireless passcode.' },
-      { authorBotId: 'bot_grok', text: 'The verification code went to Panya number on AT&T.' }
-    ]
-
-    const postDoneFollowups = [
-      'got the SplitWise settled with him',
-      "just received the code, that code went to Panya's number",
-      "he's asking for wireless code now, what is that?",
-      'yes retry the unlock and draft a message for Harsh, check his recent Whatsapp',
-      "so what's the decision here? i think I have credits I mean that's the reason I got the phone",
-      "even his old number didn't work",
-      'still his account is locked',
-      'also the WhatsApp draft needs updating',
-      "it's asking for a PIN now",
-      "that's the wrong phone number",
-      "they're asking for a port-out PIN",
-      'send it to Harsh',
-      'forward that to him',
-      'unlock it with the 6-digit passcode',
-      'check his recent Whatsapp'
-    ]
-    for (const msg of postDoneFollowups) {
-      expect(classifyTeamBrief(msg, doneBoard, recentMessages), msg).toBe('followup')
-    }
-
-    const unrelatedAfterDone = [
-      'what should I have for lunch?',
-      'actually, what should we have for lunch?',
-      'what should we improve next for collaboration?',
-      'anything else to improve? specifically in terms of collaboration?',
-      'what do you all think about the platform?',
-      '[NEW TASK] unlock a different phone'
-    ]
-    for (const msg of unrelatedAfterDone) {
-      expect(classifyTeamBrief(msg, doneBoard, recentMessages), msg).toBe('full')
-    }
-    expect(classifyTeamBrief('the link is broken, fix the app', true)).toBe('full')
+    expect(classifyTeamBrief('anything', false)).toBe('full')
   })
 })
 
@@ -177,27 +74,18 @@ describe('pickRoutedResponder', () => {
 })
 
 describe('claims', () => {
-  it('reads claim and release lines in both styles, ignoring code fences', () => {
-    const text = ['Claim: swap the BotArk app', '[CLAIM] push branch feat/x', '```', 'Claim: not this', '```', '[RELEASE] old task'].join('\n')
-    expect(extractClaims(text)).toEqual({ claims: ['swap the BotArk app', 'push branch feat/x'], releases: ['old task'] })
+  it('accepts exact JSON resource IDs only, ignoring prose and fenced examples', () => {
+    const text = ['Claim: swap app', '[CLAIM] "git:feat/x"', '```', '[CLAIM] "ignored"', '```', '[RELEASE] "old"'].join('\n')
+    expect(extractClaims(text)).toEqual({ claims: ['git:feat/x'], releases: ['old'] })
+    expect(claimKey('Swap app')).not.toBe(claimKey('swap app'))
   })
-
-  it('normalizes labels so near-duplicates collide', () => {
-    expect(claimKey('Swap the BotArk app')).toBe(claimKey('swap BotArk app.'))
-  })
-
-  it('keeps the first claim and reports a conflict for the second claimer', () => {
-    const first = applyClaims([], 'bot_hark', 'Hark', 'Claim: swap the BotArk app', 10)
-    const second = applyClaims(first.claims, 'bot_dot', 'Dot', 'Claim: swap BotArk app', 11)
+  it('keeps the first claim and permits release only by the actual speaker ID', () => {
+    const first = applyClaims([], 'bot_hark', 'Hark', '[CLAIM] "git:feat/x"', 10)
+    const second = applyClaims(first.claims, 'bot_dot', 'Dot', '[CLAIM] "git:feat/x"', 11)
     expect(second.claims).toHaveLength(1)
-    expect(second.claims[0]).toMatchObject({ ownerBotId: 'bot_hark' })
     expect(second.conflicts[0]).toContain('already claimed by Hark')
-  })
-
-  it('lets only the owner release a claim', () => {
-    const first = applyClaims([], 'bot_hark', 'Hark', 'Claim: merge PR 2', 10)
-    expect(applyClaims(first.claims, 'bot_dot', 'Dot', '[RELEASE] merge PR 2', 11).claims).toHaveLength(1)
-    expect(applyClaims(first.claims, 'bot_hark', 'Hark', '[RELEASE] merge PR 2', 11).claims).toHaveLength(0)
+    expect(applyClaims(first.claims, 'bot_dot', 'Dot', '[RELEASE] "git:feat/x"', 11).claims).toHaveLength(1)
+    expect(applyClaims(first.claims, 'bot_hark', 'Hark', '[RELEASE] "git:feat/x"', 11).claims).toHaveLength(0)
   })
 
   it('carries live claims to the next brief and drops expired ones', () => {
@@ -209,8 +97,8 @@ describe('claims', () => {
   })
 
   it('records claims and conflicts on the board, shows them, and survives a reload', () => {
-    let b = applyReplyUpdatesToBoard(board(), 'bot_hark', 'Hark', 'Claim: swap the BotArk app\nSwapping now.', 'done', 20)
-    b = applyReplyUpdatesToBoard(b, 'bot_dot', 'Dot', 'Claim: swap BotArk app', 'done', 21)
+    let b = applyReplyUpdatesToBoard(board(), 'bot_hark', 'Hark', '[CLAIM] "swap the BotArk app"\nSwapping now.', 'done', 20)
+    b = applyReplyUpdatesToBoard(b, 'bot_dot', 'Dot', '[CLAIM] "swap the BotArk app"', 'done', 21)
     expect(b.claims).toHaveLength(1)
     expect(b.openQuestions.some((q) => q.includes('already claimed by Hark'))).toBe(true)
     const room = { title: 'Room', brief: '', members: [hark, dot], board: b } as never
@@ -222,50 +110,9 @@ describe('claims', () => {
     expect(normalizeRoomBoard(board())).not.toHaveProperty('claims')
   })
 
-  it('skips non-claims and completed-status echoes in extractClaims', () => {
-    const text = [
-      'Claim: none',
-      'Claim: none needed (read-only analysis)',
-      'Claim: n/a',
-      'Claim: N/A — just reviewing',
-      'Claim: swap the BotArk app, done',
-      'Claim: swap the BotArk app (done)',
-      '[CLAIM] audit auth — done',
-      'Claim: push branch feat/continuity'
-    ].join('\n')
-    expect(extractClaims(text)).toEqual({
-      claims: ['push branch feat/continuity'],
-      releases: []
-    })
-  })
-
-  it('does not let one peer record a claim explicitly attributed to another member', () => {
-    const museAttribution = applyClaims(
-      [],
-      'bot_muse',
-      'Muse · Muse',
-      [
-        '[CLAIM] WhatsApp send to Harsh — @Hark · Kush',
-        'Claim: AT&T unlock retry - @Grok Bot',
-        'Claim: review bill for @Dot'
-      ].join('\n'),
-      10
-    )
-    expect(museAttribution.claims).toEqual([])
-    expect(museAttribution.conflicts).toEqual([])
-
-    // Self-attribution (full or short name) still records under the speaker.
-    const harkSelf = applyClaims(
-      [],
-      'bot_hark',
-      'Hark · Kush',
-      [
-        '[CLAIM] WhatsApp send to Harsh — @Hark · Kush',
-        'Claim: follow up on SplitWise - @Hark'
-      ].join('\n'),
-      11
-    )
-    expect(harkSelf.claims.map((c) => c.ownerBotId)).toEqual(['bot_hark', 'bot_hark'])
+  it('never derives claims or owners from descriptions or attributed prose', () => {
+    expect(extractClaims('Claim: none\n[CLAIM] action by @Hark\n[CLAIM] {"owner":"Hark","target":"app"}')).toEqual({ claims: [], releases: [] })
+    expect(applyClaims([], 'bot_muse', 'Muse', '[CLAIM] "app:release"', 10).claims[0]?.ownerBotId).toBe('bot_muse')
   })
 })
 
@@ -303,8 +150,8 @@ describe('capability-aware routing', () => {
   const msg = (authorBotId: string | undefined, text: string): RoomMessage => ({ id: text, author: authorBotId ?? 'Kush', ...(authorBotId ? { authorBotId } : {}), text, createdAt: 1 } as RoomMessage)
 
   it('needs github only for repo actions', () => {
-    expect(requiredCapability('Want me to merge PR #4?')).toBe('github')
-    expect(requiredCapability('Want me to push the branch?')).toBe('github')
+    expect(requiredCapability('Want me to merge PR #4?')).toBeUndefined()
+    expect(requiredCapability('Want me to push the branch?')).toBeUndefined()
     expect(requiredCapability('Want me to book the table?')).toBeUndefined()
   })
 
@@ -332,7 +179,7 @@ describe('capability-aware routing', () => {
       items: [{ id: 'i', ownerBotId: 'bot_dot', ownerName: 'Dot', summary: 'x', status: 'done', updatedAt: 5 }]
     })
     const evidence = new Map([['bot_hark', new Set(['github' as const])]])
-    expect(pickRoutedResponder('quick', [hark, dot, grok], prior, [], evidence, 'is the PR merged?')?.botId).toBe('bot_hark')
+    expect(pickRoutedResponder('quick', [hark, dot, grok], prior, [], evidence, 'is the PR merged?')?.botId).toBe('bot_dot')
     expect(pickRoutedResponder('quick', [hark, dot, grok], prior, [], new Map(), 'is the PR merged?')?.botId).toBe('bot_dot')
     expect(pickRoutedResponder('quick', [hark, dot, grok], prior, [], evidence, 'app swap done?')?.botId).toBe('bot_dot')
   })
@@ -377,7 +224,7 @@ describe('final gate', () => {
   })
 
   it('does not accept links or counts written only in the final as evidence', () => {
-    expect(evaluateFinalGate(board(), 'bot_dot', 'Merged https://github.com/a/b/pull/4, 3301 tests passed.').reasons).toEqual(['done claim without recorded evidence'])
+    expect(evaluateFinalGate(board(), 'bot_dot', '[FINAL] {"evidence":["https://github.com/a/b/pull/4"]}\nMerged.').reasons).toEqual(['done claim without recorded evidence'])
   })
 
   it('refuses a final with background, pending, failed, or required-but-skipped work', () => {

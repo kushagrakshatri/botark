@@ -65,6 +65,8 @@ export interface AttachmentMeta {
 export interface OutgoingMessage {
   /** Locally assigned user message ID for adapters with local transcripts. */
   userMessageId?: string
+  /** Request requires explicit team terminal signal, not a standalone chat bubble. */
+  teamTurn?: boolean
   agentId?: string
   /** BotHub conversation id (one conversation per bot). */
   conversationId: string
@@ -98,9 +100,12 @@ export interface SendReceipt {
   sessionId?: string
   /** The platform accepted the message, but no reply showed up while waiting. */
   noReply?: boolean
+  /** Provider-confirmed result for this specific request, never inferred from bubble text. */
+  roomTurnLifecycle?: import('@shared/teamControl').RoomTurnLifecycle
 }
 
 export interface IncomingMessage {
+  roomTurnLifecycle?: import('@shared/teamControl').RoomTurnLifecycle
   sessionId?: string
   agentId?: string
   id: string

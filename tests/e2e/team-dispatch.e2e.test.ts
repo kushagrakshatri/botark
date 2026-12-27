@@ -198,11 +198,11 @@ describe('E2E: Team mode handoff, artifact evidence, and dispatch lease final ga
             text = '[HANDOFF] ["bot_peer"]\n@Peer please prepare PR #42 and hold the PR lock while merging.'
           } else if (leadTurn === 2) {
             leadPostHandoffPrompt = m.text
-            text = '[FINAL]\nMerged PR #42 cleanly.'
+            text = '[FINAL] {"evidence":["https://github.com/org/repo/pull/42"]}\nMerged PR #42 cleanly.'
           } else if (leadTurn === 3) {
-            text = '[FINAL]\nMerged PR #99.'
+            text = '[FINAL] {"evidence":["https://github.com/org/repo/pull/99"]}\nMerged PR #99.'
           } else {
-            text = '[FINAL]\nMerged PR #42.'
+            text = '[FINAL] {"evidence":["https://github.com/org/repo/pull/42"]}\nMerged PR #42.'
           }
         } else {
           // Peer extracts the room/task work scope from the real Team Board prompt and takes a real MCP lease.
@@ -222,7 +222,7 @@ describe('E2E: Team mode handoff, artifact evidence, and dispatch lease final ga
           )
           expect(claimed['granted']).toBe(true)
           sameGoalFence = claimed['fencing_token'] as number
-          text = 'PR #42 ready and verified.\n[ARTIFACT] https://github.com/org/repo/pull/42'
+          text = '[RESULT]\nPR #42 ready and verified.\n[ARTIFACT] https://github.com/org/repo/pull/42'
         }
         m.onAccepted?.()
         const incoming: IncomingMessage = {

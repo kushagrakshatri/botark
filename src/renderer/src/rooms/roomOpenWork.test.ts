@@ -60,16 +60,16 @@ describe('fetchOpenDispatchWork', () => {
 
 describe('hasRecordedTaskEvidence', () => {
   const board = { taskId: 't1', brief: '', phase: 'executing' as const, wave: 1, items: [], decisions: [], openQuestions: [], updatedAt: 1 }
-  it('needs links recorded earlier for this task that cover the PRs and commits the final names', () => {
-    expect(hasRecordedTaskEvidence('r1', board, 'Merged.')).toBe(false)
-    recordReplyArtifacts({ roomId: 'r1', taskId: 'other', botId: 'b', botName: 'B', text: 'https://github.com/a/b/pull/4' })
-    expect(hasRecordedTaskEvidence('r1', board, 'Merged.')).toBe(false)
-    recordReplyArtifacts({ roomId: 'r1', taskId: 't1', botId: 'b', botName: 'B', text: 'https://github.com/a/b/pull/2 and https://github.com/a/b/commit/36b7caf9' })
-    expect(hasRecordedTaskEvidence('r1', board, 'Merged.')).toBe(true)
-    expect(hasRecordedTaskEvidence('r1', board, 'Merged PR #2 at 36b7caf.')).toBe(true)
-    // A PR or commit the task never recorded is not covered.
-    expect(hasRecordedTaskEvidence('r1', board, 'Merged PR #4.')).toBe(false)
-    expect(hasRecordedTaskEvidence('r1', board, 'Pushed abc1234.')).toBe(false)
+  it('matches exact task-scoped IDs or URIs before final', () => {
+    const url = 'https://github.com/a/b/pull/4'
+    expect(hasRecordedTaskEvidence('r1', board, [url])).toBe(false)
+    recordReplyArtifacts({ roomId: 'r1', taskId: 'other', botId: 'b', botName: 'B', text: url })
+    expect(hasRecordedTaskEvidence('r1', board, [url])).toBe(false)
+    recordReplyArtifacts({ roomId: 'r1', taskId: 't1', botId: 'b', botName: 'B', text: url })
+    expect(hasRecordedTaskEvidence('r1', board, [url])).toBe(true)
+    expect(hasRecordedTaskEvidence('r1', board, [url + '0'])).toBe(false)
+    expect(hasRecordedTaskEvidence('r1', board, [])).toBe(false)
+    expect(hasRecordedTaskEvidence('r1', board, [url, 'wrong'])).toBe(false)
   })
 })
 
@@ -90,65 +90,15 @@ describe('fail closed without a bridge (PR #4 blocker 1)', () => {
   })
 })
 
-describe('evidence must match the claim (PR #4 blocker 3)', () => {
+describe('structured final evidence', () => {
   const board = { taskId: 't3', brief: '', phase: 'executing' as const, wave: 1, items: [], decisions: [], openQuestions: [], updatedAt: 1 }
-  it('needs test evidence for a tests-pass claim, a PR for a merge claim, and the exact recorded commit', () => {
-    recordReplyArtifacts({ roomId: 'r3', taskId: 't3', botId: 'b', botName: 'B', text: 'https://github.com/a/b/pull/4 https://github.com/a/b/commit/36b7caf9' })
-    expect(hasRecordedTaskEvidence('r3', board, 'Merged PR #4.')).toBe(true)
-    // A PR link doesn't prove tests passed.
-    expect(hasRecordedTaskEvidence('r3', board, 'All 3,310 tests pass.')).toBe(false)
-    expect(hasRecordedTaskEvidence('r3', board, 'Merged PR #4, tests pass.')).toBe(false)
-    // A longer, different hash that merely starts with the recorded prefix is not covered.
-    expect(hasRecordedTaskEvidence('r3', board, 'Pushed 36b7caf9ee12.')).toBe(false)
-    expect(hasRecordedTaskEvidence('r3', board, 'Pushed 36b7caf.')).toBe(true)
-    recordReplyArtifacts({ roomId: 'r3', taskId: 't3', botId: 'b', botName: 'B', text: 'CI: https://github.com/a/b/actions/runs/123456' })
-    expect(hasRecordedTaskEvidence('r3', board, 'Merged PR #4, all 3,310 tests pass.')).toBe(true)
-  })
-
-  it('a merge claim is not covered by a commit link alone', () => {
-    recordReplyArtifacts({ roomId: 'r4', taskId: 't3', botId: 'b', botName: 'B', text: 'https://github.com/a/b/commit/d4423410' })
-    expect(hasRecordedTaskEvidence('r4', board, 'Merged.')).toBe(false)
-    expect(hasRecordedTaskEvidence('r4', board, 'Pushed d442341.')).toBe(true)
-  })
-
-  it('composes hasRecordedTaskEvidence with evaluateFinalGate for commit and test-status claims', () => {
-    const check = (roomId: string, finalText: string) =>
-      evaluateFinalGate(board, 'lead', finalText, {
-        hasRecordedEvidence: hasRecordedTaskEvidence(roomId, board, finalText)
-      })
-
-    // Without recorded evidence, commit and test-status claims must be held by the final gate.
-    for (const claim of ['Pushed abc1234.', 'Committed abc1234.', 'Suite green.', 'Tests green.', 'Suite passing.']) {
-      expect(check('r5', claim), claim).toEqual({
-        ok: false,
-        kind: 'checkpoint',
-        reasons: ['done claim without recorded evidence']
-      })
-    }
-
-    // Normal conversation with no done claim still passes without recorded evidence.
-    expect(check('r5', 'Here is the summary you asked for.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
-    expect(check('r5', 'Let us review the test suite plan tomorrow.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
-
-    // A mismatched commit or PR link does not satisfy commit SHA or test-status claims.
-    recordReplyArtifacts({ roomId: 'r5', taskId: 't3', botId: 'b', botName: 'B', text: 'https://github.com/a/b/pull/4 https://github.com/a/b/commit/36b7caf9' })
-    for (const claim of ['Pushed abc1234.', 'Committed abc1234.', 'Suite green.', 'Tests green.', 'Suite passing.']) {
-      expect(check('r5', claim).ok, claim).toBe(false)
-    }
-
-    // Matching commit evidence passes push/commit claims, while test-status claims still need test_result evidence.
-    recordReplyArtifacts({ roomId: 'r5', taskId: 't3', botId: 'b', botName: 'B', text: 'https://github.com/a/b/commit/abc12349' })
-    expect(check('r5', 'Pushed abc1234.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
-    expect(check('r5', 'Committed abc1234.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
-    expect(check('r5', 'Suite green.').ok).toBe(false)
-    expect(check('r5', 'Tests green.').ok).toBe(false)
-    expect(check('r5', 'Suite passing.').ok).toBe(false)
-
-    // Matching test_result evidence passes suite/test-status claims.
-    recordReplyArtifacts({ roomId: 'r5', taskId: 't3', botId: 'b', botName: 'B', text: 'CI: https://github.com/a/b/actions/runs/123456' })
-    expect(check('r5', 'Suite green.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
-    expect(check('r5', 'Tests green.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
-    expect(check('r5', 'Suite passing.')).toEqual({ ok: true, kind: 'checkpoint', reasons: [] })
+  it('checks a prior recorded exact ref, without inferring meaning from prose', () => {
+    const ref = 'https://github.com/a/b/commit/36b7caf9'
+    const claim = '[FINAL] ' + JSON.stringify({ evidence: [ref] }) + '\nPushed.'
+    expect(evaluateFinalGate(board, 'lead', claim, { hasRecordedEvidence: hasRecordedTaskEvidence('r3', board, [ref]) }).ok).toBe(false)
+    expect(evaluateFinalGate(board, 'lead', 'Pushed.').ok).toBe(true)
+    recordReplyArtifacts({ roomId: 'r3', taskId: 't3', botId: 'b', botName: 'B', text: ref })
+    expect(evaluateFinalGate(board, 'lead', claim, { hasRecordedEvidence: hasRecordedTaskEvidence('r3', board, [ref]) }).ok).toBe(true)
+    expect(evaluateFinalGate(board, 'lead', '[FINAL] {invalid}', { hasRecordedEvidence: false }).ok).toBe(false)
   })
 })
-

@@ -985,7 +985,7 @@ fun RoomChatScreen(
     state: BotArkUiState,
     roomId: String,
     onBack: () -> Unit,
-    onSend: (String, String) -> Unit,
+    onSend: (String, String, String?) -> Unit,
     onStop: (String) -> Unit,
     onOpenRoom: (String) -> Unit = {},
     onSendConclusion: (roomId: String, messageId: String, onSent: () -> Unit) -> Unit = { _, _, _ -> },
@@ -1030,6 +1030,8 @@ fun RoomChatScreen(
         state.snapshot.rooms.firstOrNull { it.id == origin.parentRoomId && it.id != room.id }
     }
     var draft by remember(roomId) { mutableStateOf(TextFieldValue("")) }
+    var teamIntent by remember(roomId) { mutableStateOf("reply") }
+    var showIntentMenu by remember(roomId) { mutableStateOf(false) }
     var showInspector by remember(roomId) { mutableStateOf(false) }
     var showTasks by remember(roomId) { mutableStateOf(false) }
     var showTeamBoard by remember(roomId) { mutableStateOf(false) }
@@ -1532,7 +1534,7 @@ fun RoomChatScreen(
                     conclusionSent = msg.id in sentConclusionIds,
                     onSendOption = { optionText ->
                         val clean = optionText.trim()
-                        if (canSend && clean.isNotEmpty()) onSend(room.id, clean)
+                        if (canSend && clean.isNotEmpty()) onSend(room.id, clean, null)
                     },
                     onOpenUrl = openExternalUrl,
                     onOpenFilePart = { part ->
@@ -1580,7 +1582,7 @@ fun RoomChatScreen(
                         members = room.members,
                         onSendOption = { optionText ->
                             val clean = optionText.trim()
-                            if (canSend && clean.isNotEmpty()) onSend(room.id, clean)
+                            if (canSend && clean.isNotEmpty()) onSend(room.id, clean, null)
                         },
                         onOpenUrl = openExternalUrl,
                         onOpenFilePart = { part ->
@@ -1688,6 +1690,30 @@ fun RoomChatScreen(
             )
         }
 
+        if (room.isTeamMode && room.board != null) {
+            Box(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
+                Text(
+                    text = when (teamIntent) {
+                        "new" -> "New goal"
+                        "status" -> "Status"
+                        "continue" -> "Continue"
+                        else -> "Reply"
+                    } + " ▾",
+                    color = palette.textSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.clickable(enabled = canSend) { showIntentMenu = true }
+                )
+                DropdownMenu(expanded = showIntentMenu, onDismissRequest = { showIntentMenu = false }) {
+                    listOf("reply" to "Reply", "new" to "New goal", "status" to "Status", "continue" to "Continue").forEach { (value, label) ->
+                        DropdownMenuItem(text = { Text(label) }, onClick = {
+                            teamIntent = value
+                            showIntentMenu = false
+                        })
+                    }
+                }
+            }
+        }
+
         Row(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1756,7 +1782,8 @@ fun RoomChatScreen(
                         val text = draft.text.trim()
                         if (text.isNotEmpty()) {
                             draft = TextFieldValue("")
-                            onSend(room.id, text)
+                            onSend(room.id, text, if (teamIntent == "reply") null else teamIntent)
+                            teamIntent = "reply"
                         }
                     }
             ) {

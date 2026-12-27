@@ -1,3 +1,4 @@
+import { finalEvidenceRefs } from '@shared/teamControl'
 import { createId } from '@shared/id'
 import {
   mentions,
@@ -306,6 +307,7 @@ export interface BoardItemCorrelation {
   attemptId?: string
   /** Session the late reply arrived on, when the platform reports one. */
   sessionId?: string
+  conversationId?: string
 }
 
 const TERMINAL_BOARD_STATUSES = new Set<RoomBoardItemStatus>(['done', 'failed', 'skipped'])
@@ -346,6 +348,7 @@ export function boardItemMatchesCorrelation(
   // A reply from a different session than the parked turn is unrelated, even with no other correlation.
   // When the parked turn recorded its session, only a reply on that same session may complete it.
   if (item.sessionId && correlation?.sessionId !== item.sessionId) return false
+  if (item.conversationId && correlation?.conversationId !== item.conversationId) return false
   if (!correlation) return true
   if (correlation.itemId && item.id !== correlation.itemId) return false
   if (correlation.attemptId && item.attemptId !== correlation.attemptId) return false
@@ -648,6 +651,7 @@ export function normalizeRoomBoard(raw: unknown): RoomBoard | undefined {
             ...(itemTaskId ? { taskId: itemTaskId } : {}),
             ...(attemptId ? { attemptId } : {}),
             ...(itemSessionId ? { sessionId: itemSessionId } : {}),
+            ...(optionalId(item.conversationId) ? { conversationId: optionalId(item.conversationId) } : {}),
             ...(item.required === true ? { required: true } : {}),
             updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : updatedAt
           }
@@ -707,7 +711,7 @@ function normalizeCheckpoint(raw: unknown): RoomBoardCheckpoint | undefined {
   const reasons = Array.isArray(rec.reasons)
     ? rec.reasons.filter((r): r is string => typeof r === 'string' && Boolean(r.trim())).map((r) => cleanEntry(r, MAX_BOARD_ENTRY_CHARS)).slice(0, 8)
     : []
-  return { kind, at, reasons, ...(kind === 'checkpoint' && typeof rec.resumeRound === 'number' && Number.isSafeInteger(rec.resumeRound) && rec.resumeRound >= 0 ? { resumeRound: rec.resumeRound } : {}), ...(kind === 'checkpoint' && typeof rec.resumeTriggerId === 'string' ? { resumeTriggerId: rec.resumeTriggerId } : {}) }
+  return { kind, at, reasons, ...(kind === 'needs_user' && typeof rec.ownerBotId === 'string' ? { ownerBotId: rec.ownerBotId } : {}), ...(kind === 'checkpoint' && typeof rec.resumeRound === 'number' && Number.isSafeInteger(rec.resumeRound) && rec.resumeRound >= 0 ? { resumeRound: rec.resumeRound } : {}), ...(kind === 'checkpoint' && typeof rec.resumeTriggerId === 'string' ? { resumeTriggerId: rec.resumeTriggerId } : {}) }
 }
 
 const CHECKPOINT_MARKER_RE = /^\s*\[(CHECKPOINT|STATUS|NEEDS[ _-]?YOU|WAITING(?:[ _-]ON[ _-]YOU)?)\](?:\s|$)/i
@@ -719,7 +723,6 @@ export function checkpointMarker(text: string): RoomBoardCheckpoint['kind'] | un
   return /^(?:STATUS|CHECKPOINT)$/i.test(m[1]!) ? 'checkpoint' : 'needs_user'
 }
 
-const DONE_CLAIM_RE = /\b(?:verified|deployed|merged|pushed|committed|swapped|shipped|(?:tests?|suite) (?:pass|passed|passing|green)|all (?:\d[\d,]*\s+)?tests pass)\b/i
 
 export interface FinalGate {
   ok: boolean
@@ -777,7 +780,7 @@ export function evaluateFinalGate(board: RoomBoard, leadBotId: string, finalText
   }
   for (const f of ctx.inFlight ?? []) reasons.push(cleanEntry(f, 160))
   if (ctx.connectorUnavailable) reasons.push("Couldn't check BotArk approvals and locks")
-  if (DONE_CLAIM_RE.test(finalText) && !ctx.hasRecordedEvidence) reasons.push('done claim without recorded evidence')
+  if (finalEvidenceRefs(finalText) !== undefined && !ctx.hasRecordedEvidence) reasons.push('done claim without recorded evidence')
   return { ok: reasons.length === 0, kind: userReasons > 0 && userReasons === reasons.length ? 'needs_user' : 'checkpoint', reasons }
 }
 

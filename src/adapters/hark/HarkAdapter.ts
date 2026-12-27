@@ -111,7 +111,7 @@ export class HarkAdapter implements PlatformAdapter {
       } else {
         this.finishReply({
           id: event.messageId, conversationId: convId, sessionId: event.sessionId, accountId: event.accountId,
-          text: event.text, createdAt: Date.now(), tools: event.tools, media: event.media, richWidgets: event.richWidgets
+          text: event.text, createdAt: Date.now(), roomTurnLifecycle: event.roomTurnLifecycle, tools: event.tools, media: event.media, richWidgets: event.richWidgets
         })
       }
       return
@@ -305,7 +305,7 @@ export class HarkAdapter implements PlatformAdapter {
 
       accepted = true
       const acceptedAt = Date.now()
-      message.onAccepted?.()
+      message.onAccepted?.(conversationId)
       message.signal?.throwIfAborted()
       if (sent?.idempotencyKey) afterIds.push(sent.idempotencyKey)
 
@@ -326,6 +326,7 @@ export class HarkAdapter implements PlatformAdapter {
           id: string
           content: string
           role: string
+          jobStatus?: string
           tools?: import('../types').MuseToolCall[]
           media?: import('../types').MuseMediaPart[]
           richWidgets?: import('../types').MuseRichWidget[]
@@ -336,6 +337,7 @@ export class HarkAdapter implements PlatformAdapter {
       if (polled?.outcome === 'cancelled') throw new AdapterError('no-reply', 'Hark 回复已取消')
       if (polled?.outcome === 'failed') throw new AdapterError('no-reply', polled.error || 'Hark 回复失败')
       let reply = polled?.outcome === 'timed-out' ? null : polled?.reply
+      const nativeTerminal = polled?.outcome === 'completed' && ['completed', 'succeeded'].includes(polled.reply?.jobStatus ?? '') && Boolean(sent?.responseMessageId && polled?.reply?.id && polled.reply.id.replace(/^hark_/, '') === sent.responseMessageId.replace(/^hark_/, ''))
       const hasReplyPayload = Boolean(reply && (reply.content.trim() || reply.tools?.length || reply.media?.length || reply.richWidgets?.length))
       if (!hasReplyPayload && (polled?.outcome === 'timed-out' || polled?.outcome === 'completed')) {
         if (!hasReplyPayload) reply = null
@@ -409,6 +411,7 @@ export class HarkAdapter implements PlatformAdapter {
           conversationId: message.conversationId,
           accountId: message.accountId,
           text: reply.content.trim(),
+          ...(nativeTerminal ? { roomTurnLifecycle: 'completed' as const } : {}),
           createdAt: Date.now(),
           tools: reply.tools, media: reply.media, richWidgets: reply.richWidgets
         })
@@ -420,6 +423,7 @@ export class HarkAdapter implements PlatformAdapter {
         messageId: sent?.idempotencyKey ?? createId('msg'),
         acceptedAt,
         sessionId: conversationId,
+        roomTurnLifecycle: nativeTerminal ? 'completed' : 'pending',
         ...(reply && (reply.content.trim() || reply.tools?.length || reply.media?.length || reply.richWidgets?.length)
           ? {} : { noReply: true })
       }

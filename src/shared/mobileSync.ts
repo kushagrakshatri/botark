@@ -289,6 +289,7 @@ export interface MobileSyncedRoomBoardItem {
 }
 
 export interface MobileSyncedRoomBoardCheckpoint {
+  ownerBotId?: string
   kind: 'checkpoint' | 'needs_user'
   at: number
   reasons: string[]
@@ -1245,6 +1246,7 @@ export interface MobileSendCommand {
 }
 
 export interface MobileRoomSendCommand {
+  intent?: import('./teamControl').TeamBriefIntent
   roomId: string
   text: string
   clientMessageId: string

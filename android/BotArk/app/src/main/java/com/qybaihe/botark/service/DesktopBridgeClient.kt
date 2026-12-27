@@ -73,7 +73,8 @@ private data class PairRequestBody(
 private data class SendMessageBody(
     val text: String,
     val clientMessageId: String,
-    val attachments: List<MobileOutboundAttachment>? = null
+    val attachments: List<MobileOutboundAttachment>? = null,
+    val intent: String? = null
 )
 
 @Serializable
@@ -604,10 +605,11 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         desktop: PairedDesktopInfo,
         roomId: String,
         text: String,
-        clientMessageId: String
+        clientMessageId: String,
+        intent: String? = null
     ): String? {
         val body = json.encodeToString(
-            SendMessageBody(text = text, clientMessageId = clientMessageId)
+            SendMessageBody(text = text, clientMessageId = clientMessageId, intent = intent)
         )
         return postCommand(desktop, "rooms", roomId, "send", failure = tr("发送失败"), body = body.toRequestBody(jsonMedia))?.messageId
     }

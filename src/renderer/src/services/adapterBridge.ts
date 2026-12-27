@@ -74,10 +74,11 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
           ? {
               ...(message.media?.length ? { media: message.media } : {}),
               ...(message.widgets?.length ? { widgets: message.widgets } : {}),
-              ...(message.richWidgets?.length ? { richWidgets: message.richWidgets } : {})
+              ...(message.richWidgets?.length ? { richWidgets: message.richWidgets } : {}),
+              ...(message.tools?.length ? { tools: message.tools } : {})
             }
           : undefined
-      if (forwardCorrelatedRoomReply(accountId, message.sessionId, message.text, message.id, message.conversationId, roomPayload)) break
+      if (forwardCorrelatedRoomReply(accountId, message.sessionId, message.text, message.id, message.conversationId, roomPayload, message.roomTurnLifecycle === 'completed' ? 'completed' : undefined)) break
       const bot = getEventBot(store.bots, accountId, message.conversationId, message.sessionId)
       if (!bot) return
       watchdog.touch(bot.id)

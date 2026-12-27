@@ -639,14 +639,14 @@ export class GrokBotAdapter implements PlatformAdapter {
         replyToId: message.replyToId, replyQuote: message.replyQuote, attachments
       })
       const acceptedAt = Date.now()
-      message.onAccepted?.()
+      message.onAccepted?.(sessionId || undefined)
 
       type Bubble = Pick<GrokReplyRow, 'text' | 'widgets' | 'richWidgets' | 'tools' | 'media'> & { messageId?: string }
       let bubbles: Bubble[] = []
       let replyAnchor = messageId
       const watched = await call({
         accountId: message.accountId, timeZone, op: 'watchUntilReply', agentId, sessionId,
-        conversationId: message.conversationId, afterUpdatedSeq: afterSeq, afterMessageId: messageId,
+        conversationId: message.conversationId, teamTurn: message.teamTurn, afterUpdatedSeq: afterSeq, afterMessageId: messageId,
         timeoutMs: 600_000
       }).catch((error) => {
         signal.throwIfAborted()

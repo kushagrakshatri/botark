@@ -132,6 +132,8 @@ export interface RoomBoardItem {
   attemptId?: string
   /** Optional member session the parked turn was sent on; late replies from another session never complete it. */
   sessionId?: string
+  /** Exact local turn id, persisted for late callbacks. */
+  conversationId?: string
   /** Optional: the lead assigned this work, so skipping it (member offline) leaves the goal open. */
   required?: boolean
 }
@@ -168,6 +170,7 @@ export interface RoomBoard {
 
 export interface RoomBoardCheckpoint {
   kind: 'checkpoint' | 'needs_user'
+  ownerBotId?: string
   at: number
   /** Why the goal is still open, e.g. "Grok Bot working in background". */
   reasons: string[]
@@ -430,99 +433,6 @@ function directHandoff(text: string, members: ReadonlyArray<RoomMember>): RoomMe
   }
 }
 
-const LEAD_ATTRIBUTION_BEFORE_RE =
-  /(?:^|[\s(,:;—–-])(?:per|by|from|via|thanks(?: to)?|thank you|cc|(?:verified|confirmed|flagged|noted|reported|found|checked|reviewed|drafted|handled|owned|claimed|sent|submitted|audited|caught|spotted|shared)\s+by|agreed\s+with|according\s+to)\s*$/iu
-const LEAD_HOLD_AFTER_RE =
-  /^[*_]*[\s,:;—–-]*(?:(?:please|can|should|will|to)\s+)?(?:hold\b|stand(?:ing)?\s+by\b|stay\s+off\b|wait\b|pause\b|don['’]t\s+(?:send|act|run|post|reply)\b|do\s+not\s+(?:send|act|run|post|reply)\b|no\s+action\s+needed\b)/iu
-const LEAD_DEFERRED_START_RE =
-  /^(?:(?:after|once|when)\b[^:\r\n]{0,80}:|(?:next(?:\s+step)?|later|upcoming|scheduled|pending|if\s+needed|on\s+(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?))\s*:)/iu
-const LEAD_ASK_USER_BEFORE_RE =
-  /(?:^|[\s,;—–-])(?:(?:do\s+you\s+)?want|would\s+you\s+(?:like|want)|should|shall|let\s+me\s+know\s+if\s+you\s+want)\s+$/iu
-const LEAD_SCHEDULED_AFTER_RE =
-  /\b(?:scheduled\s+for|standing\s+by|retries?\b[^.\r\n]{0,60}\b(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b)/iu
-
-function sentenceBounds(text: string, index: number): { start: number; end: number } {
-  const lineStart = text.lastIndexOf('\n', index - 1) + 1
-  const nextNl = text.indexOf('\n', index)
-  const lineEnd = nextNl >= 0 ? nextNl : text.length
-  const line = text.slice(lineStart, lineEnd)
-  const rel = index - lineStart
-  let startRel = 0
-  let endRel = line.length
-  const boundaryRe = /[.!?。！？](?=\s|$)/gu
-  for (const m of line.matchAll(boundaryRe)) {
-    const after = m.index + m[0].length
-    if (after <= rel) startRel = after
-    else {
-      endRel = after
-      break
-    }
-  }
-  return { start: lineStart + startRel, end: lineStart + endRel }
-}
-
-function stripLeadingListAndEmphasis(text: string): string {
-  return text
-    .replace(/^[\p{Zs}\t]*(?:[-*+•]|\d+[.)])[\p{Zs}\t]+/u, '')
-    .replace(/^[\p{Zs}\t]*[*_]+/u, '')
-    .trimStart()
-}
-
-function actionableTeamLeadMentionIds(text: string, roster: ReadonlyArray<RoomMember>): string[] {
-  const segments = splitMentionSegments(text, roster)
-  const seen = new Set<string>()
-  const result: string[] = []
-  let offset = 0
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i]!
-    const start = offset
-    const end = offset + seg.text.length
-    offset = end
-    if (!seg.member) continue
-    const { start: sentStart, end: sentEnd } = sentenceBounds(text, start)
-    const sentenceBefore = text.slice(sentStart, start)
-    const sentenceAfter = text.slice(end, sentEnd)
-    const cleanSentence = stripLeadingListAndEmphasis(text.slice(sentStart, sentEnd)).replace(/[*_]+/g, '')
-    const semiBeforeIdx = sentenceBefore.lastIndexOf(';')
-    const clauseBefore = semiBeforeIdx >= 0 ? sentenceBefore.slice(semiBeforeIdx + 1) : sentenceBefore
-    const nextSegStart = i + 1 < segments.length && segments[i + 1]!.member ? end : undefined
-    let clauseAfter = nextSegStart !== undefined ? '' : sentenceAfter
-    const semiAfterIdx = clauseAfter.indexOf(';')
-    if (semiAfterIdx >= 0) clauseAfter = clauseAfter.slice(0, semiAfterIdx)
-    // Trim clauseAfter at the start of the next mention in the same sentence so a hold on peer B
-    // never suppresses an actionable assignment to peer A.
-    let nextMentionOffset = end
-    for (let j = i + 1; j < segments.length; j++) {
-      if (segments[j]!.member) {
-        if (nextMentionOffset < sentEnd) {
-          clauseAfter = text.slice(end, Math.min(nextMentionOffset, end + clauseAfter.length))
-        }
-        break
-      }
-      nextMentionOffset += segments[j]!.text.length
-    }
-
-    const beforeNoEmphasis = clauseBefore.replace(/[*_]+$/u, '')
-    const isParenthetical = /\([*_]*[\p{Zs}\t]*$/u.test(clauseBefore) && /^[\p{Zs}\t]*[*_]*\)/u.test(sentenceAfter)
-    const isAttribution = LEAD_ATTRIBUTION_BEFORE_RE.test(beforeNoEmphasis)
-    const isHold = LEAD_HOLD_AFTER_RE.test(clauseAfter)
-    const isDeferredStart =
-      LEAD_DEFERRED_START_RE.test(cleanSentence) ||
-      LEAD_DEFERRED_START_RE.test(stripLeadingListAndEmphasis(clauseBefore).replace(/[*_]+/g, ''))
-    const isAskUser = LEAD_ASK_USER_BEFORE_RE.test(beforeNoEmphasis)
-    const isScheduled = LEAD_SCHEDULED_AFTER_RE.test(clauseAfter)
-
-    if (isParenthetical || isAttribution || isHold || isDeferredStart || isAskUser || isScheduled) {
-      continue
-    }
-    if (!seen.has(seg.member.botId)) {
-      seen.add(seg.member.botId)
-      result.push(seg.member.botId)
-    }
-  }
-  return result
-}
-
 type RoomReply =
   | { kind: 'tool'; text: string }
   | { kind: 'final'; text: string }
@@ -541,7 +451,7 @@ export function classifyRoomReply(reply: string, speakerId: string, roster: Room
   if (canFinalize && !handoff && isFinal(reply)) {
     const body = stripFinalPrefix(reply)
     if (!body.trim() && !hasMedia) return { kind: 'post', text: body, botIds: [] }
-    const target = canDelegate ? directHandoff(body, roster) : undefined
+    const target = canDelegate && !isTeam ? directHandoff(body, roster) : undefined
     if (!target || target.botId === speakerId || !room.members.some((m) => m.botId === target.botId)) {
       return { kind: 'final', text: reply }
     }
@@ -554,7 +464,7 @@ export function classifyRoomReply(reply: string, speakerId: string, roster: Room
   const botIds = handoff
     ? handoff.botIds.filter((id) => roster.some((m) => m.botId === id))
     : isTeam && isTeamLead
-      ? actionableTeamLeadMentionIds(text, roster)
+      ? []
       : mentions(text, roster).map((m) => m.botId)
   return { kind: 'post', text, botIds }
 }
@@ -774,25 +684,25 @@ export function turnPrompt(
   const teamFrame = isTeam
     ? plainAssistant
       ? teamPhase === 'kickoff'
-        ? `Please help with the user’s request below. Share your sharpest angle, risks, or evidence concisely, and state the concrete part you propose to own. Skip filler pleasantries.\n\n${TEAM_WORKING_RULES_PLAIN}`
+        ? `Start your completed pitch with [RESULT]. Please help with the user’s request below. Share your sharpest angle, risks, or evidence concisely, and state the concrete part you propose to own. Skip filler pleasantries.\n\n${TEAM_WORKING_RULES_PLAIN}`
         : isTeamLead
-          ? `You are leading this task for the team. Coordinate teammates by @Name when parallel input or review is needed, or provide a clear final synthesis covering consensus, disagreements, artifacts, and next action. When synthesizing peer replies, preserve every verified peer finding — never silently drop a peer finding (if you reject one, name it briefly under Excluded:).\n\n${TEAM_WORKING_RULES_PLAIN}`
-          : `Please focus directly on executing or critiquing your assigned part of the user’s request using the team status and discussion below. Skip filler pleasantries; your output will be folded into the lead’s next review.\n\n${TEAM_WORKING_RULES_PLAIN}`
+          ? `You are leading this task for the team. Coordinate teammates using the explicit [HANDOFF] JSON list of bot IDs only (names in prose are not assignments). Give [FINAL] followed by your final synthesis, or [RESULT] followed by a completed reply. Use [NEEDS YOU] for a human decision and [CHECKPOINT] for background work. For externally verified work use [FINAL] {"evidence":["<prior artifact URL>"]}; plain [FINAL] means an answer, not proof of an external action. Bot IDs: ${botIds}. When synthesizing peer replies, preserve every verified peer finding — never silently drop a peer finding (if you reject one, name it briefly under Excluded:).\n\n${TEAM_WORKING_RULES_PLAIN}`
+          : `Start your completed answer with [RESULT]. For unfinished work use [STATUS]; for a human decision use [NEEDS YOU]. Please focus directly on executing or critiquing your assigned part of the user’s request using the team status and discussion below. Skip filler pleasantries; your output will be folded into the lead’s next review.\n\n${TEAM_WORKING_RULES_PLAIN}`
       : [
           `Collaboration room: ${room.title}. You are @${member.name}.`,
           `Members: ${room.members.map((m) => '@' + m.name).join(', ')}.`,
           teamPhase === 'kickoff'
-            ? 'Kickoff wave (parallel): respond concisely with (a) your sharpest angle, key risk, or evidence, (b) the concrete piece you propose to own, and optionally a [LEAD] @ExactName line if a peer should lead this task. Do not write filler pleasantries ("I agree with X", "Over to you").'
+            ? 'Kickoff wave (parallel): start your completed pitch with [RESULT], then respond concisely with (a) your sharpest angle, key risk, or evidence, (b) the concrete piece you propose to own, and optionally a [LEAD] @ExactName line if a peer should lead this task. Do not write filler pleasantries ("I agree with X", "Over to you").'
             : isTeamLead
               ? [
-                  'You are the Elected Lead for this task. Coordinate parallel waves by addressing multiple peers at once (@A @B or [HANDOFF] ["<idA>", "<idB>"] on line 1) so they run concurrently; their outputs return to you together after the wave settles.',
+                  'You are the Elected Lead for this task. Coordinate parallel waves only with [HANDOFF] ["<idA>", "<idB>"] on line 1 so they run concurrently; their outputs return to you together after the wave settles.',
                   'Run a parallel peer-critique wave on actual artifacts when warranted. Record key takeaways with optional [DECISION] / [QUESTION] / [ARTIFACT] lines.',
                   'When synthesizing peer replies, preserve every verified peer finding — never silently drop a peer finding (if you reject one, name it briefly under Excluded:).',
                   `Bot IDs: ${botIds}.`,
-                  'Emit [FINAL] only when the goal is complete and verified (Consensus · Disagreements · Artifacts with proof). Use [CHECKPOINT] when awaiting background results; the room automatically resumes after correlated completion. ' +
+                  'Emit [FINAL] for a completed answer. For externally verified work put [FINAL] {"evidence":["<prior artifact URL>"]} on line 1 and include the result below. A plain [FINAL] is an answer, not proof of external execution. Use [CHECKPOINT] when awaiting background results; the room automatically resumes after correlated completion. ' +
                     'Emit [NEEDS YOU] on line 1 only when the team must pause for a human decision, approval, or input that only the user can provide.'
                 ].join('\n\n')
-              : `Focus directly on executing or critiquing your assigned piece (no filler pleasantries). Your output returns automatically to the Elected Lead${teamLeadMember ? ` (@${teamLeadMember.name})` : ''} once this parallel wave settles. Optional board lines: [DECISION] ..., [QUESTION] ..., [ARTIFACT] <url>.`,
+              : `Start a completed answer with [RESULT]; use [STATUS] for unfinished work and [NEEDS YOU] for human decisions. Focus directly on executing or critiquing your assigned piece (no filler pleasantries). Your output returns automatically to the Elected Lead${teamLeadMember ? ` (@${teamLeadMember.name})` : ''} once this parallel wave settles. Optional board lines: [DECISION] ..., [QUESTION] ..., [ARTIFACT] <url>.`,
           TEAM_WORKING_RULES_PROTOCOL
         ].filter(Boolean).join('\n\n')
     : undefined

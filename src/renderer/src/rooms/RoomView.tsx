@@ -891,6 +891,7 @@ export function RoomView({ id }: { id: string }) {
   const [conclusionMessageId, setConclusionMessageId] = useState<string | undefined>(undefined)
   const [sentToParent, setSentToParent] = useState<{ parentRoomId: string; title: string } | null>(null)
   const [text, setText] = useState('')
+  const [teamIntent, setTeamIntent] = useState<import('@shared/teamControl').TeamBriefIntent>('reply')
   const [references, setReferences] = useState<RoomReference[]>([])
   const [readingFiles, setReadingFiles] = useState(false)
   const [attachFeedback, setAttachFeedback] = useState<string[]>([])
@@ -1066,7 +1067,8 @@ export function RoomView({ id }: { id: string }) {
   const canSend = !readingFiles && Boolean(text.trim() || references.length)
   const submit = () => {
     if (!canSend) return
-    void submitBrief(id, text, { references })
+    void submitBrief(id, text, { references, intent: teamIntent === 'reply' ? undefined : teamIntent })
+    setTeamIntent('reply')
     setText('')
     setReferences([])
     setAttachFeedback([])
@@ -1495,6 +1497,14 @@ export function RoomView({ id }: { id: string }) {
                 }}
               />
 
+              {room.mode === 'team' && !room.coordinatorId && room.board && (
+                <select aria-label="Team message intent" title="Team message intent" value={teamIntent}
+                  onChange={e => setTeamIntent(e.target.value as import('@shared/teamControl').TeamBriefIntent)}
+                  className="max-w-28 bg-transparent text-xs text-ink-muted">
+                  <option value="reply">Reply</option><option value="new">New goal</option>
+                  <option value="status">Status</option><option value="continue">Continue</option>
+                </select>
+              )}
               <textarea
                 {...prompts.textareaProps}
                 ref={textareaRef}

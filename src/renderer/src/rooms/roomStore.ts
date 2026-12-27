@@ -69,19 +69,12 @@ import {
   isGenericRoomTitle
 } from './roomTitle'
 import { requestedTool } from './toolRequests'
-import { capabilityEvidence, carryOverClaims, classifyTeamBrief, pickRoutedResponder } from './teamCoordination'
+import { finalEvidenceRefs, isTerminalTeamReply, teamBriefIntent, teamReplyControl, type TeamBriefIntent } from '@shared/teamControl'
+import { carryOverClaims, classifyTeamBrief, pickRoutedResponder } from './teamCoordination'
 import { checkpointMarker, evaluateFinalGate } from './teamBoard'
 import { fetchOpenDispatchWork, hasRecordedTaskEvidence } from './roomOpenWork'
-import { recordReplyArtifacts, roomArtifactStore } from './roomArtifactRuntime'
+import { recordReplyArtifacts } from './roomArtifactRuntime'
 
-
-function safeListRoomArtifacts(roomId: string): ReturnType<ReturnType<typeof roomArtifactStore>['listByRoom']> {
-  try {
-    return roomArtifactStore().listByRoom(roomId)
-  } catch {
-    return []
-  }
-}
 
 export interface RoomTurnProgress {
   turn: number
@@ -485,28 +478,9 @@ const roomById = (id: string) => useRooms.getState().rooms.find((r) => r.id === 
 
 const forwardedSpontaneousRefs = new Set<string>()
 
-const TEAM_PROGRESS_MAX_CHARS = 360
-const TEAM_PROGRESS_REJECT_RE =
-  /\[(?:FINAL|HANDOFF|TOOL|NEEDS[ _-]?YOU|DECISION|ARTIFACT|QUESTION)\]|(?:https?|grok(?:att|store|doc)):\/\/|\r?\n|\b(?:done|finished|confirmed|verified|sent|found|attached|here (?:is|are)|closed)\b/i
-const TEAM_PROGRESS_GERUND_VERBS =
-  '(?:working\\s+on|checking|looking(?:\\s+(?:into|at|up|for))?|searching|researching|submitting|setting\\s+up|reviewing|auditing|inspecting|tracing|verifying|investigating|pulling|gathering|analy[sz]ing|testing|building|packaging|staging|running|starting|preparing|drafting|retrying|fetching|opening|loading|reading|comparing|compiling|scheduling|creating|generating)'
-const TEAM_PROGRESS_BASE_VERBS =
-  '(?:work\\s+on|check|look(?:\\s+(?:into|at|up|for))?|search|research|submit|set\\s+up|review|audit|inspect|trace|verify|investigate|pull|gather|analy[sz]e|test|build|package|stage|run|start|prepare|draft|retry|fetch|open|load|read|compare|compile|schedule|create|generate)'
-const TEAM_PROGRESS_OPENING_RE = new RegExp(
-  `^(?:(?:ok(?:ay)?|sure|got it|copy that|roger|alright)[,.\\s—–-]+)?(?:${TEAM_PROGRESS_GERUND_VERBS}|on it|one moment|hang on|i(?:['’]m|\\s+am)\\s+(?:${TEAM_PROGRESS_GERUND_VERBS}|on it)|(?:let me|i(?:['’]ll|\\s+will))\\s+${TEAM_PROGRESS_BASE_VERBS})\\b`,
-  'i'
-)
-
-// A provider can finish an acknowledgement bubble while its actual work is ongoing.
-export function isTeamProgressOnly(text: string, hasPayload = false): boolean {
-  const body = text.trim()
-  if (!body || hasPayload) return false
-  if (/^\[HANDOFF\]/im.test(body)) return false
-  if (checkpointMarker(body) === 'checkpoint' || /^\[TOOL\]|^status:/i.test(body)) return true
-  if (/^\[(?:FINAL|HANDOFF|NEEDS[ _-]?YOU|DECISION|ARTIFACT|QUESTION)\]/im.test(body)) return false
-  if (/^progress:/i.test(body)) return true
-  if (body.length > TEAM_PROGRESS_MAX_CHARS || TEAM_PROGRESS_REJECT_RE.test(body)) return false
-  return TEAM_PROGRESS_OPENING_RE.test(body)
+// Unknown bubbles remain non-terminal regardless of wording or attachments.
+export function isTeamProgressOnly(text: string, _hasPayload = false): boolean {
+  return !isTerminalTeamReply(text)
 }
 
 export interface SpontaneousRoomCorrelation extends BoardItemCorrelation {
@@ -517,10 +491,11 @@ export interface SpontaneousRoomPayload {
   media?: RoomMessage['media']
   widgets?: RoomMessage['widgets']
   richWidgets?: RoomMessage['richWidgets']
+  tools?: RoomMessage['tools']
 }
 
 function hasRoomPayload(payload?: SpontaneousRoomPayload): boolean {
-  return Boolean(payload?.media?.length || payload?.widgets?.length || payload?.richWidgets?.length)
+  return Boolean(payload?.media?.length || payload?.widgets?.length || payload?.richWidgets?.length || payload?.tools?.length)
 }
 
 /**
@@ -534,15 +509,17 @@ export function appendSpontaneousBotMessage(
   text: string,
   refId?: string,
   correlation?: SpontaneousRoomCorrelation,
-  payload?: SpontaneousRoomPayload
+  payload?: SpontaneousRoomPayload,
+  lifecycle?: 'completed'
 ): void {
   const body = text.trim()
   const hasPayload = hasRoomPayload(payload)
   if (!body && !hasPayload) return
-  const progressOnly = isTeamProgressOnly(body, hasPayload)
+  const progressOnly = lifecycle !== 'completed' && isTeamProgressOnly(body, hasPayload)
   const state = useRooms.getState()
   const candidateRooms = state.rooms.filter((room) => {
     if (correlation?.roomId && room.id !== correlation.roomId) return false
+    if (correlation?.conversationId && !room.board?.items.some(i => i.conversationId === correlation.conversationId && i.ownerBotId === botId)) return false
     return room.members.some((m) => m.botId === botId)
   })
 
@@ -551,8 +528,8 @@ export function appendSpontaneousBotMessage(
     if (!room.board) continue
     for (const item of findBackgroundBoardItems(room.board, botId, correlation)) {
       if (progressOnly) continue
-      if (!correlation?.sessionId && !(correlation?.roomId && correlation.itemId && correlation.attemptId)) continue
-      if (correlation.sessionId && !item.sessionId && !correlation.attemptId) continue
+      if (!(correlation?.roomId && correlation.itemId && correlation.attemptId) && !correlation?.conversationId) continue
+      if (correlation.sessionId && !item.sessionId && !correlation.attemptId && !correlation.conversationId) continue
       backgroundMatches.push({ roomId: room.id, item })
     }
   }
@@ -566,8 +543,7 @@ export function appendSpontaneousBotMessage(
     // Per-room dedupe on the source message id (re-delivered events must not double-post).
     if (refId) {
       const key = `${room.id}|${botId}|${refId}`
-      if (forwardedSpontaneousRefs.has(key) ||
-        room.messages.some((m) => m.authorBotId === botId && m.sourceMessageId === refId)) continue
+      if ((forwardedSpontaneousRefs.has(key) || room.messages.some((m) => m.authorBotId === botId && m.sourceMessageId === refId)) && completionTarget?.roomId !== room.id) continue
       forwardedSpontaneousRefs.add(key)
       if (forwardedSpontaneousRefs.size > 4000) {
         forwardedSpontaneousRefs.delete(forwardedSpontaneousRefs.values().next().value!)
@@ -593,21 +569,27 @@ export function appendSpontaneousBotMessage(
       ...(mediaSource ? { mediaSource } : {}),
       ...(widgets ? { widgets } : {}),
       ...(richWidgets ? { richWidgets } : {}),
+      ...(payload?.tools?.length ? { tools: payload.tools } : {}),
       ...(refId ? { sourceMessageId: refId } : {}), createdAt: Date.now()
     }
     update(room.id, (r) => {
-      const next = advanceRoomMemory({ ...r, messages: [...r.messages, post] })
+      const existingIdx = refId ? r.messages.findIndex(m => m.authorBotId === botId && m.sourceMessageId === refId) : -1
+      if (existingIdx >= 0) post.id = r.messages[existingIdx]!.id
+      const messages = existingIdx >= 0 ? r.messages.map((m, i) => i === existingIdx ? { ...m, ...post } : m) : [...r.messages, post]
+      const next = advanceRoomMemory({ ...r, messages })
       if (!next.board || !completionTarget || completionTarget.roomId !== r.id) return next
-      const completed = completeBackgroundBoardItem(next.board, botId, member.name, body, {
+      let completed = completeBackgroundBoardItem(next.board, botId, member.name, body, {
         itemId: completionTarget.item.id,
         ...(completionTarget.item.taskId ? { taskId: completionTarget.item.taskId } : {}),
         ...(completionTarget.item.attemptId ? { attemptId: completionTarget.item.attemptId } : {}),
         ...(correlation?.taskId ? { taskId: correlation.taskId } : {}),
         ...(correlation?.itemId ? { itemId: correlation.itemId } : {}),
         ...(correlation?.attemptId ? { attemptId: correlation.attemptId } : {}),
-        ...(completionTarget.item.sessionId ? { sessionId: completionTarget.item.sessionId } : {})
+        ...(completionTarget.item.sessionId ? { sessionId: completionTarget.item.sessionId } : {}),
+        ...(completionTarget.item.conversationId ? { conversationId: completionTarget.item.conversationId } : {})
       })
       if (completed !== next.board) {
+        if (teamReplyControl(body) === 'needs_user') completed = {...completed, checkpoint: { kind: 'needs_user', ownerBotId: botId, at: Date.now(), reasons: [body] }}
         recordReplyArtifacts({
           roomId: r.id,
           taskId: completionTarget.item.taskId ?? next.board.taskId,
@@ -633,7 +615,7 @@ const pendingLateRoomReplies = new Map<string, {
   accountId: string
   taskId: string
   sessionId?: string
-  reply?: { sessionId: string; text: string; refId: string; payload?: SpontaneousRoomPayload }
+  reply?: { sessionId?: string; text: string; refId: string; payload?: SpontaneousRoomPayload; lifecycle?: 'completed' }
 }>()
 export function forwardCorrelatedRoomReply(
   accountId: string,
@@ -641,25 +623,26 @@ export function forwardCorrelatedRoomReply(
   text: string,
   refId: string,
   conversationId?: string,
-  payload?: SpontaneousRoomPayload
+  payload?: SpontaneousRoomPayload,
+  lifecycle?: 'completed'
 ): boolean {
   const hasPayload = hasRoomPayload(payload)
   const active = conversationId ? pendingLateRoomReplies.get(conversationId) : undefined
-  if (active && active.accountId === accountId && sessionId && (!active.sessionId || active.sessionId === sessionId)) {
-    active.reply = { sessionId, text, refId, ...(hasPayload ? { payload } : {}) }
+  if (active && active.accountId === accountId && (!active.sessionId || active.sessionId === sessionId)) {
+    if (!active.reply || !isTerminalTeamReply(active.reply.text) || isTerminalTeamReply(text) || lifecycle === 'completed') active.reply = { sessionId, text, refId, ...(hasPayload ? { payload } : {}), lifecycle }
     return true
   }
-  if (!sessionId || (!text.trim() && !hasPayload)) return false
+  if (!conversationId || (!text.trim() && !hasPayload)) return false
   const matches = useRooms.getState().rooms.flatMap((room) => room.board ? room.members
     .filter((member) => member.accountId === accountId)
-    .flatMap((member) => findBackgroundBoardItems(room.board!, member.botId, { sessionId })
-      .filter((item) => item.sessionId === sessionId)
+    .flatMap((member) => findBackgroundBoardItems(room.board!, member.botId, { sessionId, conversationId })
+      .filter((item) => (!item.sessionId || item.sessionId === sessionId) && item.conversationId === conversationId)
       .map((item) => ({ roomId: room.id, botId: member.botId, item }))) : [])
   if (matches.length !== 1) return false
   const match = matches[0]!
   appendSpontaneousBotMessage(match.botId, text, refId, {
-    roomId: match.roomId, sessionId, itemId: match.item.id, taskId: match.item.taskId, attemptId: match.item.attemptId
-  }, payload)
+    roomId: match.roomId, sessionId, conversationId, itemId: match.item.id, taskId: match.item.taskId, attemptId: match.item.attemptId
+  }, payload, lifecycle)
   return true
 }
 
@@ -854,23 +837,11 @@ export async function continueRoomGoal(roomId: string): Promise<void> {
   if (runs.has(roomId)) return
   const room = roomById(roomId)
   if (!room || room.mode !== 'team' || room.coordinatorId || !room.board) return
-  const lead = room.board.leadBotId
-    ? room.members.find((m) => m.botId === room.board!.leadBotId)
-    : undefined
-  if (!lead) return
-  update(roomId, (r) => {
-    if (!r.board) return r
-    const { checkpoint: _cleared, ...rest } = r.board
-    return {
-      ...r,
-      board: {
-        ...rest,
-        phase: r.board.phase === 'done' ? 'executing' : r.board.phase,
-        updatedAt: Date.now()
-      }
-    }
-  })
-  await submitBrief(roomId, 'Continue from checkpoint and finish with [FINAL].')
+  const ownerId = room.board.checkpoint?.ownerBotId ?? room.board.leadBotId
+  if (!ownerId || !room.members.some(m => m.botId === ownerId)) return
+  // Preserve checkpoint owner until submitBrief routes explicit continuation.
+  // Clearing this first silently moved a peer's human decision to the elected lead.
+  await submitBrief(roomId, 'Continue from checkpoint and finish with [FINAL].', { intent: 'continue' })
 }
 
 function setError(id: string, error?: string) {
@@ -1626,7 +1597,7 @@ async function memberReply(
       const cleaned = cleanRoomReplyText(incoming[idx]!.text)
       if (cleaned) { cleanedTail = cleaned; break }
     }
-    const finalBubble = (member.platform === 'grok' || member.platform === 'meta-muse') &&
+    const finalBubble = (room.mode === 'team' || member.platform === 'grok' || member.platform === 'meta-muse') &&
       cleanedTail && cleanedTail !== reply.text && isFinal(cleanedTail) && !/^\[FINAL\](?:\s|$)/i.test(reply.text.trimStart()) ? cleanedTail : undefined
     const sessionRotated = Boolean(requestedSessionId && finalSessionId && finalSessionId !== requestedSessionId)
     return { ...reply, finalBubble, progressOnly: isTeamProgressOnly(cleanedTail ?? reply.text, Boolean(reply.media.length || reply.widgets.length || reply.richWidgets.length)), sessionId: finalSessionId, hermesSessionKey, sessionRotated }
@@ -1732,12 +1703,14 @@ async function memberReply(
       adapter
         .sendMessage({
           conversationId,
+          teamTurn: room.mode === 'team' && !room.coordinatorId,
           sessionId,
           accountId: member.accountId,
           agentId: member.agentId,
           hermesSessionKey,
           text: prompt,
-          onAccepted: () => {
+          onAccepted: (acceptedSessionId) => {
+            if (acceptedSessionId) { sessionId = acceptedSessionId; if (pendingLate) pendingLate.sessionId = acceptedSessionId; update(room.id, r => ({...r, members: r.members.map(m => m.botId === member.botId ? {...m, sessionId} : m)})) }
             accepted = true
             hooks?.onAccepted?.()
           },
@@ -1761,8 +1734,9 @@ async function memberReply(
     signal.throwIfAborted()
     const resolvedSessionId = receipt.sessionId || sessionId
     const reply = buildReply(resolvedSessionId)
-    if (!reply) throw new RoomTurnError(NO_REPLY_ERROR, true)
-    if (room.mode === 'team' && !room.coordinatorId && reply.progressOnly && !/^\s*\[TOOL\]/i.test(reply.text)) {
+    if (!reply) { if (resolvedSessionId) update(room.id, r => ({ ...r, members: r.members.map(m => m.botId === member.botId ? {...m, sessionId: resolvedSessionId} : m) })); throw new RoomTurnError(NO_REPLY_ERROR, true) }
+    if (room.mode === 'team' && !room.coordinatorId && reply.progressOnly && (receipt.roomTurnLifecycle !== 'completed' || ['checkpoint', 'status'].includes(teamReplyControl(reply.text) ?? ''))) {
+      if (pendingLate && !pendingLate.reply) pendingLate.reply = { sessionId: reply.sessionId, text: reply.text, refId: postId, payload: { media: reply.media, widgets: reply.widgets, richWidgets: reply.richWidgets, tools: reply.tools } }
       if (reply.sessionId) update(room.id, (r) => ({ ...r, members: r.members.map((m) => m.botId === member.botId ? { ...m, sessionId: reply.sessionId } : m) }))
       throw new RoomTurnError('Progress update received; awaiting result', true)
     }
@@ -1777,8 +1751,9 @@ async function memberReply(
     if (dispatched) {
       const completed = buildReply(sessionId)
       if (completed) {
-        if (room.mode === 'team' && !room.coordinatorId &&
-            (completed.progressOnly || error instanceof SendTimeoutError)) {
+        if (room.mode === 'team' && !room.coordinatorId) {
+          const entry = pendingLateRoomReplies.get(conversationId)
+          if (entry && !entry.reply) entry.reply = { sessionId: completed.sessionId, text: completed.text, refId: postId, payload: { media: completed.media, widgets: completed.widgets, richWidgets: completed.richWidgets, tools: completed.tools } }
           if (completed.sessionId) update(room.id, (r) => ({ ...r, members: r.members.map((m) => m.botId === member.botId ? { ...m, sessionId: completed.sessionId } : m) }))
           // A timeout cannot tell whether a partial bubble is the turn's last reply.
           // Keep the accepted remote action alive and wait for the correlated result.
@@ -2251,7 +2226,6 @@ async function runRoomLoop(
   }
 }
 
-const REVIEW_WAVE_RE = /\b(?:review|critique|audit|verify|check|inspect)\b|审阅|评审|复核|核实|挑刺/iu
 
 function isMemberHealthyForTeamWave(member: RoomMember): boolean {
   if (activeAccounts.has(turnLockKey(member)) || isAccountBusyInStore(member.accountId)) return false
@@ -2349,18 +2323,20 @@ async function executeTeamMemberTurn(
           const parked = upsertBoardItem(r.board, {
             ownerBotId: member.botId,
             ownerName: member.name,
-            summary: 'Working in background (delivered, awaiting reply)',
+            summary: 'Awaiting a terminal result for this turn',
             status: 'background',
             taskId: r.board.taskId
           })
           const sessionId = r.members.find((m) => m.botId === member.botId)?.sessionId
+          const pendingEntry = [...pendingLateRoomReplies].find(([, entry]) => entry.roomId === id && entry.botId === member.botId && entry.taskId === r.board?.taskId)
+          const conversationId = pendingEntry?.[0]
           return {
             ...r,
-            board: sessionId
+            board: conversationId
               ? {
                   ...parked,
                   items: parked.items.map((item) =>
-                    item.ownerBotId === member.botId && item.status === 'background' ? { ...item, sessionId } : item
+                    item.ownerBotId === member.botId && item.status === 'background' ? { ...item, sessionId: pendingEntry?.[1].reply?.sessionId ?? sessionId, conversationId } : item
                   )
                 }
               : parked
@@ -2375,9 +2351,8 @@ async function executeTeamMemberTurn(
         if (entry.roomId !== id || entry.botId !== member.botId) continue
         pendingLateRoomReplies.delete(key)
         if (entry.taskId !== roomById(id)?.board?.taskId || !entry.reply) continue
-        const { sessionId, text, refId, payload } = entry.reply
-        if (isTeamProgressOnly(text, hasRoomPayload(payload))) continue
-        forwardCorrelatedRoomReply(entry.accountId, sessionId, text, refId, undefined, payload)
+        const { sessionId, text, refId, payload, lifecycle } = entry.reply
+        forwardCorrelatedRoomReply(entry.accountId, sessionId, text, refId, key, payload, lifecycle)
       }
       return { ok: false, member, kind: 'background', delivered: true }
     }
@@ -2440,13 +2415,13 @@ async function executeTeamMemberTurn(
     requestedFinal && isTeamRoom && latest.board
       ? await (async () => {
           const board = latest.board!
-          const finalText = stripFinalPrefix(classified.text)
+          const finalText = classified.text
           const open = await fetchOpenDispatchWork({ roomId: latest.id, taskId: board.taskId, memberNames: latest.members.map((m) => m.name) })
           return evaluateFinalGate(board, member.botId, finalText, {
             waitingOnUser: open.waitingOnUser,
             inFlight: open.inFlight,
             connectorUnavailable: !open.available,
-            hasRecordedEvidence: hasRecordedTaskEvidence(latest.id, board, finalText)
+            hasRecordedEvidence: hasRecordedTaskEvidence(latest.id, board, finalEvidenceRefs(finalText) ?? [])
           })
         })()
       : undefined
@@ -2513,6 +2488,7 @@ async function executeTeamMemberTurn(
       let board = r.board
       if (board) {
         board = applyReplyUpdatesToBoard(board, member.botId, member.name, post.text, 'done')
+        if (!opts.isLeadTurn && checkpointMarker(reply.text) === 'needs_user') board = { ...board, checkpoint: { kind: 'needs_user', ownerBotId: member.botId, at: Date.now(), reasons: [reply.text] } }
         if (done) {
           const { checkpoint: _closed, verificationNotes: _prevNotes, ...rest } = board
           const verificationNotes = finalGate && !finalGate.ok && finalGate.reasons.length > 0
@@ -2532,7 +2508,7 @@ async function executeTeamMemberTurn(
           const reasons = finalGate && !finalGate.ok ? finalGate.reasons : explicitCheckpoint === 'needs_user' && board.openQuestions.length > 0
             ? [...open, ...board.openQuestions]
             : open
-          board = { ...rest, checkpoint: { kind: explicitCheckpoint, at: Date.now(), reasons }, updatedAt: Date.now() }
+          board = { ...rest, checkpoint: { kind: explicitCheckpoint, at: Date.now(), reasons, ...(explicitCheckpoint === 'needs_user' ? { ownerBotId: member.botId } : {}) }, updatedAt: Date.now() }
         } else if (opts.isLeadTurn && board.checkpoint) {
           const { checkpoint: _cleared, ...rest } = board
           board = { ...rest, updatedAt: Date.now() }
@@ -2771,7 +2747,7 @@ async function runTeamLeadLoop(
 
     waveCount++
     roundStep++
-    const nextPhase: RoomBoardPhase = REVIEW_WAVE_RE.test(post.text) ? 'reviewing' : 'executing'
+    const nextPhase: RoomBoardPhase = 'executing'
     update(id, (r) => {
       if (!r.board) return r
       let board: RoomBoard = { ...r.board, wave: waveCount, phase: nextPhase, updatedAt: Date.now() }
@@ -2788,7 +2764,7 @@ async function runTeamLeadLoop(
         board = upsertBoardItem(board, {
           ownerBotId: target.botId,
           ownerName: target.name,
-          summary: nextPhase === 'reviewing' ? 'Peer critique wave' : 'Executing assigned task',
+          summary: 'Executing assigned task',
           status: 'running'
         })
       }
@@ -2828,6 +2804,7 @@ async function runTeamLeadLoop(
         lastReplyPost = res.value.post
       }
     }
+    if (roomById(id)?.board?.checkpoint?.kind === 'needs_user') break
     currentTrigger = lastReplyPost ?? post
   }
 }
@@ -2839,7 +2816,8 @@ async function runTeamModeBrief(
   message: RoomMessage,
   text: string,
   timeouts?: RoomRunTimeouts,
-  onAccepted?: () => void
+  onAccepted?: () => void,
+  intent?: TeamBriefIntent
 ): Promise<void> {
   const { signal } = run.controller
   const healthyMembers: RoomMember[] = []
@@ -2889,12 +2867,12 @@ async function runTeamModeBrief(
       ? trimmedText.slice(leadSegments[0].text.length).replace(/^[\s,:，：]+/u, '')
       : text
   const recentMessages = room.messages.filter((m) => m.id !== message.id)
-  const briefKind = classifyTeamBrief(directMentionPrefix, priorBoard, recentMessages)
+  const briefKind = classifyTeamBrief(directMentionPrefix, priorBoard, recentMessages, intent)
   // A status question is not consent to a pending operation. Keep the human
   // checkpoint intact rather than starting another turn that might replay it.
-  if (priorBoard?.checkpoint?.kind === 'needs_user' && (briefKind === 'quick' || (priorBoard.resumeDispatch && briefKind === 'followup'))) {
+  if (priorBoard && (briefKind === 'quick' || (priorBoard.checkpoint?.kind === 'needs_user' && priorBoard.resumeDispatch && briefKind === 'followup'))) {
     const notice: RoomMessage = { id: createId('post'), author: 'BotArk', notice: true,
-      text: 'Waiting for your decision: ' + (priorBoard.checkpoint.reasons.join('; ') || 'The previous action still needs your approval.'),
+      text: 'Current goal status: ' + (priorBoard.checkpoint?.reasons.join('; ') || priorBoard.items.map((i) => i.ownerName + ': ' + i.status).join('; ') || priorBoard.phase),
       createdAt: Date.now() }
     update(id, (r) => ({ ...r, messages: [...r.messages, notice], board: priorBoard }))
     return
@@ -2905,20 +2883,20 @@ async function runTeamModeBrief(
         briefKind,
         healthyMembers,
         priorBoard,
-        recentMessages,
-        capabilityEvidence(priorBoard, safeListRoomArtifacts(room.id)),
-        text
+        recentMessages
       )
 
   // Case A: User explicitly @mentions exactly one healthy member, or a routed follow-up -> one Lead.
-  const directLead = briefKind === 'continue' && priorBoard?.leadBotId
-    ? routed
+  const lockedOwner = priorBoard?.checkpoint?.kind === 'needs_user' && briefKind !== 'full'
+  const ownerId = priorBoard?.checkpoint?.ownerBotId ?? priorBoard?.leadBotId
+  const directLead = (lockedOwner || briefKind === 'continue') && ownerId
+    ? healthyMembers.find(m => m.botId === ownerId)
     : mentioned.length === 1 && mentionedHealthy.length === 1
       ? mentionedHealthy[0]
       : routed
   // An unavailable owner cannot implicitly transfer an approval to another agent.
-  if (briefKind === 'continue' && priorBoard?.leadBotId && (!directLead || (mentioned.length > 0 && !mentioned.some((member) => member.botId === priorBoard.leadBotId)))) {
-    update(id, (r) => ({ ...r, board: { ...priorBoard, checkpoint: { kind: 'needs_user', at: Date.now(), reasons: ['The agent owning the proposed action is unavailable; no action was dispatched.'] } } }))
+  if ((lockedOwner || briefKind === 'continue') && priorBoard && ownerId && (!directLead || (mentioned.length > 0 && !mentioned.some((member) => member.botId === ownerId)))) {
+    update(id, (r) => ({ ...r, board: { ...priorBoard, checkpoint: { kind: 'needs_user', ownerBotId: ownerId, at: Date.now(), reasons: ['The agent owning the proposed action is unavailable; no action was dispatched.'] } } }))
     return
   }
   if (directLead) {
@@ -2940,7 +2918,7 @@ async function runTeamModeBrief(
         taskId: priorBoard.taskId,
         brief: priorBoard.brief,
         decisions: priorBoard.decisions,
-        openQuestions: priorBoard.openQuestions,
+        openQuestions: briefKind === 'continue' ? [] : priorBoard.openQuestions,
         wave: priorBoard.wave + 1
       }
     }
@@ -3054,6 +3032,7 @@ async function runTeamModeBrief(
       : {})
   }))
 
+  if (roomById(id)?.board?.checkpoint?.kind === 'needs_user') return
   await runTeamLeadLoop(id, run, {
     initialLeadBotId: electedLead.botId,
     initialTrigger: lastKickoffPost ?? message,
@@ -3221,13 +3200,14 @@ export async function deliverQueuedRoomMemberTurn(
 export async function submitBrief(
   id: string,
   input: string,
-  { author = 'User', messageId = createId('post'), references = [], slackDestination, timeouts, scheduleId, onAccepted }: {
+  { author = 'User', messageId = createId('post'), references = [], slackDestination, timeouts, scheduleId, onAccepted, intent }: {
     author?: string
     messageId?: string
     references?: RoomReference[]
     slackDestination?: SlackDestination
     timeouts?: RoomRunTimeouts
     scheduleId?: string
+    intent?: TeamBriefIntent
     onAccepted?: () => void
   } = {}
 ) {
@@ -3235,6 +3215,25 @@ export async function submitBrief(
   const room = roomById(id)
   const text = input.trim() || (references.length ? '请查看随附资料。' : '')
   if (!room || !text) return
+  if (room.mode === 'team' && !room.coordinatorId && room.board && teamBriefIntent(text, intent) === 'status') {
+    const board = room.board
+    const status: RoomMessage = { id: createId('post'), author: 'BotArk', notice: true, createdAt: Date.now(),
+      text: 'Current goal status: ' + (board.checkpoint?.reasons.join('; ') || board.items.map(i => i.ownerName + ': ' + i.status).join('; ') || board.phase) }
+    update(id, r => ({ ...r, messages: [...r.messages, { id: messageId, author, text, createdAt: Date.now() }, status] }))
+    return
+  }
+  if (room.mode === 'team' && !room.coordinatorId && room.board && runs.has(id)) {
+    // Do not cancel a live action or overwrite its board. Keep the input in the thread.
+    update(id, r => advanceRoomMemory({ ...r, messages: [...r.messages, { id: messageId, author, text, createdAt: Date.now(), references },
+      { id: createId('post'), author: 'BotArk', notice: true, createdAt: Date.now(), text: 'Input saved in this thread. Existing work is still running; no second action has been dispatched.' }] }))
+    return
+  }
+  if (room.mode === 'team' && !room.coordinatorId && room.board && teamBriefIntent(text, intent) === 'new' &&
+      (room.board.resumeDispatch || room.board.items.some(i => i.status === 'background' || i.status === 'running'))) {
+    update(id, r => ({ ...r, messages: [...r.messages, { id: messageId, author, text, createdAt: Date.now() },
+      { id: createId('post'), author: 'BotArk', notice: true, createdAt: Date.now(), text: 'This goal still has unresolved operations. Start a separate thread for a new goal; no remote action dispatched.' }] }))
+    return
+  }
   stopRoom(id)
   void useOutboxStore.getState().clearRoom(id).catch(() => undefined)
   setError(id)
@@ -3268,7 +3267,7 @@ export async function submitBrief(
       return
     }
     if (room.mode === 'team' && !room.coordinatorId) {
-      await runTeamModeBrief(id, run, roomById(id) ?? room, message, text, timeouts, onAccepted)
+      await runTeamModeBrief(id, run, roomById(id) ?? room, message, text, timeouts, onAccepted, intent ?? (scheduleId ? 'new' : undefined))
       return
     }
     const coordinator = room.members.find((m) => m.botId === room.coordinatorId)

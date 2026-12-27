@@ -266,7 +266,7 @@ describe('Area 3: Group Creation, Conversation & Single-Bot Remove/Move', () => 
           sentAt = Date.now()
         }
         if (req.op === 'watchUntilReply') return { ok: true, data: await watchUntilReply(client, {
-          ...req, sessionId: req.sessionId ?? '', signal: controller.signal
+          ...req, teamTurn: type === 'delayed link', sessionId: req.sessionId ?? '', signal: controller.signal
         }) }
         return { ok: true, data: {} }
       }

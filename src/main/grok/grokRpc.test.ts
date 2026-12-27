@@ -103,7 +103,7 @@ it('waits for a delayed group file link after a Grok progress reply', async () =
   const listTranscriptEntries = async () => ({ entries: [user, progress] })
   const delivered = vi.fn()
   const result = watchUntilReply({ watchTranscripts, listTranscriptEntries } as unknown as GrokConnectClient, {
-    ...scope, conversationId: 'room-turn-fixture', afterMessageId: 'nonce', timeoutMs: 90_000, signal: controller.signal
+    ...scope, conversationId: 'room-turn-fixture', teamTurn: true, afterMessageId: 'nonce', timeoutMs: 90_000, signal: controller.signal
   }).then(delivered, () => undefined)
   try {
     await vi.advanceTimersByTimeAsync(5_000)
@@ -200,14 +200,14 @@ it.each(['direct-grok', 'room-turn-grok'])('recovers the current reply on a sile
     entries: [
       reply('older-reply', '7'),
       user,
-      reply('answer', '9'),
+      reply('answer', '9', { content: conversationId.startsWith('room-turn-') ? '[RESULT]\nanswer' : 'answer' }),
       { ...user, entry_id: 'another-question', seq: '10', client_nonce: 'different', request_id: 'different' },
       reply('answer-to-another-question', '11')
     ]
   }))
   const delivered = vi.fn()
   const result = watchUntilReply({ watchTranscripts, listTranscriptEntries } as unknown as GrokConnectClient, {
-    ...scope, conversationId, afterUpdatedSeq: '7', afterMessageId: 'nonce', timeoutMs: 60_000, signal: controller.signal
+    ...scope, conversationId, teamTurn: conversationId.startsWith('room-turn-'), afterUpdatedSeq: '7', afterMessageId: 'nonce', timeoutMs: 60_000, signal: controller.signal
   }).then(delivered, () => undefined)
   try {
     await vi.advanceTimersByTimeAsync(8_000)
@@ -215,7 +215,7 @@ it.each(['direct-grok', 'room-turn-grok'])('recovers the current reply on a sile
       expect.objectContaining({ agentId: 'agent', sessionId: 'session', limit: 40 }), expect.any(AbortSignal)
     )
     expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      text: 'answer', messages: [expect.objectContaining({ messageId: 'grok_answer' })]
+      text: conversationId.startsWith('room-turn-') ? '[RESULT]\nanswer' : 'answer', messages: [expect.objectContaining({ messageId: 'grok_answer' })]
     }))
   } finally {
     controller.abort()
@@ -435,7 +435,7 @@ it('settles a visible completed room reply even when agent_state keeps reporting
   }
   const delivered = vi.fn()
   const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
-    ...scope, conversationId: 'room-turn-fixture', afterMessageId: 'nonce', timeoutMs: 90_000, signal: controller.signal
+    ...scope, conversationId: 'room-turn-fixture', teamTurn: true, afterMessageId: 'nonce', timeoutMs: 90_000, signal: controller.signal
   }).then(delivered, () => undefined)
   try {
     await vi.advanceTimersByTimeAsync(15_000)
@@ -449,54 +449,12 @@ it('settles a visible completed room reply even when agent_state keeps reporting
   }
 })
 
-it('recognizes real Grok progress acks up to 360 chars while rejecting short completed answers and rich payloads', () => {
-  const realAcks = [
-    "Submitting the unlock request for `669-340-9846` on the live AT&T page now (4-digit passcode first, 6-digit fallback only if rejected; stopping immediately if both fail). I'll report the confirmation number or exact AT&T response in a couple of minutes.",
-    'Setting up the Monday, Dec 28 AT&T unlock retry routine and pulling together the drafts for Harsh now.',
-    'Reviewing `fix/team-continuity` (`1ebd58e`) for state-machine and restart races now.',
-    '好的，我来查阅资料，整理后发给大家。'
-  ]
-  for (const text of realAcks) {
+it('treats only explicit terminal control as completion, regardless of content or media', () => {
+  for (const text of ['Done.', 'Checking https://example.test\nthen report', '已完成', '[STATUS] Done.']) {
     expect(isRoomProgressReply({ messageId: 'm', text }), text).toBe(true)
   }
-
-  const realAnswers = [
-    'Confirmed: routine is active for Mon, Dec 28.',
-    "Done. The PIN's made and good until Dec 30.",
-    'Yes, August is still open.',
-    '[NEEDS YOU]\nNeed your passcode.',
-    '[FINAL]\nAll checks passed.',
-    'I have the relevant details.',
-    'Reviewing https://example.test/pr/1 now.',
-    'Setting up the routine.\nSecond line with details.',
-    'Checking ' + 'x'.repeat(360)
-  ]
-  for (const text of realAnswers) {
-    expect(isRoomProgressReply({ messageId: 'm', text }), text).toBe(false)
-  }
-
-  // Media / widgets / richWidgets disqualify a bubble from being progress-only.
-  expect(
-    isRoomProgressReply({
-      messageId: 'm',
-      text: 'Checking the attachment now.',
-      media: [{ kind: 'file', path: 'grokatt://a/b.pdf' }]
-    })
-  ).toBe(false)
-  expect(
-    isRoomProgressReply({
-      messageId: 'm',
-      text: 'Checking options now.',
-      widgets: [{ kind: 'option', widgetId: 'w1', options: ['A'], buttonStyle: 'dotted_lines', baseVersion: 1 }]
-    })
-  ).toBe(false)
-  expect(
-    isRoomProgressReply({
-      messageId: 'm',
-      text: 'Checking form now.',
-      richWidgets: [{ kind: 'grok_form', widgetId: 'rw1', formKind: 'secret-request', entryId: 'e1', title: 'Form', fields: [] }]
-    })
-  ).toBe(false)
+  expect(isRoomProgressReply({ messageId: 'm', text: '[RESULT]\nDone.' })).toBe(false)
+  expect(isRoomProgressReply({ messageId: 'm', text: 'Done.', media: [{kind: 'file', path: 'grokatt://a/b.pdf'}] })).toBe(true)
 })
 
 it('waits past a 253-char AT&T unlock progress ack until the real Grok result arrives', async () => {
@@ -505,7 +463,7 @@ it('waits past a 253-char AT&T unlock progress ack until the real Grok result ar
   const ackText =
     "Submitting the unlock request for `669-340-9846` on the live AT&T page now (4-digit passcode first, 6-digit fallback only if rejected; stopping immediately if both fail). I'll report the confirmation number or exact AT&T response in a couple of minutes."
   const ack = reply('ack', '9', { content: ackText })
-  const resultMsg = reply('result', '10', { content: 'Confirmed: unlock request submitted (#123456).' })
+  const resultMsg = reply('result', '10', { content: '[RESULT]\nConfirmed: unlock request submitted (#123456).' })
   const watchTranscripts = async function* (_params: unknown, signal: AbortSignal) {
     yield rows([user, ack])
     yield { agent_state: { ...wireScope, is_running: false } }
@@ -520,7 +478,7 @@ it('waits past a 253-char AT&T unlock progress ack until the real Grok result ar
   const listTranscriptEntries = async () => ({ entries: [user, ack] })
   const delivered = vi.fn()
   const pending = watchUntilReply({ watchTranscripts, listTranscriptEntries } as unknown as GrokConnectClient, {
-    ...scope, conversationId: 'room-turn-unlock', afterMessageId: 'nonce', timeoutMs: 90_000, signal: controller.signal
+    ...scope, conversationId: 'room-turn-unlock', teamTurn: true, afterMessageId: 'nonce', timeoutMs: 90_000, signal: controller.signal
   }).then(delivered, () => undefined)
   try {
     await vi.advanceTimersByTimeAsync(10_000)

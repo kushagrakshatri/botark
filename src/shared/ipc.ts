@@ -870,6 +870,7 @@ export type GrokRpcRequest =
       op: 'watchUntilReply'
       agentId: string
       conversationId?: string
+      teamTurn?: boolean
       sessionId?: string
       afterUpdatedSeq?: string
       afterMessageId?: string
@@ -975,6 +976,7 @@ export type HarkMainEvent =
       messageId: string
       text: string
       done: boolean
+      roomTurnLifecycle?: import('./teamControl').RoomTurnLifecycle
       tools?: MuseToolCallView[]
       media?: MuseMediaPartView[]
       richWidgets?: MuseRichWidgetView[]
