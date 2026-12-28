@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { GrokConnectClient } from './connectClient'
 import { isRoomProgressReply, runGrokRpc, watchUntilReply } from './grokRpc'
 import { ensureGrokAccountWatch, stopGrokAccountWatch } from './grokWatchManager'
@@ -818,4 +818,127 @@ it('matches live agentState frames to the agent scope even without a session id'
   expect(grokFrameMatchesScope(frame, 'agent', 'session')).toBe(true)
   expect(grokFrameMatchesScope(frame, 'agent', '')).toBe(true)
   expect(grokFrameMatchesScope(frame, 'other', 'session')).toBe(false)
+})
+
+describe('team turn resumed after subagents (live round 76)', () => {
+  // Captured live Dec 28 round 76 (work/matrix/grok_subagents_r76.*): the prompt's run (request
+  // 'turn') posts a progress bubble, spawns subagents and settles with hasRunningSubagents true.
+  // When they finish Grok starts a new run (request 'cont', no user prompt) that writes the
+  // answer and settles on its own id. The watch skipped 'cont' rows as another request's and
+  // settled on the 'cont' settlement with only the progress bubble: a premature completion.
+  const live = (fields: Record<string, unknown>) => ({
+    agentState: { live: [{ agentId: scope.agentId, updatedAtMs: '1', staleAfterMs: '30000', ...fields }] }
+  })
+  const wait = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+  })
+  const ack = reply('ack', '9', { request_id: 'turn', content: 'Running both checks in parallel now.' })
+  const answer = reply('answer', '10', { request_id: 'cont', content: 'Example Domain | sub-b' })
+  const run = async (frames: (signal: AbortSignal) => AsyncGenerator<unknown>, steps: number[]) => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    const delivered = vi.fn()
+    const watchTranscripts = async function* (_params: unknown, signal: AbortSignal) {
+      yield* frames(signal)
+      await wait(600_000, signal)
+    }
+    const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+      ...scope, conversationId: 'team-turn-subagents', afterMessageId: 'nonce', timeoutMs: 600_000, signal: controller.signal
+    }).then(delivered, () => undefined)
+    const seen: number[] = []
+    try {
+      for (const ms of steps) {
+        await vi.advanceTimersByTimeAsync(ms)
+        seen.push(delivered.mock.calls.length)
+      }
+      return { delivered, seen }
+    } finally {
+      controller.abort()
+      await pending
+      vi.useRealTimers()
+    }
+  }
+  const promptRun = async function* (signal: AbortSignal) {
+    yield live({ isRunning: true })
+    yield rows([user])
+    yield live({ isRunning: true, activity: { kind: 'tool' } })
+    if (!signal.aborted) await wait(7_000, signal)
+    yield rows([ack])
+    yield live({ isRunning: true, activity: { kind: 'tool' } })
+    if (!signal.aborted) await wait(8_000, signal)
+    yield live({ activity: { kind: 'tool' }, hasRunningSubagents: true, lastTurnSettlement: { turnId: 'turn', outcome: 'success' } })
+    yield live({ activity: { kind: 'tool' }, lastTurnSettlement: { turnId: 'turn', outcome: 'success' } })
+  }
+
+  it('waits for the continuation run and completes with its answer (r76 order)', async () => {
+    const { delivered, seen } = await run(async function* (signal) {
+      yield* promptRun(signal)
+      if (!signal.aborted) await wait(1_300, signal)
+      yield live({ isRunning: true, activity: { kind: 'tool' } })
+      if (!signal.aborted) await wait(10_500, signal)
+      yield rows([answer])
+      yield live({ isRunning: true, activity: { kind: 'tool' } })
+      yield live({ lastTurnSettlement: { turnId: 'cont', outcome: 'success' } })
+      yield live({ lastTurnSettlement: { turnId: 'cont', outcome: 'success' } })
+    }, [26_000, 5_000])
+    expect(seen[0]).toBe(0)
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      terminalIdle: true,
+      messages: [expect.objectContaining({ messageId: 'grok_ack' }), expect.objectContaining({ messageId: 'grok_answer', text: 'Example Domain | sub-b' })]
+    }))
+  })
+
+  it('does not settle on the prompt run when the continuation starts more than 2s after the subagents', async () => {
+    const { delivered, seen } = await run(async function* (signal) {
+      yield* promptRun(signal)
+      if (!signal.aborted) await wait(5_000, signal)
+      yield live({ isRunning: true, activity: { kind: 'tool' } })
+      if (!signal.aborted) await wait(6_000, signal)
+      yield rows([answer])
+      yield live({ lastTurnSettlement: { turnId: 'cont', outcome: 'success' } })
+    }, [25_000, 5_000])
+    expect(seen[0]).toBe(0)
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      terminalIdle: true,
+      messages: [expect.objectContaining({ messageId: 'grok_ack' }), expect.objectContaining({ messageId: 'grok_answer' })]
+    }))
+  })
+
+  it('takes the continuation settlement that lands before its first row', async () => {
+    const { delivered } = await run(async function* (signal) {
+      yield* promptRun(signal)
+      if (!signal.aborted) await wait(1_000, signal)
+      yield live({ isRunning: true, activity: { kind: 'tool' } })
+      if (!signal.aborted) await wait(5_000, signal)
+      yield live({ lastTurnSettlement: { turnId: 'cont', outcome: 'success' } })
+      yield rows([answer])
+    }, [30_000])
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      terminalIdle: true,
+      messages: [expect.objectContaining({ messageId: 'grok_ack' }), expect.objectContaining({ messageId: 'grok_answer' })]
+    }))
+  })
+
+  it('still settles a subagent turn that is never resumed, after the continuation grace', async () => {
+    const { delivered, seen } = await run(promptRun, [16_000, 5_000, 10_000])
+    expect(seen).toEqual([0, 0, 1])
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      terminalIdle: true, messages: [expect.objectContaining({ messageId: 'grok_ack' })]
+    }))
+  })
+
+  it('ignores another request after a new user prompt even when subagents ran', async () => {
+    const other = { entry_id: 'kush', seq: '11', request_id: 'kush-turn', kind: 'message', content: 'Another question' }
+    const otherReply = reply('other', '12', { request_id: 'kush-turn', content: 'Other answer' })
+    const { delivered } = await run(async function* (signal) {
+      yield* promptRun(signal)
+      yield rows([other])
+      yield live({ isRunning: true })
+      yield rows([otherReply])
+      yield live({ lastTurnSettlement: { turnId: 'kush-turn', outcome: 'success' } })
+    }, [40_000])
+    const result = delivered.mock.calls[0]?.[0] as { messages?: Array<{ messageId: string }> } | undefined
+    expect(result?.messages?.map((m) => m.messageId) ?? []).not.toContain('grok_other')
+  })
 })
