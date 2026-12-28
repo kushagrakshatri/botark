@@ -15,6 +15,7 @@
  * - `ping` / `computer_actions` / `access_denied`
  */
 
+import { traceHark } from '../hark/harkWatchTrace'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GrokMainEvent, MuseMediaPartView, MuseToolCallView } from '@shared/ipc'
 import type { GrokWatchTarget } from '../../adapters/grokbot/grokRequests'
@@ -26,7 +27,7 @@ import {
 } from './grokTranscriptDecoder'
 import {
   compareGrokEntries, GrokEntryRevisions, grokCursorRecoveryHint, grokFrameMatchesScope, grokRows, grokSeq,
-  grokSessionKey, hydrateGrokEntry, matchesGrokScope, readGrokTranscriptGap, transcriptEntries
+  grokLiveAgentStates, grokSessionKey, hydrateGrokEntry, matchesGrokScope, readGrokTranscriptGap, transcriptEntries
 } from './grokTranscriptWatch'
 
 interface FrameSubscriber {
@@ -267,6 +268,33 @@ class AccountWatchController implements GrokAccountWatchHandle {
   }
 
   private dispatchFrame(frame: Record<string, unknown>): void {
+    const kinds = Object.keys(frame).filter((k) => k !== 'absolute_lifetime_ms' && k !== 'absoluteLifetimeMs')
+    if (!kinds.every((k) => k === 'rows' || k === 'Rows' || k === 'heartbeat')) {
+      const payload = asObj(frame[kinds[0] ?? ''])
+      traceHark({
+        ev: 'grok_acct_frame', kinds, subs: this.frameSubscribers.size,
+        hasAgent: Boolean(payload?.['agentId'] ?? payload?.['agent_id']), hasSession: payload ? ('sessionId' in payload || 'session_id' in payload) : null,
+        running: payload?.['isRunning'] ?? payload?.['is_running'] ?? null, composing: payload?.['isComposingMessage'] ?? payload?.['is_composing_message'] ?? null,
+        payloadKeys: payload ? Object.keys(payload).slice(0, 20) : [],
+        shape: payload ? Object.fromEntries(Object.entries(payload).slice(0, 12).map(([k, v]) => [k, (() => {
+          const o = asObj(v) ?? (Array.isArray(v) ? asObj(v[0]) : null)
+          if (Array.isArray(v) && !o) return 'arr' + v.length
+          if (!o) return typeof v === 'boolean' || typeof v === 'number' ? v : v === null ? 'null' : typeof v
+          return Object.fromEntries([...(Array.isArray(v) ? [['__len', v.length] as [string, unknown]] : []), ...Object.entries(o)].slice(0, 24).map(([k2, v2]) => [k2,
+            typeof v2 === 'boolean' || typeof v2 === 'number' ? v2 : (k2.toLowerCase().includes('id') && typeof v2 === 'string') ? 'id:' + v2.slice(-6) : Array.isArray(v2) ? 'arr' + v2.length : asObj(v2) ? Object.keys(asObj(v2)!).slice(0, 12) : typeof v2]))
+        })()])) : null,
+        live: Array.isArray(payload?.['live']) ? (payload!['live'] as unknown[]).map((row) => {
+          const r = asObj(row) ?? {}
+          const st = asObj(r['lastTurnSettlement']) ?? {}
+          const act = asObj(r['activity']) ?? {}
+          return { session: 'sessionId' in r || 'session_id' in r, running: r['isRunning'] ?? null, composing: r['isComposingMessage'] ?? null,
+            sub: r['hasRunningSubagents'] ?? null, actKind: typeof act['kind'] === 'string' ? String(act['kind']).slice(0, 40) : null,
+            turnId: typeof st['turnId'] === 'string' ? String(st['turnId']).slice(-8) : null, outcome: typeof st['outcome'] === 'string' ? String(st['outcome']).slice(0, 40) : st['outcome'] ?? null,
+            keys: Object.keys(r) }
+        }) : undefined,
+        matched: [...this.frameSubscribers].map((sub) => grokFrameMatchesScope(frame, sub.agentId, sub.sessionId))
+      })
+    }
     if (this.frameSubscribers.size === 0) return
     for (const subscriber of [...this.frameSubscribers]) {
       if (!grokFrameMatchesScope(frame, subscriber.agentId, subscriber.sessionId)) continue
@@ -800,6 +828,28 @@ class AccountWatchController implements GrokAccountWatchHandle {
     }
 
     // 3. `agent_state` (`GrokBotAgentLiveState`)
+    const liveStates = grokLiveAgentStates(frame)
+    if (liveStates.length) {
+      for (const live of liveStates) {
+        this.setScopeBusy(live.agentId, live.sessionId ?? '', live.running || live.composing)
+        if (live.sessionId !== undefined && !this.isRouted(live.agentId, live.sessionId)) continue
+        const code = live.running ? '11' : '0'
+        const mapped = ACTIVITY_LABELS[code]
+        this.emit({
+          type: 'activity',
+          accountId: this.accountId,
+          agentId: live.agentId,
+          sessionId: live.sessionId,
+          busy: live.running || live.composing,
+          isComposing: live.composing,
+          hasRunningSubagents: live.subagents,
+          activityCode: code,
+          activityText: mapped?.text ?? (live.composing ? '正在输入回复…' : live.running ? '正在运行…' : undefined),
+          activityEmoji: mapped?.emoji
+        })
+      }
+      return
+    }
     const agentState = asObj(frame['agent_state'] ?? frame['agentState'])
     if (agentState) {
       const agentId = str(agentState['agentId'] ?? agentState['agent_id'])

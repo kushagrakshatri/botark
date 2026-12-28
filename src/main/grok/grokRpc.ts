@@ -22,9 +22,10 @@ import {
   grokFetcherForAccount
 } from './grokSandAuth'
 import { asObj, str, type ParsedGrokTranscriptEntry } from './grokTranscriptDecoder'
+import { traceHark } from '../hark/harkWatchTrace'
 import {
   compareGrokEntries, GrokEntryRevisions, grokCursorRecoveryHint, grokRows, grokSeq, hydrateGrokEntry,
-  isGrokSendAnchor, matchesGrokScope, readGrokTranscriptGap, transcriptEntries
+  grokLiveAgentStates, isGrokSendAnchor, matchesGrokScope, readGrokTranscriptGap, transcriptEntries
 } from './grokTranscriptWatch'
 import {
   ensureGrokAccountWatch,
@@ -185,6 +186,10 @@ export async function watchUntilReply(
   // no running tools/subagents. Never settle on a timer while the agent still runs, so a
   // progress ack ("Checking ... now") stays interim. Engine idle timeouts own liveness.
   const isTeamTurn = args.conversationId?.startsWith('team-turn-') === true
+  const gtrace = (ev: string, fields: Record<string, unknown>): void => {
+    if (isTeamTurn) traceHark({ ev, conv: args.conversationId, ...fields })
+  }
+  gtrace('grok_watch_start', { afterSeq: args.afterUpdatedSeq ?? '', hasSent: Boolean(args.afterMessageId) })
   const watchHandle = getGrokAccountWatch(accountId)
   const streamsInBackground = watchHandle?.watchesSession(agentId, sessionId) ?? false
   const revisions = new GrokEntryRevisions()
@@ -207,6 +212,8 @@ export async function watchUntilReply(
   // No initial/default idle: an explicit scoped provider idle must follow the current turn.
   let teamIdle = false
   let terminalIdle = false
+  /** Grok's structured live settlement named this request's turn (lastTurnSettlement.turnId). */
+  let settledAnchor = false
   let hasRunningSubagents = false
   let settleTimer: ReturnType<typeof setTimeout> | undefined
   let roomProgressUntil: number | undefined
@@ -224,7 +231,10 @@ export async function watchUntilReply(
     clearTimeout(settleTimer)
     settleTimer = undefined
     if (hasRunningTools() || hasRunningSubagents) return
-    if (isTeamTurn && (!teamIdle || isAgentRunning || [...bubbles.values()].some(({ entry }) => entry.isStreaming))) return
+    if (isTeamTurn && (!teamIdle || isAgentRunning || [...bubbles.values()].some(({ entry }) => entry.isStreaming))) {
+      gtrace('grok_settle_blocked', { teamIdle, isAgentRunning, streaming: [...bubbles.values()].some(({ entry }) => entry.isStreaming) })
+      return
+    }
     if (!isTeamTurn && isRoomTurn && bubbles.size && [...bubbles.values()].every(({ bubble }) => isRoomProgressReply(bubble))) {
       roomProgressUntil ??= Date.now() + GROK_ROOM_PROGRESS_GRACE_MS
       ms = Math.max(0, roomProgressUntil - Date.now())
@@ -234,6 +244,7 @@ export async function watchUntilReply(
     settleTimer = setTimeout(() => {
       settleTimer = undefined
       if (isTeamTurn) terminalIdle = true
+      gtrace('grok_settle_fired', { terminalIdle })
       ac.abort()
     }, ms)
   }
@@ -335,6 +346,13 @@ export async function watchUntilReply(
       pending.delete(entry.entryId)
       const order = entryOrder.get(entry.entryId)
       entryOrder.delete(entry.entryId)
+      gtrace('grok_entry', {
+        id: entry.entryId.slice(-8), req: entry.requestId?.slice(-8) ?? '', anchorReq: anchor?.requestId?.slice(-8) ?? '', role: entry.role, streaming: entry.isStreaming, seq: String(entry.updatedSeq ?? ''),
+        reqMatch: anchor?.requestId && entry.requestId ? anchor.requestId === entry.requestId : null,
+        follows: anchor ? followsGrokEntry(entry, anchor, order, anchorOrder) : null, hasAnchor: Boolean(anchor), nextPrompt: Boolean(nextPrompt),
+        tool: entry.toolCall ? { id: entry.toolCall.id.slice(-8), status: entry.toolCall.status } : null,
+        textLen: entry.text?.length ?? 0, widgets: entry.widgets?.length ?? 0, rich: entry.richWidgets?.length ?? 0, media: entry.media?.length ?? 0
+      })
       if (anchor?.requestId && entry.requestId && anchor.requestId !== entry.requestId) continue
       if (anchor && !followsGrokEntry(entry, anchor, order, anchorOrder)) continue
       const matchesRequest = Boolean(anchor?.requestId && entry.requestId === anchor.requestId)
@@ -365,7 +383,11 @@ export async function watchUntilReply(
       }
       // New output after the idle assessment needs a new idle signal. Existing
       // bubble revisions can likewise reopen a streaming bubble.
-      if (isTeamTurn && (!bubbles.has(messageId) || entry.isStreaming)) teamIdle = false
+      // A settled turn stays settled: rows can land after the settlement frame (structured
+      // lastTurnSettlement for this request), and a closed late bubble is final output.
+      if (isTeamTurn && (!bubbles.has(messageId) || entry.isStreaming)) {
+        teamIdle = settledAnchor && !entry.isStreaming && !nextPrompt && !hasRunningSubagents && !hasRunningTools()
+      }
       bubbles.set(messageId, { entry, bubble })
       receivedReply = true
       const streamEvent: GrokMainEvent = {
@@ -401,6 +423,7 @@ export async function watchUntilReply(
     hasRunningSubagents = false
     teamIdle = false
     terminalIdle = false
+    settledAnchor = false
     clearTimeout(settleTimer)
     settleTimer = undefined
   }
@@ -438,6 +461,8 @@ export async function watchUntilReply(
   let unsubscribeTap: (() => void) | undefined
   let gapFloor: bigint | undefined
   let reconnectDirect = false
+  const isMyTurn = (turnId: string): boolean => Boolean(turnId) &&
+    [sentId, echoEntryId, anchor?.entryId, anchor?.requestId].includes(turnId)
   const processFrame = async (frame: Record<string, unknown>, tapped: boolean): Promise<boolean> => {
     assertCurrent()
     const tf = asObj(frame['turn_failed'] ?? frame['turnFailed'])
@@ -455,13 +480,64 @@ export async function watchUntilReply(
       finishTap?.()
       return true
     }
-    const state = asObj(frame['agent_state'] ?? frame['agentState'])
+    const liveStates = grokLiveAgentStates(frame)
+      .filter((s) => s.agentId === agentId && (s.sessionId === undefined || s.sessionId === sessionId))
+    for (const live of liveStates) {
+      gtrace('grok_live', {
+        tapped, running: live.running, composing: live.composing, subagents: live.subagents, act: live.activityKind ?? '',
+        settled: live.settlement ? live.settlement.outcome : '', settledMine: live.settlement ? isMyTurn(live.settlement.turnId) : null
+      })
+      isAgentRunning = live.running || live.composing
+      hasRunningSubagents = live.subagents
+      if (live.settlement && isMyTurn(live.settlement.turnId)) {
+        if (live.settlement.outcome !== 'success') {
+          turnFailed = {
+            code: `GROK_TURN_${(live.settlement.outcome || 'unknown').toUpperCase()}`,
+            summary: `Grok ended this turn with outcome ${live.settlement.outcome || 'unknown'}`
+          }
+          finishTap?.()
+          return true
+        }
+        settledAnchor = true
+      }
+      const hasCompletedBubble = [...bubbles.values()].some(({ entry }) => !entry.isStreaming)
+      if (isTeamTurn) {
+        // Only the structured settlement of this request's turn ends a team turn; a bare
+        // not-running row (prior turn, initial snapshot) is not evidence of completion.
+        teamIdle = Boolean(settledAnchor && anchor && !nextPrompt && hasCompletedBubble && !isAgentRunning && !hasRunningSubagents)
+        gtrace('grok_team_idle', { teamIdle })
+      }
+      args.onEvent?.({
+        type: 'activity', accountId, agentId, sessionId: sessionId || undefined,
+        busy: isAgentRunning || hasRunningSubagents || hasRunningTools(),
+        isComposing: live.composing, hasRunningSubagents,
+        activityCode: live.activityKind ?? ''
+      })
+      if (hasRunningTools() || hasRunningSubagents || isAgentRunning) {
+        if (isTeamTurn || hasRunningTools() || hasRunningSubagents) {
+          clearTimeout(settleTimer)
+          settleTimer = undefined
+        }
+      } else if (hasCompletedBubble) {
+        armSettle(1_800)
+      }
+    }
+    const state = liveStates.length ? null : asObj(frame['agent_state'] ?? frame['agentState'])
     if (state && matchesScope(state)) {
       const related = str(state['messageId'] ?? state['message_id'] ?? state['clientNonce'] ?? state['client_nonce'] ?? state['requestId'] ?? state['request_id'])
-      if (isTeamTurn && related && ![sentId, echoEntryId, anchor?.entryId, anchor?.requestId].includes(related)) return false
+      if (isTeamTurn && related && ![sentId, echoEntryId, anchor?.entryId, anchor?.requestId].includes(related)) {
+        gtrace('grok_state_rejected', { tapped, running: (state['isRunning'] ?? state['is_running']) ?? null, hasAnchor: Boolean(anchor), hasEcho: Boolean(echoEntryId) })
+        return false
+      }
       const running = state['isRunning'] ?? state['is_running']
       const composing = state['isComposingMessage'] ?? state['is_composing_message']
       const subagents = state['hasRunningSubagents'] ?? state['has_running_subagents']
+      gtrace('grok_state', {
+        tapped, running: running ?? null, composing: composing ?? null, subagents: subagents ?? null,
+        related: related ? (related === sentId ? 'sent' : related === echoEntryId ? 'echo' : related === anchor?.entryId ? 'anchor' : related === anchor?.requestId ? 'request' : 'other') : '',
+        hasAnchor: Boolean(anchor), nextPrompt: Boolean(nextPrompt), bubbles: bubbles.size,
+        completed: [...bubbles.values()].some(({ entry }) => !entry.isStreaming), tools: hasRunningTools(), keys: Object.keys(state).slice(0, 20)
+      })
       isAgentRunning = isTeamTurn ? running === true || composing === true : Boolean(running) || Boolean(composing)
       if ('hasRunningSubagents' in state || 'has_running_subagents' in state) {
         hasRunningSubagents = Boolean(state['hasRunningSubagents'] ?? state['has_running_subagents'])
@@ -472,6 +548,7 @@ export async function watchUntilReply(
         // boolean is not evidence this request completed. Require an anchored reply.
         teamIdle = Boolean(anchor && !nextPrompt && hasCompletedBubble && running === false &&
           composing !== true && subagents !== true && !hasRunningSubagents)
+        gtrace('grok_team_idle', { teamIdle })
       }
       args.onEvent?.({
         type: 'activity', accountId, agentId, sessionId: sessionId || undefined,
@@ -602,6 +679,7 @@ export async function watchUntilReply(
     const messages = [...bubbles.values()].filter(({ entry }) => !entry.isStreaming)
       .sort((a, b) => compareGrokEntries(a.entry, b.entry)).map(({ bubble }) =>
         isTeamTurn && collectedTools.size ? { ...bubble, tools: [...collectedTools.values()] } : bubble)
+    gtrace('grok_watch_end', { terminalIdle, turnFailed: turnFailed?.code ?? '', bubbles: bubbles.size, aborted: Boolean(args.signal?.aborted) })
     if (isTeamTurn && !terminalIdle && !turnFailed) {
       turnFailed = { code: 'TEAM_IDLE_NOT_OBSERVED', summary: 'Grok did not confirm completion before the watch ended.' }
     }

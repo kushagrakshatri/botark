@@ -48,10 +48,55 @@ const SCOPED_FRAME_KEYS = [
   'cleared', 'cursor_too_old', 'cursorTooOld'
 ] as const
 
+/**
+ * One agent's live run state from an `agentState` frame whose payload is a `live` list
+ * (wire shape seen Dec 28, 2026): `{ live: [{ agentId, isRunning?, isComposingMessage?,
+ * hasRunningSubagents?, activity?, lastTurnSettlement?: { turnId, outcome } }] }`. The list
+ * schema omits false booleans, so an absent `isRunning` means not running. Rows carry no
+ * session id; they describe the agent. The sibling `client` list is sidebar state, not run state.
+ */
+export interface GrokLiveAgentState {
+  agentId: string
+  sessionId?: string
+  running: boolean
+  composing: boolean
+  subagents: boolean
+  activityKind?: string
+  settlement?: { turnId: string; outcome: string }
+}
+
+export function grokLiveAgentStates(frame: Record<string, unknown>): GrokLiveAgentState[] {
+  const payload = asObj(frame['agent_state'] ?? frame['agentState'])
+  const list = payload?.['live']
+  if (!Array.isArray(list)) return []
+  return list.flatMap((value) => {
+    const row = asObj(value)
+    const agentId = str(row?.['agentId'] ?? row?.['agent_id'])
+    if (!row || !agentId) return []
+    const session = row['sessionId'] ?? row['session_id']
+    const settled = asObj(row['lastTurnSettlement'] ?? row['last_turn_settlement'])
+    const turnId = str(settled?.['turnId'] ?? settled?.['turn_id'])
+    const activity = asObj(row['activity'])
+    return [{
+      agentId,
+      ...(typeof session === 'string' ? { sessionId: session } : {}),
+      running: (row['isRunning'] ?? row['is_running']) === true,
+      composing: (row['isComposingMessage'] ?? row['is_composing_message']) === true,
+      subagents: (row['hasRunningSubagents'] ?? row['has_running_subagents']) === true,
+      ...(typeof activity?.['kind'] === 'string' ? { activityKind: activity['kind'] } : {}),
+      ...(settled && turnId ? { settlement: { turnId, outcome: str(settled['outcome']) } } : {})
+    }]
+  })
+}
+
 /** Whether a multiplexed `WatchGrokBotTranscripts` frame targets `(agentId, sessionId)`. */
 export function grokFrameMatchesScope(frame: Record<string, unknown>, agentId: string, sessionId: string): boolean {
   const rows = grokRows(frame)
   if (rows) return matchesGrokScope(rows, agentId, sessionId)
+  const live = asObj(frame['agent_state'] ?? frame['agentState'])?.['live']
+  if (Array.isArray(live)) {
+    return grokLiveAgentStates(frame).some((s) => s.agentId === agentId && (s.sessionId === undefined || s.sessionId === sessionId))
+  }
   for (const key of SCOPED_FRAME_KEYS) {
     const payload = asObj(frame[key])
     if (payload) return matchesGrokScope(payload, agentId, sessionId)
