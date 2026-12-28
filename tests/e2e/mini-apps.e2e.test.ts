@@ -11,6 +11,7 @@ vi.mock('electron', async () => {
 })
 
 vi.mock('@main/grok/grokRpc', () => ({
+  isGrokMemberBusy: () => false,
   runGrokRpc: vi.fn(async (req: { op: string; method?: string; text?: string }) => {
     if (req.op === 'listAgents') {
       return { ok: true, data: { agents: [{ agentId: 'agent-research', name: 'Research Bot' }] } }

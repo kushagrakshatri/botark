@@ -12,6 +12,7 @@ let releaseDelegated: (() => void) | undefined
 let delegatedSignal: AbortSignal | undefined
 
 vi.mock('@main/grok/grokRpc', () => ({
+  isGrokMemberBusy: () => false,
   runGrokRpc: vi.fn(async (req: { op: string; method?: string }, signal?: AbortSignal) => {
     if (req.op === 'listAgents') {
       return {
