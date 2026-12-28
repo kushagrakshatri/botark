@@ -369,6 +369,8 @@ export type MuseMainEvent =
       text: string
       done: boolean
       spontaneous?: boolean
+      /** Card-only bubble (see ChatStreamUpdate.presentationOnly): its text is a card label. */
+      presentationOnly?: boolean
       widgets?: MuseOptionWidgetView[]
       richWidgets?: MuseRichWidgetView[]
       tools?: MuseToolCallView[]

@@ -1448,3 +1448,42 @@ describe('Muse team turn (authoritative idle) with a browser card bubble (Dec 28
     }
   })
 })
+
+describe('Muse card-only bubbles are marked presentation-only (matrix item 1)', () => {
+  it('flags a browser card bubble that never streamed text or got message_done, not the reply bubble', async () => {
+    vi.useFakeTimers()
+    const fake = new FakeGateway()
+    const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+    const accepted = deferred<void>()
+    const updates: Array<{ messageId: string; done: boolean; presentationOnly?: boolean }> = []
+    fake.historyPayload = { events: [] }
+    const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+      text: 'look up the price', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve(),
+      requireAuthoritativeIdle: true
+    }, (u) => updates.push(u), { settleMs: 20, postReplyGraceMs: 60, timeoutMs: 5_000 })
+    turn.catch(() => undefined)
+    try {
+      await accepted.promise
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_browser', status: 'running' }, 1)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'working' }, 2)
+      fake.pushChatEvent('delta.presentation', { session_id: 'sess_1', message_id: 'card_1', display_text: 'Task completed' }, 3)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'responding' }, 4)
+      fake.pushChatEvent('delta.message_start', { session_id: 'sess_1', message_id: 'bot_2' }, 5)
+      fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'bot_2', text: 'It is $599.99.' }, 6)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' }, 7)
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'bot_2', status: 'completed', display_text: 'It is $599.99.' }, 8)
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_browser', status: 'completed' }, 9)
+      await vi.advanceTimersByTimeAsync(500)
+      await turn
+      const cardDone = updates.filter((u) => u.messageId === 'card_1' && u.done)
+      const replyDone = updates.filter((u) => u.messageId === 'bot_2' && u.done)
+      expect(cardDone.length).toBeGreaterThan(0)
+      expect(cardDone.every((u) => u.presentationOnly === true)).toBe(true)
+      expect(replyDone.length).toBeGreaterThan(0)
+      expect(replyDone.every((u) => !u.presentationOnly)).toBe(true)
+    } finally {
+      channel.stop()
+      vi.useRealTimers()
+    }
+  })
+})

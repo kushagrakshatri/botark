@@ -229,6 +229,12 @@ export interface ChatStreamUpdate {
   richWidgets?: MuseRichWidget[]
   tools?: MuseToolCall[]
   media?: MuseMediaPart[]
+  /**
+   * The bubble is presentation only: it came solely from presentation events (a browser-task
+   * card), never streamed text, never got message_done / message.assistant, and is not an
+   * assistant row in chat.history. Its text is a card label, not part of the reply.
+   */
+  presentationOnly?: boolean
 }
 
 export interface ChatStreamResult {
@@ -391,6 +397,8 @@ export async function streamChat(
    * Dec 28), so they cannot hold an idle, unblocked turn open.
    */
   const streamedIds = new Set<string>()
+  /** Bubbles Muse delivered as assistant messages (message_done / message.assistant / history row). */
+  const replyIds = new Set<string>()
   const turnBubblesDone = (): boolean =>
     input.requireAuthoritativeIdle
       ? started && doneIds.size > 0 && order.every((id) => doneIds.has(id) || !streamedIds.has(id))
@@ -527,7 +535,8 @@ export async function streamChat(
       widgets: widgets.get(id),
       richWidgets: richWidgets.get(id),
       tools: tools.get(id),
-      media: media.get(id)
+      media: media.get(id),
+      ...(!streamedIds.has(id) && !replyIds.has(id) ? { presentationOnly: true } : {})
     })
   }
 
@@ -618,6 +627,7 @@ export async function streamChat(
   const completeBubble = (id: string, p: Record<string, unknown>, seq: number): void => {
     if (!id) return
     ensureBubble(id)
+    replyIds.add(id)
     const status = p['status']
     if (input.requireAuthoritativeIdle && (status === 'failed' || status === 'error' || status === 'cancelled' || status === 'interrupted')) {
       fail(new Error('Muse assistant message ended with status ' + status))
@@ -913,6 +923,7 @@ export async function streamChat(
       if (working.aborted) return
       if (!row.id) continue
       ensureBubble(row.id)
+      replyIds.add(row.id)
       const previous = texts.get(row.id) ?? ''
       const prior = historyTexts.get(row.id)
       const live = liveTexts.get(row.id)

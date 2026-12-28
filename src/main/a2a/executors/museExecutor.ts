@@ -27,6 +27,8 @@ interface ActiveTurn {
 }
 
 const usable = (event: StreamEvent) => Boolean(event.text.trim() || event.media?.length || event.widgets?.length || event.richWidgets?.length)
+/** Reply text of a bubble. A card-only bubble's text is a card label ("Task completed"), not reply. */
+const replyText = (event: StreamEvent): string => event.presentationOnly ? '' : event.text.trim()
 
 /** Owns a Muse turn in main, independent of renderer listeners. */
 export class MainMuseTeamExecutor {
@@ -102,7 +104,7 @@ export class MainMuseTeamExecutor {
           heartbeat(runningToolActivityLabel(event.tools))
           bubbles.set(event.messageId, event)
           // A closed bubble is not a closed turn. Preserve stable IDs and publish as interim.
-          if (event.done && event.text.trim() && published.get(event.messageId) !== event.text) {
+          if (event.done && replyText(event) && published.get(event.messageId) !== event.text) {
             published.set(event.messageId, event.text)
             this.sink.adapterEvent({
               type: 'interim', ...base, botName: cmd.member.name, messageId: event.messageId,
@@ -123,9 +125,20 @@ export class MainMuseTeamExecutor {
       const media = all.flatMap((ev) => ev.media ?? [])
       const widgets = all.flatMap((ev) => ev.widgets ?? [])
       const richWidgets = all.flatMap((ev) => ev.richWidgets ?? [])
+      // The completion takes over the last reply bubble's id, upgrading that interim in place.
+      // Bubbles already posted as their own interims stay in the room as they are, so the
+      // completion carries only what the room has not shown yet (each bubble shows once).
+      const replies = all.filter((ev) => replyText(ev))
+      const last = (replies.at(-1) ?? all.at(-1))!
+      const fresh = all
+        .filter((ev) => ev.messageId === last.messageId || !published.has(ev.messageId))
+        .map(replyText).filter(Boolean).join('\n\n')
+      // A turn whose only output is a label-only card keeps its label rather than coming back empty.
+      const text = fresh || (media.length || widgets.length || richWidgets.length ? ''
+        : all.map((ev) => ev.text.trim()).filter(Boolean).join('\n\n'))
       this.sink.adapterEvent({
-        type: 'completed', ...base, botName: cmd.member.name, messageId: all.at(-1)!.messageId,
-        text: all.map((ev) => ev.text.trim()).filter(Boolean).join('\n\n'), lifecycle: 'completed',
+        type: 'completed', ...base, botName: cmd.member.name, messageId: last.messageId,
+        text, lifecycle: 'completed',
         ...(sessionId ? { sessionId } : {}), ...(tools.length ? { tools } : {}),
         ...(media.length ? { media } : {}), ...(widgets.length ? { widgets } : {}),
         ...(richWidgets.length ? { richWidgets } : {})
