@@ -14,6 +14,10 @@ import { MainHarkTeamExecutor } from '../a2a/executors/harkExecutor'
 import { realHarkTurnDriver } from '../a2a/executors/harkDriver'
 import { MainDotTeamExecutor } from '../a2a/executors/dotExecutor'
 import { realDotTurnDriver } from '../a2a/executors/dotDriver'
+import { MainGrokTeamExecutor } from '../a2a/executors/grokExecutor'
+import { realGrokTurnDriver } from '../a2a/executors/grokDriver'
+import { MainMuseTeamExecutor } from '../a2a/executors/museExecutor'
+import { createRealMuseTurnDriver } from '../a2a/executors/museDriver'
 import {
   createConductorProvider,
   loadConductorSettings,
@@ -103,6 +107,21 @@ function rejectAllPendingExecuteAcks(reason: string): void {
   }
 }
 
+type ConditionalMainExecutor = Pick<MainDotTeamExecutor, 'canRun' | 'dispatch' | 'isBusy' | 'cancel'>
+// Renderer account watchers can also see a main-owned reply. They must never
+// promote those bubbles to a team completion, including the terminal race.
+const mainOwnedAttempts = new Map<string, Set<string>>()
+
+function rememberMainOwner(roomId: string, attemptId: string): void {
+  let ids = mainOwnedAttempts.get(roomId)
+  if (!ids) mainOwnedAttempts.set(roomId, ids = new Set())
+  ids.add(attemptId)
+}
+
+export function isMainOwnedAttempt(roomId: string, attemptId: string): boolean {
+  return mainOwnedAttempts.get(roomId)?.has(attemptId) ?? false
+}
+
 export function createDesktopTransport(opts?: {
   ackTimeoutMs?: number
   isMounted?: () => boolean
@@ -110,9 +129,9 @@ export function createDesktopTransport(opts?: {
   isMemberUnavailable?: (member: TeamMemberInfo) => boolean
   isMemberBusy?: (member: TeamMemberInfo) => boolean
   /** Main-process executors by platform; production default runs Hark in main. Tests pass their own or none. */
-  mainExecutors?: { hark?: MainHarkTeamExecutor; dot?: Pick<MainDotTeamExecutor, 'canRun' | 'dispatch' | 'isBusy' | 'cancel'> }
+  mainExecutors?: { hark?: MainHarkTeamExecutor; dot?: ConditionalMainExecutor; grok?: ConditionalMainExecutor; muse?: ConditionalMainExecutor }
 }): TeamAdapterTransport {
-  const mainExecutors = opts ? (opts.mainExecutors ?? {}) : { hark: productionHarkExecutor(), dot: productionDotExecutor() }
+  const mainExecutors = opts ? (opts.mainExecutors ?? {}) : { hark: productionHarkExecutor(), dot: productionDotExecutor(), grok: productionGrokExecutor(), muse: productionMuseExecutor() }
   const ackTimeoutMs = opts?.ackTimeoutMs ?? EXECUTE_TURN_ACK_TIMEOUT_MS
   const isMounted = opts?.isMounted ?? (() => rendererBridgeMounted)
   const send = opts?.send ?? sendToMainWindow
@@ -132,16 +151,26 @@ export function createDesktopTransport(opts?: {
     isMemberBusy(member: TeamMemberInfo): boolean {
       if (member.platform === 'hark' && mainExecutors.hark?.isBusy(member)) return true
       if (member.platform === 'dot' && mainExecutors.dot?.isBusy(member)) return true
+      if (member.platform === 'grok' && mainExecutors.grok?.isBusy(member)) return true
+      if (member.platform === 'meta-muse' && mainExecutors.muse?.isBusy(member)) return true
       return isBusy(member)
     },
     async dispatchTurn(cmd: TeamExecuteTurnCommand) {
       if (cmd.member.platform === 'hark' && mainExecutors.hark) {
+        rememberMainOwner(cmd.roomId, cmd.attemptId)
         return mainExecutors.hark.dispatch(cmd)
       }
       // Dot turns run in main too (a renderer reload used to drop them mid-turn), except rooms
       // whose workspace advertises [TOOL] tools: those hops need the renderer's approval UI.
       if (cmd.member.platform === 'dot' && mainExecutors.dot && (await mainExecutors.dot.canRun(cmd))) {
+        rememberMainOwner(cmd.roomId, cmd.attemptId)
         return mainExecutors.dot.dispatch(cmd)
+      }
+      const provider = cmd.member.platform === 'grok' ? mainExecutors.grok
+        : cmd.member.platform === 'meta-muse' ? mainExecutors.muse : undefined
+      if (provider && await provider.canRun(cmd)) {
+        rememberMainOwner(cmd.roomId, cmd.attemptId)
+        return provider.dispatch(cmd)
       }
       if (!isMounted()) {
         return { accepted: false, error: 'Desktop renderer team bridge is not mounted' }
@@ -165,6 +194,9 @@ export function createDesktopTransport(opts?: {
     async cancelTurn(cmd: TeamCancelTurnCommand) {
       if (cmd.member.platform === 'hark' && mainExecutors.hark?.cancel(cmd)) return true
       if (cmd.member.platform === 'dot' && mainExecutors.dot?.cancel(cmd)) return true
+      if (cmd.member.platform === 'grok' && mainExecutors.grok?.cancel(cmd)) return true
+      if (cmd.member.platform === 'meta-muse' && mainExecutors.muse?.cancel(cmd)) return true
+      if (isMainOwnedAttempt(cmd.roomId, cmd.attemptId)) return false
       return send(TEAM_ENGINE_CHANNELS.cancelTurn, cmd)
     }
   }
@@ -205,6 +237,27 @@ function productionDotExecutor(): MainDotTeamExecutor {
     })
   }
   return dotExecutor
+}
+
+let grokExecutor: MainGrokTeamExecutor | null = null
+let museExecutor: MainMuseTeamExecutor | null = null
+
+function productionGrokExecutor(): MainGrokTeamExecutor {
+  return grokExecutor ??= new MainGrokTeamExecutor(realGrokTurnDriver, {
+    adapterEvent: (ev) => {
+      void ensureTeamEngine().handleAdapterEvent(ev)
+        .catch((err) => console.error('[team-ipc] grok executor event error', err))
+    }
+  })
+}
+
+function productionMuseExecutor(): MainMuseTeamExecutor {
+  return museExecutor ??= new MainMuseTeamExecutor(createRealMuseTurnDriver(() => windowProvider?.() ?? null), {
+    adapterEvent: (ev) => {
+      void ensureTeamEngine().handleAdapterEvent(ev)
+        .catch((err) => console.error('[team-ipc] muse executor event error', err))
+    }
+  })
 }
 
 export function acknowledgeDesktopExecuteTurn(
@@ -270,6 +323,7 @@ export function ensureTeamEngine(): TeamEngine {
     })
     engine.onRoomDeleted((roomId) => {
       stateThrottler?.clearKey(roomId)
+      mainOwnedAttempts.delete(roomId)
       try {
         mobileDeletedObserver?.(roomId)
       } catch (err) {
@@ -367,7 +421,7 @@ export function registerTeamEngineIpc(getWindow: () => BrowserWindow | null): vo
       return
     }
     const valid = validateTeamAdapterEvent(raw)
-    if (!valid) return
+    if (!valid || isMainOwnedAttempt(valid.roomId, valid.attemptId)) return
     void ensureTeamEngine()
       .handleAdapterEvent(valid)
       .catch((err) => {
@@ -428,6 +482,15 @@ export function notifyTeamRendererUnavailable(): void {
 
 export function disposeTeamEngine(): void {
   setDesktopRendererBridgeMounted(false)
+  harkExecutor?.cancelAll()
+  dotExecutor?.cancelAll()
+  grokExecutor?.cancelAll()
+  museExecutor?.cancelAll()
+  harkExecutor = null
+  dotExecutor = null
+  grokExecutor = null
+  museExecutor = null
+  mainOwnedAttempts.clear()
   stateThrottler?.dispose()
   stateThrottler = null
   unavailableMemberKeys.clear()

@@ -609,3 +609,126 @@ it('waits past a 253-char AT&T unlock progress ack until the real Grok result ar
     vi.useRealTimers()
   }
 })
+
+it('keeps a conductor team-turn progress ack interim while Grok still runs, then completes once on agent idle', async () => {
+  vi.useFakeTimers()
+  const controller = new AbortController()
+  let pushFrame!: (frame: Record<string, unknown>) => void
+  const queue: Array<Record<string, unknown>> = []
+  let wake: (() => void) | undefined
+  const watchTranscripts = async function* (_params: unknown, signal: AbortSignal) {
+    pushFrame = (frame) => {
+      queue.push(frame)
+      wake?.()
+      wake = undefined
+    }
+    const onAbort = () => {
+      wake?.()
+      wake = undefined
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      while (!signal.aborted) {
+        if (queue.length > 0) {
+          yield queue.shift()!
+          continue
+        }
+        await new Promise<void>((resolve) => { wake = resolve })
+      }
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  const delivered = vi.fn()
+  const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+    ...scope, conversationId: 'team-turn-att_fixture', afterMessageId: 'nonce', timeoutMs: 900_000, signal: controller.signal
+  }).then(delivered, () => undefined)
+
+  try {
+    await vi.waitFor(() => expect(pushFrame).toBeTypeOf('function'))
+    // Regression from room_my5hl8if2p44eko seq 15: this ack was recorded as PeerCompleted ~14s in.
+    pushFrame({ agent_state: { ...wireScope, is_running: true } })
+    pushFrame(rows([user, reply('ack', '9', { content: 'Checking the latest BotArk build commits and PRs now.' })]))
+    for (let beat = 0; beat < 12; beat++) {
+      await vi.advanceTimersByTimeAsync(10_000)
+      pushFrame({ agent_state: { ...wireScope, is_running: true } })
+    }
+    expect(delivered).not.toHaveBeenCalled()
+
+    pushFrame(rows([reply('answer', '10', { content: 'Build is e23c5af; branch is local only.' })]))
+    pushFrame({ agent_state: { ...wireScope, is_running: false } })
+    await vi.advanceTimersByTimeAsync(2_500)
+    expect(delivered).toHaveBeenCalledTimes(1)
+    const result = delivered.mock.calls[0]![0] as { messages?: Array<{ messageId: string }> }
+    expect(result.messages?.map((m) => m.messageId)).toContain('grok_answer')
+  } finally {
+    controller.abort()
+    await pending
+    vi.useRealTimers()
+  }
+})
+
+it('requires a new scoped explicit idle after the anchored team reply, independent of prose', async () => {
+  vi.useFakeTimers()
+  const controller = new AbortController()
+  const onEvent = vi.fn()
+  const wait = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+  })
+  const watchTranscripts = async function* (_params: unknown, signal: AbortSignal) {
+    yield { agent_state: { ...wireScope, is_running: false } } // initial snapshot
+    yield rows([user, reply('early', '9', { content: 'The investigation is underway.' })])
+    if (!signal.aborted) await wait(15_000, signal)
+    if (signal.aborted) return
+    yield { agent_state: { ...wireScope } } // missing boolean
+    yield { agent_state: { ...wireScope, session_id: 'foreign', is_running: false } }
+    yield { agent_state: { ...wireScope, request_id: 'foreign', is_running: false } }
+    await wait(15_000, signal)
+    if (signal.aborted) return
+    yield rows([reply('answer', '10', { content: 'Checking the result was sufficient.' })])
+    yield { agent_state: { ...wireScope, is_running: false, request_id: 'turn' } }
+    await wait(60_000, signal)
+  }
+  const delivered = vi.fn()
+  const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+    ...scope, conversationId: 'team-turn-edge', afterMessageId: 'nonce', timeoutMs: 90_000,
+    signal: controller.signal, onEvent
+  }).then(delivered, () => undefined)
+  try {
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(delivered).not.toHaveBeenCalled()
+    expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'stream', messageId: 'grok_early' }))
+    await vi.advanceTimersByTimeAsync(14_000)
+    expect(delivered).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      terminalIdle: true,
+      messages: [expect.objectContaining({ messageId: 'grok_early' }), expect.objectContaining({ messageId: 'grok_answer' })]
+    }))
+  } finally {
+    controller.abort()
+    await pending
+    vi.useRealTimers()
+  }
+})
+
+it('fails rather than completing a team turn when a partial reply has no idle confirmation', async () => {
+  vi.useFakeTimers()
+  const watchTranscripts = async function* (_params: unknown, signal: AbortSignal) {
+    yield rows([user, reply('early', '9', { content: 'The investigation is underway.' })])
+    if (!signal.aborted) await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+  }
+  try {
+    const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+      ...scope, conversationId: 'team-turn-timeout', afterMessageId: 'nonce', timeoutMs: 20_000
+    })
+    await vi.advanceTimersByTimeAsync(20_000)
+    const result = await pending
+    expect(result.terminalIdle).toBeUndefined()
+    expect(result.turnFailed?.code).toBe('TEAM_IDLE_NOT_OBSERVED')
+  } finally {
+    vi.useRealTimers()
+  }
+})

@@ -180,6 +180,31 @@ describe('Muse session lifecycle', () => {
     expect(session.activeSessionId).toBe('direct-session')
   })
 
+  it('refuses hook fallback for authoritative team sends before dispatching any message', async () => {
+    vi.stubEnv('BOTHUB_MUSE_TRANSPORT', 'hook')
+    await manager.ensure('direct-bot', 'account')
+    await expect(manager.rpc('account', 'chat.stream', { session_id: 'room-session', items: [] }, 'team-turn-1', 'send'))
+      .rejects.toThrow('native gateway required')
+    expect(execute.mock.calls.some(([script]) => String(script).includes('sendRequest("chat.stream"'))).toBe(false)
+    expect(manager.isAccountBusy('account')).toBe(false)
+  })
+
+  it('rejects direct-chat supersede and a second authoritative send while team stream is active', async () => {
+    vi.stubEnv('BOTHUB_MUSE_TRANSPORT', 'hook')
+    const barrier = deferred<void>()
+    mocks.applyProxy.mockReturnValueOnce(barrier.promise)
+    const turn = manager.rpc('account', 'chat.stream', {}, 'room-turn-1', 'team-send', true)
+    await expect(manager.rpc('account', 'chat.stream', {}, 'direct-bot', 'direct-send'))
+      .rejects.toThrow('active team turn or chat')
+    await expect(manager.rpc('account', 'chat.stream', {}, 'room-turn-2', 'team-send-2', true))
+      .rejects.toThrow('active team turn or chat')
+    expect(manager.isAccountBusy('account')).toBe(true)
+    const stopped = expect(turn).rejects.toMatchObject({ name: 'AbortError' })
+    await manager.cancelChat('account', undefined, 'team-send')
+    await stopped
+    barrier.resolve()
+  })
+
   it('does not deliver room or unscoped watcher messages to the direct chat', async () => {
     await manager.ensure('direct-bot', 'account')
     const internals = manager as unknown as {

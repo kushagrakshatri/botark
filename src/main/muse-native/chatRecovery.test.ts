@@ -1352,3 +1352,99 @@ describe('Muse lost reply when the last task finishes after idle (Dec 28 repro)'
     }
   })
 })
+
+describe('Muse authoritative team lifecycle', () => {
+  it('does not settle on an early finished bubble, unknown activity, or unrelated idle', async () => {
+    const fake = new FakeGateway()
+    const gateway = fake as unknown as MuseNativeGateway
+    const channel = new MuseChatChannel(gateway)
+    const accepted = deferred<void>()
+    const complete = vi.fn()
+    const turn = streamChat(gateway, channel, {
+      text: 'Do the task', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve(),
+      requireAuthoritativeIdle: true
+    }, () => undefined, { settleMs: 5, postReplyGraceMs: 10, timeoutMs: 2000 }).then((r) => { complete(r); return r })
+    try {
+      await accepted.promise
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' })
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'a', status: 'completed', text: 'Underway' })
+      await new Promise((r) => setTimeout(r, 50))
+      expect(complete).not.toHaveBeenCalled()
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'responding' })
+      fake.pushChatEvent('agent.status', { activity_code: 'idle' })
+      fake.pushChatEvent('agent.status', { session_id: 'other', activity_code: 'online' })
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'unrecognized' })
+      await new Promise((r) => setTimeout(r, 50))
+      expect(complete).not.toHaveBeenCalled()
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'b', status: 'completed', text: 'Result' })
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'idle' })
+      const result = await turn
+      expect(result.text).toBe('Underway\n\nResult')
+      expect(complete).toHaveBeenCalledTimes(1)
+    } finally {
+      await turn.catch(() => undefined)
+      channel.stop()
+    }
+  })
+
+  it('fails instead of treating a failed assistant bubble as a completed turn', async () => {
+    const fake = new FakeGateway()
+    const gateway = fake as unknown as MuseNativeGateway
+    const channel = new MuseChatChannel(gateway)
+    const accepted = deferred<void>()
+    const turn = streamChat(gateway, channel, {
+      text: 'Do the task', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve(),
+      requireAuthoritativeIdle: true
+    }, () => undefined, { settleMs: 5, timeoutMs: 2000 })
+    try {
+      await accepted.promise
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'a', status: 'failed', text: 'Partial' })
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'idle' })
+      await expect(turn).rejects.toThrow('status failed')
+    } finally {
+      channel.stop()
+    }
+  })
+})
+
+describe('Muse team turn (authoritative idle) with a browser card bubble (Dec 28 repro)', () => {
+  it('settles on the live Dec 28 event order even though the browser card never gets message_done', async () => {
+    // Same order captured live on Dec 28 (G2 deals, scratch round 18): the browser-task card
+    // bubbles never get message_done; the final text bubble does; idle arrives before the task's
+    // completed status. Team turns run with requireAuthoritativeIdle.
+    vi.useFakeTimers()
+    const fake = new FakeGateway()
+    const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+    const accepted = deferred<void>()
+    let settled = false
+    fake.historyPayload = { events: [] }
+    const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+      text: 'look up the price', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve(),
+      requireAuthoritativeIdle: true
+    }, vi.fn(), { settleMs: 20, postReplyGraceMs: 60, timeoutMs: 5_000 }).then((res) => {
+      settled = true
+      return res
+    })
+    turn.catch(() => undefined)
+    try {
+      await accepted.promise
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_browser', status: 'running' }, 1)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'working' }, 2)
+      fake.pushChatEvent('delta.presentation', { session_id: 'sess_1', message_id: 'card_1', display_text: 'Find the price' }, 3)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'responding' }, 4)
+      fake.pushChatEvent('delta.message_start', { session_id: 'sess_1', message_id: 'bot_2' }, 5)
+      fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'bot_2', text: 'It is $599.99.' }, 6)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' }, 7)
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'bot_2', status: 'completed', display_text: 'It is $599.99.' }, 8)
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_browser', status: 'completed' }, 9)
+
+      await vi.advanceTimersByTimeAsync(500)
+      expect(settled).toBe(true)
+      const res = await turn
+      expect(res.text).toContain('It is $599.99.')
+    } finally {
+      channel.stop()
+      vi.useRealTimers()
+    }
+  })
+})

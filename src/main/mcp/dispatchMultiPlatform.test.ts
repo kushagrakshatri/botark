@@ -36,7 +36,7 @@ vi.mock('electron', () => ({
   app: { getPath: () => mocks.userDataDir, getLocale: () => 'en-US', isReady: () => false }
 }))
 
-vi.mock('../grok/grokRpc', () => ({ runGrokRpc: mocks.runGrokRpc }))
+vi.mock('../grok/grokRpc', () => ({ runGrokRpc: mocks.runGrokRpc, isGrokMemberBusy: () => false }))
 vi.mock('../grok/grokSandAuth', () => ({
   listGrokAccountIds: () => ['acc-grok'],
   loadGrokCredential: async () => ({ tokens: { accessToken: 'tok', selectedTeamId: 'team-1' } }),

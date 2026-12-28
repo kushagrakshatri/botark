@@ -15,6 +15,7 @@ let delegatedSignal: AbortSignal | undefined
 let lastSentTaskText = ''
 
 vi.mock('@main/grok/grokRpc', () => ({
+  isGrokMemberBusy: () => false,
   runGrokRpc: vi.fn(async (req: { op: string; method?: string; text?: string }, signal?: AbortSignal) => {
     if (req.op === 'listAgents') {
       return {

@@ -25,6 +25,8 @@ import {
   type Unsubscribe
 } from '../types'
 
+const isEphemeralTurnConversation = (id: string): boolean => id.startsWith('room-turn-') || id.startsWith('team-turn-')
+
 function mapAgent(raw: Record<string, unknown>): GrokAgentSummary {
   return {
     id: String(raw['agentId'] ?? raw['agent_id'] ?? raw['legacyAgentId'] ?? raw['id'] ?? ''),
@@ -587,7 +589,7 @@ export class GrokBotAdapter implements PlatformAdapter {
   }
 
   bindConversationAgent(conversationId: string, agentId: string, accountId?: string): void {
-    if (conversationId.startsWith('room-turn-')) return
+    if (isEphemeralTurnConversation(conversationId)) return
     this.getConvAgentMap(accountId || '*').set(conversationId, agentId)
     if (accountId && getGrokAuth(accountId)?.signedIn) {
       void this.syncWatchTargets(accountId)
@@ -626,7 +628,7 @@ export class GrokBotAdapter implements PlatformAdapter {
       message.agentId ?? this.getBoundAgentId(message.accountId, message.conversationId) ?? agents[0]?.id
     if (!agentId) throw new AdapterError('unknown-account', 'No Grok Bot agents on this account.')
 
-    if (!message.conversationId.startsWith('room-turn-')) {
+    if (!isEphemeralTurnConversation(message.conversationId)) {
       this.getConvAgentMap(message.accountId).set(message.conversationId, agentId)
       void this.syncWatchTargets(message.accountId)
     }
@@ -656,7 +658,7 @@ export class GrokBotAdapter implements PlatformAdapter {
     const sentAtMs = Date.now()
     try {
       let afterSeq: string | undefined
-      if (!message.conversationId.startsWith('room-turn-')) {
+      if (!isEphemeralTurnConversation(message.conversationId)) {
         try {
           const watchState = await invokeGrokRpc({
             op: 'ensureWatch', accountId: message.accountId, timeZone,
@@ -703,9 +705,12 @@ export class GrokBotAdapter implements PlatformAdapter {
         signal.throwIfAborted()
         if (error instanceof GrokConnectError && (error.code === 'aborted' || error.status === 401 || error.status === 403)) throw error
         return undefined
-      }) as (Bubble & { messages?: Bubble[]; echoEntryId?: string; turnFailed?: { code?: string; summary?: string } }) | undefined
+      }) as (Bubble & { messages?: Bubble[]; echoEntryId?: string; terminalIdle?: true; turnFailed?: { code?: string; summary?: string } }) | undefined
       if (watched?.turnFailed) {
         throw new AdapterError('no-reply', watched.turnFailed.summary || `Turn failed (${watched.turnFailed.code})`)
+      }
+      if (message.conversationId.startsWith('team-turn-') && watched?.terminalIdle !== true) {
+        throw new AdapterError('no-reply', 'Grok did not confirm this team turn completed.')
       }
       if (watched?.echoEntryId) replyAnchor = watched.echoEntryId
       if (Array.isArray(watched?.messages) && watched.messages.length) bubbles = watched.messages
@@ -713,7 +718,7 @@ export class GrokBotAdapter implements PlatformAdapter {
         bubbles = [watched]
       }
 
-      for (let attempt = 0; bubbles.length === 0 && attempt < 15; attempt++) {
+      for (let attempt = 0; !message.conversationId.startsWith('team-turn-') && bubbles.length === 0 && attempt < 15; attempt++) {
         if (attempt > 0) await sleep(1000, signal)
         try {
           const history = await call({ accountId: message.accountId, timeZone, op: 'listTranscriptEntries', agentId, sessionId, limit: 40 })

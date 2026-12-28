@@ -143,6 +143,10 @@ const ROOM_PROGRESS_OPENING_RE = new RegExp(
 const ROOM_PROGRESS_ZH_RE =
   /(?:我(?:先|来|会|将|这就|正在)|让我)[^。！？\n]{0,24}(?:查|搜|检索|整理|生成|制作|准备|撰写|导出|汇总)|稍(?:等|候)/
 
+export function isGrokRoomTurnConversation(conversationId: string | undefined): boolean {
+  return conversationId?.startsWith('room-turn-') === true || conversationId?.startsWith('team-turn-') === true
+}
+
 export function isRoomProgressReply(bubble: GrokReplyBubble): boolean {
   const text = bubble.text.trim()
   if (!text || text.length > ROOM_PROGRESS_MAX_CHARS || bubble.media?.length || bubble.widgets?.length || bubble.richWidgets?.length) return false
@@ -161,12 +165,14 @@ export async function watchUntilReply(
     afterMessageId?: string
     timeoutMs?: number
     signal?: AbortSignal
+    onEvent?: (event: GrokMainEvent) => void
   }
 ): Promise<Partial<GrokReplyBubble> & {
   text: string
   messages: GrokReplyBubble[]
   echoEntryId?: string
   turnFailed?: { code: string; summary: string }
+  terminalIdle?: true
 }> {
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), args.timeoutMs ?? 90_000)
@@ -174,7 +180,11 @@ export async function watchUntilReply(
   const credentialSignal = activeGrokCredentialSignal(args.accountId)
   const signal = AbortSignal.any([ac.signal, credentialSignal, ...(args.signal ? [args.signal] : [])])
   const { accountId, agentId, sessionId } = args
-  const isRoomTurn = args.conversationId?.startsWith('room-turn-') === true
+  const isRoomTurn = isGrokRoomTurnConversation(args.conversationId)
+  // Conductor (team-turn-*) attempts finish only on Grok's terminal signal: agent idle,
+  // no running tools/subagents. Never settle on a timer while the agent still runs, so a
+  // progress ack ("Checking ... now") stays interim. Engine idle timeouts own liveness.
+  const isTeamTurn = args.conversationId?.startsWith('team-turn-') === true
   const watchHandle = getGrokAccountWatch(accountId)
   const streamsInBackground = watchHandle?.watchesSession(agentId, sessionId) ?? false
   const revisions = new GrokEntryRevisions()
@@ -194,6 +204,9 @@ export async function watchUntilReply(
   let nextAnchorLookupAt = 0
   let turnFailed: { code: string; summary: string } | undefined
   let isAgentRunning = false
+  // No initial/default idle: an explicit scoped provider idle must follow the current turn.
+  let teamIdle = false
+  let terminalIdle = false
   let hasRunningSubagents = false
   let settleTimer: ReturnType<typeof setTimeout> | undefined
   let roomProgressUntil: number | undefined
@@ -211,7 +224,8 @@ export async function watchUntilReply(
     clearTimeout(settleTimer)
     settleTimer = undefined
     if (hasRunningTools() || hasRunningSubagents) return
-    if (isRoomTurn && bubbles.size && [...bubbles.values()].every(({ bubble }) => isRoomProgressReply(bubble))) {
+    if (isTeamTurn && (!teamIdle || isAgentRunning || [...bubbles.values()].some(({ entry }) => entry.isStreaming))) return
+    if (!isTeamTurn && isRoomTurn && bubbles.size && [...bubbles.values()].every(({ bubble }) => isRoomProgressReply(bubble))) {
       roomProgressUntil ??= Date.now() + GROK_ROOM_PROGRESS_GRACE_MS
       ms = Math.max(0, roomProgressUntil - Date.now())
     } else {
@@ -219,6 +233,7 @@ export async function watchUntilReply(
     }
     settleTimer = setTimeout(() => {
       settleTimer = undefined
+      if (isTeamTurn) terminalIdle = true
       ac.abort()
     }, ms)
   }
@@ -304,7 +319,14 @@ export async function watchUntilReply(
         const { entry, order } = candidate
         if (entry.role !== 'user' || isAnchor(entry) || !followsGrokEntry(entry, anchor, order, anchorOrder)) continue
         if (!nextPrompt || nextPrompt.entry.entryId === entry.entryId ||
-            followsGrokEntry(nextPrompt.entry, entry, nextPrompt.order, order)) nextPrompt = candidate
+            followsGrokEntry(nextPrompt.entry, entry, nextPrompt.order, order)) {
+          nextPrompt = candidate
+          if (isTeamTurn) {
+            teamIdle = false
+            clearTimeout(settleTimer)
+            settleTimer = undefined
+          }
+        }
       }
     }
 
@@ -319,7 +341,11 @@ export async function watchUntilReply(
       if (nextPrompt && !matchesRequest && !followsGrokEntry(nextPrompt.entry, entry, nextPrompt.order, order)) continue
       if (entry.role === 'tool' && entry.toolCall) {
         collectedTools.set(entry.toolCall.id, entry.toolCall)
+        args.onEvent?.({ type: 'activity', accountId, agentId, sessionId: sessionId || undefined,
+          busy: hasRunningTools() || isAgentRunning || hasRunningSubagents,
+          activityCode: '', activityText: entry.toolCall.name })
         if (hasRunningTools()) {
+          if (isTeamTurn) teamIdle = false
           clearTimeout(settleTimer)
           settleTimer = undefined
         } else if (!hasRunningSubagents && [...bubbles.values()].some(({ entry: b }) => !b.isStreaming)) {
@@ -337,13 +363,18 @@ export async function watchUntilReply(
         messageId, text: entry.text, widgets: entry.widgets, richWidgets: entry.richWidgets, media,
         tools: collectedTools.size ? [...collectedTools.values()] : undefined
       }
+      // New output after the idle assessment needs a new idle signal. Existing
+      // bubble revisions can likewise reopen a streaming bubble.
+      if (isTeamTurn && (!bubbles.has(messageId) || entry.isStreaming)) teamIdle = false
       bubbles.set(messageId, { entry, bubble })
       receivedReply = true
-      if (isRoomTurn || !streamsInBackground) broadcastGrokEvent({
+      const streamEvent: GrokMainEvent = {
         type: 'stream', accountId, conversationId: args.conversationId, agentId,
         sessionId: sessionId || undefined, ...bubble,
         done: !entry.isStreaming && !hasRunningTools() && !hasRunningSubagents
-      })
+      }
+      args.onEvent?.(streamEvent)
+      if (isRoomTurn || !streamsInBackground) broadcastGrokEvent(isTeamTurn ? { ...streamEvent, done: false } : streamEvent)
       if (entry.isStreaming || hasRunningTools() || hasRunningSubagents) {
         clearTimeout(settleTimer)
         settleTimer = undefined
@@ -368,6 +399,8 @@ export async function watchUntilReply(
     nextAnchorLookupAt = 0
     roomProgressUntil = undefined
     hasRunningSubagents = false
+    teamIdle = false
+    terminalIdle = false
     clearTimeout(settleTimer)
     settleTimer = undefined
   }
@@ -424,13 +457,32 @@ export async function watchUntilReply(
     }
     const state = asObj(frame['agent_state'] ?? frame['agentState'])
     if (state && matchesScope(state)) {
-      isAgentRunning = Boolean(state['isRunning'] ?? state['is_running']) ||
-        Boolean(state['isComposingMessage'] ?? state['is_composing_message'])
+      const related = str(state['messageId'] ?? state['message_id'] ?? state['clientNonce'] ?? state['client_nonce'] ?? state['requestId'] ?? state['request_id'])
+      if (isTeamTurn && related && ![sentId, echoEntryId, anchor?.entryId, anchor?.requestId].includes(related)) return false
+      const running = state['isRunning'] ?? state['is_running']
+      const composing = state['isComposingMessage'] ?? state['is_composing_message']
+      const subagents = state['hasRunningSubagents'] ?? state['has_running_subagents']
+      isAgentRunning = isTeamTurn ? running === true || composing === true : Boolean(running) || Boolean(composing)
       if ('hasRunningSubagents' in state || 'has_running_subagents' in state) {
         hasRunningSubagents = Boolean(state['hasRunningSubagents'] ?? state['has_running_subagents'])
       }
       const hasCompletedBubble = [...bubbles.values()].some(({ entry }) => !entry.isStreaming)
+      if (isTeamTurn) {
+        // A prior/initial idle snapshot or an agent-state frame without an explicit
+        // boolean is not evidence this request completed. Require an anchored reply.
+        teamIdle = Boolean(anchor && !nextPrompt && hasCompletedBubble && running === false &&
+          composing !== true && subagents !== true && !hasRunningSubagents)
+      }
+      args.onEvent?.({
+        type: 'activity', accountId, agentId, sessionId: sessionId || undefined,
+        busy: isAgentRunning || hasRunningSubagents || hasRunningTools(),
+        isComposing: composing === true, hasRunningSubagents,
+        activityCode: str(asObj(state['activity'])?.['code'] ?? ''),
+      })
       if (hasRunningTools() || hasRunningSubagents) {
+        clearTimeout(settleTimer)
+        settleTimer = undefined
+      } else if (isAgentRunning && isTeamTurn) {
         clearTimeout(settleTimer)
         settleTimer = undefined
       } else if (isAgentRunning) {
@@ -548,8 +600,12 @@ export async function watchUntilReply(
     args.signal?.throwIfAborted()
     if (revision !== grokCredentialRevision(accountId)) throw new DOMException('Grok credentials changed', 'AbortError')
     const messages = [...bubbles.values()].filter(({ entry }) => !entry.isStreaming)
-      .sort((a, b) => compareGrokEntries(a.entry, b.entry)).map(({ bubble }) => bubble)
-    return { ...messages.at(-1), text: messages.at(-1)?.text ?? '', messages, turnFailed, echoEntryId }
+      .sort((a, b) => compareGrokEntries(a.entry, b.entry)).map(({ bubble }) =>
+        isTeamTurn && collectedTools.size ? { ...bubble, tools: [...collectedTools.values()] } : bubble)
+    if (isTeamTurn && !terminalIdle && !turnFailed) {
+      turnFailed = { code: 'TEAM_IDLE_NOT_OBSERVED', summary: 'Grok did not confirm completion before the watch ended.' }
+    }
+    return { ...(isTeamTurn && terminalIdle && !turnFailed ? { terminalIdle: true as const } : {}), ...messages.at(-1), text: messages.at(-1)?.text ?? '', messages, turnFailed, echoEntryId }
   } finally {
     activeGrokTurns.delete(activeTurn)
     unsubscribeTap?.()
@@ -703,7 +759,8 @@ async function downloadGrokArtifact(
 async function runGrokRpcOnce(
   request: Exclude<GrokRequest, { op: 'cancelRequest' }>,
   context: { revision: number; accessToken?: string },
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onEvent?: (event: GrokMainEvent) => void
 ): Promise<GrokRpcResponse> {
   try {
     const assertCurrent = () => {
@@ -1178,7 +1235,8 @@ async function runGrokRpcOnce(
           afterUpdatedSeq: request.afterUpdatedSeq,
           afterMessageId: request.afterMessageId,
           timeoutMs: request.timeoutMs,
-          signal
+          signal,
+          onEvent
         })
         return { ok: true, data }
       }
@@ -1186,7 +1244,7 @@ async function runGrokRpcOnce(
         if (!request.method || !/^[A-Za-z0-9_]+$/.test(request.method)) {
           throw new Error('Invalid Grok ConnectRPC method name')
         }
-        const data = await client.unary(request.method, request.params ?? {}, request.service)
+        const data = await client.unary(request.method, request.params ?? {}, request.service, signal)
         assertCurrent()
         return { ok: true, data }
       }
@@ -1205,13 +1263,13 @@ async function runGrokRpcOnce(
 }
 
 /** Dispatch a typed Grok RPC; on 401 refresh sand token once and retry. */
-export async function runGrokRpc(request: Exclude<GrokRequest, { op: 'cancelRequest' }>, signal?: AbortSignal): Promise<GrokRpcResponse> {
+export async function runGrokRpc(request: Exclude<GrokRequest, { op: 'cancelRequest' }>, signal?: AbortSignal, onEvent?: (event: GrokMainEvent) => void): Promise<GrokRpcResponse> {
   const context: { revision: number; accessToken?: string } = { revision: grokCredentialRevision(request.accountId) }
   const credentialSignal = activeGrokCredentialSignal(request.accountId)
   const scopedSignal = signal ? AbortSignal.any([signal, credentialSignal]) : credentialSignal
-  const first = await runGrokRpcOnce(request, context, scopedSignal)
+  const first = await runGrokRpcOnce(request, context, scopedSignal, onEvent)
   if (first.ok || first.status !== 401 || scopedSignal.aborted || !context.accessToken) return first
   const refreshed = await forceRefreshSandAccessToken(request.accountId, undefined, context.accessToken, context.revision).catch(() => undefined)
   if (!refreshed || scopedSignal.aborted || context.revision !== grokCredentialRevision(request.accountId)) return first
-  return runGrokRpcOnce(request, context, scopedSignal)
+  return runGrokRpcOnce(request, context, scopedSignal, onEvent)
 }

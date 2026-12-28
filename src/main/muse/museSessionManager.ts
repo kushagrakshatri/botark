@@ -240,6 +240,7 @@ interface ChatTurn {
   controller: AbortController
   generation: AccountGeneration
   room: boolean
+  teamAuthoritative: boolean
 }
 
 interface InspectorWatch {
@@ -1006,7 +1007,7 @@ export class MuseSessionManager {
     // only emit when we have a botId conversation and the event carries a message id.
     if (this.activeStreams.has(accountId)) return
     const conversationId = session.botId
-    if (!conversationId || conversationId === 'muse' || conversationId.startsWith('room-turn-')) return
+    if (!conversationId || conversationId === 'muse' || (conversationId.startsWith('room-turn-') || conversationId.startsWith('team-turn-'))) return
     const eventSessionId = museEventSessionId(p)
     if (!session.activeSessionId || eventSessionId !== session.activeSessionId || session.roomSessions.has(eventSessionId)) return
     if (e.name === 'message.user') {
@@ -1225,12 +1226,17 @@ export class MuseSessionManager {
     conversationId: string | undefined,
     sessionId: string | undefined,
     id: string | undefined,
-    run: (turn: ChatTurn, signal: AbortSignal) => Promise<unknown>
+    run: (turn: ChatTurn, signal: AbortSignal) => Promise<unknown>,
+    teamAuthoritative = false
   ): Promise<unknown> {
     const generation = this.generationFor(accountId)
-    this.activeStreams.get(accountId)?.controller.abort(MUSE_STREAM_SUPERSEDED)
-    const room = Boolean(conversationId?.startsWith('room-turn-'))
-    const turn: ChatTurn = { id, conversationId, sessionId, controller: new AbortController(), generation, room }
+    const existing = this.activeStreams.get(accountId)
+    if (existing && (teamAuthoritative || existing.teamAuthoritative)) {
+      throw new Error('Muse account already has an active team turn or chat')
+    }
+    existing?.controller.abort(MUSE_STREAM_SUPERSEDED)
+    const room = teamAuthoritative || Boolean(conversationId?.startsWith('room-turn-') || conversationId?.startsWith('team-turn-'))
+    const turn: ChatTurn = { id, conversationId, sessionId, controller: new AbortController(), generation, room, teamAuthoritative }
     this.activeStreams.set(accountId, turn)
     generation.latestTurn = turn
     const deadline = createMuseTurnDeadline({ signal: AbortSignal.any([turn.controller.signal, generation.controller.signal]) })
@@ -1285,7 +1291,12 @@ export class MuseSessionManager {
       items: extractChatItems(params),
       onAck: (resolved) => this.acceptTurn(accountId, turn, resolved),
       onSessionId: (resolved) => this.bindTurnSession(accountId, turn, resolved),
-      canCancel: () => turn.generation.latestTurn === turn && !turn.generation.controller.signal.aborted
+      canCancel: () => turn.generation.latestTurn === turn && !turn.generation.controller.signal.aborted,
+      requireAuthoritativeIdle: params['team_authoritative'] === true,
+      onActivity: params['team_authoritative'] === true ? (activity) => this.emit({
+        type: 'activity', accountId, conversationId, sendId: turn.id, sessionId: turn.sessionId,
+        activityCode: activity.code, activityText: activity.text ?? undefined, busy: activity.busy
+      } as MuseClientEvent) : undefined
     }, (update) => {
       const messageId = `muse_native_${update.messageId}`
       lastId = messageId
@@ -1482,7 +1493,8 @@ export class MuseSessionManager {
     method: string,
     params?: unknown,
     conversationId?: string,
-    sendId?: string
+    sendId?: string,
+    teamAuthoritative = false
   ): Promise<unknown> {
     if (method === MUSE_WORKSPACE_DOWNLOAD) {
       const body = (params as Record<string, unknown> | null) ?? {}
@@ -1498,6 +1510,7 @@ export class MuseSessionManager {
       })
     }
     if (method === 'chat.stream') {
+      teamAuthoritative ||= Boolean(conversationId?.startsWith('team-turn-'))
       const body = params && typeof params === 'object' ? params as Record<string, unknown> : {}
       const sessionId = typeof body['session_id'] === 'string' ? body['session_id'] : undefined
       return this.runTurn(accountId, conversationId, sessionId, sendId, async (turn, signal) => {
@@ -1519,15 +1532,16 @@ export class MuseSessionManager {
             }
             console.warn('[muse] native connect failed; using hook', error instanceof Error ? error.message : error)
           }
-          if (nativeReady) return this.nativeChatStream(client, turn, signal, body)
+          if (nativeReady) return this.nativeChatStream(client, turn, signal, { ...body, team_authoritative: teamAuthoritative })
         }
+        if (teamAuthoritative) throw new Error('Muse native gateway required for authoritative team completion')
         const legacy = {
           node_id: nodeIdFor(accountId),
           capabilities: MUSE_CHAT_CAPABILITIES,
           ...body
         }
         return this.chatStreamAndCollect(accountId, legacy, turn, signal)
-      })
+      }, teamAuthoritative)
     }
     if (method === 'chat.stop_turn') {
       if (!sendId) throw new TypeError('Invalid Muse send ID')
