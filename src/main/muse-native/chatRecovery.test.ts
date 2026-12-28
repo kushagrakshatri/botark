@@ -1456,7 +1456,12 @@ describe('Muse card-only bubbles are marked presentation-only (matrix item 1)', 
     const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
     const accepted = deferred<void>()
     const updates: Array<{ messageId: string; done: boolean; presentationOnly?: boolean }> = []
-    fake.historyPayload = { events: [] }
+    // Live round 31: chat.history returns the card's presentation as a completed assistant row,
+    // so a history row is not evidence that a bubble is reply text.
+    fake.historyPayload = { events: [
+      { event: 'delta.presentation', message_id: 'card_1', seq: 3, status: 'completed', display_text: 'Task completed' },
+      { event: 'delta.message_done', message_id: 'bot_2', seq: 8, status: 'completed', display_text: 'It is $599.99.' }
+    ] }
     const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
       text: 'look up the price', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve(),
       requireAuthoritativeIdle: true

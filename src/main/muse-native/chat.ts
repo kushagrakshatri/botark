@@ -397,8 +397,14 @@ export async function streamChat(
    * Dec 28), so they cannot hold an idle, unblocked turn open.
    */
   const streamedIds = new Set<string>()
-  /** Bubbles Muse delivered as assistant messages (message_done / message.assistant / history row). */
+  /**
+   * Bubbles Muse delivered live as assistant messages (message_done / message.assistant). A
+   * chat.history row is not evidence: history returns card presentations as completed
+   * assistant rows (live round 31, Dec 28).
+   */
   const replyIds = new Set<string>()
+  /** Bubbles that received delta.presentation (browser-task cards). */
+  const presentedIds = new Set<string>()
   const turnBubblesDone = (): boolean =>
     input.requireAuthoritativeIdle
       ? started && doneIds.size > 0 && order.every((id) => doneIds.has(id) || !streamedIds.has(id))
@@ -536,7 +542,7 @@ export async function streamChat(
       richWidgets: richWidgets.get(id),
       tools: tools.get(id),
       media: media.get(id),
-      ...(!streamedIds.has(id) && !replyIds.has(id) ? { presentationOnly: true } : {})
+      ...(presentedIds.has(id) && !streamedIds.has(id) && !replyIds.has(id) ? { presentationOnly: true } : {})
     })
   }
 
@@ -833,6 +839,7 @@ export async function streamChat(
       case 'delta.presentation': {
         if (!started) break
         const targetId = id || order[order.length - 1] || ''
+        if (targetId) presentedIds.add(targetId)
         updateWidgets(targetId)
         if (targetId) {
           ensureBubble(targetId)
@@ -923,7 +930,6 @@ export async function streamChat(
       if (working.aborted) return
       if (!row.id) continue
       ensureBubble(row.id)
-      replyIds.add(row.id)
       const previous = texts.get(row.id) ?? ''
       const prior = historyTexts.get(row.id)
       const live = liveTexts.get(row.id)
