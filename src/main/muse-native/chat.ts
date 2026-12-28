@@ -300,6 +300,13 @@ export function buildChatStreamItems(text: string, extra?: MuseChatItem[]): Muse
  * Does **not** end ~4s after the first `message_done` — long jobs emit a second
  * (or Nth) bubble with a new `message_id` after tools finish.
  */
+/** The session event that created a card (`chat_event_seq`), or 0 when absent. */
+function chatEventOriginSeq(p: Record<string, unknown>): number {
+  const v = p['chat_event_seq']
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : NaN
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
 export async function streamChat(
   gw: MuseNativeGateway,
   channel: MuseChatChannel,
@@ -340,6 +347,11 @@ export async function streamChat(
   const richWidgetSequences = new Map<string, number>()
   let sessionId = input.sessionId ?? ''
   let ackUserMessageId = ''
+  /**
+   * Session event seq of this turn's own user message. Card updates carry chat_event_seq, the
+   * event that created the card; one created before this message belongs to an earlier turn.
+   */
+  let userChatSeq = 0
   const turnStartedAtMs = Date.now()
   let started = false
   let sending = false
@@ -684,7 +696,7 @@ export async function streamChat(
       traceHark({
         ev: 'muse_event', name: e.name, seq: e.seq, scoped, started,
         id: short(assistantMessageId(p)), parent: short(chatParentMessageId(p)), ack: short(ackUserMessageId),
-        mine: mine(p), task: ts, status: typeof p['status'] === 'string' ? p['status'] : null,
+        mine: mine(p), origin: chatEventOriginSeq(p) || null, userSeq: userChatSeq || null, task: ts, status: typeof p['status'] === 'string' ? p['status'] : null,
         activity: e.name === 'agent.status' ? parseAgentStatus(p) : null,
         ...(/presentation|message_done|message_start/.test(e.name) ? {
           keys: Object.keys(p).slice(0, 40), sess: short(museEventSessionId(p)), ts: parseMuseTimestampMs(p) || null,
@@ -724,12 +736,18 @@ export async function streamChat(
           pendingWidgetSeq = 0
         }
       }
+      if (ownsUserMessage(p) && e.seq > 0) userChatSeq = e.seq
       if (ownsUserMessage(p) && !sessionId) {
         sessionId = museEventSessionId(p)
         if (sessionId) input.onSessionId?.(sessionId)
       }
       return
     }
+    // Muse re-sends cards from earlier turns at turn start (live rounds 31/33/36: same card ids,
+    // chat_event_seq older than this turn's user message). They are not this turn's output.
+    const originSeq = chatEventOriginSeq(p)
+    if (!accountStatusEvent && userChatSeq && originSeq && originSeq < userChatSeq &&
+      !(ackUserMessageId && parentId === ackUserMessageId)) return
     if (turnStatusEvent && !scoped && ackUserMessageId && parentId && parentId !== ackUserMessageId) return
     if (!accountStatusEvent && !scoped && parentId && parentId !== ackUserMessageId && !texts.has(id)) return
     if (!scoped && !accountStatusEvent && !sessionId && (!parentId || parentId !== ackUserMessageId)) return

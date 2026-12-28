@@ -1492,3 +1492,58 @@ describe('Muse card-only bubbles are marked presentation-only (matrix item 1)', 
     }
   })
 })
+
+describe('Muse cards from earlier turns stay out of this turn (matrix live rounds 31/33/36)', () => {
+  // Live r36: at turn start Muse re-sent card updates first created in earlier turns
+  // (476e8:card:1 created at chat event 2072 in r33, 527dd:card:4 at 1981). Each payload's
+  // chat_event_seq is the card's origin event; this turn's user message is event 2092.
+  // The turn's own browser card (22f321a67fa0) was created at 2099.
+  const card = (id: string, origin: number) => ({
+    session_id: 'sess_1', id, message_id: id, agent_id: 'agent', chat_event_seq: origin,
+    host_message_id: null, reply_to_message_id: null, fallback_text: 'Task completed', kind: 'browser_task'
+  })
+
+  it('ignores presentations whose origin event is older than this turn\'s user message', async () => {
+    vi.useFakeTimers()
+    const fake = new FakeGateway()
+    const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+    const accepted = deferred<void>()
+    const updates: Array<{ messageId: string; done: boolean; text: string }> = []
+    const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+      text: 'open example.org', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve(),
+      requireAuthoritativeIdle: true
+    }, (u) => updates.push(u), { settleMs: 20, postReplyGraceMs: 60, timeoutMs: 5_000 })
+    turn.catch(() => undefined)
+    try {
+      await accepted.promise
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_old', status: 'running' }, 2096)
+      fake.pushChatEvent('message.user', { session_id: 'sess_1', message_id: 'usr_1' }, 2092)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'working' }, 2098)
+      fake.pushChatEvent('delta.presentation', card('476e8:card:1', 2072), 2102)
+      fake.pushChatEvent('delta.presentation', card('527dd:card:4', 1981), 2106)
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_browser', status: 'running' }, 2107)
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'ack_bubble', reply_to_message_id: 'usr_1', status: 'completed', display_text: 'Opening it now.' }, 2123)
+      fake.pushChatEvent('delta.presentation', card('22f321a67fa0', 2099), 2127)
+      fake.pushChatEvent('delta.presentation', card('476e8:card:1', 2072), 2130)
+      fake.pushChatEvent('delta.presentation', card('527dd:card:4', 1981), 2131)
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_browser', status: 'completed' }, 2140)
+      fake.pushChatEvent('delta.message_start', { session_id: 'sess_1', message_id: 'reply_1', reply_to_message_id: '' }, 2152)
+      fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'reply_1', text: 'Example Domain' }, 2153)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' }, 2155)
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'reply_1', status: 'completed', display_text: 'Example Domain' }, 2156)
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_old', status: 'completed' }, 2157)
+      await vi.advanceTimersByTimeAsync(500)
+      const result = await turn
+      const ids = new Set(updates.map((u) => u.messageId))
+      expect(ids.has('476e8:card:1')).toBe(false)
+      expect(ids.has('527dd:card:4')).toBe(false)
+      expect(ids.has('22f321a67fa0')).toBe(true)
+      expect(ids.has('reply_1')).toBe(true)
+      expect(result.assistantMessageIds).not.toContain('476e8:card:1')
+      expect(result.assistantMessageIds).not.toContain('527dd:card:4')
+    } finally {
+      channel.stop()
+      vi.useRealTimers()
+    }
+  })
+})
