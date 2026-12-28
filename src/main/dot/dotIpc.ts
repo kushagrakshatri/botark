@@ -52,7 +52,24 @@ function ownerWindow(event: IpcMainInvokeEvent): BrowserWindow | undefined {
   return BrowserWindow.fromWebContents(event.sender) ?? undefined
 }
 
+const mainTurnListeners = new Set<(event: DotTurnEvent) => void>()
+
+/** Main-process listeners (the team Dot executor) see every Dot event the renderer does. */
+export function onDotTurnEventInMain(listener: (event: DotTurnEvent) => void): () => void {
+  mainTurnListeners.add(listener)
+  return () => {
+    mainTurnListeners.delete(listener)
+  }
+}
+
 function broadcast(payload: DotTurnEvent): void {
+  for (const listener of mainTurnListeners) {
+    try {
+      listener(payload)
+    } catch (err) {
+      console.error('[dot-ipc] main listener failed', err)
+    }
+  }
   for (const win of BrowserWindow.getAllWindows()) {
     if (win.isDestroyed() || win.webContents.isDestroyed()) continue
     win.webContents.send(DOT_CHANNELS.event, payload)
