@@ -277,9 +277,10 @@ class AccountWatchController implements GrokAccountWatchHandle {
         running: payload?.['isRunning'] ?? payload?.['is_running'] ?? null, composing: payload?.['isComposingMessage'] ?? payload?.['is_composing_message'] ?? null,
         payloadKeys: payload ? Object.keys(payload).slice(0, 20) : [],
         shape: payload ? Object.fromEntries(Object.entries(payload).slice(0, 12).map(([k, v]) => [k, (() => {
-          const o = asObj(v)
-          if (!o) return typeof v === 'boolean' || typeof v === 'number' ? v : typeof v
-          return Object.fromEntries(Object.entries(o).slice(0, 24).map(([k2, v2]) => [k2,
+          const o = asObj(v) ?? (Array.isArray(v) ? asObj(v[0]) : null)
+          if (Array.isArray(v) && !o) return 'arr' + v.length
+          if (!o) return typeof v === 'boolean' || typeof v === 'number' ? v : v === null ? 'null' : typeof v
+          return Object.fromEntries([...(Array.isArray(v) ? [['__len', v.length] as [string, unknown]] : []), ...Object.entries(o)].slice(0, 24).map(([k2, v2]) => [k2,
             typeof v2 === 'boolean' || typeof v2 === 'number' ? v2 : (k2.toLowerCase().includes('id') && typeof v2 === 'string') ? 'id:' + v2.slice(-6) : Array.isArray(v2) ? 'arr' + v2.length : asObj(v2) ? Object.keys(asObj(v2)!).slice(0, 12) : typeof v2]))
         })()])) : null,
         matched: [...this.frameSubscribers].map((sub) => grokFrameMatchesScope(frame, sub.agentId, sub.sessionId))
