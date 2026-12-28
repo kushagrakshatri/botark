@@ -1547,3 +1547,70 @@ describe('Muse cards from earlier turns stay out of this turn (matrix live round
     }
   })
 })
+
+describe('Muse image turn settles when the closed reply lands after idle (matrix live round 39)', () => {
+  it('a reply bubble that arrives already completed after agent online does not reopen the idle', async () => {
+    vi.useFakeTimers()
+    const fake = new FakeGateway()
+    const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+    const accepted = deferred<void>()
+    const updates: Array<{ messageId: string; done: boolean; media?: unknown[] }> = []
+    const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+      text: 'make a red circle image', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve(),
+      requireAuthoritativeIdle: true
+    }, (u) => updates.push(u), { settleMs: 20, postReplyGraceMs: 60, timeoutMs: 5_000 })
+    let settled = false
+    turn.then(() => { settled = true }, () => undefined)
+    try {
+      await accepted.promise
+      // Live r39 order: image presentation, agent online, then the parented reply arrives closed.
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_agent', status: 'running' }, 2253)
+      fake.pushChatEvent('message.user', { session_id: 'sess_1', message_id: 'usr_1' }, 2142)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'working' }, 2254)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'making_something' }, 2258)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'working' }, 2261)
+      fake.pushChatEvent('delta.presentation', {
+        session_id: 'sess_1', id: 'img_1', message_id: 'img_1', chat_event_seq: 2143, kind: 'image',
+        display_text: 'Red circle', image_path: '/tmp/red-circle.png'
+      }, 2262)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' }, 2264)
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'reply_1', reply_to_message_id: 'usr_1', status: 'completed' }, 2265)
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_agent', status: 'completed' }, 2266)
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(settled).toBe(true)
+      expect(updates.some((u) => u.messageId === 'img_1')).toBe(true)
+    } finally {
+      channel.stop()
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('Muse team turn that ends leaves no busy activity behind (matrix live round 48)', () => {
+  // r48: the user pressed Stop while Muse ran a long command. The last activity the renderer saw
+  // was busy, so its Muse adapter stayed "working" and team rooms reported Muse "offline or
+  // unavailable" afterwards. Ending a team turn (stop, failure or completion) must close it.
+  it('reports busy:false once a stopped team turn ends', async () => {
+    const fake = new FakeGateway()
+    const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+    const accepted = deferred<void>()
+    const ctrl = new AbortController()
+    const activity: Array<{ code: string; busy: boolean }> = []
+    const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+      text: 'sleep 90', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve(),
+      requireAuthoritativeIdle: true, onActivity: (a) => activity.push({ code: a.code, busy: a.busy })
+    }, () => undefined, { signal: ctrl.signal, settleMs: 20, timeoutMs: 5_000 })
+    turn.catch(() => undefined)
+    try {
+      await accepted.promise
+      fake.pushChatEvent('message.user', { session_id: 'sess_1', message_id: 'usr_1' }, 2183)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'working' }, 2275)
+      expect(activity.at(-1)).toMatchObject({ busy: true })
+      ctrl.abort()
+      await expect(turn).rejects.toMatchObject({ name: 'AbortError' })
+      expect(activity.at(-1)).toMatchObject({ busy: false })
+    } finally {
+      channel.stop()
+    }
+  })
+})

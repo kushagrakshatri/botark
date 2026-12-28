@@ -110,6 +110,7 @@ import { driveEmailOtpLogin } from './museAutoLogin'
 import type { MuseAutoLoginRequest, MuseAutoLoginResult } from '@shared/museBatch'
 import { applyMuseKeepAlive, MUSE_HEALTH_SCRIPT, museWakeScript } from './museKeepAlive'
 import { logSurfaceShape } from '../surfacesDebugLog'
+import { harkTraceEnabled, traceHark } from '../hark/harkWatchTrace'
 
 function findFirstMuseFeedUnit(raw: unknown): {
   unit: unknown
@@ -336,6 +337,10 @@ export class MuseSessionManager {
   }
 
   private emit(event: MuseClientEvent): void {
+    if (harkTraceEnabled() && (event.type === 'activity' || (event.type === 'stream' && !(event as { sendId?: string }).sendId))) {
+      const e = event as { type: string; busy?: boolean; activityCode?: string; sendId?: string; sessionId?: string; done?: boolean }
+      traceHark({ ev: 'muse_emit', type: e.type, code: e.activityCode, busy: e.busy, done: e.done, hasSend: Boolean(e.sendId), session: e.sessionId?.slice(-6) })
+    }
     for (const listener of this.listeners) {
       try {
         listener(event)

@@ -70,6 +70,32 @@ export function isTeamMemberAvailableInRenderer(member: Pick<RoomMember, 'accoun
   return !(adapterOffline && storeOffline)
 }
 
+/** Why each account counts as unavailable (trace only; matrix diagnosis of "offline or unavailable"). */
+export function collectUnavailableMemberDiag(): Record<string, string[]> {
+  const out: Record<string, string[]> = {}
+  const state = useBotStore.getState()
+  for (const key of activeRoomAccounts) (out[key] ??= []).push('room_lock')
+  for (const [accountId, account] of Object.entries(state.accounts)) {
+    const adapter = adapterRegistry.get(account.platformId)
+    const adapterStatus = adapter?.getStatus(accountId)
+    const why: string[] = []
+    if (account.pending) why.push('pending')
+    if (account.status === 'busy') why.push('status_busy')
+    if (adapterStatus === 'busy') why.push('adapter_busy')
+    if (adapter?.getTurnState?.(accountId) === 'working') {
+      why.push('turn_working')
+      const info = (adapter as { debugTurnInfo?: (id: string) => string[] }).debugTurnInfo?.(accountId)
+      if (info) why.push(...info)
+    }
+    if (state.activity[accountId]?.busy) why.push('activity_busy')
+    if (state.bots.some((b) => b.activeAccountId === accountId && state.typing[b.id])) why.push('typing')
+    if ((account.status === 'offline' || account.status === 'error') &&
+      (!adapterStatus || adapterStatus === 'offline' || adapterStatus === 'error')) why.push('offline')
+    if (why.length) (out[accountId] ??= []).push(...why)
+  }
+  return out
+}
+
 export function collectUnavailableMemberKeys(): string[] {
   const keys = new Set<string>(activeRoomAccounts)
   const state = useBotStore.getState()

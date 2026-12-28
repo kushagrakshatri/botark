@@ -765,6 +765,10 @@ export async function sendMessage(
   result: unknown
   idempotencyKey: string
   responseMessageId: string
+  /** Our user message id, as Hark reports it. */
+  userMessageId?: string
+  /** Hark routed the message into a job that was already running; the reply will not use responseMessageId. */
+  redirected?: boolean
 }> {
   const sendRecord = { accountId, conversationId }
   activeHarkSends.add(sendRecord)
@@ -785,7 +789,25 @@ export async function sendMessage(
       query: { cid: conversationId },
       body
     })
-    return { result, idempotencyKey, responseMessageId }
+    if (harkTraceEnabled()) {
+      const r = result && typeof result === 'object' ? (result as Record<string, unknown>) : {}
+      const shape: Record<string, string> = {}
+      for (const [k, v] of Object.entries(r)) {
+        if (typeof v === 'string') shape[k] = v.length > 12 ? v.slice(0, 8) : v
+        else if (v && typeof v === 'object') shape[k] = Array.isArray(v) ? `arr${v.length}` : `obj:${Object.keys(v).slice(0, 12).join(',')}`
+        else shape[k] = String(v)
+      }
+      traceHark({ ev: 'hark_send_result', response: responseMessageId.slice(0, 8), shape })
+    }
+    const sendResult = result && typeof result === 'object' ? (result as Record<string, unknown>) : {}
+    const userMessageId = typeof sendResult['messageId'] === 'string' && sendResult['messageId'] ? sendResult['messageId'] : undefined
+    return {
+      result,
+      idempotencyKey,
+      responseMessageId,
+      ...(userMessageId ? { userMessageId } : {}),
+      ...(sendResult['redirected'] === true ? { redirected: true } : {})
+    }
   } finally {
     activeHarkSends.delete(sendRecord)
   }
@@ -801,6 +823,8 @@ export type HarkChatMessage = {
   thought?: string
   narration?: string
   createdAt?: string | number | null
+  /** The user message this assistant message answers (Hark sync field). */
+  triggeredByMessageId?: string
   toolCalls?: Array<{
     dispatchId: string
     name: string
@@ -1743,7 +1767,27 @@ function extractHarkArtifactsFromRaw(raw: Record<string, unknown>): HarkArtifact
   return out
 }
 
+const tracedMsgShapes = new Set<string>()
+/** Trace only: raw sync message shape (keys, short id-like scalars; never content). */
+function traceHarkMessageShape(id: string, raw: Record<string, unknown>): void {
+  if (!harkTraceEnabled()) return
+  const keys = Object.keys(raw).sort()
+  const sig = id + '|' + keys.join(',')
+  if (tracedMsgShapes.has(sig)) return
+  if (tracedMsgShapes.size > 2000) tracedMsgShapes.clear()
+  tracedMsgShapes.add(sig)
+  const ids: Record<string, string> = {}
+  for (const k of keys) {
+    const v = raw[k]
+    if (k === 'content' || k === 'text' || k === 'message') continue
+    if (typeof v === 'string' && v.length <= 64) ids[k] = v.length > 12 ? v.slice(0, 8) : v
+    else if (typeof v === 'number' || typeof v === 'boolean') ids[k] = String(v)
+  }
+  traceHark({ ev: 'hark_msg_shape', id: id.slice(0, 8), keys, ids })
+}
+
 function normalizeSyncMessage(id: string, raw: Record<string, unknown>): HarkChatMessage {
+  traceHarkMessageShape(id, raw)
   const rawContent =
     (typeof raw['content'] === 'string' && raw['content']) ||
     (typeof raw['text'] === 'string' && raw['text']) ||
@@ -1820,6 +1864,9 @@ function normalizeSyncMessage(id: string, raw: Record<string, unknown>): HarkCha
     ...(errorText ? { error: errorText } : {}),
     thought: typeof raw['thought'] === 'string' ? raw['thought'] : undefined,
     narration: typeof raw['narration'] === 'string' ? raw['narration'] : undefined,
+    ...(typeof raw['triggeredByMessageId'] === 'string' && raw['triggeredByMessageId']
+      ? { triggeredByMessageId: raw['triggeredByMessageId'] }
+      : {}),
     createdAt: (raw['timestamp'] ?? raw['createdAt'] ?? raw['created_at'] ?? raw['createdAtMs'] ?? null) as
       | string
       | number
@@ -1979,6 +2026,11 @@ export async function watchHarkConversationSync(
   conversationId: string,
   opts: {
     responseMessageId?: string
+    /**
+     * Follow the assistant messages whose triggeredByMessageId is this user message instead of a
+     * response id (a send Hark redirected into an already running job answers with send bubbles).
+     */
+    triggeredByMessageId?: string
     afterMessageIds?: Set<string>
     timeoutMs?: number
     idleTimeoutMs?: number
@@ -2139,8 +2191,60 @@ export async function watchHarkConversationSync(
     evaluate()
   }
 
+  /**
+   * Redirected send: the turn is the assistant messages triggered by our user message. It is over
+   * when one of them carries a reply, none is running, and nothing changed for the settle window.
+   */
+  let lastTriggeredSig = ''
+  function evaluateTriggered(trigger: string): void {
+    const mine: HarkChatMessage[] = []
+    for (const id of syncState.order) {
+      const msg = syncState.messages.get(id)
+      if (msg && isAssistantRole(msg) && msg.triggeredByMessageId === trigger) mine.push(msg)
+    }
+    if (!mine.length) return
+    const signature = turnProgressSignature(mine)
+    const last = mine[mine.length - 1]!
+    if (signature !== lastTriggeredSig) {
+      lastTriggeredSig = signature
+      opts.onUpdate?.(last, syncState, false)
+    }
+    if (mine.some((m) => isHarkMessageRunning(m))) {
+      clearSettle()
+      return
+    }
+    const withReply = mine.filter((m) => m.content.trim() || m.artifacts?.length)
+    if (!withReply.length) return
+    if (settleExpiredSignature === signature) {
+      const final = withReply[withReply.length - 1]!
+      for (const m of withReply) if (m !== final) opts.onUpdate?.(m, syncState, false)
+      targetId = final.id
+      result.outcome = 'completed'
+      result.reply = final
+      opts.onUpdate?.(final, syncState, true)
+      ac.abort()
+      return
+    }
+    if (settleTimer === undefined || settleSignature !== signature) {
+      clearTimeout(settleTimer)
+      settleSignature = signature
+      settleExpiredSignature = undefined
+      settleTimer = setTimeout(() => {
+        settleTimer = undefined
+        if (signal.aborted) return
+        settleExpiredSignature = signature
+        evaluate()
+      }, settleWindowMs)
+      settleTimer.unref?.()
+    }
+  }
+
   function evaluate(): void {
     if (signal.aborted) return
+    if (opts.triggeredByMessageId) {
+      evaluateTriggered(opts.triggeredByMessageId)
+      return
+    }
     if (harkTraceEnabled()) {
       const tail = syncState.order.slice(-12).map((id) => {
         const m = syncState.messages.get(id)

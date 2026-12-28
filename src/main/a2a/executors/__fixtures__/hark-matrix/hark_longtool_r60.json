@@ -1,0 +1,61 @@
+{
+ "case": "hark_longtool_r60",
+ "attempts": [
+  {
+   "attemptId": "att_my7ukdhe43nr6esd",
+   "send": {
+    "responseMessageId": "a10f2fad-bdde-4665-a6dc-c4f1b1a33805",
+    "redirected": false
+   },
+   "watches": [
+    {
+     "updates": [
+      {
+       "messageId": "hark_a10f2fad-bdde-4665-a6dc-c4f1b1a33805",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_a10f2fad-bdde-4665-a6dc-c4f1b1a33805",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_a10f2fad-bdde-4665-a6dc-c4f1b1a33805",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_a10f2fad-bdde-4665-a6dc-c4f1b1a33805",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_a10f2fad-bdde-4665-a6dc-c4f1b1a33805",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_a10f2fad-bdde-4665-a6dc-c4f1b1a33805",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_62c9d44a-8863-40bc-bc87-9fb5a7a58891",
+       "done": true,
+       "textLen": 9
+      }
+     ],
+     "result": {
+      "outcome": "completed",
+      "final": "hark_62c9d44a-8863-40bc-bc87-9fb5a7a58891"
+     }
+    }
+   ],
+   "expect": {
+    "outcome": "completed",
+    "final": "hark_62c9d44a-8863-40bc-bc87-9fb5a7a58891"
+   }
+  }
+ ]
+}

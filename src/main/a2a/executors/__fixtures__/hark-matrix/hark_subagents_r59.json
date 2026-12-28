@@ -1,0 +1,233 @@
+{
+ "case": "hark_subagents_r59",
+ "attempts": [
+  {
+   "attemptId": "att_my7ugl1q3m75fwkr",
+   "send": {
+    "responseMessageId": "22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+    "redirected": false
+   },
+   "watches": [
+    {
+     "updates": [
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "completed",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "completed",
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "completed",
+        "completed"
+       ]
+      },
+      {
+       "messageId": "hark_22d67b32-b846-47f6-80c6-9b1ab98ea5d6",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "completed",
+        "completed"
+       ]
+      },
+      {
+       "messageId": "hark_99744cc3-2b69-413d-9132-ef01b3db3677",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_99744cc3-2b69-413d-9132-ef01b3db3677",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_99744cc3-2b69-413d-9132-ef01b3db3677",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_99744cc3-2b69-413d-9132-ef01b3db3677",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_fb47a4e3-ae79-4848-999c-585c5bd351c5",
+       "done": false,
+       "textLen": 105
+      },
+      {
+       "messageId": "hark_57387bdd-b1b7-4d05-9fe3-2a1cf447b0db",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_fb47a4e3-ae79-4848-999c-585c5bd351c5",
+       "done": false,
+       "textLen": 105
+      },
+      {
+       "messageId": "hark_fb47a4e3-ae79-4848-999c-585c5bd351c5",
+       "done": true,
+       "textLen": 105
+      }
+     ],
+     "result": {
+      "outcome": "completed",
+      "final": "hark_fb47a4e3-ae79-4848-999c-585c5bd351c5"
+     }
+    }
+   ],
+   "expect": {
+    "outcome": "completed",
+    "final": "hark_fb47a4e3-ae79-4848-999c-585c5bd351c5"
+   }
+  }
+ ]
+}

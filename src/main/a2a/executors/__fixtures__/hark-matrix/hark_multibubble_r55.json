@@ -1,0 +1,51 @@
+{
+ "case": "hark_multibubble_r55",
+ "attempts": [
+  {
+   "attemptId": "att_my7u579a1pqkphhc",
+   "send": {
+    "responseMessageId": "2a8d1a8c-c8e1-4acf-9db1-f375049d31f8",
+    "redirected": false
+   },
+   "watches": [
+    {
+     "updates": [
+      {
+       "messageId": "hark_2a8d1a8c-c8e1-4acf-9db1-f375049d31f8",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_2a8d1a8c-c8e1-4acf-9db1-f375049d31f8",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_2a8d1a8c-c8e1-4acf-9db1-f375049d31f8",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_2dfafc7c-aecc-4fca-9200-586839ee9e07",
+       "done": false,
+       "textLen": 5
+      },
+      {
+       "messageId": "hark_a9baa454-24bd-4e2e-8a87-d7c023486557",
+       "done": true,
+       "textLen": 4
+      }
+     ],
+     "result": {
+      "outcome": "completed",
+      "final": "hark_a9baa454-24bd-4e2e-8a87-d7c023486557"
+     }
+    }
+   ],
+   "expect": {
+    "outcome": "completed",
+    "final": "hark_a9baa454-24bd-4e2e-8a87-d7c023486557"
+   }
+  }
+ ]
+}

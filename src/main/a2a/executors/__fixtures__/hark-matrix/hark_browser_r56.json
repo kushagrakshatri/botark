@@ -1,0 +1,276 @@
+{
+ "case": "hark_browser_r56",
+ "attempts": [
+  {
+   "attemptId": "att_my7u7dh324eb8thz",
+   "send": {
+    "responseMessageId": "ec0ba0ac-7787-455b-a9f3-560648885c3b",
+    "redirected": false
+   },
+   "watches": [
+    {
+     "updates": [
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "completed"
+       ]
+      },
+      {
+       "messageId": "hark_ec0ba0ac-7787-455b-a9f3-560648885c3b",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "completed"
+       ]
+      },
+      {
+       "messageId": "hark_6866921f-abd4-420c-bc6f-b07c8ce6f191",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_6866921f-abd4-420c-bc6f-b07c8ce6f191",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_6866921f-abd4-420c-bc6f-b07c8ce6f191",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_6866921f-abd4-420c-bc6f-b07c8ce6f191",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_de7991ce-3d6c-445c-9d58-bfc14f47f3fc",
+       "done": false,
+       "textLen": 14
+      },
+      {
+       "messageId": "hark_1f2a006d-5eb1-4d60-8ca6-680bb6204253",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_de7991ce-3d6c-445c-9d58-bfc14f47f3fc",
+       "done": false,
+       "textLen": 14
+      },
+      {
+       "messageId": "hark_de7991ce-3d6c-445c-9d58-bfc14f47f3fc",
+       "done": true,
+       "textLen": 14
+      }
+     ],
+     "result": {
+      "outcome": "completed",
+      "final": "hark_de7991ce-3d6c-445c-9d58-bfc14f47f3fc"
+     }
+    }
+   ],
+   "expect": {
+    "outcome": "completed",
+    "final": "hark_de7991ce-3d6c-445c-9d58-bfc14f47f3fc"
+   }
+  }
+ ]
+}

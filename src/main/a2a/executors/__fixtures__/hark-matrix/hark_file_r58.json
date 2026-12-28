@@ -1,0 +1,124 @@
+{
+ "case": "hark_file_r58",
+ "attempts": [
+  {
+   "attemptId": "att_my7udmsv34oma8vo",
+   "send": {
+    "responseMessageId": "38f5f8eb-9330-4871-b2e4-27cb60f55ddc",
+    "redirected": false
+   },
+   "watches": [
+    {
+     "updates": [
+      {
+       "messageId": "hark_38f5f8eb-9330-4871-b2e4-27cb60f55ddc",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_38f5f8eb-9330-4871-b2e4-27cb60f55ddc",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_38f5f8eb-9330-4871-b2e4-27cb60f55ddc",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_38f5f8eb-9330-4871-b2e4-27cb60f55ddc",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "running"
+       ]
+      },
+      {
+       "messageId": "hark_38f5f8eb-9330-4871-b2e4-27cb60f55ddc",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "completed"
+       ]
+      },
+      {
+       "messageId": "hark_38f5f8eb-9330-4871-b2e4-27cb60f55ddc",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "completed"
+       ]
+      },
+      {
+       "messageId": "hark_38f5f8eb-9330-4871-b2e4-27cb60f55ddc",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "completed"
+       ]
+      },
+      {
+       "messageId": "hark_38f5f8eb-9330-4871-b2e4-27cb60f55ddc",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "completed"
+       ]
+      },
+      {
+       "messageId": "hark_38f5f8eb-9330-4871-b2e4-27cb60f55ddc",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "completed"
+       ]
+      },
+      {
+       "messageId": "hark_38f5f8eb-9330-4871-b2e4-27cb60f55ddc",
+       "done": false,
+       "textLen": 0,
+       "tools": [
+        "completed"
+       ]
+      },
+      {
+       "messageId": "hark_51ff29b5-0294-4b29-b0bc-23a46266a435",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_e1297eae-d25c-4ca0-bcd7-db1ab459eb40",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_e1297eae-d25c-4ca0-bcd7-db1ab459eb40",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_e1297eae-d25c-4ca0-bcd7-db1ab459eb40",
+       "done": true,
+       "textLen": 0,
+       "media": [
+        {
+         "kind": "file",
+         "mimeType": "text/plain"
+        }
+       ]
+      }
+     ],
+     "result": {
+      "outcome": "completed",
+      "final": "hark_e1297eae-d25c-4ca0-bcd7-db1ab459eb40"
+     }
+    }
+   ],
+   "expect": {
+    "outcome": "completed",
+    "final": "hark_e1297eae-d25c-4ca0-bcd7-db1ab459eb40"
+   }
+  }
+ ],
+ "note": "final update media taken from the room event log PeerCompleted (trace did not record media before 4617652+1)"
+}
