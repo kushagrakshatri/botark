@@ -385,6 +385,17 @@ export async function streamChat(
   const allBubblesDone = (): boolean =>
     started && doneIds.size > 0 && order.every((id) => doneIds.has(id))
 
+  /**
+   * Team turns (authoritative idle): bubbles Muse streamed text into must be done. Browser-task
+   * card bubbles arrive only as delta.presentation and never get delta.message_done (seen live
+   * Dec 28), so they cannot hold an idle, unblocked turn open.
+   */
+  const streamedIds = new Set<string>()
+  const turnBubblesDone = (): boolean =>
+    input.requireAuthoritativeIdle
+      ? started && doneIds.size > 0 && order.every((id) => doneIds.has(id) || !streamedIds.has(id))
+      : allBubblesDone()
+
   const hasUnfinishedNonEmptyBubble = (): boolean =>
     order.some((id) => !doneIds.has(id) && Boolean(
       texts.get(id) || widgets.get(id)?.length || richWidgets.get(id)?.length ||
@@ -416,7 +427,8 @@ export async function streamChat(
     clearGrace()
     if (!canSalvageUnfinishedIdle() || (input.requireAuthoritativeIdle && !authoritativeIdle())) return
     if (input.requireAuthoritativeIdle) {
-      void recoverHistory().catch(() => undefined)
+      void recoverHistory().catch(() => undefined).finally(() => armSettleIfIdle(true))
+      armSettleIfIdle(true)
       return
     }
     void recoverHistory().catch(() => undefined)
@@ -443,8 +455,8 @@ export async function streamChat(
     if (!started) return
     if (order.length === 0 && doneIds.size === 0) return
     if (hasPostReplyBlockers()) return
-    if (input.requireAuthoritativeIdle && (!authoritativeIdle() || !allBubblesDone())) return
-    if (!allBubblesDone() && (!explicitIdle || hasUnfinishedNonEmptyBubble())) return
+    if (input.requireAuthoritativeIdle && (!authoritativeIdle() || !turnBubblesDone())) return
+    if (!input.requireAuthoritativeIdle && !allBubblesDone() && (!explicitIdle || hasUnfinishedNonEmptyBubble())) return
     if (lastActivity && !isMuseIdleActivity(lastActivity)) {
       armPostReplyGrace()
       return
@@ -452,7 +464,7 @@ export async function streamChat(
     settleTimer = setTimeout(() => {
       settleTimer = null
       if (!hasPostReplyBlockers() && (input.requireAuthoritativeIdle
-        ? authoritativeIdle() && allBubblesDone()
+        ? authoritativeIdle() && turnBubblesDone()
         : allBubblesDone() || !hasUnfinishedNonEmptyBubble())) settle()
     }, settleMs)
   }
@@ -758,6 +770,7 @@ export async function streamChat(
         if (!started) break
         if (!id) break
         ensureBubble(id)
+        streamedIds.add(id)
         updateWidgets(id)
         clearSettle()
         clearGrace()
@@ -766,6 +779,7 @@ export async function streamChat(
       case 'delta.text_append': {
         if (!id || doneIds.has(id)) break
         ensureBubble(id)
+        streamedIds.add(id)
         const chunk = p['text']
         appendLiveText(id, typeof chunk === 'string' ? chunk : '', e.seq)
         clearSettle()
@@ -776,6 +790,7 @@ export async function streamChat(
       case 'delta.text_replace': {
         if (!started || !id || doneIds.has(id)) break
         ensureBubble(id)
+        streamedIds.add(id)
         if (typeof p['text'] === 'string') {
           const live = liveTexts.get(id) ?? { text: '', deltas: [] }
           const start = typeof p['start'] === 'number' ? p['start'] : undefined
@@ -794,6 +809,7 @@ export async function streamChat(
       case 'delta.placeholder': {
         if (!started || !id) break
         ensureBubble(id)
+        streamedIds.add(id)
         updateWidgets(id)
         if (!texts.get(id)) {
           const placeholder = chatPlaceholderText(p)
@@ -1083,7 +1099,7 @@ export async function streamChat(
     await abortable(signal, () => finished)
     releaseSendHandle(h)
     await abortable(signal, recoverHistory).catch(() => signal.throwIfAborted())
-    if (input.requireAuthoritativeIdle && (!authoritativeIdle() || !allBubblesDone() || hasPostReplyBlockers())) {
+    if (input.requireAuthoritativeIdle && (!authoritativeIdle() || !turnBubblesDone() || hasPostReplyBlockers())) {
       throw new Error('Muse did not produce an authoritative completed turn')
     }
     for (const id of order) if (!emittedDoneIds.has(id)) pushUpdate(id, true)

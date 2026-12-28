@@ -1406,3 +1406,45 @@ describe('Muse authoritative team lifecycle', () => {
     }
   })
 })
+
+describe('Muse team turn (authoritative idle) with a browser card bubble (Dec 28 repro)', () => {
+  it('settles on the live Dec 28 event order even though the browser card never gets message_done', async () => {
+    // Same order captured live on Dec 28 (G2 deals, scratch round 18): the browser-task card
+    // bubbles never get message_done; the final text bubble does; idle arrives before the task's
+    // completed status. Team turns run with requireAuthoritativeIdle.
+    vi.useFakeTimers()
+    const fake = new FakeGateway()
+    const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+    const accepted = deferred<void>()
+    let settled = false
+    fake.historyPayload = { events: [] }
+    const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+      text: 'look up the price', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve(),
+      requireAuthoritativeIdle: true
+    }, vi.fn(), { settleMs: 20, postReplyGraceMs: 60, timeoutMs: 5_000 }).then((res) => {
+      settled = true
+      return res
+    })
+    turn.catch(() => undefined)
+    try {
+      await accepted.promise
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_browser', status: 'running' }, 1)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'working' }, 2)
+      fake.pushChatEvent('delta.presentation', { session_id: 'sess_1', message_id: 'card_1', display_text: 'Find the price' }, 3)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'responding' }, 4)
+      fake.pushChatEvent('delta.message_start', { session_id: 'sess_1', message_id: 'bot_2' }, 5)
+      fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'bot_2', text: 'It is $599.99.' }, 6)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' }, 7)
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'bot_2', status: 'completed', display_text: 'It is $599.99.' }, 8)
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_browser', status: 'completed' }, 9)
+
+      await vi.advanceTimersByTimeAsync(500)
+      expect(settled).toBe(true)
+      const res = await turn
+      expect(res.text).toContain('It is $599.99.')
+    } finally {
+      channel.stop()
+      vi.useRealTimers()
+    }
+  })
+})
