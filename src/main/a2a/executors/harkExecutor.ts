@@ -27,11 +27,22 @@ export interface HarkWatchResult {
 export interface HarkTurnDriver {
   createConversation(accountId: string, title: string, signal: AbortSignal): Promise<string>
   workspacePortalSuffix(roomId: string): Promise<string>
-  send(accountId: string, conversationId: string, text: string): Promise<{ responseMessageId?: string }>
+  send(
+    accountId: string,
+    conversationId: string,
+    text: string
+  ): Promise<{ responseMessageId?: string; userMessageId?: string; redirected?: boolean }>
   watch(
     accountId: string,
     conversationId: string,
-    opts: { responseMessageId?: string; timeoutMs: number; signal: AbortSignal; onUpdate: (u: HarkTurnUpdate) => void }
+    opts: {
+      responseMessageId?: string
+      /** Set when Hark redirected the send into a running job: follow replies triggered by this user message. */
+      triggeredByMessageId?: string
+      timeoutMs: number
+      signal: AbortSignal
+      onUpdate: (u: HarkTurnUpdate) => void
+    }
   ): Promise<HarkWatchResult>
 }
 
@@ -287,10 +298,13 @@ export class MainHarkTeamExecutor {
         if (signal.aborted) return
         coord.observe({ kind: 'activity', code: 'sending', busy: true })
         const sent = await this.driver.send(cmd.member.accountId, sessionId, prompt)
-        traceHark({ ev: 'attempt_sent', attemptId: cmd.attemptId, sessionId, responseMessageId: sent.responseMessageId ?? null })
+        // A send Hark redirects into a job that is still running (e.g. after a Stop) is answered by
+        // messages triggered by our user message; our responseMessageId never appears (live r65).
+        const trigger = sent.redirected && sent.userMessageId ? sent.userMessageId : undefined
+        traceHark({ ev: 'attempt_sent', attemptId: cmd.attemptId, sessionId, responseMessageId: sent.responseMessageId ?? null, redirected: Boolean(sent.redirected), trigger: trigger ?? null })
         while (!coord.isClosed && !signal.aborted) {
           const res = await this.driver.watch(cmd.member.accountId, sessionId, {
-            ...(sent.responseMessageId ? { responseMessageId: sent.responseMessageId } : {}),
+            ...(trigger ? { triggeredByMessageId: trigger } : sent.responseMessageId ? { responseMessageId: sent.responseMessageId } : {}),
             timeoutMs: this.opts.watchTimeoutMs ?? 90_000,
             signal,
             onUpdate: applyUpdate

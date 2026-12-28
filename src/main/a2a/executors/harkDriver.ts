@@ -36,12 +36,17 @@ export const realHarkTurnDriver: HarkTurnDriver = {
 
   async send(accountId, conversationId, text) {
     const sent = await sendMessage(accountId, conversationId, text.trim())
-    return { responseMessageId: sent.responseMessageId }
+    return {
+      responseMessageId: sent.responseMessageId,
+      ...(sent.userMessageId ? { userMessageId: sent.userMessageId } : {}),
+      ...(sent.redirected ? { redirected: true } : {})
+    }
   },
 
   async watch(accountId, conversationId, opts) {
     const watched = await watchHarkConversationSync(accountId, conversationId, {
       ...(opts.responseMessageId ? { responseMessageId: opts.responseMessageId } : {}),
+      ...(opts.triggeredByMessageId ? { triggeredByMessageId: opts.triggeredByMessageId } : {}),
       timeoutMs: opts.timeoutMs,
       signal: opts.signal,
       onUpdate: (msg, syncState, done) => {

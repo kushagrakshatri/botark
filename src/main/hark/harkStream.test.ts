@@ -787,3 +787,42 @@ it('Dec 28 repro: a multi-bubble Hark reply publishes every bubble, not only the
   expect(published.indexOf('alpha')).toBeLessThan(published.lastIndexOf('beta'))
   expect(seen.filter(([, done]) => done)).toEqual([['beta', true]])
 })
+
+// Live round 64/65 (matrix-4): Freeze a Hark sleep turn, then send the next prompt. Hark answers
+// /messages/send with { messageId: <our user message>, redirected: true } and routes the message into
+// the still-running job, so our responseMessageId never appears; the reply is a send_bubble whose
+// triggeredByMessageId is our user message, while the old job keeps posting messages for its own user
+// message. The watch follows triggeredByMessageId and ignores the old turn.
+it('redirected send: completes with the bubble triggered by our user message, not the old turn', async () => {
+  const sse = openStream([snapshot([
+    { id: '17fc83f0', role: 'user', content: 'round 64 sleep', source: 'web' },
+    { id: '241d6456', role: 'assistant', content: '', isStreaming: true, jobStatus: 'running', triggeredByMessageId: '17fc83f0' },
+    { id: '1e016c34', role: 'user', content: 'round 65 fig', source: 'web' }
+  ])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+  const onUpdate = vi.fn()
+  const watched = watchHarkConversationSync('acc_redirect', 'proj_redirect', {
+    responseMessageId: '88e61fd8',
+    triggeredByMessageId: '1e016c34',
+    settleWindowMs: 30,
+    timeoutMs: 1_500,
+    onUpdate
+  } as Parameters<typeof watchHarkConversationSync>[2])
+  sse.stream.enqueue(encodeEvent(JSON.stringify({ type: 'patches', data: [
+    { op: 'message_update', id: '241d6456', fields: { isStreaming: false, jobStatus: 'completed' } },
+    { op: 'message_add', id: '5b83e395', message: { id: '5b83e395', role: 'assistant', content: '', isStreaming: true, jobStatus: 'running', triggeredByMessageId: '17fc83f0' } }
+  ] })))
+  sse.stream.enqueue(encodeEvent(snapshot([
+    { id: '17fc83f0', role: 'user', content: 'round 64 sleep', source: 'web' },
+    { id: '241d6456', role: 'assistant', content: '', isStreaming: false, jobStatus: 'completed', triggeredByMessageId: '17fc83f0' },
+    { id: '1e016c34', role: 'user', content: 'round 65 fig', source: 'web' },
+    { id: '5b83e395', role: 'assistant', content: '', isStreaming: true, jobStatus: 'running', triggeredByMessageId: '17fc83f0' },
+    { id: '4cecaf52', role: 'assistant', content: 'fig', isStreaming: false, source: 'send_bubble', triggeredByMessageId: '1e016c34' },
+    { id: 'f4a4389e', role: 'assistant', content: 'Running the sleep now.', isStreaming: false, source: 'send_bubble', triggeredByMessageId: '17fc83f0' }
+  ])))
+  await expect(watched).resolves.toMatchObject({ outcome: 'completed', reply: { id: '4cecaf52', content: 'fig' } })
+  const terminal = onUpdate.mock.calls.filter((call) => call[2])
+  expect(terminal).toHaveLength(1)
+  expect(onUpdate.mock.calls.every((call) => call[0].id === '4cecaf52')).toBe(true)
+})
+
