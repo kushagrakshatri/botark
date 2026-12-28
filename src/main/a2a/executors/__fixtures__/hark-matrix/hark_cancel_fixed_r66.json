@@ -1,0 +1,78 @@
+{
+ "case": "hark_cancel_fixed_r66",
+ "attempts": [
+  {
+   "attemptId": "att_my7vdncv7h1gpzd",
+   "send": {
+    "responseMessageId": "12098bef-72a3-4cdc-8163-78c39a89132d",
+    "redirected": false
+   },
+   "watches": [
+    {
+     "updates": [
+      {
+       "messageId": "hark_12098bef-72a3-4cdc-8163-78c39a89132d",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_12098bef-72a3-4cdc-8163-78c39a89132d",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_12098bef-72a3-4cdc-8163-78c39a89132d",
+       "done": false,
+       "textLen": 0
+      },
+      {
+       "messageId": "hark_12098bef-72a3-4cdc-8163-78c39a89132d",
+       "done": false,
+       "textLen": 0
+      }
+     ],
+     "result": {
+      "outcome": "cancelled",
+      "final": null
+     }
+    }
+   ],
+   "expect": {
+    "outcome": "cancelled",
+    "final": null
+   }
+  },
+  {
+   "attemptId": "att_my7vf4yplvdejr8",
+   "send": {
+    "responseMessageId": "0553a8b8-0319-4e18-91c0-ad05826752fb",
+    "redirected": true,
+    "userMessageId": "974241a6-f42e-4d25-a81b-97caabde14d7"
+   },
+   "watches": [
+    {
+     "updates": [
+      {
+       "messageId": "hark_9102d642-8aff-4f4d-80c6-3b069d68e4c1",
+       "done": false,
+       "textLen": 5
+      },
+      {
+       "messageId": "hark_9102d642-8aff-4f4d-80c6-3b069d68e4c1",
+       "done": true,
+       "textLen": 5
+      }
+     ],
+     "result": {
+      "outcome": "completed",
+      "final": "hark_9102d642-8aff-4f4d-80c6-3b069d68e4c1"
+     }
+    }
+   ],
+   "expect": {
+    "outcome": "completed",
+    "final": "hark_9102d642-8aff-4f4d-80c6-3b069d68e4c1"
+   }
+  }
+ ]
+}

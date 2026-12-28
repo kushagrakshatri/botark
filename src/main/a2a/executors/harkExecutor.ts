@@ -217,7 +217,7 @@ export class MainHarkTeamExecutor {
     const applyUpdate = (u: HarkTurnUpdate): void => {
       if (coord.isClosed) return
       lastSignAt = this.clock.now()
-      traceHark({ ev: 'attempt_update', attemptId: cmd.attemptId, messageId: u.messageId, done: u.done, textLen: u.text.length, tools: u.tools?.map((t) => t.status) ?? null })
+      traceHark({ ev: 'attempt_update', attemptId: cmd.attemptId, messageId: u.messageId, done: u.done, textLen: u.text.length, tools: u.tools?.map((t) => t.status) ?? null, media: u.media?.map((m) => m.kind) ?? null, widgets: u.richWidgets?.length ?? 0 })
       let b = bubbles.get(u.messageId)
       if (!b) {
         b = { text: '', closed: false }
