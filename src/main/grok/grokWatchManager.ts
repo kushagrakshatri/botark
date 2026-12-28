@@ -15,6 +15,7 @@
  * - `ping` / `computer_actions` / `access_denied`
  */
 
+import { traceHark } from '../hark/harkWatchTrace'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GrokMainEvent, MuseMediaPartView, MuseToolCallView } from '@shared/ipc'
 import type { GrokWatchTarget } from '../../adapters/grokbot/grokRequests'
@@ -267,6 +268,17 @@ class AccountWatchController implements GrokAccountWatchHandle {
   }
 
   private dispatchFrame(frame: Record<string, unknown>): void {
+    const kinds = Object.keys(frame).filter((k) => k !== 'absolute_lifetime_ms' && k !== 'absoluteLifetimeMs')
+    if (!kinds.every((k) => k === 'rows' || k === 'Rows' || k === 'heartbeat')) {
+      const payload = asObj(frame[kinds[0] ?? ''])
+      traceHark({
+        ev: 'grok_acct_frame', kinds, subs: this.frameSubscribers.size,
+        hasAgent: Boolean(payload?.['agentId'] ?? payload?.['agent_id']), hasSession: payload ? ('sessionId' in payload || 'session_id' in payload) : null,
+        running: payload?.['isRunning'] ?? payload?.['is_running'] ?? null, composing: payload?.['isComposingMessage'] ?? payload?.['is_composing_message'] ?? null,
+        payloadKeys: payload ? Object.keys(payload).slice(0, 20) : [],
+        matched: [...this.frameSubscribers].map((sub) => grokFrameMatchesScope(frame, sub.agentId, sub.sessionId))
+      })
+    }
     if (this.frameSubscribers.size === 0) return
     for (const subscriber of [...this.frameSubscribers]) {
       if (!grokFrameMatchesScope(frame, subscriber.agentId, subscriber.sessionId)) continue
