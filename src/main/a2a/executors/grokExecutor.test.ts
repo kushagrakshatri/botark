@@ -76,7 +76,9 @@ describe('MainGrokTeamExecutor', () => {
     expect(exec.isBusy(GROK)).toBe(true)
     d.resolve(ok(watched()))
     await until(() => terminal(events).length === 1)
-    expect(terminal(events)).toEqual([expect.objectContaining({ type: 'completed', text: 'first\n\nsecond', messageId: 'grok_m2' })])
+    // m1 was posted as its own interim: it is upgraded in place, and the completion carries only m2.
+    expect(events.filter((e) => e.type === 'interim').at(-1)).toMatchObject({ text: 'first', messageId: 'grok_m1' })
+    expect(terminal(events)).toEqual([expect.objectContaining({ type: 'completed', text: 'second', messageId: 'grok_m2' })])
     expect(exec.activeCount).toBe(0)
   })
 
@@ -262,5 +264,54 @@ describe('Grok main-process executor wired into TeamEngine', () => {
       exec.cancelAll()
       engine.dispose()
     }
+  })
+})
+
+describe('Grok shows each bubble once (matrix live round 34)', () => {
+  // r34: two closed bubbles streamed as interims ("Checking ..." then the bullets). The
+  // completion took the last bubble's id but joined BOTH texts, so the first showed twice.
+  const r34 = {
+    first: { messageId: 'grok_659s2844', text: 'Checking current Even Realities R1 ring pricing now.' },
+    second: { messageId: 'grok_659s2845', text: '- **Standard retail:** **`$249`** direct\n- **Sale:** none found' }
+  }
+
+  it('completion carries only bubbles not already posted as their own interim (plus the last one)', async () => {
+    const { d, events, exec } = setup()
+    exec.dispatch(cmd())
+    await until(() => d.requests.some((r) => r.op === 'watchUntilReply'))
+    d.emit(stream(r34.first.text, { messageId: r34.first.messageId }))
+    d.emit(stream(r34.second.text, { messageId: r34.second.messageId }))
+    expect(events.filter((e) => e.type === 'interim').map((e) => e.messageId)).toEqual([r34.first.messageId, r34.second.messageId])
+    d.resolve(ok({ terminalIdle: true, messages: [r34.first, r34.second] }))
+    await until(() => terminal(events).length === 1)
+    expect(terminal(events)[0]).toMatchObject({ type: 'completed', messageId: r34.second.messageId, text: r34.second.text })
+    // Every bubble text appears exactly once across what the room shows (interims upgraded by id).
+    const shown = new Map<string, string>()
+    for (const e of events) if ((e.type === 'interim' || e.type === 'completed') && e.messageId) shown.set(e.messageId, e.text ?? '')
+    const joined = [...shown.values()].join('\n')
+    expect(joined.split(r34.first.text)).toHaveLength(2)
+    expect(joined.split(r34.second.text)).toHaveLength(2)
+  })
+
+  it('a bubble never posted as an interim still reaches the room in the completion', async () => {
+    const { d, events, exec } = setup()
+    exec.dispatch(cmd())
+    await until(() => d.requests.some((r) => r.op === 'watchUntilReply'))
+    d.emit(stream(r34.first.text, { messageId: r34.first.messageId }))
+    d.resolve(ok({ terminalIdle: true, messages: [r34.first, { messageId: 'grok_mid', text: 'middle' }, r34.second] }))
+    await until(() => terminal(events).length === 1)
+    expect(terminal(events)[0]).toMatchObject({ type: 'completed', messageId: r34.second.messageId, text: `middle\n\n${r34.second.text}` })
+  })
+
+  it('a posted bubble whose final text changed is upgraded in place, not repeated in the completion', async () => {
+    const { d, events, exec } = setup()
+    exec.dispatch(cmd())
+    await until(() => d.requests.some((r) => r.op === 'watchUntilReply'))
+    d.emit(stream('Checking', { messageId: r34.first.messageId }))
+    d.resolve(ok({ terminalIdle: true, messages: [r34.first, r34.second] }))
+    await until(() => terminal(events).length === 1)
+    const interims = events.filter((e) => e.type === 'interim' && e.messageId === r34.first.messageId)
+    expect(interims.at(-1)).toMatchObject({ text: r34.first.text })
+    expect(terminal(events)[0]).toMatchObject({ text: r34.second.text })
   })
 })

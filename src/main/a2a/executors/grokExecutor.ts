@@ -245,14 +245,28 @@ export class MainGrokTeamExecutor {
       if (hasInFlightTools(tools)) return fail('Grok reported idle with unfinished tools')
       const finals = all.filter(hasContent)
       if (!finals.length) return fail('Grok finished without a result', 'no_output')
-      const text = finals.map((b) => b.text.trim()).filter(Boolean).join('\n\n')
+      // The completion takes over the last bubble's id, upgrading that interim in place.
+      // Bubbles already posted as their own interims stay in the room (live round 34 showed
+      // the first bubble twice), so the completion carries only what the room has not shown.
+      // A posted bubble whose final text changed is upgraded in place by its own id first.
+      const lastId = messageId(finals[finals.length - 1]!.messageId)
+      for (const b of finals) {
+        const id = messageId(b.messageId)
+        const t = b.text.trim()
+        if (id === lastId || !emitted.has(id) || !t || emitted.get(id) === t) continue
+        emitted.set(id, t)
+        this.sink.adapterEvent({ type: 'interim', ...base, botName: cmd.member.name, text: t, messageId: id, lifecycle: 'interim', ...(sessionId ? { sessionId } : {}) })
+      }
+      const text = finals
+        .filter((b) => messageId(b.messageId) === lastId || !emitted.has(messageId(b.messageId)))
+        .map((b) => b.text.trim()).filter(Boolean).join('\n\n')
       const widgets = finals.flatMap((b) => b.widgets ?? [])
       const media = finals.flatMap((b) => b.media ?? [])
       const richWidgets = finals.flatMap((b) => b.richWidgets ?? [])
       release()
       this.sink.adapterEvent({
         type: 'completed', ...base, botName: cmd.member.name, lifecycle: 'completed',
-        messageId: messageId(finals[finals.length - 1]!.messageId), text,
+        messageId: lastId, text,
         ...(sessionId ? { sessionId } : {}),
         ...(widgets.length ? { widgets } : {}),
         ...(media.length ? { media } : {}),
