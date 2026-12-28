@@ -1,3 +1,4 @@
+import { traceHark } from '../../hark/harkWatchTrace'
 import type { MuseMediaPartView, MuseRichWidgetView, MuseToolCallView } from '@shared/ipc'
 import type { A2aTaskStateJson, BotArkStatusSignal } from '@shared/a2aTypes'
 import type { TeamAdapterCallbackEvent, TeamCancelTurnCommand, TeamExecuteTurnCommand, TeamMemberInfo } from '@shared/teamEngine'
@@ -196,6 +197,7 @@ export class MainHarkTeamExecutor {
 
     const applyUpdate = (u: HarkTurnUpdate): void => {
       if (coord.isClosed) return
+      traceHark({ ev: 'attempt_update', attemptId: cmd.attemptId, messageId: u.messageId, done: u.done, textLen: u.text.length, tools: u.tools?.map((t) => t.status) ?? null })
       let b = bubbles.get(u.messageId)
       if (!b) {
         b = { text: '', closed: false }
@@ -260,6 +262,7 @@ export class MainHarkTeamExecutor {
         if (signal.aborted) return
         coord.observe({ kind: 'activity', code: 'sending', busy: true })
         const sent = await this.driver.send(cmd.member.accountId, sessionId, prompt)
+        traceHark({ ev: 'attempt_sent', attemptId: cmd.attemptId, sessionId, responseMessageId: sent.responseMessageId ?? null })
         while (!coord.isClosed && !signal.aborted) {
           const res = await this.driver.watch(cmd.member.accountId, sessionId, {
             ...(sent.responseMessageId ? { responseMessageId: sent.responseMessageId } : {}),
@@ -267,6 +270,7 @@ export class MainHarkTeamExecutor {
             signal,
             onUpdate: applyUpdate
           })
+          traceHark({ ev: 'attempt_watch_result', attemptId: cmd.attemptId, outcome: res.outcome, final: res.final?.messageId ?? null, closed: coord.isClosed })
           if (coord.isClosed || signal.aborted) break
           if (res.outcome === 'failed' || res.outcome === 'cancelled') {
             coord.observe({ kind: 'platform_error', code: `hark_${res.outcome}`, message: res.error ?? res.outcome, retryable: true })

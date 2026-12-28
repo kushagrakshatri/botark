@@ -19,6 +19,7 @@ import { guessMediaMimeFromName, inferMediaMime } from '../mediaMime'
 import { SseParser } from '../sseParser'
 import { partitionForAccount } from '../webContentsViewManager'
 import { HarkWatchRegistry } from './watchRegistry'
+import { harkTraceEnabled, traceHark } from './harkWatchTrace'
 
 export const HARK_ORIGIN = 'https://app.hark.com'
 export const HARK_API_BASE = `${HARK_ORIGIN}/api`
@@ -2005,6 +2006,8 @@ export async function watchHarkConversationSync(
   const result: { outcome?: HarkReplyOutcome; reply: HarkChatMessage | null; error?: string } = { reply: null }
 
   const watchToken = activeHarkWatches.add(accountId, () => ac.abort(), targetId, conversationId)
+  traceHark({ ev: 'watch_start', watch: watchToken, conversationId, target: targetId ?? null, hasAfterIds })
+  let lastTraceSig = ''
 
   // --- Tool-turn completion gate -------------------------------------------------------
   // A Hark turn that used tools is NOT complete when its last tool reaches `completed`:
@@ -2138,6 +2141,18 @@ export async function watchHarkConversationSync(
 
   function evaluate(): void {
     if (signal.aborted) return
+    if (harkTraceEnabled()) {
+      const tail = syncState.order.slice(-12).map((id) => {
+        const m = syncState.messages.get(id)
+        return m ? [id.slice(0, 8), m.role, m.jobStatus ?? null, m.isStreaming ?? null, m.content.length, m.toolCalls?.map((t) => t.status) ?? null] : [id.slice(0, 8), null]
+      })
+      const claimedIds = [...activeHarkWatches.claimedByOthers(accountId, watchToken)].map((id) => id.slice(0, 8))
+      const sig = JSON.stringify([targetId, tail, claimedIds, Boolean(syncState.narration), Boolean(syncState.activeActivity), [...afterIds].map((id) => id.slice(0, 8))])
+      if (sig !== lastTraceSig) {
+        lastTraceSig = sig
+        traceHark({ ev: 'evaluate', watch: watchToken, target: targetId ?? null, targetPresent: targetId !== undefined && syncState.messages.has(targetId), tail, claimed: claimedIds, after: [...afterIds].map((id) => id.slice(0, 8)), narration: Boolean(syncState.narration), activity: Boolean(syncState.activeActivity), usingPoll })
+      }
+    }
     if (targetId === undefined) {
       const claimed = activeHarkWatches.claimedByOthers(accountId, watchToken)
       const id = syncState.order.findLast((id) => {
@@ -2378,6 +2393,7 @@ export async function watchHarkConversationSync(
     clearSettle()
     ac.abort()
     if (result.reply) activeHarkWatches.markTaken(accountId, result.reply.id)
+    traceHark({ ev: 'watch_end', watch: watchToken, outcome: result.outcome ?? (timeout.signal.aborted ? 'timed-out' : 'cancelled'), reply: result.reply?.id ?? null, target: targetId ?? null })
     activeHarkWatches.remove(accountId, watchToken)
   }
 
