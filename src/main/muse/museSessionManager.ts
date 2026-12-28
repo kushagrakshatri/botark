@@ -1304,7 +1304,8 @@ export class MuseSessionManager {
       this.emit({
         type: 'stream', accountId, conversationId, sendId: turn.id, sessionId: turn.sessionId, messageId,
         text: update.text, done: update.done, widgets: this.mapStreamWidgets(update.widgets),
-        richWidgets: update.richWidgets, tools: update.tools, media: update.media
+        richWidgets: update.richWidgets, tools: update.tools, media: update.media,
+        ...(update.presentationOnly ? { presentationOnly: true } : {})
       })
     }, { deadline: signal, settleMs: 1500 })
     return { ...result.ack, session_id: result.sessionId, text: result.text, assistant_message_id: lastId }

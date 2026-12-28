@@ -37,6 +37,7 @@ import {
   museEventSessionId,
   parseAgentStatus,
   parseMediaParts,
+  parseMuseTimestampMs,
   parseOptionWidgets,
   parseRichWidgets,
   parseTaskStatus,
@@ -229,6 +230,12 @@ export interface ChatStreamUpdate {
   richWidgets?: MuseRichWidget[]
   tools?: MuseToolCall[]
   media?: MuseMediaPart[]
+  /**
+   * The bubble is presentation only: it came solely from presentation events (a browser-task
+   * card), never streamed text, never got message_done / message.assistant, and is not an
+   * assistant row in chat.history. Its text is a card label, not part of the reply.
+   */
+  presentationOnly?: boolean
 }
 
 export interface ChatStreamResult {
@@ -293,6 +300,13 @@ export function buildChatStreamItems(text: string, extra?: MuseChatItem[]): Muse
  * Does **not** end ~4s after the first `message_done` — long jobs emit a second
  * (or Nth) bubble with a new `message_id` after tools finish.
  */
+/** The session event that created a card (`chat_event_seq`), or 0 when absent. */
+function chatEventOriginSeq(p: Record<string, unknown>): number {
+  const v = p['chat_event_seq']
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : NaN
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
 export async function streamChat(
   gw: MuseNativeGateway,
   channel: MuseChatChannel,
@@ -333,6 +347,11 @@ export async function streamChat(
   const richWidgetSequences = new Map<string, number>()
   let sessionId = input.sessionId ?? ''
   let ackUserMessageId = ''
+  /**
+   * Session event seq of this turn's own user message. Card updates carry chat_event_seq, the
+   * event that created the card; one created before this message belongs to an earlier turn.
+   */
+  let userChatSeq = 0
   const turnStartedAtMs = Date.now()
   let started = false
   let sending = false
@@ -391,6 +410,14 @@ export async function streamChat(
    * Dec 28), so they cannot hold an idle, unblocked turn open.
    */
   const streamedIds = new Set<string>()
+  /**
+   * Bubbles Muse delivered live as assistant messages (message_done / message.assistant). A
+   * chat.history row is not evidence: history returns card presentations as completed
+   * assistant rows (live round 31, Dec 28).
+   */
+  const replyIds = new Set<string>()
+  /** Bubbles that received delta.presentation (browser-task cards). */
+  const presentedIds = new Set<string>()
   const turnBubblesDone = (): boolean =>
     input.requireAuthoritativeIdle
       ? started && doneIds.size > 0 && order.every((id) => doneIds.has(id) || !streamedIds.has(id))
@@ -527,7 +554,8 @@ export async function streamChat(
       widgets: widgets.get(id),
       richWidgets: richWidgets.get(id),
       tools: tools.get(id),
-      media: media.get(id)
+      media: media.get(id),
+      ...(presentedIds.has(id) && !streamedIds.has(id) && !replyIds.has(id) ? { presentationOnly: true } : {})
     })
   }
 
@@ -618,6 +646,7 @@ export async function streamChat(
   const completeBubble = (id: string, p: Record<string, unknown>, seq: number): void => {
     if (!id) return
     ensureBubble(id)
+    replyIds.add(id)
     const status = p['status']
     if (input.requireAuthoritativeIdle && (status === 'failed' || status === 'error' || status === 'cancelled' || status === 'interrupted')) {
       fail(new Error('Muse assistant message ended with status ' + status))
@@ -667,8 +696,14 @@ export async function streamChat(
       traceHark({
         ev: 'muse_event', name: e.name, seq: e.seq, scoped, started,
         id: short(assistantMessageId(p)), parent: short(chatParentMessageId(p)), ack: short(ackUserMessageId),
-        mine: mine(p), task: ts, status: typeof p['status'] === 'string' ? p['status'] : null,
+        mine: mine(p), origin: chatEventOriginSeq(p) || null, userSeq: userChatSeq || null, task: ts, status: typeof p['status'] === 'string' ? p['status'] : null,
         activity: e.name === 'agent.status' ? parseAgentStatus(p) : null,
+        ...(/presentation|message_done|message_start/.test(e.name) ? {
+          keys: Object.keys(p).slice(0, 40), sess: short(museEventSessionId(p)), ts: parseMuseTimestampMs(p) || null,
+          shape: Object.fromEntries(Object.entries(p).slice(0, 40).map(([k, v]) => [k, v && typeof v === 'object'
+            ? (Array.isArray(v) ? { __len: v.length, first: v[0] && typeof v[0] === 'object' ? Object.keys(v[0]).slice(0, 20) : typeof v[0] } : Object.keys(v).slice(0, 20))
+            : (k.endsWith('_id') || k === 'id' ? short(v) : typeof v === 'string' ? `str:${v.length}` : v)]))
+        } : {}),
         state: { order: order.length, done: doneIds.size, activeTasks: [...activeTasks.entries()].map(([k, v]) => [String(k).slice(-12), v]), lastActivity, lastSubagents, runningTools: hasRunningTools(), grace: Boolean(graceTimer), settle: Boolean(settleTimer) }
       })
     }
@@ -701,12 +736,18 @@ export async function streamChat(
           pendingWidgetSeq = 0
         }
       }
+      if (ownsUserMessage(p) && e.seq > 0) userChatSeq = e.seq
       if (ownsUserMessage(p) && !sessionId) {
         sessionId = museEventSessionId(p)
         if (sessionId) input.onSessionId?.(sessionId)
       }
       return
     }
+    // Muse re-sends cards from earlier turns at turn start (live rounds 31/33/36: same card ids,
+    // chat_event_seq older than this turn's user message). They are not this turn's output.
+    const originSeq = chatEventOriginSeq(p)
+    if (!accountStatusEvent && userChatSeq && originSeq && originSeq < userChatSeq &&
+      !(ackUserMessageId && parentId === ackUserMessageId)) return
     if (turnStatusEvent && !scoped && ackUserMessageId && parentId && parentId !== ackUserMessageId) return
     if (!accountStatusEvent && !scoped && parentId && parentId !== ackUserMessageId && !texts.has(id)) return
     if (!scoped && !accountStatusEvent && !sessionId && (!parentId || parentId !== ackUserMessageId)) return
@@ -823,6 +864,7 @@ export async function streamChat(
       case 'delta.presentation': {
         if (!started) break
         const targetId = id || order[order.length - 1] || ''
+        if (targetId) presentedIds.add(targetId)
         updateWidgets(targetId)
         if (targetId) {
           ensureBubble(targetId)
