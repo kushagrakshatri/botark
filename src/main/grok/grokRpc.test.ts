@@ -609,3 +609,62 @@ it('waits past a 253-char AT&T unlock progress ack until the real Grok result ar
     vi.useRealTimers()
   }
 })
+
+it('keeps a conductor team-turn progress ack interim while Grok still runs, then completes once on agent idle', async () => {
+  vi.useFakeTimers()
+  const controller = new AbortController()
+  let pushFrame!: (frame: Record<string, unknown>) => void
+  const queue: Array<Record<string, unknown>> = []
+  let wake: (() => void) | undefined
+  const watchTranscripts = async function* (_params: unknown, signal: AbortSignal) {
+    pushFrame = (frame) => {
+      queue.push(frame)
+      wake?.()
+      wake = undefined
+    }
+    const onAbort = () => {
+      wake?.()
+      wake = undefined
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      while (!signal.aborted) {
+        if (queue.length > 0) {
+          yield queue.shift()!
+          continue
+        }
+        await new Promise<void>((resolve) => { wake = resolve })
+      }
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  const delivered = vi.fn()
+  const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+    ...scope, conversationId: 'team-turn-att_fixture', afterMessageId: 'nonce', timeoutMs: 900_000, signal: controller.signal
+  }).then(delivered, () => undefined)
+
+  try {
+    await vi.waitFor(() => expect(pushFrame).toBeTypeOf('function'))
+    // Regression from room_my5hl8if2p44eko seq 15: this ack was recorded as PeerCompleted ~14s in.
+    pushFrame({ agent_state: { ...wireScope, is_running: true } })
+    pushFrame(rows([user, reply('ack', '9', { content: 'Checking the latest BotArk build commits and PRs now.' })]))
+    for (let beat = 0; beat < 12; beat++) {
+      await vi.advanceTimersByTimeAsync(10_000)
+      pushFrame({ agent_state: { ...wireScope, is_running: true } })
+    }
+    expect(delivered).not.toHaveBeenCalled()
+
+    pushFrame(rows([reply('answer', '10', { content: 'Build is e23c5af; branch is local only.' })]))
+    pushFrame({ agent_state: { ...wireScope, is_running: false } })
+    await vi.advanceTimersByTimeAsync(2_500)
+    expect(delivered).toHaveBeenCalledTimes(1)
+    const result = delivered.mock.calls[0]![0] as { messages?: Array<{ messageId: string }> }
+    expect(result.messages?.map((m) => m.messageId)).toContain('grok_answer')
+  } finally {
+    controller.abort()
+    await pending
+    vi.useRealTimers()
+  }
+})

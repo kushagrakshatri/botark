@@ -25,6 +25,8 @@ import {
   type Unsubscribe
 } from '../types'
 
+const isEphemeralTurnConversation = (id: string): boolean => id.startsWith('room-turn-') || id.startsWith('team-turn-')
+
 function mapAgent(raw: Record<string, unknown>): GrokAgentSummary {
   return {
     id: String(raw['agentId'] ?? raw['agent_id'] ?? raw['legacyAgentId'] ?? raw['id'] ?? ''),
@@ -587,7 +589,7 @@ export class GrokBotAdapter implements PlatformAdapter {
   }
 
   bindConversationAgent(conversationId: string, agentId: string, accountId?: string): void {
-    if (conversationId.startsWith('room-turn-')) return
+    if (isEphemeralTurnConversation(conversationId)) return
     this.getConvAgentMap(accountId || '*').set(conversationId, agentId)
     if (accountId && getGrokAuth(accountId)?.signedIn) {
       void this.syncWatchTargets(accountId)
@@ -626,7 +628,7 @@ export class GrokBotAdapter implements PlatformAdapter {
       message.agentId ?? this.getBoundAgentId(message.accountId, message.conversationId) ?? agents[0]?.id
     if (!agentId) throw new AdapterError('unknown-account', 'No Grok Bot agents on this account.')
 
-    if (!message.conversationId.startsWith('room-turn-')) {
+    if (!isEphemeralTurnConversation(message.conversationId)) {
       this.getConvAgentMap(message.accountId).set(message.conversationId, agentId)
       void this.syncWatchTargets(message.accountId)
     }
@@ -656,7 +658,7 @@ export class GrokBotAdapter implements PlatformAdapter {
     const sentAtMs = Date.now()
     try {
       let afterSeq: string | undefined
-      if (!message.conversationId.startsWith('room-turn-')) {
+      if (!isEphemeralTurnConversation(message.conversationId)) {
         try {
           const watchState = await invokeGrokRpc({
             op: 'ensureWatch', accountId: message.accountId, timeZone,

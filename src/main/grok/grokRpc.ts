@@ -143,6 +143,10 @@ const ROOM_PROGRESS_OPENING_RE = new RegExp(
 const ROOM_PROGRESS_ZH_RE =
   /(?:我(?:先|来|会|将|这就|正在)|让我)[^。！？\n]{0,24}(?:查|搜|检索|整理|生成|制作|准备|撰写|导出|汇总)|稍(?:等|候)/
 
+export function isGrokRoomTurnConversation(conversationId: string | undefined): boolean {
+  return conversationId?.startsWith('room-turn-') === true || conversationId?.startsWith('team-turn-') === true
+}
+
 export function isRoomProgressReply(bubble: GrokReplyBubble): boolean {
   const text = bubble.text.trim()
   if (!text || text.length > ROOM_PROGRESS_MAX_CHARS || bubble.media?.length || bubble.widgets?.length || bubble.richWidgets?.length) return false
@@ -174,7 +178,11 @@ export async function watchUntilReply(
   const credentialSignal = activeGrokCredentialSignal(args.accountId)
   const signal = AbortSignal.any([ac.signal, credentialSignal, ...(args.signal ? [args.signal] : [])])
   const { accountId, agentId, sessionId } = args
-  const isRoomTurn = args.conversationId?.startsWith('room-turn-') === true
+  const isRoomTurn = isGrokRoomTurnConversation(args.conversationId)
+  // Conductor (team-turn-*) attempts finish only on Grok's terminal signal: agent idle,
+  // no running tools/subagents. Never settle on a timer while the agent still runs, so a
+  // progress ack ("Checking ... now") stays interim. Engine idle timeouts own liveness.
+  const isTeamTurn = args.conversationId?.startsWith('team-turn-') === true
   const watchHandle = getGrokAccountWatch(accountId)
   const streamsInBackground = watchHandle?.watchesSession(agentId, sessionId) ?? false
   const revisions = new GrokEntryRevisions()
@@ -211,6 +219,7 @@ export async function watchUntilReply(
     clearTimeout(settleTimer)
     settleTimer = undefined
     if (hasRunningTools() || hasRunningSubagents) return
+    if (isTeamTurn && isAgentRunning) return
     if (isRoomTurn && bubbles.size && [...bubbles.values()].every(({ bubble }) => isRoomProgressReply(bubble))) {
       roomProgressUntil ??= Date.now() + GROK_ROOM_PROGRESS_GRACE_MS
       ms = Math.max(0, roomProgressUntil - Date.now())
@@ -431,6 +440,9 @@ export async function watchUntilReply(
       }
       const hasCompletedBubble = [...bubbles.values()].some(({ entry }) => !entry.isStreaming)
       if (hasRunningTools() || hasRunningSubagents) {
+        clearTimeout(settleTimer)
+        settleTimer = undefined
+      } else if (isAgentRunning && isTeamTurn) {
         clearTimeout(settleTimer)
         settleTimer = undefined
       } else if (isAgentRunning) {
