@@ -1160,6 +1160,12 @@ export async function streamChat(
     if (isMuseStop(signal)) throw new DOMException('Muse turn stopped', 'AbortError')
     throw error
   } finally {
+    // A team turn that ends (done, failed or stopped) closes its activity. Otherwise the last
+    // activity listeners saw can be busy (live round 48: Stop mid-command), and the renderer's
+    // Muse adapter stayed "working", so rooms called Muse offline or unavailable afterwards.
+    if (input.requireAuthoritativeIdle && dispatched) {
+      try { input.onActivity?.({ code: 'turn_ended', text: null, busy: false }) } catch { /* listener */ }
+    }
     cleanup.abort()
     signal.removeEventListener('abort', onAbort)
     ownDeadline?.dispose()

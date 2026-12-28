@@ -1585,3 +1585,32 @@ describe('Muse image turn settles when the closed reply lands after idle (matrix
     }
   })
 })
+
+describe('Muse team turn that ends leaves no busy activity behind (matrix live round 48)', () => {
+  // r48: the user pressed Stop while Muse ran a long command. The last activity the renderer saw
+  // was busy, so its Muse adapter stayed "working" and team rooms reported Muse "offline or
+  // unavailable" afterwards. Ending a team turn (stop, failure or completion) must close it.
+  it('reports busy:false once a stopped team turn ends', async () => {
+    const fake = new FakeGateway()
+    const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+    const accepted = deferred<void>()
+    const ctrl = new AbortController()
+    const activity: Array<{ code: string; busy: boolean }> = []
+    const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+      text: 'sleep 90', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve(),
+      requireAuthoritativeIdle: true, onActivity: (a) => activity.push({ code: a.code, busy: a.busy })
+    }, () => undefined, { signal: ctrl.signal, settleMs: 20, timeoutMs: 5_000 })
+    turn.catch(() => undefined)
+    try {
+      await accepted.promise
+      fake.pushChatEvent('message.user', { session_id: 'sess_1', message_id: 'usr_1' }, 2183)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'working' }, 2275)
+      expect(activity.at(-1)).toMatchObject({ busy: true })
+      ctrl.abort()
+      await expect(turn).rejects.toMatchObject({ name: 'AbortError' })
+      expect(activity.at(-1)).toMatchObject({ busy: false })
+    } finally {
+      channel.stop()
+    }
+  })
+})
