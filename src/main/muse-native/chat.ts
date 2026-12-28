@@ -16,6 +16,7 @@
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
+import { harkTraceEnabled, traceHark } from '../hark/harkWatchTrace'
 import {
   applyMuseTextReplace,
   assistantMessageId,
@@ -344,6 +345,8 @@ export async function streamChat(
     fail = b
   })
   void finished.catch(() => undefined)
+  void finished.then(() => traceHark({ ev: 'muse_settled', order: order.length, done: doneIds.size }), (err) => traceHark({ ev: 'muse_failed', error: String(err) }))
+  signal.addEventListener('abort', () => traceHark({ ev: 'muse_deadline', reason: String(signal.reason), order: order.length, done: doneIds.size, activeTasks: [...activeTasks.entries()].map(([k, v]) => [String(k).slice(-12), v]), lastActivity, lastSubagents, runningTools: hasRunningTools() }), { once: true })
   let settleTimer: ReturnType<typeof setTimeout> | null = null
   let graceTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -629,6 +632,17 @@ export async function streamChat(
   const onEvent = (e: MuseChatEvent, scoped = false): void => {
     if (working.aborted || !sending) return
     const p = e.payload
+    if (harkTraceEnabled()) {
+      const short = (v: unknown) => (typeof v === 'string' ? v.slice(-12) : v ?? null)
+      const ts = e.name === 'task.status' || /^(?:subagent|approval)[.:_]/i.test(e.name) ? parseTaskStatus(e.name, p) : null
+      traceHark({
+        ev: 'muse_event', name: e.name, seq: e.seq, scoped, started,
+        id: short(assistantMessageId(p)), parent: short(chatParentMessageId(p)), ack: short(ackUserMessageId),
+        mine: mine(p), task: ts, status: typeof p['status'] === 'string' ? p['status'] : null,
+        activity: e.name === 'agent.status' ? parseAgentStatus(p) : null,
+        state: { order: order.length, done: doneIds.size, activeTasks: [...activeTasks.entries()].map(([k, v]) => [String(k).slice(-12), v]), lastActivity, lastSubagents, runningTools: hasRunningTools(), grace: Boolean(graceTimer), settle: Boolean(settleTimer) }
+      })
+    }
     const toolEvent = isMuseToolEvent(e.name)
     const remoteEvent = REMOTE_EVENT.test(e.name)
     const turnStatusEvent = e.name === 'task.status' || /^(?:subagent|approval)[.:_]/i.test(e.name)
@@ -685,7 +699,20 @@ export async function streamChat(
       if (update) {
         if (update.active) activeTasks.set(update.id, update.kind)
         else activeTasks.delete(update.id)
-        armSettleIfIdle()
+        // Muse can report idle before its last task's terminal status arrives. When the agent
+        // is already idle, a task finishing must take the same path an idle agent.status does
+        // (salvage card-only bubbles via history, or fast-settle); otherwise nothing else
+        // arrives and the turn waits for the 10-minute hard timeout.
+        if (lastActivity && isMuseIdleActivity(lastActivity) && lastSubagents === 0 && started && (doneIds.size > 0 || order.length > 0)) {
+          if (!allBubblesDone() && hasUnfinishedNonEmptyBubble()) {
+            clearSettle()
+            if (!graceTimer) armUnfinishedIdleGrace()
+          } else {
+            armSettleIfIdle(true)
+          }
+        } else {
+          armSettleIfIdle()
+        }
       }
       return
     }
