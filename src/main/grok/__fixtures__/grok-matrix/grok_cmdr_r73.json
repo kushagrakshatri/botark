@@ -1,0 +1,104 @@
+{
+ "case": "grok_cmdr_r73",
+ "watches": [
+  {
+   "attemptId": "att_my7wrhli3xn1gjt3",
+   "anchorReq": "fc6dbcdf",
+   "events": [
+    {
+     "at": 1,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 2,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 1429,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 1941,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 4810,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 5628,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 18346,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 31272,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 53454,
+     "row": {
+      "id": "666s2861",
+      "req": "fc6dbcdf",
+      "role": "assistant",
+      "seq": "2861",
+      "streaming": false,
+      "textLen": 9,
+      "media": 0
+     }
+    },
+    {
+     "at": 53659,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 53820,
+     "live": {
+      "turnId": "fc6dbcdf",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 54009,
+     "live": {
+      "turnId": "fc6dbcdf",
+      "outcome": "success"
+     }
+    }
+   ],
+   "expect": {
+    "terminalIdle": true,
+    "messageIds": [
+     "666s2861"
+    ]
+   }
+  }
+ ]
+}

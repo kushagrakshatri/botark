@@ -1,0 +1,269 @@
+{
+ "case": "grok_subagents_r76",
+ "watches": [
+  {
+   "attemptId": "att_my7wybok57lqehmq",
+   "anchorReq": "5fd0bc2d",
+   "events": [
+    {
+     "at": 5,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 33,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 1091,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 1796,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 4008,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 7130,
+     "row": {
+      "id": "669s2866",
+      "req": "5fd0bc2d",
+      "role": "assistant",
+      "seq": "2866",
+      "streaming": false,
+      "textLen": 36,
+      "media": 0
+     }
+    },
+    {
+     "at": 7345,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 8274,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 11455,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 11831,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 12479,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 13091,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 15603,
+     "live": {
+      "subagents": true,
+      "activity": "tool",
+      "turnId": "5fd0bc2d",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 15782,
+     "live": {
+      "activity": "tool",
+      "turnId": "5fd0bc2d",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 17088,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 17671,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 23517,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 24944,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 25688,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 27632,
+     "row": {
+      "id": "669s2867",
+      "req": "7d111d33",
+      "role": "assistant",
+      "seq": "2867",
+      "streaming": false,
+      "textLen": 26,
+      "media": 0
+     }
+    },
+    {
+     "at": 27847,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 27885,
+     "live": {
+      "turnId": "7d111d33",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 28104,
+     "live": {
+      "turnId": "7d111d33",
+      "outcome": "success"
+     }
+    }
+   ],
+   "expect": {
+    "terminalIdle": true,
+    "messageIds": [
+     "669s2866",
+     "669s2867"
+    ],
+    "note": "live r76 completed with only the progress bubble (bug); fixed watch must include the subagent continuation answer"
+   }
+  },
+  {
+   "attemptId": "att_my7wz1pe5twfxcs1",
+   "anchorReq": "0586b9cd",
+   "events": [
+    {
+     "at": 0,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 1,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 1395,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 2088,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 4866,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 4891,
+     "row": {
+      "id": "670s2869",
+      "req": "0586b9cd",
+      "role": "assistant",
+      "seq": "2869",
+      "streaming": false,
+      "textLen": 22,
+      "media": 0
+     }
+    },
+    {
+     "at": 5095,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 5643,
+     "live": {
+      "turnId": "0586b9cd",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 7363,
+     "live": {
+      "turnId": "0586b9cd",
+      "outcome": "success"
+     }
+    }
+   ],
+   "expect": {
+    "terminalIdle": true,
+    "messageIds": [
+     "670s2869"
+    ]
+   }
+  }
+ ]
+}
