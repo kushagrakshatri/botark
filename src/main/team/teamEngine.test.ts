@@ -1022,3 +1022,26 @@ describe('PR #5 review fixes: structural claims, guards, BOARD_STATE, preemption
     engine.dispose()
   })
 })
+
+describe('Conductor sees attachments on agent replies (matrix live round 40)', () => {
+  // r40: Muse's completion had no text and one image. The conductor saw an empty transcript
+  // entry, decided "Your last reply was empty and included no image artifact" and re-dispatched.
+  it('marks an agent reply that carries media/cards so an empty-text image reply is not read as empty', () => {
+    const state = createInitialTeamRoomState('room_x')
+    state.members = ROSTER
+    state.messages.push({
+      id: 'm1', author: 'Muse', authorBotId: 'muse', text: '', createdAt: 1000, lifecycle: 'completed',
+      media: [{ kind: 'image', path: 'workspace/imagine_media/blue.webp', name: 'Blue square', mimeType: 'image/webp' }],
+      richWidgets: [{ kind: 'card' }, { kind: 'card' }]
+    })
+    state.messages.push({ id: 'm2', author: 'Grok', authorBotId: 'grok', text: 'plain', createdAt: 1001 })
+    const prompt = buildConductorUserPrompt({
+      state,
+      triggerEvent: { type: 'UserMessage', eventId: 'e1', roomId: 'room_x', seq: 1, at: 1000, messageId: 'm0', author: 'User', text: 'go' },
+      now: 2000
+    })
+    const entry = (idx: number) => prompt.split('<transcript_entry').find((s) => s.startsWith(` idx="${idx}"`)) ?? ''
+    expect(entry(0)).toContain('attachments="image:1 cards:2"')
+    expect(entry(1)).not.toContain('attachments=')
+  })
+})

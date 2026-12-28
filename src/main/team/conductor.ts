@@ -3,6 +3,7 @@ import type {
   ConductorOutput,
   TeamEvent,
   TeamMemberInfo,
+  TeamRoomMessage,
   TeamRoomState
 } from '@shared/teamEngine'
 import { getActiveLeases, getInFlightItems } from './reducer'
@@ -57,9 +58,26 @@ export function buildConductorSystemInstruction(members: readonly TeamMemberInfo
     '- "new_task": a user message starts a separate unrelated goal (or starts a task in an idle room).',
     '- "ask_user": a decision, approval, or choice that only the user can make, or progress is blocked/ambiguous.',
     '- "ignore": no action needed.',
+    'A transcript entry\'s attachments attribute (engine-generated, e.g. attachments="image:1 cards:2") lists the images, files and cards that reply delivered to the room. A reply with attachments but empty text is not empty: the attachments are its output.',
     'When assigning exclusive external work (e.g. a PR, branch, deploy, carrier unlock, or account action), include a normalized claim key in "claims": {botId: "resource-key"} so the engine enforces an atomic lease. Never dispatch two agents with the same claim key or onto a key already listed in BOARD_STATE.activeLeases.',
     'Return ONLY a single JSON object matching {"action": ..., "to": [botIds], "asks": {botId: instruction}, "claims": {botId: claimKey}, "flag": "short reason"}.'
   ].join('\n')
+}
+
+/**
+ * Engine-generated summary of what a reply delivered besides text (live round 40: an image-only
+ * reply read as empty and the conductor re-dispatched). Counts only; kinds are sanitized.
+ */
+function attachmentsAttr(m: TeamRoomMessage): string {
+  const counts = new Map<string, number>()
+  for (const part of m.media ?? []) {
+    const raw = part && typeof part === 'object' ? (part as { kind?: unknown }).kind : undefined
+    const kind = typeof raw === 'string' && /^[a-z_]{1,16}$/.test(raw) ? raw : 'file'
+    counts.set(kind, (counts.get(kind) ?? 0) + 1)
+  }
+  if (m.richWidgets?.length) counts.set('cards', m.richWidgets.length)
+  if (m.widgets?.length) counts.set('options', m.widgets.length)
+  return [...counts].map(([k, n]) => `${k}:${n}`).join(' ')
 }
 
 export function buildConductorUserPrompt(input: ConductorInput): string {
@@ -175,8 +193,10 @@ export function buildConductorUserPrompt(input: ConductorInput): string {
       const role = m.notice ? 'system_notice' : m.authorBotId ? 'agent' : 'user'
       const botAttr = m.authorBotId ? ` bot_id="${m.authorBotId}"` : ''
       const lifecycleAttr = m.lifecycle ? ` lifecycle="${m.lifecycle}"` : ''
+      const attachments = m.authorBotId ? attachmentsAttr(m) : ''
+      const attachAttr = attachments ? ` attachments="${attachments}"` : ''
       const safeText = escapeUntrustedData(m.text.slice(0, 2000))
-      return `<transcript_entry idx="${idx}" role="${role}" author="${escapeUntrustedData(m.author)}"${botAttr}${lifecycleAttr}>\n<![CDATA[\n${safeText}\n]]>\n</transcript_entry>`
+      return `<transcript_entry idx="${idx}" role="${role}" author="${escapeUntrustedData(m.author)}"${botAttr}${lifecycleAttr}${attachAttr}>\n<![CDATA[\n${safeText}\n]]>\n</transcript_entry>`
     })
     .join('\n')
   if (transcriptEntries) {
