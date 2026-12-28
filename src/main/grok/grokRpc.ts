@@ -345,7 +345,7 @@ export async function watchUntilReply(
       const order = entryOrder.get(entry.entryId)
       entryOrder.delete(entry.entryId)
       gtrace('grok_entry', {
-        id: entry.entryId.slice(-8), role: entry.role, streaming: entry.isStreaming, seq: String(entry.updatedSeq ?? ''),
+        id: entry.entryId.slice(-8), req: entry.requestId?.slice(-8) ?? '', anchorReq: anchor?.requestId?.slice(-8) ?? '', role: entry.role, streaming: entry.isStreaming, seq: String(entry.updatedSeq ?? ''),
         reqMatch: anchor?.requestId && entry.requestId ? anchor.requestId === entry.requestId : null,
         follows: anchor ? followsGrokEntry(entry, anchor, order, anchorOrder) : null, hasAnchor: Boolean(anchor), nextPrompt: Boolean(nextPrompt),
         tool: entry.toolCall ? { id: entry.toolCall.id.slice(-8), status: entry.toolCall.status } : null,

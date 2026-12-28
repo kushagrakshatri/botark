@@ -283,6 +283,15 @@ class AccountWatchController implements GrokAccountWatchHandle {
           return Object.fromEntries([...(Array.isArray(v) ? [['__len', v.length] as [string, unknown]] : []), ...Object.entries(o)].slice(0, 24).map(([k2, v2]) => [k2,
             typeof v2 === 'boolean' || typeof v2 === 'number' ? v2 : (k2.toLowerCase().includes('id') && typeof v2 === 'string') ? 'id:' + v2.slice(-6) : Array.isArray(v2) ? 'arr' + v2.length : asObj(v2) ? Object.keys(asObj(v2)!).slice(0, 12) : typeof v2]))
         })()])) : null,
+        live: Array.isArray(payload?.['live']) ? (payload!['live'] as unknown[]).map((row) => {
+          const r = asObj(row) ?? {}
+          const st = asObj(r['lastTurnSettlement']) ?? {}
+          const act = asObj(r['activity']) ?? {}
+          return { session: 'sessionId' in r || 'session_id' in r, running: r['isRunning'] ?? null, composing: r['isComposingMessage'] ?? null,
+            sub: r['hasRunningSubagents'] ?? null, actKind: typeof act['kind'] === 'string' ? String(act['kind']).slice(0, 40) : null,
+            turnId: typeof st['turnId'] === 'string' ? String(st['turnId']).slice(-8) : null, outcome: typeof st['outcome'] === 'string' ? String(st['outcome']).slice(0, 40) : st['outcome'] ?? null,
+            keys: Object.keys(r) }
+        }) : undefined,
         matched: [...this.frameSubscribers].map((sub) => grokFrameMatchesScope(frame, sub.agentId, sub.sessionId))
       })
     }
