@@ -25,7 +25,7 @@ import { asObj, str, type ParsedGrokTranscriptEntry } from './grokTranscriptDeco
 import { traceHark } from '../hark/harkWatchTrace'
 import {
   compareGrokEntries, GrokEntryRevisions, grokCursorRecoveryHint, grokRows, grokSeq, hydrateGrokEntry,
-  isGrokSendAnchor, matchesGrokScope, readGrokTranscriptGap, transcriptEntries
+  grokLiveAgentStates, isGrokSendAnchor, matchesGrokScope, readGrokTranscriptGap, transcriptEntries
 } from './grokTranscriptWatch'
 import {
   ensureGrokAccountWatch,
@@ -212,6 +212,8 @@ export async function watchUntilReply(
   // No initial/default idle: an explicit scoped provider idle must follow the current turn.
   let teamIdle = false
   let terminalIdle = false
+  /** Grok's structured live settlement named this request's turn (lastTurnSettlement.turnId). */
+  let settledAnchor = false
   let hasRunningSubagents = false
   let settleTimer: ReturnType<typeof setTimeout> | undefined
   let roomProgressUntil: number | undefined
@@ -381,7 +383,11 @@ export async function watchUntilReply(
       }
       // New output after the idle assessment needs a new idle signal. Existing
       // bubble revisions can likewise reopen a streaming bubble.
-      if (isTeamTurn && (!bubbles.has(messageId) || entry.isStreaming)) teamIdle = false
+      // A settled turn stays settled: rows can land after the settlement frame (structured
+      // lastTurnSettlement for this request), and a closed late bubble is final output.
+      if (isTeamTurn && (!bubbles.has(messageId) || entry.isStreaming)) {
+        teamIdle = settledAnchor && !entry.isStreaming && !nextPrompt && !hasRunningSubagents && !hasRunningTools()
+      }
       bubbles.set(messageId, { entry, bubble })
       receivedReply = true
       const streamEvent: GrokMainEvent = {
@@ -417,6 +423,7 @@ export async function watchUntilReply(
     hasRunningSubagents = false
     teamIdle = false
     terminalIdle = false
+    settledAnchor = false
     clearTimeout(settleTimer)
     settleTimer = undefined
   }
@@ -454,6 +461,8 @@ export async function watchUntilReply(
   let unsubscribeTap: (() => void) | undefined
   let gapFloor: bigint | undefined
   let reconnectDirect = false
+  const isMyTurn = (turnId: string): boolean => Boolean(turnId) &&
+    [sentId, echoEntryId, anchor?.entryId, anchor?.requestId].includes(turnId)
   const processFrame = async (frame: Record<string, unknown>, tapped: boolean): Promise<boolean> => {
     assertCurrent()
     const tf = asObj(frame['turn_failed'] ?? frame['turnFailed'])
@@ -471,7 +480,49 @@ export async function watchUntilReply(
       finishTap?.()
       return true
     }
-    const state = asObj(frame['agent_state'] ?? frame['agentState'])
+    const liveStates = grokLiveAgentStates(frame)
+      .filter((s) => s.agentId === agentId && (s.sessionId === undefined || s.sessionId === sessionId))
+    for (const live of liveStates) {
+      gtrace('grok_live', {
+        tapped, running: live.running, composing: live.composing, subagents: live.subagents, act: live.activityKind ?? '',
+        settled: live.settlement ? live.settlement.outcome : '', settledMine: live.settlement ? isMyTurn(live.settlement.turnId) : null
+      })
+      isAgentRunning = live.running || live.composing
+      hasRunningSubagents = live.subagents
+      if (live.settlement && isMyTurn(live.settlement.turnId)) {
+        if (live.settlement.outcome !== 'success') {
+          turnFailed = {
+            code: `GROK_TURN_${(live.settlement.outcome || 'unknown').toUpperCase()}`,
+            summary: `Grok ended this turn with outcome ${live.settlement.outcome || 'unknown'}`
+          }
+          finishTap?.()
+          return true
+        }
+        settledAnchor = true
+      }
+      const hasCompletedBubble = [...bubbles.values()].some(({ entry }) => !entry.isStreaming)
+      if (isTeamTurn) {
+        // Only the structured settlement of this request's turn ends a team turn; a bare
+        // not-running row (prior turn, initial snapshot) is not evidence of completion.
+        teamIdle = Boolean(settledAnchor && anchor && !nextPrompt && hasCompletedBubble && !isAgentRunning && !hasRunningSubagents)
+        gtrace('grok_team_idle', { teamIdle })
+      }
+      args.onEvent?.({
+        type: 'activity', accountId, agentId, sessionId: sessionId || undefined,
+        busy: isAgentRunning || hasRunningSubagents || hasRunningTools(),
+        isComposing: live.composing, hasRunningSubagents,
+        activityCode: live.activityKind ?? ''
+      })
+      if (hasRunningTools() || hasRunningSubagents || isAgentRunning) {
+        if (isTeamTurn || hasRunningTools() || hasRunningSubagents) {
+          clearTimeout(settleTimer)
+          settleTimer = undefined
+        }
+      } else if (hasCompletedBubble) {
+        armSettle(1_800)
+      }
+    }
+    const state = liveStates.length ? null : asObj(frame['agent_state'] ?? frame['agentState'])
     if (state && matchesScope(state)) {
       const related = str(state['messageId'] ?? state['message_id'] ?? state['clientNonce'] ?? state['client_nonce'] ?? state['requestId'] ?? state['request_id'])
       if (isTeamTurn && related && ![sentId, echoEntryId, anchor?.entryId, anchor?.requestId].includes(related)) {

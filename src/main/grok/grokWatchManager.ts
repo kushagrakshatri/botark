@@ -27,7 +27,7 @@ import {
 } from './grokTranscriptDecoder'
 import {
   compareGrokEntries, GrokEntryRevisions, grokCursorRecoveryHint, grokFrameMatchesScope, grokRows, grokSeq,
-  grokSessionKey, hydrateGrokEntry, matchesGrokScope, readGrokTranscriptGap, transcriptEntries
+  grokLiveAgentStates, grokSessionKey, hydrateGrokEntry, matchesGrokScope, readGrokTranscriptGap, transcriptEntries
 } from './grokTranscriptWatch'
 
 interface FrameSubscriber {
@@ -828,6 +828,28 @@ class AccountWatchController implements GrokAccountWatchHandle {
     }
 
     // 3. `agent_state` (`GrokBotAgentLiveState`)
+    const liveStates = grokLiveAgentStates(frame)
+    if (liveStates.length) {
+      for (const live of liveStates) {
+        this.setScopeBusy(live.agentId, live.sessionId ?? '', live.running || live.composing)
+        if (live.sessionId !== undefined && !this.isRouted(live.agentId, live.sessionId)) continue
+        const code = live.running ? '11' : '0'
+        const mapped = ACTIVITY_LABELS[code]
+        this.emit({
+          type: 'activity',
+          accountId: this.accountId,
+          agentId: live.agentId,
+          sessionId: live.sessionId,
+          busy: live.running || live.composing,
+          isComposing: live.composing,
+          hasRunningSubagents: live.subagents,
+          activityCode: code,
+          activityText: mapped?.text ?? (live.composing ? '正在输入回复…' : live.running ? '正在运行…' : undefined),
+          activityEmoji: mapped?.emoji
+        })
+      }
+      return
+    }
     const agentState = asObj(frame['agent_state'] ?? frame['agentState'])
     if (agentState) {
       const agentId = str(agentState['agentId'] ?? agentState['agent_id'])

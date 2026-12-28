@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { GrokConnectClient } from './connectClient'
 import { isRoomProgressReply, runGrokRpc, watchUntilReply } from './grokRpc'
 import { ensureGrokAccountWatch, stopGrokAccountWatch } from './grokWatchManager'
+import { grokFrameMatchesScope } from './grokTranscriptWatch'
 
 vi.mock('electron', () => ({
   BrowserWindow: { getAllWindows: () => [] },
@@ -731,4 +732,90 @@ it('fails rather than completing a team turn when a partial reply has no idle co
   } finally {
     vi.useRealTimers()
   }
+})
+
+it('completes a team turn on the live agentState settlement frame (Dec 28 Grok live wire shape)', async () => {
+  // Captured live Dec 28 (Kush's room att_my7otlfvtaf2r6d timed out; scratch rounds 25-28 reproduced):
+  // agentState arrives as { live: [{ agentId, isRunning?, activity?, lastTurnSettlement? }] } with no
+  // session id; isRunning is omitted once idle and lastTurnSettlement.turnId equals the anchor's
+  // request id. The old flat-shape reader never matched these frames, so the turn hung until timeout.
+  vi.useFakeTimers()
+  const controller = new AbortController()
+  const onEvent = vi.fn()
+  const live = (fields: Record<string, unknown>) => ({
+    agentState: { live: [{ agentId: scope.agentId, updatedAtMs: '1', staleAfterMs: '30000', ...fields }] }
+  })
+  const wait = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+  })
+  const watchTranscripts = async function* (_params: unknown, signal: AbortSignal) {
+    yield live({ isRunning: true })
+    yield rows([user])
+    yield live({ isRunning: true, activity: { kind: 'thinking' } })
+    yield live({ isRunning: true, activity: { kind: 'tool', tool: 'web_search', detail: 'x' } })
+    if (!signal.aborted) await wait(2_600, signal)
+    yield rows([reply('ack', '9', { request_id: 'turn', content: 'Checking current pricing now.' })])
+    yield live({ isRunning: true, activity: { kind: 'tool', tool: 'web_search', detail: 'x' } })
+    if (!signal.aborted) await wait(5_600, signal)
+    yield rows([reply('answer', '10', { request_id: 'turn', content: '- $249 direct\n- $179.99 at Micro Center' })])
+    yield live({ isRunning: true, activity: { kind: 'tool', tool: 'web_search', detail: 'x' } })
+    yield live({ lastTurnSettlement: { turnId: 'turn', outcome: 'success', settledAtMs: '2' } })
+    yield live({ lastTurnSettlement: { turnId: 'turn', outcome: 'success', settledAtMs: '2' } })
+    await wait(600_000, signal)
+  }
+  const delivered = vi.fn()
+  const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+    ...scope, conversationId: 'team-turn-live-shape', afterMessageId: 'nonce', timeoutMs: 600_000,
+    signal: controller.signal, onEvent
+  }).then(delivered, () => undefined)
+  try {
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'activity', busy: true }))
+    await vi.advanceTimersByTimeAsync(7_500)
+    expect(delivered).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      terminalIdle: true,
+      messages: [expect.objectContaining({ messageId: 'grok_ack' }), expect.objectContaining({ messageId: 'grok_answer' })]
+    }))
+  } finally {
+    controller.abort()
+    await pending
+    vi.useRealTimers()
+  }
+})
+
+it('fails a team turn when the live settlement for its request reports a non-success outcome', async () => {
+  vi.useFakeTimers()
+  const controller = new AbortController()
+  const live = (fields: Record<string, unknown>) => ({ agentState: { live: [{ agentId: scope.agentId, ...fields }] } })
+  const watchTranscripts = async function* (_params: unknown, signal: AbortSignal) {
+    yield rows([user, reply('ack', '9', { request_id: 'turn', content: 'Looking.' })])
+    yield live({ lastTurnSettlement: { turnId: 'other', outcome: 'error' } })
+    yield live({ lastTurnSettlement: { turnId: 'turn', outcome: 'error' } })
+    await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+  }
+  const delivered = vi.fn()
+  const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+    ...scope, conversationId: 'team-turn-live-fail', afterMessageId: 'nonce', timeoutMs: 600_000, signal: controller.signal
+  }).then(delivered, () => undefined)
+  try {
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(delivered).toHaveBeenCalledTimes(1)
+    const result = delivered.mock.calls[0]![0] as { terminalIdle?: true; turnFailed?: { code: string } }
+    expect(result.terminalIdle).toBeUndefined()
+    expect(result.turnFailed?.code).toBe('GROK_TURN_ERROR')
+  } finally {
+    controller.abort()
+    await pending
+    vi.useRealTimers()
+  }
+})
+
+it('matches live agentState frames to the agent scope even without a session id', () => {
+  const frame = { agentState: { live: [{ agentId: 'agent', isRunning: true }] } }
+  expect(grokFrameMatchesScope(frame, 'agent', 'session')).toBe(true)
+  expect(grokFrameMatchesScope(frame, 'agent', '')).toBe(true)
+  expect(grokFrameMatchesScope(frame, 'other', 'session')).toBe(false)
 })
