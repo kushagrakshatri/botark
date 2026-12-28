@@ -34,6 +34,13 @@ interface ActiveTurn {
 }
 
 const TIMEOUT_MS = 600_000
+/** Same bound as Hark's no-sign cap: a turn showing nothing this long is failed and freed. */
+const NO_PROGRESS_MS = 135_000
+
+export interface GrokTeamExecutorOptions {
+  /** Fail the turn and free the account when Grok shows no progress for this long. */
+  noProgressMs?: number
+}
 
 function firstAgent(payload: unknown): string | undefined {
   if (!payload || typeof payload !== 'object') return undefined
@@ -84,7 +91,8 @@ export class MainGrokTeamExecutor {
 
   constructor(
     private readonly driver: GrokTurnDriver,
-    private readonly sink: Pick<TeamExecutorSink, 'adapterEvent'>
+    private readonly sink: Pick<TeamExecutorSink, 'adapterEvent'>,
+    private readonly opts: GrokTeamExecutorOptions = {}
   ) {}
 
   /** Workspace [TOOL] hops still require renderer approval UI, as with Dot. */
@@ -158,7 +166,28 @@ export class MainGrokTeamExecutor {
     }
     const call = (request: GrokRpcRequest & { watermarkOnly?: boolean }, onEvent?: (ev: GrokMainEvent) => void) =>
       this.driver.rpc(request, signal, onEvent)
+    // No-progress cap. The engine fences a silent turn but never stops the bot, so without
+    // this a dead watch kept the account busy until the 600s watch timeout (live round 24).
+    // Progress is anything Grok shows for this turn (send, activity, stream); a timer alone is not.
+    const noProgressMs = this.opts.noProgressMs ?? NO_PROGRESS_MS
+    let lastProgressAt = Date.now()
+    let capTimer: ReturnType<typeof setTimeout> | undefined
+    const armCap = (): void => {
+      if (capTimer) clearTimeout(capTimer)
+      capTimer = setTimeout(() => {
+        capTimer = undefined
+        if (signal.aborted) return
+        const silentFor = Date.now() - lastProgressAt
+        if (silentFor < noProgressMs) return armCap()
+        fail(`No progress from Grok for ${Math.round(silentFor / 1000)}s`)
+        // Stop our own watch only; the agent run is not interrupted (same as Hark's cap).
+        controller.abort()
+      }, Math.max(1, noProgressMs - (Date.now() - lastProgressAt)))
+    }
+    const progress = (): void => { lastProgressAt = Date.now() }
+    armCap()
     const heartbeat = (activityLabel?: string): void => {
+      progress()
       if (!signal.aborted) this.sink.adapterEvent({ type: 'heartbeat', ...base, ...(activityLabel ? { activityLabel: activityLabel.slice(0, 120) } : {}) })
     }
 
@@ -233,6 +262,7 @@ export class MainGrokTeamExecutor {
     } catch (err) {
       fail(err instanceof Error ? err.message : String(err), 'crash')
     } finally {
+      if (capTimer) clearTimeout(capTimer)
       if (turn.interrupt) await turn.interrupt
       release()
     }

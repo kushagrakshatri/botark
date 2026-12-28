@@ -184,6 +184,46 @@ describe('MainGrokTeamExecutor', () => {
   })
 })
 
+describe('Grok no-progress cap (matrix item 3, live round 24)', () => {
+  const capped = () => {
+    const d = manualDriver()
+    const events: TeamAdapterCallbackEvent[] = []
+    const exec = new MainGrokTeamExecutor(d.driver, { adapterEvent: (e) => events.push(e) }, { noProgressMs: 120 })
+    return { d, events, exec }
+  }
+
+  it('fails and frees the account when Grok shows nothing for the cap, without interrupting the agent', async () => {
+    const { d, events, exec } = capped()
+    exec.dispatch(cmd())
+    await until(() => d.requests.some((r) => r.op === 'watchUntilReply'))
+    expect(exec.isBusy(GROK)).toBe(true)
+    await until(() => terminal(events).length === 1)
+    expect(terminal(events)[0]).toMatchObject({ type: 'failed', error: expect.stringContaining('No progress from Grok') })
+    expect(d.watchSignal()?.aborted).toBe(true)
+    await until(() => exec.activeCount === 0)
+    expect(exec.isBusy(GROK)).toBe(false)
+    expect(d.requests.some((r) => r.op === 'call')).toBe(false)
+    // A late reply after the cap never produces a second terminal event.
+    d.emit(stream('late'))
+    expect(terminal(events)).toHaveLength(1)
+  })
+
+  it('keeps a turn alive while Grok keeps showing progress', async () => {
+    const { d, events, exec } = capped()
+    exec.dispatch(cmd())
+    await until(() => d.requests.some((r) => r.op === 'watchUntilReply'))
+    for (let i = 0; i < 8; i++) {
+      await new Promise((r) => setTimeout(r, 40))
+      d.emit({ type: 'activity', accountId: 'acc_grok', agentId: 'agent', sessionId: 'session', busy: true, activityCode: 'thinking' })
+    }
+    expect(terminal(events)).toHaveLength(0)
+    expect(exec.isBusy(GROK)).toBe(true)
+    d.resolve(ok(watched()))
+    await until(() => terminal(events).length === 1)
+    expect(terminal(events)[0]).toMatchObject({ type: 'completed' })
+  })
+})
+
 describe('Grok main-process executor wired into TeamEngine', () => {
   it('survives renderer unavailable immediately after interim; settles exactly once and automatically finishes', async () => {
     const eventLog = new MemoryEventLog()
