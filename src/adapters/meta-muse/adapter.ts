@@ -781,6 +781,14 @@ export class MuseAdapter implements PlatformAdapter {
     return this.statuses.get(accountId) ?? 'offline'
   }
 
+  /** Trace only: what keeps this account's turn open (matrix diagnosis). */
+  debugTurnInfo(accountId: string): string[] {
+    const out: string[] = []
+    if (this.activeSends.has(accountId)) out.push('muse_active_send')
+    if (this.activeOptionTurns.has(accountId)) out.push('muse_option_turn')
+    return out
+  }
+
   getTurnState(accountId: string, sessionId?: string): AdapterTurnState | undefined {
     return this.turnStates.get(accountId, sessionId)
   }
