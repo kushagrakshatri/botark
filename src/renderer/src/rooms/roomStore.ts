@@ -940,6 +940,15 @@ export function startTeamEngineBridge(): () => void {
       }
     })
   )
+  // Adapter turn state and adapter status live outside the store. A stopped Muse turn emits its idle
+  // activity first (store changes, availability pushed while the turn still reads working and the
+  // adapter busy) and only then settles, so push again whenever either changes (live round 50:
+  // Muse stayed "offline or unavailable" for minutes after Freeze).
+  for (const adapter of adapterRegistry.list()) {
+    unsubs.push(adapter.subscribe((event) => {
+      if (event.type === 'turn_state' || event.type === 'status') pushAvailability()
+    }))
+  }
 
   bridge.notifyRendererReady?.(true)
   pushAvailability()
