@@ -194,11 +194,11 @@ export function summarizeHarkWidgetCards(
   return out
 }
 
-function mapHarkTools(msg: HarkChatMessage): MuseToolCallView[] | undefined {
+export function mapHarkTools(msg: HarkChatMessage): MuseToolCallView[] | undefined {
   return mapHarkToolCalls(msg.toolCalls)
 }
 
-function mapHarkMedia(msg: HarkChatMessage): MuseMediaPartView[] | undefined {
+export function mapHarkMedia(msg: HarkChatMessage): MuseMediaPartView[] | undefined {
   if (!msg.artifacts || msg.artifacts.length === 0) return undefined
   const out: MuseMediaPartView[] = []
   const seen = new Set<string>()
@@ -663,6 +663,14 @@ async function runHarkRpc(req: HarkRequest, signal?: AbortSignal): Promise<HarkR
 }
 
 let registered = false
+
+/** Creates a per-room Hark project conversation (main-process team executor). */
+export async function harkCreateConversation(accountId: string, title: string): Promise<string> {
+  const res = await runHarkRpc({ accountId, op: 'createConversation', title } as HarkRequest)
+  const id = res.ok ? (res.data as { conversationId?: string } | null)?.conversationId : undefined
+  if (!res.ok || !id) throw new Error((!res.ok && res.message) || 'Hark per-room conversation unavailable')
+  return id
+}
 
 export function registerHarkIpc(): void {
   if (registered) return

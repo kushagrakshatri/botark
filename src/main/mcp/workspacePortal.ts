@@ -720,6 +720,13 @@ async function portalStateFor(scopeId: string): Promise<PortalState> {
   }
 }
 
+/** Opens the room's workspace portal from main-process team executors (no renderer round trip). */
+export async function openWorkspacePortalFromMain(scope: string): Promise<PortalState | undefined> {
+  const win = currentOwner?.()
+  if (!win || win.isDestroyed()) return undefined
+  return openPortal(normalizeScope(scope), win)
+}
+
 export function registerWorkspacePortalIpc(owner: () => BrowserWindow | null): void {
   currentOwner = owner
   rootChangeUnsubscribe?.()

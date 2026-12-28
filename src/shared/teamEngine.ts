@@ -1,3 +1,4 @@
+import type { A2aTaskStateJson, BotArkStatusSignal } from './a2aTypes'
 export type TeamPlatformId =
   | 'meta-muse'
   | 'grok'
@@ -116,6 +117,8 @@ export interface TeamTaskItem {
   error?: string
   timedOut?: boolean
   noOutput?: boolean
+  /** Latest A2A v1.0 task state for this attempt (main-process executors only). */
+  a2aState?: A2aTaskStateJson
 }
 
 export interface TeamLease {
@@ -450,6 +453,19 @@ export interface LeaseReleasedEvent extends TeamEventBase {
   reason?: string
 }
 
+/** A2A v1.0 task status for one attempt, dual-written beside the legacy Peer* events. */
+export interface TaskStatusUpdatedEvent extends TeamEventBase {
+  type: 'TaskStatusUpdated'
+  taskId: string
+  epoch: number
+  attemptId: string
+  botId: string
+  state: A2aTaskStateJson
+  signalKind?: BotArkStatusSignal['kind']
+  channel?: string
+  final: boolean
+}
+
 export type TeamEvent =
   | TaskCreatedEvent
   | WaveDispatchedEvent
@@ -469,6 +485,7 @@ export type TeamEvent =
   | RoomRosterSyncedEvent
   | LeaseAcquiredEvent
   | LeaseReleasedEvent
+  | TaskStatusUpdatedEvent
 
 export type TeamUserIntent =
   | {

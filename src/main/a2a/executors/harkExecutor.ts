@@ -1,0 +1,318 @@
+import type { MuseMediaPartView, MuseRichWidgetView, MuseToolCallView } from '@shared/ipc'
+import type { A2aTaskStateJson, BotArkStatusSignal } from '@shared/a2aTypes'
+import type { TeamAdapterCallbackEvent, TeamCancelTurnCommand, TeamExecuteTurnCommand, TeamMemberInfo } from '@shared/teamEngine'
+import { systemClock, type A2aClock } from '../clock'
+import { TaskCompletionCoordinator, type CoordinatorEvent } from '../completionCoordinator'
+
+/** One structured snapshot of a Hark reply message, as the watch loop sees it. */
+export interface HarkTurnUpdate {
+  messageId: string
+  text: string
+  /** Hark's own turn-level done (job settled, no running tool, answer after last tool). */
+  done: boolean
+  activity?: string
+  tools?: MuseToolCallView[]
+  media?: MuseMediaPartView[]
+  richWidgets?: MuseRichWidgetView[]
+}
+
+export interface HarkWatchResult {
+  outcome: 'completed' | 'cancelled' | 'failed' | 'timed-out'
+  error?: string
+  final?: HarkTurnUpdate
+}
+
+/** Main-process Hark primitives (real one in harkDriver.ts; fakes in tests). */
+export interface HarkTurnDriver {
+  createConversation(accountId: string, title: string, signal: AbortSignal): Promise<string>
+  workspacePortalSuffix(roomId: string): Promise<string>
+  send(accountId: string, conversationId: string, text: string): Promise<{ responseMessageId?: string }>
+  watch(
+    accountId: string,
+    conversationId: string,
+    opts: { responseMessageId?: string; timeoutMs: number; signal: AbortSignal; onUpdate: (u: HarkTurnUpdate) => void }
+  ): Promise<HarkWatchResult>
+}
+
+/** A2A task status as recorded in the room event log (dual-written next to legacy Peer* events). */
+export interface TeamTaskStatusReport {
+  roomId: string
+  taskId: string
+  epoch: number
+  attemptId: string
+  botId: string
+  state: A2aTaskStateJson
+  signalKind?: BotArkStatusSignal['kind']
+  channel?: string
+  final: boolean
+}
+
+export interface TeamExecutorSink {
+  adapterEvent(ev: TeamAdapterCallbackEvent): void
+  taskStatus(ev: TeamTaskStatusReport): void
+}
+
+interface Bubble {
+  text: string
+  closed: boolean
+  /** Text as last reported closed; a done update with different text re-closes the bubble. */
+  closedText?: string
+  tools?: MuseToolCallView[]
+  media?: MuseMediaPartView[]
+  richWidgets?: MuseRichWidgetView[]
+}
+
+interface ActiveTurn {
+  cmd: TeamExecuteTurnCommand
+  controller: AbortController
+  coord: TaskCompletionCoordinator
+}
+
+export interface MainHarkTeamExecutorOptions {
+  watchTimeoutMs?: number
+  heartbeatIntervalMs?: number
+  /** Re-watch delay after Hark said done but the coordinator is still settling. */
+  rewatchDelayMs?: number
+  clock?: A2aClock
+}
+
+/**
+ * Runs Hark team turns entirely in the main process, so a renderer reload (Cmd+R) cannot abort
+ * them, and drives completion through TaskCompletionCoordinator (never done while tools run).
+ * Results reach the engine through the same callback events the renderer path used.
+ */
+export class MainHarkTeamExecutor {
+  private readonly active = new Map<string, ActiveTurn>()
+  private readonly clock: A2aClock
+
+  constructor(
+    private readonly driver: HarkTurnDriver,
+    private readonly sink: TeamExecutorSink,
+    private readonly opts: MainHarkTeamExecutorOptions = {}
+  ) {
+    this.clock = opts.clock ?? systemClock
+  }
+
+  isBusy(member: TeamMemberInfo): boolean {
+    for (const turn of this.active.values()) {
+      if (turn.cmd.member.accountId === member.accountId) return true
+    }
+    return false
+  }
+
+  hasAttempt(attemptId: string): boolean {
+    return this.active.has(attemptId)
+  }
+
+  get activeCount(): number {
+    return this.active.size
+  }
+
+  dispatch(cmd: TeamExecuteTurnCommand): { accepted: boolean; error?: string } {
+    if (this.active.has(cmd.attemptId)) return { accepted: true }
+    if (this.isBusy(cmd.member)) return { accepted: false, error: `@${cmd.member.name} is busy with another active turn` }
+    const controller = new AbortController()
+    const turn: ActiveTurn = { cmd, controller, coord: undefined as unknown as TaskCompletionCoordinator }
+    const bubbles = new Map<string, Bubble>()
+    const order: string[] = []
+    let lastStatus: A2aTaskStateJson | undefined
+    let lastActivity: string | undefined
+    let sessionId = cmd.member.sessionId
+
+    const base = { roomId: cmd.roomId, taskId: cmd.taskId, epoch: cmd.epoch, attemptId: cmd.attemptId, botId: cmd.member.botId }
+
+    const onCoord = (ev: CoordinatorEvent): void => {
+      if (ev.type !== 'status') return
+      const significant =
+        ev.state !== lastStatus ||
+        ev.signal?.kind === 'completion_claim_held' ||
+        ev.signal?.kind === 'completion_claim_flagged'
+      if (significant) {
+        lastStatus = ev.state
+        this.sink.taskStatus({
+          ...base,
+          state: ev.state,
+          ...(ev.signal ? { signalKind: ev.signal.kind } : {}),
+          ...(ev.signal?.kind === 'completion_meta' ? { channel: ev.signal.channel } : {}),
+          final: ev.final
+        })
+      }
+      switch (ev.state) {
+        case 'TASK_STATE_WORKING':
+        case 'TASK_STATE_AUTH_REQUIRED':
+        case 'TASK_STATE_INPUT_REQUIRED':
+          this.sink.adapterEvent({ type: 'heartbeat', ...base, ...(lastActivity ? { activityLabel: lastActivity } : {}) })
+          return
+        case 'TASK_STATE_COMPLETED': {
+          const closed = order.map((id) => [id, bubbles.get(id)!] as const).filter(([, b]) => b.closed)
+          const withContent = closed.filter(([, b]) => b.text.trim() || b.media?.length || b.richWidgets?.length)
+          const text = withContent.map(([, b]) => b.text.trim()).filter(Boolean).join('\n\n')
+          const media = closed.flatMap(([, b]) => b.media ?? [])
+          const richWidgets = closed.flatMap(([, b]) => b.richWidgets ?? [])
+          const tools = closed.flatMap(([, b]) => b.tools ?? [])
+          const lastId = (withContent.at(-1) ?? closed.at(-1))?.[0]
+          this.sink.adapterEvent({
+            type: 'completed',
+            ...base,
+            botName: cmd.member.name,
+            messageId: lastId ?? `hark_${cmd.attemptId}`,
+            text,
+            lifecycle: 'completed',
+            ...(sessionId ? { sessionId } : {}),
+            ...(media.length ? { media } : {}),
+            ...(richWidgets.length ? { richWidgets } : {}),
+            ...(tools.length ? { tools } : {})
+          })
+          return
+        }
+        case 'TASK_STATE_FAILED':
+        case 'TASK_STATE_REJECTED': {
+          const meta = ev.signal?.kind === 'failure_meta' ? ev.signal : undefined
+          this.sink.adapterEvent({
+            type: 'failed',
+            ...base,
+            botName: cmd.member.name,
+            error: meta?.detail || `${cmd.member.name} turn failed`,
+            reason: meta?.code === 'AUTH_EXPIRED' || meta?.code === 'OFFLINE' ? 'unavailable' : 'error'
+          })
+          return
+        }
+        default:
+          return
+      }
+    }
+
+    const coord = new TaskCompletionCoordinator({
+      taskId: cmd.attemptId,
+      mode: 'terminal_signal',
+      // Hark's watch already applies its own text-after-tools window; these are the generic backstops.
+      settleWindowMs: 2_000,
+      noTextAfterToolsWindowMs: 5_000,
+      emit: onCoord,
+      clock: this.clock
+    })
+    turn.coord = coord
+    this.active.set(cmd.attemptId, turn)
+
+    const applyUpdate = (u: HarkTurnUpdate): void => {
+      if (coord.isClosed) return
+      let b = bubbles.get(u.messageId)
+      if (!b) {
+        b = { text: '', closed: false }
+        bubbles.set(u.messageId, b)
+        order.push(u.messageId)
+      }
+      b.text = u.text
+      if (u.tools) b.tools = u.tools
+      if (u.media) b.media = u.media
+      if (u.richWidgets) b.richWidgets = u.richWidgets
+      if (u.activity) lastActivity = u.activity.slice(0, 120)
+      if (u.tools?.length) {
+        coord.observe({
+          kind: 'tools_snapshot',
+          tools: u.tools.map((t) => ({ id: `${u.messageId}:${t.id}`, name: t.name, status: t.status, ...(t.summary ? { summary: t.summary } : {}) }))
+        })
+        const running = u.tools.find((t) => t.status === 'running')
+        if (running && !u.activity) lastActivity = `Running ${running.name}`
+      }
+      if (!u.done) {
+        coord.observe({ kind: 'activity', code: u.tools?.some((t) => t.status === 'running') ? 'tool' : 'thinking', busy: true, ...(lastActivity ? { label: lastActivity } : {}) })
+        if (u.text) {
+          b.closed = false
+          coord.observe({ kind: 'text_delta', bubbleId: u.messageId, text: u.text })
+        }
+        return
+      }
+      for (const id of order) {
+        const bb = bubbles.get(id)!
+        if (bb.closed && bb.closedText === bb.text && id !== u.messageId) continue
+        bb.closed = true
+        bb.closedText = bb.text
+        coord.observe({ kind: 'bubble_closed', bubbleId: id, text: bb.text, ...(bb.media?.length || bb.richWidgets?.length ? { parts: [{ data: { media: bb.media ?? [], richWidgets: bb.richWidgets ?? [] } }, ...(bb.text ? [{ text: bb.text }] : [])] } : {}) })
+      }
+      coord.observe({ kind: 'platform_idle' })
+      coord.observe({ kind: 'stream_closed', hasTerminalSignal: true })
+    }
+
+    const signal = controller.signal
+    const heartbeatMs = this.opts.heartbeatIntervalMs ?? 20_000
+    let hbHandle: unknown
+    const scheduleHeartbeat = (): void => {
+      hbHandle = this.clock.setTimeout(() => {
+        if (coord.isClosed || signal.aborted) return
+        if (!coord.isQuiescent()) {
+          this.sink.adapterEvent({ type: 'heartbeat', ...base, ...(lastActivity ? { activityLabel: lastActivity } : {}) })
+        }
+        scheduleHeartbeat()
+      }, heartbeatMs)
+    }
+
+    const run = async (): Promise<void> => {
+      coord.start()
+      scheduleHeartbeat()
+      try {
+        if (!sessionId) {
+          sessionId = await this.driver.createConversation(cmd.member.accountId, cmd.roomTitle || 'Team Room', signal)
+        }
+        if (signal.aborted) return
+        coord.observe({ kind: 'session_bound', sessionId })
+        const prompt = cmd.prompt + (await this.driver.workspacePortalSuffix(cmd.roomId))
+        if (signal.aborted) return
+        coord.observe({ kind: 'activity', code: 'sending', busy: true })
+        const sent = await this.driver.send(cmd.member.accountId, sessionId, prompt)
+        while (!coord.isClosed && !signal.aborted) {
+          const res = await this.driver.watch(cmd.member.accountId, sessionId, {
+            ...(sent.responseMessageId ? { responseMessageId: sent.responseMessageId } : {}),
+            timeoutMs: this.opts.watchTimeoutMs ?? 90_000,
+            signal,
+            onUpdate: applyUpdate
+          })
+          if (coord.isClosed || signal.aborted) break
+          if (res.outcome === 'failed' || res.outcome === 'cancelled') {
+            coord.observe({ kind: 'platform_error', code: `hark_${res.outcome}`, message: res.error ?? res.outcome, retryable: true })
+            break
+          }
+          if (res.outcome === 'completed') {
+            if (res.final) applyUpdate({ ...res.final, done: true })
+            if (coord.isClosed) break
+            await Promise.race([coord.settled, this.delay(this.opts.rewatchDelayMs ?? 3_000, signal)])
+          }
+          // timed-out: keep watching; the engine's idle fence bounds a genuinely stuck turn.
+        }
+      } catch (err) {
+        if (!signal.aborted) {
+          coord.observe({ kind: 'platform_error', code: 'hark_error', message: err instanceof Error ? err.message : String(err), retryable: true })
+        }
+      } finally {
+        if (hbHandle !== undefined) this.clock.clearTimeout(hbHandle)
+        if (!coord.isClosed) coord.cancel()
+        this.active.delete(cmd.attemptId)
+      }
+    }
+    void run()
+    return { accepted: true }
+  }
+
+  cancel(cmd: Pick<TeamCancelTurnCommand, 'attemptId'>): boolean {
+    const turn = this.active.get(cmd.attemptId)
+    if (!turn) return false
+    turn.controller.abort()
+    turn.coord.cancel()
+    return true
+  }
+
+  cancelAll(): void {
+    for (const turn of this.active.values()) {
+      turn.controller.abort()
+      turn.coord.cancel()
+    }
+  }
+
+  private delay(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      if (signal.aborted) return resolve()
+      const h = this.clock.setTimeout(resolve, ms)
+      signal.addEventListener('abort', () => { this.clock.clearTimeout(h); resolve() }, { once: true })
+    })
+  }
+}

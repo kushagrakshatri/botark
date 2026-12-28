@@ -427,6 +427,19 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
       }
     }
 
+    case 'TaskStatusUpdated': {
+      if (event.epoch !== state.epoch) {
+        return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
+      }
+      // Records the A2A state only; terminal outcomes still flow through PeerCompleted/PeerFailed.
+      const items = state.items.map((item) =>
+        item.attemptId === event.attemptId && item.ownerBotId === event.botId
+          ? { ...item, a2aState: event.state }
+          : item
+      )
+      return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt, items }
+    }
+
     case 'PeerHeartbeat': {
       if (event.epoch !== state.epoch) {
         return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }

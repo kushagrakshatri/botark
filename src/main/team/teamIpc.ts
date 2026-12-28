@@ -10,6 +10,8 @@ import {
 } from '@shared/teamEngine'
 import { credentials as geminiCredentials, listAccounts as listGeminiAccounts } from '../gemini/geminiStore'
 import { isProductionMemberBusy } from './adapterBusy'
+import { MainHarkTeamExecutor } from '../a2a/executors/harkExecutor'
+import { realHarkTurnDriver } from '../a2a/executors/harkDriver'
 import {
   createConductorProvider,
   loadConductorSettings,
@@ -105,7 +107,10 @@ export function createDesktopTransport(opts?: {
   send?: (channel: string, payload: unknown) => boolean
   isMemberUnavailable?: (member: TeamMemberInfo) => boolean
   isMemberBusy?: (member: TeamMemberInfo) => boolean
+  /** Main-process executors by platform; production default runs Hark in main. Tests pass their own or none. */
+  mainExecutors?: { hark?: MainHarkTeamExecutor }
 }): TeamAdapterTransport {
+  const mainExecutors = opts ? (opts.mainExecutors ?? {}) : { hark: productionHarkExecutor() }
   const ackTimeoutMs = opts?.ackTimeoutMs ?? EXECUTE_TURN_ACK_TIMEOUT_MS
   const isMounted = opts?.isMounted ?? (() => rendererBridgeMounted)
   const send = opts?.send ?? sendToMainWindow
@@ -123,9 +128,13 @@ export function createDesktopTransport(opts?: {
       return !isUnavailable(member)
     },
     isMemberBusy(member: TeamMemberInfo): boolean {
+      if (member.platform === 'hark' && mainExecutors.hark?.isBusy(member)) return true
       return isBusy(member)
     },
     async dispatchTurn(cmd: TeamExecuteTurnCommand) {
+      if (cmd.member.platform === 'hark' && mainExecutors.hark) {
+        return mainExecutors.hark.dispatch(cmd)
+      }
       if (!isMounted()) {
         return { accepted: false, error: 'Desktop renderer team bridge is not mounted' }
       }
@@ -146,9 +155,31 @@ export function createDesktopTransport(opts?: {
       })
     },
     async cancelTurn(cmd: TeamCancelTurnCommand) {
+      if (cmd.member.platform === 'hark' && mainExecutors.hark?.cancel(cmd)) return true
       return send(TEAM_ENGINE_CHANNELS.cancelTurn, cmd)
     }
   }
+}
+
+let harkExecutor: MainHarkTeamExecutor | null = null
+
+/** Hark team turns run in the main process (A2A wave 2): they survive renderer reloads. */
+function productionHarkExecutor(): MainHarkTeamExecutor {
+  if (!harkExecutor) {
+    harkExecutor = new MainHarkTeamExecutor(realHarkTurnDriver, {
+      adapterEvent: (ev) => {
+        void ensureTeamEngine()
+          .handleAdapterEvent(ev)
+          .catch((err) => console.error('[team-ipc] hark executor event error', err))
+      },
+      taskStatus: (report) => {
+        void ensureTeamEngine()
+          .handleTaskStatus(report)
+          .catch((err) => console.error('[team-ipc] hark executor status error', err))
+      }
+    })
+  }
+  return harkExecutor
 }
 
 export function acknowledgeDesktopExecuteTurn(

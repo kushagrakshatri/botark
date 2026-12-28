@@ -12,7 +12,8 @@ import {
   type TeamReference,
   type TeamRoomState,
   type TeamUserIntent,
-  type WaveDispatchedTarget
+  type WaveDispatchedTarget,
+  type TaskStatusUpdatedEvent
 } from '@shared/teamEngine'
 import {
   fallbackConductorDecision,
@@ -890,6 +891,43 @@ export class TeamEngine {
    * - `heartbeat`: updates `lastHeartbeatAt` in memory immediately and coalesces persistence to at most once per ~10s.
    * - `failed`: marks item failed (checking epoch fence, known attempt, dedupe) & invokes conductor.
    */
+  /**
+   * Records an A2A v1.0 task-status transition from a main-process executor. Non-terminal states
+   * also count as liveness (like a heartbeat). Terminal outcomes arrive separately as adapter events.
+   */
+  async handleTaskStatus(report: {
+    roomId: string
+    taskId: string
+    epoch: number
+    attemptId: string
+    botId: string
+    state: TaskStatusUpdatedEvent['state']
+    signalKind?: TaskStatusUpdatedEvent['signalKind']
+    channel?: string
+    final: boolean
+  }): Promise<TeamRoomState> {
+    return this.enqueueRoom(report.roomId, async () => {
+      if (this.deletedRoomIds.has(report.roomId)) return createInitialTeamRoomState(report.roomId)
+      const current = this.ensureState(report.roomId)
+      if (report.epoch !== current.epoch || !this.isKnownAttempt(current, report.attemptId)) {
+        return structuredClone(current)
+      }
+      this.appendAndReduce(report.roomId, (base) => ({
+        ...base,
+        type: 'TaskStatusUpdated',
+        taskId: report.taskId,
+        epoch: report.epoch,
+        attemptId: report.attemptId,
+        botId: report.botId,
+        state: report.state,
+        ...(report.signalKind ? { signalKind: report.signalKind } : {}),
+        ...(report.channel ? { channel: report.channel } : {}),
+        final: report.final
+      }))
+      return structuredClone(this.ensureState(report.roomId))
+    })
+  }
+
   async handleAdapterEvent(cb: TeamAdapterCallbackEvent): Promise<TeamRoomState> {
     return this.enqueueRoom(cb.roomId, async () => {
       if (this.deletedRoomIds.has(cb.roomId)) {
