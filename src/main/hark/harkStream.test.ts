@@ -757,3 +757,33 @@ it('a tool turn where Hark never writes text ends after the long quiet window in
   expect(Date.now() - started).toBeGreaterThanOrEqual(140)
   expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(1)
 })
+
+it('Dec 28 repro: a multi-bubble Hark reply publishes every bubble, not only the last', async () => {
+  // Shape captured from Hark's sync stream on Dec 28 (hark-watch-trace): the response id is an
+  // empty placeholder; each chat bubble is its own assistant message after it.
+  const user = { id: 'u1', role: 'user', content: 'reply in two bubbles' }
+  const sse = openStream([snapshot([user, { id: 'target', role: 'assistant', content: '', jobStatus: 'running', isStreaming: true }])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+  const seen: Array<[string, boolean]> = []
+  const reply = watchHarkConversationSync('account', 'project', {
+    responseMessageId: 'target',
+    onUpdate: (message, _state, done) => seen.push([message.content, done])
+  })
+  await vi.waitFor(() => expect(seen.length).toBeGreaterThan(0))
+  sse.stream.enqueue(encodeEvent(snapshot([
+    user,
+    { id: 'target', role: 'assistant', content: '', jobStatus: 'running', isStreaming: true },
+    { id: 'b1', role: 'assistant', content: 'alpha' }
+  ])))
+  sse.stream.enqueue(encodeEvent(snapshot([
+    user,
+    { id: 'target', role: 'assistant', content: '', jobStatus: 'completed', isStreaming: false },
+    { id: 'b1', role: 'assistant', content: 'alpha' },
+    { id: 'b2', role: 'assistant', content: 'beta' }
+  ])))
+  await expect(reply).resolves.toMatchObject({ outcome: 'completed', reply: { id: 'b2', content: 'beta' } })
+  const published = seen.filter(([content]) => content).map(([content]) => content)
+  expect(published).toContain('alpha')
+  expect(published.indexOf('alpha')).toBeLessThan(published.lastIndexOf('beta'))
+  expect(seen.filter(([, done]) => done)).toEqual([['beta', true]])
+})

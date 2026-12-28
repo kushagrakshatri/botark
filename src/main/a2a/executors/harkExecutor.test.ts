@@ -143,3 +143,54 @@ describe('MainHarkTeamExecutor', () => {
     expect(h.events.find((e) => e.type === 'completed')).toMatchObject({ text: 'final answer' })
   })
 })
+
+describe('MainHarkTeamExecutor: no sign from Hark (Dec 28 repro)', () => {
+  function quietHarness(driver: HarkTurnDriver) {
+    const events: TeamAdapterCallbackEvent[] = []
+    const statuses: TeamTaskStatusReport[] = []
+    const exec = new MainHarkTeamExecutor(driver, {
+      adapterEvent: (e) => events.push(e),
+      taskStatus: (s) => statuses.push(s)
+    }, { rewatchDelayMs: 5, heartbeatIntervalMs: 10, noSignAfterMs: 80 })
+    return { exec, events, statuses }
+  }
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+  it('a turn whose reply never shows up stops heartbeating, fails, and frees the account', async () => {
+    // Dec 27 23:56 PT: Hark answered in its own conversation, but the watched reply never
+    // appeared. A 20s timer kept heartbeating the dead turn for 57 minutes and Hark stayed busy.
+    const h = quietHarness(fakeDriver(['hang']))
+    h.exec.dispatch(cmd({ sessionId: 'conv_1' }))
+    await wait(400)
+    const failed = h.events.filter((e) => e.type === 'failed')
+    expect(failed).toHaveLength(1)
+    expect(failed[0]).toMatchObject({ attemptId: 'att_1' })
+    expect(String((failed[0] as { error?: string }).error)).toMatch(/No reply from Hark/)
+    const beatsAfterFail = h.events.slice(h.events.indexOf(failed[0]!)).filter((e) => e.type === 'heartbeat')
+    expect(beatsAfterFail).toHaveLength(0)
+    expect(h.events.filter((e) => e.type === 'heartbeat').length).toBeLessThan(10)
+    expect(h.exec.activeCount).toBe(0)
+    expect(h.exec.isBusy(cmd().member)).toBe(false)
+  })
+
+  it('a long tool turn that keeps showing signs is not failed', async () => {
+    const driver: HarkTurnDriver = {
+      async createConversation() { return 'conv_1' },
+      async workspacePortalSuffix() { return '' },
+      async send() { return { responseMessageId: 'r1' } },
+      async watch(_a, _c, opts) {
+        for (let i = 0; i < 10; i++) {
+          opts.onUpdate({ messageId: 'hark_m1', text: '', done: false, tools: [{ id: 't1', name: 'browser', status: 'running' }] })
+          await wait(30)
+        }
+        opts.onUpdate({ messageId: 'hark_m1', text: 'Done reading', done: true, tools: [{ id: 't1', name: 'browser', status: 'completed' }] })
+        return { outcome: 'completed' }
+      }
+    }
+    const h = quietHarness(driver)
+    h.exec.dispatch(cmd({ sessionId: 'conv_1' }))
+    await wait(600)
+    expect(h.events.filter((e) => e.type === 'failed')).toHaveLength(0)
+    expect(h.events.filter((e) => e.type === 'completed')).toHaveLength(1)
+  })
+})

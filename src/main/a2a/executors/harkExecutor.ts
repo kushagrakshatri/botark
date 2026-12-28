@@ -72,6 +72,12 @@ interface ActiveTurn {
 export interface MainHarkTeamExecutorOptions {
   watchTimeoutMs?: number
   heartbeatIntervalMs?: number
+  /**
+   * How long a turn may go without any sign from Hark (no reply message, no running job,
+   * no tool or text update) before it is failed and the account is released. Every re-watch
+   * starts with a fresh snapshot, so a live job is observed at least once per watch timeout.
+   */
+  noSignAfterMs?: number
   /** Re-watch delay after Hark said done but the coordinator is still settling. */
   rewatchDelayMs?: number
   clock?: A2aClock
@@ -117,6 +123,7 @@ export class MainHarkTeamExecutor {
     const bubbles = new Map<string, Bubble>()
     const order: string[] = []
     let lastStatus: A2aTaskStateJson | undefined
+    let failureMessage: string | undefined
     let lastActivity: string | undefined
     let sessionId = cmd.member.sessionId
 
@@ -173,7 +180,7 @@ export class MainHarkTeamExecutor {
             type: 'failed',
             ...base,
             botName: cmd.member.name,
-            error: meta?.detail || `${cmd.member.name} turn failed`,
+            error: failureMessage ?? (meta?.detail || `${cmd.member.name} turn failed`),
             reason: meta?.code === 'AUTH_EXPIRED' || meta?.code === 'OFFLINE' ? 'unavailable' : 'error'
           })
           return
@@ -195,8 +202,10 @@ export class MainHarkTeamExecutor {
     turn.coord = coord
     this.active.set(cmd.attemptId, turn)
 
+    let lastSignAt = this.clock.now()
     const applyUpdate = (u: HarkTurnUpdate): void => {
       if (coord.isClosed) return
+      lastSignAt = this.clock.now()
       traceHark({ ev: 'attempt_update', attemptId: cmd.attemptId, messageId: u.messageId, done: u.done, textLen: u.text.length, tools: u.tools?.map((t) => t.status) ?? null })
       let b = bubbles.get(u.messageId)
       if (!b) {
@@ -238,10 +247,26 @@ export class MainHarkTeamExecutor {
 
     const signal = controller.signal
     const heartbeatMs = this.opts.heartbeatIntervalMs ?? 20_000
+    const noSignAfterMs = this.opts.noSignAfterMs ?? 135_000
     let hbHandle: unknown
     const scheduleHeartbeat = (): void => {
       hbHandle = this.clock.setTimeout(() => {
         if (coord.isClosed || signal.aborted) return
+        const silentFor = this.clock.now() - lastSignAt
+        if (silentFor > noSignAfterMs) {
+          // Hark has shown nothing for this turn (no reply message, no running job). A timer
+          // must not keep a turn alive on its own: fail it and release the account.
+          traceHark({ ev: 'attempt_no_sign', attemptId: cmd.attemptId, silentFor })
+          failureMessage = `No reply from Hark for ${Math.round(silentFor / 1000)}s`
+          coord.observe({
+            kind: 'platform_error',
+            code: 'hark_no_reply',
+            message: failureMessage,
+            retryable: true
+          })
+          controller.abort()
+          return
+        }
         if (!coord.isQuiescent()) {
           this.sink.adapterEvent({ type: 'heartbeat', ...base, ...(lastActivity ? { activityLabel: lastActivity } : {}) })
         }

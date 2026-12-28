@@ -2215,6 +2215,20 @@ export async function watchHarkConversationSync(
             /^(assistant|bot|hark)$/i.test(message.role)
         })
         if (nextId) {
+          // Hark streams a multi-bubble reply as separate assistant messages after the
+          // placeholder. Publish every earlier bubble of this turn before switching to the
+          // last one, so the turn's answer is all of its bubbles, not only the final one.
+          const placeholderIdx = syncState.order.indexOf(candidate.id)
+          const nextIdx = syncState.order.indexOf(nextId)
+          if (placeholderIdx >= 0 && nextIdx > placeholderIdx) {
+            for (let i = placeholderIdx + 1; i < nextIdx; i++) {
+              const id = syncState.order[i]!
+              const bubble = syncState.messages.get(id)
+              if (!bubble || afterIds.has(id) || claimed.has(id) || !isAssistantRole(bubble)) continue
+              if (!bubble.content.trim() && !bubble.toolCalls?.length && !bubble.artifacts?.length) continue
+              opts.onUpdate?.(bubble, syncState, false)
+            }
+          }
           targetId = nextId
           activeHarkWatches.claim(accountId, watchToken, nextId)
           candidate = syncState.messages.get(nextId)
