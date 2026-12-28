@@ -37,6 +37,7 @@ import {
   museEventSessionId,
   parseAgentStatus,
   parseMediaParts,
+  parseMuseTimestampMs,
   parseOptionWidgets,
   parseRichWidgets,
   parseTaskStatus,
@@ -685,6 +686,12 @@ export async function streamChat(
         id: short(assistantMessageId(p)), parent: short(chatParentMessageId(p)), ack: short(ackUserMessageId),
         mine: mine(p), task: ts, status: typeof p['status'] === 'string' ? p['status'] : null,
         activity: e.name === 'agent.status' ? parseAgentStatus(p) : null,
+        ...(/presentation|message_done|message_start/.test(e.name) ? {
+          keys: Object.keys(p).slice(0, 40), sess: short(museEventSessionId(p)), ts: parseMuseTimestampMs(p) || null,
+          shape: Object.fromEntries(Object.entries(p).slice(0, 40).map(([k, v]) => [k, v && typeof v === 'object'
+            ? (Array.isArray(v) ? { __len: v.length, first: v[0] && typeof v[0] === 'object' ? Object.keys(v[0]).slice(0, 20) : typeof v[0] } : Object.keys(v).slice(0, 20))
+            : (k.endsWith('_id') || k === 'id' ? short(v) : typeof v === 'string' ? `str:${v.length}` : v)]))
+        } : {}),
         state: { order: order.length, done: doneIds.size, activeTasks: [...activeTasks.entries()].map(([k, v]) => [String(k).slice(-12), v]), lastActivity, lastSubagents, runningTools: hasRunningTools(), grace: Boolean(graceTimer), settle: Boolean(settleTimer) }
       })
     }
