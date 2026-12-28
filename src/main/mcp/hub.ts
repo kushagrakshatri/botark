@@ -1707,6 +1707,14 @@ async function importServers(
   return imported
 }
 
+/** How many tools a room's workspace advertises (the same view the renderer's status op returns). */
+export async function workspaceToolCountFor(scope: string): Promise<number> {
+  const scopeId = (scope || '').trim() || GLOBAL_SCOPE
+  await ensureHydrated()
+  if (disposedScopes.has(scopeId)) return view(scopeId).tools.length
+  return view(scopeId, scopes.get(scopeId)).tools.length
+}
+
 export function registerWorkspaceIpc(owner: () => BrowserWindow | null) {
   ipcMain.handle(WORKSPACE_CHANNEL, async (event, scope: string, request: WorkspaceRequest | { op: 'dispose' }) => {
     const win = owner()

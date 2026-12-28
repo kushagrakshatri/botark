@@ -12,6 +12,8 @@ import { credentials as geminiCredentials, listAccounts as listGeminiAccounts } 
 import { isProductionMemberBusy } from './adapterBusy'
 import { MainHarkTeamExecutor } from '../a2a/executors/harkExecutor'
 import { realHarkTurnDriver } from '../a2a/executors/harkDriver'
+import { MainDotTeamExecutor } from '../a2a/executors/dotExecutor'
+import { realDotTurnDriver } from '../a2a/executors/dotDriver'
 import {
   createConductorProvider,
   loadConductorSettings,
@@ -108,9 +110,9 @@ export function createDesktopTransport(opts?: {
   isMemberUnavailable?: (member: TeamMemberInfo) => boolean
   isMemberBusy?: (member: TeamMemberInfo) => boolean
   /** Main-process executors by platform; production default runs Hark in main. Tests pass their own or none. */
-  mainExecutors?: { hark?: MainHarkTeamExecutor }
+  mainExecutors?: { hark?: MainHarkTeamExecutor; dot?: Pick<MainDotTeamExecutor, 'canRun' | 'dispatch' | 'isBusy' | 'cancel'> }
 }): TeamAdapterTransport {
-  const mainExecutors = opts ? (opts.mainExecutors ?? {}) : { hark: productionHarkExecutor() }
+  const mainExecutors = opts ? (opts.mainExecutors ?? {}) : { hark: productionHarkExecutor(), dot: productionDotExecutor() }
   const ackTimeoutMs = opts?.ackTimeoutMs ?? EXECUTE_TURN_ACK_TIMEOUT_MS
   const isMounted = opts?.isMounted ?? (() => rendererBridgeMounted)
   const send = opts?.send ?? sendToMainWindow
@@ -129,11 +131,17 @@ export function createDesktopTransport(opts?: {
     },
     isMemberBusy(member: TeamMemberInfo): boolean {
       if (member.platform === 'hark' && mainExecutors.hark?.isBusy(member)) return true
+      if (member.platform === 'dot' && mainExecutors.dot?.isBusy(member)) return true
       return isBusy(member)
     },
     async dispatchTurn(cmd: TeamExecuteTurnCommand) {
       if (cmd.member.platform === 'hark' && mainExecutors.hark) {
         return mainExecutors.hark.dispatch(cmd)
+      }
+      // Dot turns run in main too (a renderer reload used to drop them mid-turn), except rooms
+      // whose workspace advertises [TOOL] tools: those hops need the renderer's approval UI.
+      if (cmd.member.platform === 'dot' && mainExecutors.dot && (await mainExecutors.dot.canRun(cmd))) {
+        return mainExecutors.dot.dispatch(cmd)
       }
       if (!isMounted()) {
         return { accepted: false, error: 'Desktop renderer team bridge is not mounted' }
@@ -156,6 +164,7 @@ export function createDesktopTransport(opts?: {
     },
     async cancelTurn(cmd: TeamCancelTurnCommand) {
       if (cmd.member.platform === 'hark' && mainExecutors.hark?.cancel(cmd)) return true
+      if (cmd.member.platform === 'dot' && mainExecutors.dot?.cancel(cmd)) return true
       return send(TEAM_ENGINE_CHANNELS.cancelTurn, cmd)
     }
   }
@@ -180,6 +189,22 @@ function productionHarkExecutor(): MainHarkTeamExecutor {
     })
   }
   return harkExecutor
+}
+
+let dotExecutor: MainDotTeamExecutor | null = null
+
+/** Dot team turns run in the main process (rooms without workspace tools): they survive renderer reloads. */
+function productionDotExecutor(): MainDotTeamExecutor {
+  if (!dotExecutor) {
+    dotExecutor = new MainDotTeamExecutor(realDotTurnDriver, {
+      adapterEvent: (ev) => {
+        void ensureTeamEngine()
+          .handleAdapterEvent(ev)
+          .catch((err) => console.error('[team-ipc] dot executor event error', err))
+      }
+    })
+  }
+  return dotExecutor
 }
 
 export function acknowledgeDesktopExecuteTurn(
