@@ -699,7 +699,20 @@ export async function streamChat(
       if (update) {
         if (update.active) activeTasks.set(update.id, update.kind)
         else activeTasks.delete(update.id)
-        armSettleIfIdle()
+        // Muse can report idle before its last task's terminal status arrives. When the agent
+        // is already idle, a task finishing must take the same path an idle agent.status does
+        // (salvage card-only bubbles via history, or fast-settle); otherwise nothing else
+        // arrives and the turn waits for the 10-minute hard timeout.
+        if (lastActivity && isMuseIdleActivity(lastActivity) && lastSubagents === 0 && started && (doneIds.size > 0 || order.length > 0)) {
+          if (!allBubblesDone() && hasUnfinishedNonEmptyBubble()) {
+            clearSettle()
+            if (!graceTimer) armUnfinishedIdleGrace()
+          } else {
+            armSettleIfIdle(true)
+          }
+        } else {
+          armSettleIfIdle()
+        }
       }
       return
     }

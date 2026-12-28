@@ -1310,3 +1310,45 @@ describe('Muse short-reply truncation and session lifecycle (#255)', () => {
     }
   })
 })
+
+describe('Muse lost reply when the last task finishes after idle (Dec 28 repro)', () => {
+  it('settles when task.status completes after agent.status online, with a browser card bubble that never gets message_done', async () => {
+    // Event order captured live (BOTARK_HARK_TRACE, room_my6o75xr2pdtd11 round 18, and the G2-deals
+    // turn in room_my7k39ssarrfods): browser task running, browser-task card presentations (no
+    // message_done ever), final text bubble, agent.status online, message_done, then the task's
+    // completed status. BotArk stayed busy until the 10-minute hard timeout and the reply was lost.
+    vi.useFakeTimers()
+    const fake = new FakeGateway()
+    const channel = new MuseChatChannel(fake as unknown as MuseNativeGateway)
+    const accepted = deferred<void>()
+    let settled = false
+    const turn = streamChat(fake as unknown as MuseNativeGateway, channel, {
+      text: 'look up the price', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve()
+    }, vi.fn(), { settleMs: 20, postReplyGraceMs: 60, timeoutMs: 5_000 }).then((res) => {
+      settled = true
+      return res
+    })
+    turn.catch(() => undefined)
+    try {
+      await accepted.promise
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_browser', status: 'running' }, 1)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'working' }, 2)
+      fake.pushChatEvent('delta.presentation', { session_id: 'sess_1', message_id: 'card_1', display_text: 'Find the price' }, 3)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'responding' }, 4)
+      fake.pushChatEvent('delta.message_start', { session_id: 'sess_1', message_id: 'bot_2' }, 5)
+      fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'bot_2', text: 'It is $599.99.' }, 6)
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' }, 7)
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'bot_2', status: 'completed', display_text: 'It is $599.99.' }, 8)
+      fake.pushChatEvent('task.status', { session_id: 'sess_1', task_id: 'task_browser', status: 'completed' }, 9)
+
+      await vi.advanceTimersByTimeAsync(500)
+      expect(settled).toBe(true)
+      const res = await turn
+      expect(res.assistantMessageIds).toContain('bot_2')
+      expect(res.text).toContain('It is $599.99.')
+    } finally {
+      channel.stop()
+      vi.useRealTimers()
+    }
+  })
+})
