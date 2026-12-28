@@ -566,8 +566,8 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
           epoch: event.epoch,
           attemptId: event.attemptId
         })
-      } else if (!messages.some((m) => m.id === event.messageId)) {
-        messages.push({
+      } else {
+        const finalMessage: TeamRoomMessage = {
           id: event.messageId,
           author: event.botName,
           authorBotId: event.botId,
@@ -580,7 +580,20 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
           ...(event.widgets?.length ? { widgets: event.widgets } : {}),
           ...(event.richWidgets?.length ? { richWidgets: event.richWidgets } : {}),
           ...(event.tools?.length ? { tools: event.tools } : {})
-        })
+        }
+        const existing = messages.findIndex((m) => m.id === event.messageId)
+        if (existing < 0) {
+          messages.push(finalMessage)
+        } else {
+          const previous = messages[existing]!
+          // Main-process executors reuse the provider bubble id on terminal
+          // completion. Upgrade the same attempt's interim message in place
+          // (including authoritative text/media), rather than dropping the final.
+          if (previous.attemptId === event.attemptId && previous.authorBotId === event.botId &&
+              previous.epoch === event.epoch && previous.lifecycle !== 'completed') {
+            messages[existing] = { ...finalMessage, createdAt: previous.createdAt }
+          }
+        }
       }
 
       return {

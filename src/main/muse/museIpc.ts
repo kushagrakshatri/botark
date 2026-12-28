@@ -73,6 +73,12 @@ export function attachMuseSessionManager(window: BrowserWindow, views: WebConten
   return manager
 }
 
+/** Main-process team executor uses the same authenticated manager as the owning window. */
+export function museManagerForWindow(window: BrowserWindow | null): MuseSessionManager | undefined {
+  if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return undefined
+  return managers.get(window.webContents.id)
+}
+
 function managerFor(event: IpcMainInvokeEvent): MuseSessionManager {
   const manager = managers.get(event.sender.id)
   if (!manager) throw new Error('Muse sessions are not available for this sender')

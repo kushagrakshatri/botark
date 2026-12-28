@@ -668,3 +668,67 @@ it('keeps a conductor team-turn progress ack interim while Grok still runs, then
     vi.useRealTimers()
   }
 })
+
+it('requires a new scoped explicit idle after the anchored team reply, independent of prose', async () => {
+  vi.useFakeTimers()
+  const controller = new AbortController()
+  const onEvent = vi.fn()
+  const wait = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+  })
+  const watchTranscripts = async function* (_params: unknown, signal: AbortSignal) {
+    yield { agent_state: { ...wireScope, is_running: false } } // initial snapshot
+    yield rows([user, reply('early', '9', { content: 'The investigation is underway.' })])
+    if (!signal.aborted) await wait(15_000, signal)
+    if (signal.aborted) return
+    yield { agent_state: { ...wireScope } } // missing boolean
+    yield { agent_state: { ...wireScope, session_id: 'foreign', is_running: false } }
+    yield { agent_state: { ...wireScope, request_id: 'foreign', is_running: false } }
+    await wait(15_000, signal)
+    if (signal.aborted) return
+    yield rows([reply('answer', '10', { content: 'Checking the result was sufficient.' })])
+    yield { agent_state: { ...wireScope, is_running: false, request_id: 'turn' } }
+    await wait(60_000, signal)
+  }
+  const delivered = vi.fn()
+  const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+    ...scope, conversationId: 'team-turn-edge', afterMessageId: 'nonce', timeoutMs: 90_000,
+    signal: controller.signal, onEvent
+  }).then(delivered, () => undefined)
+  try {
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(delivered).not.toHaveBeenCalled()
+    expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'stream', messageId: 'grok_early' }))
+    await vi.advanceTimersByTimeAsync(14_000)
+    expect(delivered).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      terminalIdle: true,
+      messages: [expect.objectContaining({ messageId: 'grok_early' }), expect.objectContaining({ messageId: 'grok_answer' })]
+    }))
+  } finally {
+    controller.abort()
+    await pending
+    vi.useRealTimers()
+  }
+})
+
+it('fails rather than completing a team turn when a partial reply has no idle confirmation', async () => {
+  vi.useFakeTimers()
+  const watchTranscripts = async function* (_params: unknown, signal: AbortSignal) {
+    yield rows([user, reply('early', '9', { content: 'The investigation is underway.' })])
+    if (!signal.aborted) await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+  }
+  try {
+    const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+      ...scope, conversationId: 'team-turn-timeout', afterMessageId: 'nonce', timeoutMs: 20_000
+    })
+    await vi.advanceTimersByTimeAsync(20_000)
+    const result = await pending
+    expect(result.terminalIdle).toBeUndefined()
+    expect(result.turnFailed?.code).toBe('TEAM_IDLE_NOT_OBSERVED')
+  } finally {
+    vi.useRealTimers()
+  }
+})

@@ -1352,3 +1352,57 @@ describe('Muse lost reply when the last task finishes after idle (Dec 28 repro)'
     }
   })
 })
+
+describe('Muse authoritative team lifecycle', () => {
+  it('does not settle on an early finished bubble, unknown activity, or unrelated idle', async () => {
+    const fake = new FakeGateway()
+    const gateway = fake as unknown as MuseNativeGateway
+    const channel = new MuseChatChannel(gateway)
+    const accepted = deferred<void>()
+    const complete = vi.fn()
+    const turn = streamChat(gateway, channel, {
+      text: 'Do the task', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve(),
+      requireAuthoritativeIdle: true
+    }, () => undefined, { settleMs: 5, postReplyGraceMs: 10, timeoutMs: 2000 }).then((r) => { complete(r); return r })
+    try {
+      await accepted.promise
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'online' })
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'a', status: 'completed', text: 'Underway' })
+      await new Promise((r) => setTimeout(r, 50))
+      expect(complete).not.toHaveBeenCalled()
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'responding' })
+      fake.pushChatEvent('agent.status', { activity_code: 'idle' })
+      fake.pushChatEvent('agent.status', { session_id: 'other', activity_code: 'online' })
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'unrecognized' })
+      await new Promise((r) => setTimeout(r, 50))
+      expect(complete).not.toHaveBeenCalled()
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'b', status: 'completed', text: 'Result' })
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'idle' })
+      const result = await turn
+      expect(result.text).toBe('Underway\n\nResult')
+      expect(complete).toHaveBeenCalledTimes(1)
+    } finally {
+      await turn.catch(() => undefined)
+      channel.stop()
+    }
+  })
+
+  it('fails instead of treating a failed assistant bubble as a completed turn', async () => {
+    const fake = new FakeGateway()
+    const gateway = fake as unknown as MuseNativeGateway
+    const channel = new MuseChatChannel(gateway)
+    const accepted = deferred<void>()
+    const turn = streamChat(gateway, channel, {
+      text: 'Do the task', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve(),
+      requireAuthoritativeIdle: true
+    }, () => undefined, { settleMs: 5, timeoutMs: 2000 })
+    try {
+      await accepted.promise
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'a', status: 'failed', text: 'Partial' })
+      fake.pushChatEvent('agent.status', { session_id: 'sess_1', activity_code: 'idle' })
+      await expect(turn).rejects.toThrow('status failed')
+    } finally {
+      channel.stop()
+    }
+  })
+})

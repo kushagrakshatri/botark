@@ -705,9 +705,12 @@ export class GrokBotAdapter implements PlatformAdapter {
         signal.throwIfAborted()
         if (error instanceof GrokConnectError && (error.code === 'aborted' || error.status === 401 || error.status === 403)) throw error
         return undefined
-      }) as (Bubble & { messages?: Bubble[]; echoEntryId?: string; turnFailed?: { code?: string; summary?: string } }) | undefined
+      }) as (Bubble & { messages?: Bubble[]; echoEntryId?: string; terminalIdle?: true; turnFailed?: { code?: string; summary?: string } }) | undefined
       if (watched?.turnFailed) {
         throw new AdapterError('no-reply', watched.turnFailed.summary || `Turn failed (${watched.turnFailed.code})`)
+      }
+      if (message.conversationId.startsWith('team-turn-') && watched?.terminalIdle !== true) {
+        throw new AdapterError('no-reply', 'Grok did not confirm this team turn completed.')
       }
       if (watched?.echoEntryId) replyAnchor = watched.echoEntryId
       if (Array.isArray(watched?.messages) && watched.messages.length) bubbles = watched.messages
@@ -715,7 +718,7 @@ export class GrokBotAdapter implements PlatformAdapter {
         bubbles = [watched]
       }
 
-      for (let attempt = 0; bubbles.length === 0 && attempt < 15; attempt++) {
+      for (let attempt = 0; !message.conversationId.startsWith('team-turn-') && bubbles.length === 0 && attempt < 15; attempt++) {
         if (attempt > 0) await sleep(1000, signal)
         try {
           const history = await call({ accountId: message.accountId, timeZone, op: 'listTranscriptEntries', agentId, sessionId, limit: 40 })
