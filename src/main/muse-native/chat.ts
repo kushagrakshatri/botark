@@ -360,6 +360,8 @@ export async function streamChat(
   let lastActivity = ''
   let lastActivitySeq = 0
   const authoritativeIdle = () => lastActivity === 'idle' || lastActivity === 'online'
+  /** This turn has seen the agent busy (so a later idle is a real transition, not a leftover). */
+  let turnSawBusy = false
   let lastSubagents = 0
   const activeTasks = new Map<string, MuseTaskStatusKind>()
   let settle!: () => void
@@ -525,10 +527,17 @@ export async function streamChat(
     return changed
   }
 
-  const ensureBubble = (id: string): void => {
+  /**
+   * `closed`: the bubble arrives already completed. New output after idle normally needs a new
+   * idle, but a bubble that lands closed is final output, not new work (live round 39: the image
+   * reply's message_done came right after agent online and nothing else followed, so the turn
+   * hung until the hard timeout). Only once this turn showed the agent busy: an idle seen before
+   * any busy activity may be left over from before the turn.
+   */
+  const ensureBubble = (id: string, closed = false): void => {
     if (!id) return
     if (!texts.has(id)) {
-      if (input.requireAuthoritativeIdle && authoritativeIdle()) lastActivity = ''
+      if (input.requireAuthoritativeIdle && authoritativeIdle() && !(closed && turnSawBusy)) lastActivity = ''
       texts.set(id, '')
       order.push(id)
     }
@@ -645,9 +654,9 @@ export async function streamChat(
 
   const completeBubble = (id: string, p: Record<string, unknown>, seq: number): void => {
     if (!id) return
-    ensureBubble(id)
-    replyIds.add(id)
     const status = p['status']
+    ensureBubble(id, status === undefined || status === null || status === 'completed' || status === 'complete' || status === 'done' || status === 'finished')
+    replyIds.add(id)
     if (input.requireAuthoritativeIdle && (status === 'failed' || status === 'error' || status === 'cancelled' || status === 'interrupted')) {
       fail(new Error('Muse assistant message ended with status ' + status))
       return
@@ -901,6 +910,7 @@ export async function streamChat(
         }
         const act = parseAgentStatus(p)
         lastActivity = act.code
+        if (act.busy || act.subagents > 0) turnSawBusy = true
         lastSubagents = act.subagents
         input.onActivity?.({ code: act.code, text: act.text, busy: act.busy || act.subagents > 0 })
         if (p['count'] !== undefined && p['count'] !== null && act.subagents === 0) {
