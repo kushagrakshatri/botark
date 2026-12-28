@@ -589,7 +589,8 @@ export interface TeamEngineBridge {
   reportAdapterEvent(event: TeamAdapterCallbackEvent): void
   ackExecuteTurn?(attemptId: string, result: { accepted: boolean; error?: string }): void
   notifyRendererReady?(mounted: boolean): void
-  updateAvailability?(unavailableKeys: string[]): void
+  /** diag: per-account reasons, trace-only (never used for control flow). */
+  updateAvailability?(unavailableKeys: string[], diag?: Record<string, string[]>): void
   getConductorSettings?(): Promise<ConductorSettings>
   setConductorSettings?(settings: Partial<ConductorSettings>): Promise<ConductorSettings>
   onStateChanged(listener: (state: TeamRoomState) => void): () => void

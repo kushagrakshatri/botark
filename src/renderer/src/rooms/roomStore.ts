@@ -50,6 +50,7 @@ import {
   cancelRendererTeamTurn,
   clearKnownTeamSessionsForRoom,
   collectUnavailableMemberKeys,
+  collectUnavailableMemberDiag,
   executeRendererTeamTurn,
   getTeamBridge,
   registerKnownTeamSessions,
@@ -898,7 +899,7 @@ export function startTeamEngineBridge(): () => void {
   if (!bridge) return () => undefined
 
   const pushAvailability = () => {
-    bridge.updateAvailability?.(collectUnavailableMemberKeys())
+    bridge.updateAvailability?.(collectUnavailableMemberKeys(), collectUnavailableMemberDiag())
   }
 
   const unsubs: Array<() => void> = []

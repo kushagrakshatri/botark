@@ -10,6 +10,7 @@ import {
 } from '@shared/teamEngine'
 import { credentials as geminiCredentials, listAccounts as listGeminiAccounts } from '../gemini/geminiStore'
 import { isProductionMemberBusy } from './adapterBusy'
+import { harkTraceEnabled, traceHark } from '../hark/harkWatchTrace'
 import { MainHarkTeamExecutor } from '../a2a/executors/harkExecutor'
 import { realHarkTurnDriver } from '../a2a/executors/harkDriver'
 import { MainDotTeamExecutor } from '../a2a/executors/dotExecutor'
@@ -45,6 +46,7 @@ let mobileObserver: ((state: TeamRoomState) => void) | null = null
 let mobileDeletedObserver: ((roomId: string) => void) | null = null
 let rendererBridgeMounted = false
 const unavailableMemberKeys = new Set<string>()
+let lastAvailabilityDiag = ''
 const pendingExecuteTurnAcks = new Map<
   string,
   {
@@ -451,7 +453,7 @@ export function registerTeamEngineIpc(getWindow: () => BrowserWindow | null): vo
     setDesktopRendererBridgeMounted(Boolean(mounted))
   })
 
-  ipcMain.on(TEAM_ENGINE_CHANNELS.updateAvailability, (event, rawKeys: unknown) => {
+  ipcMain.on(TEAM_ENGINE_CHANNELS.updateAvailability, (event, rawKeys: unknown, rawDiag?: unknown) => {
     try {
       assertDesktopSender(event)
     } catch {
@@ -462,6 +464,13 @@ export function registerTeamEngineIpc(getWindow: () => BrowserWindow | null): vo
     for (const key of rawKeys.slice(0, 256)) {
       if (typeof key === 'string' && key.trim()) {
         unavailableMemberKeys.add(key.trim())
+      }
+    }
+    if (harkTraceEnabled()) {
+      const diag = rawDiag && typeof rawDiag === 'object' ? JSON.stringify(rawDiag).slice(0, 2000) : ''
+      if (diag !== lastAvailabilityDiag) {
+        lastAvailabilityDiag = diag
+        traceHark({ ev: 'team_availability', keys: [...unavailableMemberKeys].map((k) => k.slice(-10)), diag })
       }
     }
   })

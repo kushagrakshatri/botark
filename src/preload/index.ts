@@ -850,8 +850,8 @@ const bridge: BotHubBridge = {
       ipcRenderer.send(TEAM_ENGINE_CHANNELS.executeTurnAck, attemptId, result),
     notifyRendererReady: (mounted: boolean) =>
       ipcRenderer.send(TEAM_ENGINE_CHANNELS.rendererReady, mounted),
-    updateAvailability: (unavailableKeys: string[]) =>
-      ipcRenderer.send(TEAM_ENGINE_CHANNELS.updateAvailability, unavailableKeys),
+    updateAvailability: (unavailableKeys: string[], diag?: Record<string, string[]>) =>
+      ipcRenderer.send(TEAM_ENGINE_CHANNELS.updateAvailability, unavailableKeys, diag),
     getConductorSettings: () => ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.getConductorSettings),
     setConductorSettings: (settings) =>
       ipcRenderer.invoke(TEAM_ENGINE_CHANNELS.setConductorSettings, settings),
