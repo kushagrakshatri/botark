@@ -1885,10 +1885,19 @@ describe('Team v3 fault-injection simulator (55 scripted scenarios)', () => {
     expect(afterTimeout.items.find((i) => i.attemptId === harkCmd.attemptId)?.status).toBe('stuck')
     // Even after timeout, because adapter STILL reports busy, conductor's attempted re-dispatch is blocked!
     expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'hark')).toHaveLength(1)
-    expect(afterTimeout.lastDecision?.overriddenAction).toBe('ask_user')
+    // Busy means wait: the re-dispatch is queued (not ask_user) and goes out once Hark is free.
+    expect(afterTimeout.lastDecision?.overriddenAction).toBe('wait')
     expect(afterTimeout.lastDecision?.skippedTargets).toEqual([
       expect.objectContaining({ botId: 'hark', code: 'adapter_busy' })
     ])
+    await w.engine.handleAvailabilityChanged()
+    expect(w.transport.dispatches.filter((d) => d.cmd.member.botId === 'hark')).toHaveLength(1)
+    w.transport.busyBotIds.delete('hark')
+    await w.engine.handleAvailabilityChanged()
+    await flushMicrotasks()
+    const harkDispatches = w.transport.dispatches.filter((d) => d.cmd.member.botId === 'hark')
+    expect(harkDispatches).toHaveLength(2)
+    expect(harkDispatches[1]!.cmd.ask).toBe('Retry Hark immediately')
   })
 
   it('54_long_running_tool_8min_heartbeats_single_completion: bot heartbeats every 30s for 8 minutes with a running tool then completes once without re-dispatch, timeout, or early completion', async () => {
