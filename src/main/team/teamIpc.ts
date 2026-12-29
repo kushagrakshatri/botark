@@ -33,6 +33,7 @@ import {
   validateTeamUserIntent
 } from './ipcValidation'
 import { KeyedThrottler } from './throttle'
+import { LiveMemberAvailability } from './memberAvailability'
 
 const TEAM_EVENTS_DIR = 'team-events'
 const CONDUCTOR_SETTINGS_FILE = 'team-conductor-settings.json'
@@ -45,7 +46,7 @@ let engine: TeamEngine | null = null
 let mobileObserver: ((state: TeamRoomState) => void) | null = null
 let mobileDeletedObserver: ((roomId: string) => void) | null = null
 let rendererBridgeMounted = false
-const unavailableMemberKeys = new Set<string>()
+const liveAvailability = new LiveMemberAvailability()
 let lastAvailabilityDiag = ''
 const pendingExecuteTurnAcks = new Map<
   string,
@@ -55,10 +56,6 @@ const pendingExecuteTurnAcks = new Map<
   }
 >()
 let stateThrottler: KeyedThrottler<TeamRoomState> | null = null
-
-function memberAvailabilityKey(member: Pick<TeamMemberInfo, 'accountId' | 'agentId'>): string {
-  return member.agentId ? `${member.accountId}::${member.agentId}` : member.accountId
-}
 
 function sendToMainWindow(channel: string, payload: unknown): boolean {
   const win = windowProvider?.()
@@ -139,11 +136,7 @@ export function createDesktopTransport(opts?: {
   const send = opts?.send ?? sendToMainWindow
   const isUnavailable =
     opts?.isMemberUnavailable ??
-    ((member: TeamMemberInfo) =>
-      member.available === false ||
-      unavailableMemberKeys.has(member.botId) ||
-      unavailableMemberKeys.has(member.accountId) ||
-      unavailableMemberKeys.has(memberAvailabilityKey(member)))
+    ((member: TeamMemberInfo) => liveAvailability.isUnavailable(member))
   const isBusy = opts?.isMemberBusy ?? isProductionMemberBusy
 
   return {
@@ -460,17 +453,12 @@ export function registerTeamEngineIpc(getWindow: () => BrowserWindow | null): vo
       return
     }
     if (!Array.isArray(rawKeys)) return
-    unavailableMemberKeys.clear()
-    for (const key of rawKeys.slice(0, 256)) {
-      if (typeof key === 'string' && key.trim()) {
-        unavailableMemberKeys.add(key.trim())
-      }
-    }
+    liveAvailability.update(rawKeys)
     if (harkTraceEnabled()) {
       const diag = rawDiag && typeof rawDiag === 'object' ? JSON.stringify(rawDiag).slice(0, 2000) : ''
       if (diag !== lastAvailabilityDiag) {
         lastAvailabilityDiag = diag
-        traceHark({ ev: 'team_availability', keys: [...unavailableMemberKeys].map((k) => k.slice(-10)), diag })
+        traceHark({ ev: 'team_availability', keys: liveAvailability.liveKeys.map((k) => k.slice(-10)), diag })
       }
     }
     // Availability moved: a dispatch queued on a busy member may go now (engine re-checks busy).
@@ -487,7 +475,7 @@ export function registerTeamEngineIpc(getWindow: () => BrowserWindow | null): vo
  */
 export function notifyTeamRendererUnavailable(): void {
   setDesktopRendererBridgeMounted(false)
-  unavailableMemberKeys.clear()
+  liveAvailability.clear()
   void engine?.handleRendererUnavailable().catch((err) => {
     console.error('[team-ipc] handleRendererUnavailable failed', err)
   })
@@ -506,7 +494,7 @@ export function disposeTeamEngine(): void {
   mainOwnedAttempts.clear()
   stateThrottler?.dispose()
   stateThrottler = null
-  unavailableMemberKeys.clear()
+  liveAvailability.clear()
   engine?.dispose()
   engine = null
 }

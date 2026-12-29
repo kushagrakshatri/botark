@@ -3,6 +3,7 @@ import type { TeamExecuteTurnCommand, TeamMemberInfo } from '@shared/teamEngine'
 import { MockConductor } from './conductor'
 import { TeamEngine, type TeamAdapterTransport } from './engine'
 import { MemoryEventLog } from './eventLog'
+import { LiveMemberAvailability } from './memberAvailability'
 
 /**
  * Live Dec 28 16:05 (room_my7y21l83re82j4 seq 12): after Dot completed, the conductor dispatched
@@ -128,6 +129,62 @@ describe('busy member: queue the dispatch instead of asking the user', () => {
     h.busy.delete(GROK.accountId)
     await h.engine.handleAvailabilityChanged()
     expect(h.sent).toHaveLength(0)
+    h.engine.dispose()
+  })
+})
+
+describe('busy queue flush vs renderer availability (live r80, Dec 28 16:44)', () => {
+  function liveHarness(decisions: ConstructorParameters<typeof MockConductor>[0]) {
+    const sent: TeamExecuteTurnCommand[] = []
+    const busy = new Set<string>()
+    const live = new LiveMemberAvailability()
+    const transport: TeamAdapterTransport = {
+      async dispatchTurn(cmd) { sent.push(cmd); busy.add(cmd.member.accountId); return { accepted: true } },
+      isMemberBusy: (m) => busy.has(m.accountId),
+      isMemberAvailable: (m) => !live.isUnavailable(m)
+    }
+    const eventLog = new MemoryEventLog()
+    const engine = new TeamEngine({ eventLog, conductor: new MockConductor(decisions), transport, config: { reapIntervalMs: 0 } })
+    return { engine, eventLog, sent, busy, live }
+  }
+
+  it('roster synced while the member was busy elsewhere: once free it dispatches, not ask_user "offline or unavailable"', async () => {
+    const h = liveHarness([{ action: 'dispatch', to: ['grok'], asks: { grok: 'reply kiwi-80' }, flag: 'round 80' }])
+    h.busy.add(GROK.accountId)
+    h.live.update([GROK.accountId])
+    // The renderer's roster snapshot at the user message says Grok is unavailable (it was busy).
+    await h.engine.syncRoster('room_s', [{ ...GROK, available: false }])
+    await h.engine.handleIntent({ type: 'user_message', roomId: 'room_s', text: 'round 80' })
+    expect(decisionsOf(h.eventLog, 'room_s').at(-1)!.decision.action).toBe('wait')
+
+    // Renderer clears first, main later (r80 order), then a reaper/attempt-end re-check.
+    h.live.update(['acc_offline_other'])
+    await h.engine.handleAvailabilityChanged()
+    expect(h.sent).toHaveLength(0)
+    h.busy.delete(GROK.accountId)
+    await h.engine.handleAvailabilityChanged()
+    expect(h.sent).toHaveLength(1)
+    expect(h.sent[0]).toMatchObject({ roomId: 'room_s', ask: 'reply kiwi-80' })
+    expect(decisionsOf(h.eventLog, 'room_s').some((d) => d.decision.action === 'ask_user')).toBe(false)
+    h.engine.dispose()
+  })
+
+  it('main frees before the renderer does: the queue holds (no ask_user) and goes on the renderer push', async () => {
+    const h = liveHarness([{ action: 'dispatch', to: ['grok'], asks: { grok: 'reply kiwi' }, flag: 'r' }])
+    await h.engine.syncRoster('room_s', [GROK])
+    h.busy.add(GROK.accountId)
+    h.live.update([GROK.accountId])
+    await h.engine.handleIntent({ type: 'user_message', roomId: 'room_s', text: 'go' })
+    expect(decisionsOf(h.eventLog, 'room_s').at(-1)!.decision.action).toBe('wait')
+
+    h.busy.delete(GROK.accountId) // main free, renderer still lists Grok
+    await h.engine.handleAvailabilityChanged()
+    expect(h.sent).toHaveLength(0)
+    expect(decisionsOf(h.eventLog, 'room_s').some((d) => d.decision.action === 'ask_user')).toBe(false)
+
+    h.live.update([])
+    await h.engine.handleAvailabilityChanged()
+    expect(h.sent).toHaveLength(1)
     h.engine.dispose()
   })
 })

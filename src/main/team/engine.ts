@@ -1225,7 +1225,14 @@ export class TeamEngine {
     const members = new Map(state.members.map((m) => [m.botId, m]))
     const anyFree = queued.targets.some((t) => {
       const member = members.get(t.botId)
-      return Boolean(member && !this.transport.isMemberBusy?.(member))
+      // Free means main's busy check is clear AND the renderer's live availability no longer lists
+      // the member (main can free a moment before the renderer; flushing in that gap made the
+      // validator call the member unavailable and ask the user). The renderer's next push re-flushes.
+      return Boolean(
+        member &&
+          !this.transport.isMemberBusy?.(member) &&
+          (this.transport.isMemberAvailable?.(member) ?? true)
+      )
     })
     if (!anyFree) return
     this.busyQueue.delete(roomId)
