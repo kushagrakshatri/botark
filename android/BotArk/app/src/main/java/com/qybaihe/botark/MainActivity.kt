@@ -339,7 +339,7 @@ private fun BotArkRoot(
                 state = state,
                 roomId = activeRoomId!!,
                 onBack = { activeRoomId = null },
-                onSend = { roomId, text -> viewModel.sendRoomMessage(roomId, text) },
+                onSend = { roomId, text, routingMode -> viewModel.sendRoomMessage(roomId, text, routingMode) },
                 onStop = { roomId -> viewModel.stopRoom(roomId) },
                 onOpenRoom = { parentId -> activeRoomId = parentId },
                 onSendConclusion = { roomId, messageId, onSent ->
@@ -347,6 +347,11 @@ private fun BotArkRoot(
                 },
                 onContinueGoal = { viewModel.continueRoomGoal(it) },
                 onMarkGoalDone = { viewModel.markRoomGoalDone(it) },
+                onRetryPeer = { roomId, botId -> viewModel.retryRoomPeer(roomId, botId) },
+                onSkipPeer = { roomId, botId -> viewModel.skipRoomPeer(roomId, botId) },
+                onResolveApproval = { roomId, approvalId, approved, option, note ->
+                    viewModel.resolveRoomApproval(roomId, approvalId, approved, option, note)
+                },
                 onStartQuickTeamThread = { memberIds ->
                     viewModel.startQuickTeamThread(memberBotIds = memberIds) { newRoomId ->
                         currentTab = MainTab.ROOMS

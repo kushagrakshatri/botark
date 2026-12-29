@@ -973,7 +973,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun sendRoomMessage(roomId: String, text: String) {
+    fun sendRoomMessage(roomId: String, text: String, routingMode: String? = null) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         val state = _uiState.value
@@ -994,7 +994,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         updateLocalRelayRoomMessage(roomId, clientMsgId) { userMsg }
         viewModelScope.launch {
             try {
-                val messageId = bridge.sendRoomMessage(desktop, roomId, trimmed, clientMsgId)
+                val messageId = bridge.sendRoomMessage(desktop, roomId, trimmed, clientMsgId, routingMode)
                 if (messageId != clientMsgId) updateLocalRelayRoomMessage(roomId, clientMsgId) { null }
             } catch (e: CancellationException) {
                 throw e
@@ -1009,7 +1009,58 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     fun stopRoom(roomId: String) {
         val desktop = _uiState.value.pairedDesktop
         if (desktop != null && _uiState.value.connectionState.isDesktopReachable) {
-            launchDesktopCommand(tr("停止协作失败")) { bridge.stopRoom(desktop, roomId) }
+            launchDesktopCommand(tr("停止协作失败")) {
+                bridge.stopRoom(desktop, roomId)
+                refreshSnapshotAfterCommand(desktop)
+            }
+        }
+    }
+
+    /** Retries a stuck, failed, or no-output peer in a team room and refreshes the snapshot. */
+    fun retryRoomPeer(roomId: String, botId: String) {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("重试成员失败")) {
+            bridge.retryRoomPeer(desktop, roomId, botId)
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
+    /** Skips a stuck, failed, or no-output peer in a team room and refreshes the snapshot. */
+    fun skipRoomPeer(roomId: String, botId: String) {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("跳过成员失败")) {
+            bridge.skipRoomPeer(desktop, roomId, botId)
+            refreshSnapshotAfterCommand(desktop)
+        }
+    }
+
+    /** Approves or denies a pending scoped approval in a team room and refreshes the snapshot. */
+    fun resolveRoomApproval(
+        roomId: String,
+        approvalId: String,
+        approved: Boolean,
+        option: String? = null,
+        note: String? = null
+    ) {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("电脑端未连接")) }
+            return
+        }
+        launchDesktopCommand(tr("提交审批失败")) {
+            bridge.resolveRoomApproval(desktop, roomId, approvalId, approved, option, note)
+            refreshSnapshotAfterCommand(desktop)
         }
     }
 

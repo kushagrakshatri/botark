@@ -73,7 +73,16 @@ private data class PairRequestBody(
 private data class SendMessageBody(
     val text: String,
     val clientMessageId: String,
-    val attachments: List<MobileOutboundAttachment>? = null
+    val attachments: List<MobileOutboundAttachment>? = null,
+    val routingMode: String? = null
+)
+
+@Serializable
+private data class ResolveRoomApprovalBody(
+    val approvalId: String,
+    val approved: Boolean,
+    val option: String? = null,
+    val note: String? = null
 )
 
 @Serializable
@@ -355,6 +364,43 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .build()
             .toString()
 
+    internal fun roomPeerRetryUrl(desktop: PairedDesktopInfo, roomId: String, botId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/rooms")
+            .addPathSegment(roomId)
+            .addPathSegment("peers")
+            .addPathSegment(botId)
+            .addPathSegment("retry")
+            .build()
+            .toString()
+
+    internal fun roomPeerSkipUrl(desktop: PairedDesktopInfo, roomId: String, botId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/rooms")
+            .addPathSegment(roomId)
+            .addPathSegment("peers")
+            .addPathSegment(botId)
+            .addPathSegment("skip")
+            .build()
+            .toString()
+
+    internal fun roomApprovalUrl(desktop: PairedDesktopInfo, roomId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/rooms")
+            .addPathSegment(roomId)
+            .addPathSegment("approval")
+            .build()
+            .toString()
+
     internal fun roomPinUrl(desktop: PairedDesktopInfo, roomId: String): String =
         HttpUrl.Builder()
             .scheme("http")
@@ -604,16 +650,87 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         desktop: PairedDesktopInfo,
         roomId: String,
         text: String,
-        clientMessageId: String
+        clientMessageId: String,
+        routingMode: String? = null
     ): String? {
+        val validMode = routingMode?.takeIf { it == "auto" || it == "continue" || it == "team" || it == "new_goal" }
         val body = json.encodeToString(
-            SendMessageBody(text = text, clientMessageId = clientMessageId)
+            SendMessageBody(text = text, clientMessageId = clientMessageId, routingMode = validMode)
         )
         return postCommand(desktop, "rooms", roomId, "send", failure = tr("发送失败"), body = body.toRequestBody(jsonMedia))?.messageId
     }
 
     suspend fun stopRoom(desktop: PairedDesktopInfo, roomId: String) {
         postCommand(desktop, "rooms", roomId, "stop", failure = tr("停止协作失败"))
+    }
+
+    /** Retries a stuck, failed, or no-output peer in a team room (`POST /api/mobile/v1/rooms/{roomId}/peers/{botId}/retry`). */
+    suspend fun retryRoomPeer(desktop: PairedDesktopInfo, roomId: String, botId: String) = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(roomPeerRetryUrl(desktop, roomId, botId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<DesktopCommandResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful) {
+                throw DesktopBridgeException(payload?.message?.let { tr(it) } ?: tr("重试成员失败（HTTP ${resp.code}）"))
+            }
+        }
+    }
+
+    /** Skips a stuck, failed, or no-output peer in a team room (`POST /api/mobile/v1/rooms/{roomId}/peers/{botId}/skip`). */
+    suspend fun skipRoomPeer(desktop: PairedDesktopInfo, roomId: String, botId: String) = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(roomPeerSkipUrl(desktop, roomId, botId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<DesktopCommandResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful) {
+                throw DesktopBridgeException(payload?.message?.let { tr(it) } ?: tr("跳过成员失败（HTTP ${resp.code}）"))
+            }
+        }
+    }
+
+    /** Approves or denies a scoped pending approval in a team room (`POST /api/mobile/v1/rooms/{roomId}/approval`). */
+    suspend fun resolveRoomApproval(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        approvalId: String,
+        approved: Boolean,
+        option: String? = null,
+        note: String? = null
+    ) = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            ResolveRoomApprovalBody(
+                approvalId = approvalId,
+                approved = approved,
+                option = option?.trim()?.takeIf { it.isNotEmpty() },
+                note = note?.trim()?.takeIf { it.isNotEmpty() }
+            )
+        ).toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(roomApprovalUrl(desktop, roomId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<DesktopCommandResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful) {
+                throw DesktopBridgeException(payload?.message?.let { tr(it) } ?: tr("提交审批失败（HTTP ${resp.code}）"))
+            }
+        }
     }
 
     /** Marks a room's team goal as done (`POST /api/mobile/v1/rooms/{roomId}/goal-done`). */

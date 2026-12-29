@@ -275,8 +275,33 @@ export interface MobileSyncedRoomBranchOrigin {
 
 export type MobileRoomMode = 'manual' | 'auto' | 'team'
 
-export type MobileSyncedRoomBoardItemStatus = 'pending' | 'running' | 'background' | 'done' | 'failed' | 'skipped'
-export type MobileSyncedRoomBoardPhase = 'kickoff' | 'executing' | 'reviewing' | 'done'
+export type MobileSyncedRoomBoardItemStatus =
+  | 'pending'
+  | 'running'
+  | 'background'
+  | 'done'
+  | 'failed'
+  | 'stuck'
+  | 'no_output'
+  | 'skipped'
+export type MobileSyncedRoomBoardPhase =
+  | 'kickoff'
+  | 'executing'
+  | 'reviewing'
+  | 'done'
+  | 'waiting_user'
+  | 'frozen'
+  | 'idle'
+
+export interface MobileSyncedRoomPendingApproval {
+  id: string
+  ownerBotId: string
+  ownerName: string
+  summary: string
+  actionLabel?: string
+  options?: string[]
+  createdAt: number
+}
 
 export interface MobileSyncedRoomBoardItem {
   id: string
@@ -305,6 +330,12 @@ export interface MobileSyncedRoomBoard {
   openQuestions: string[]
   checkpoint?: MobileSyncedRoomBoardCheckpoint
   verificationNotes?: string[]
+  frozen?: boolean
+  waitingUserReason?: string
+  waitingUserOptions?: string[]
+  pendingApproval?: MobileSyncedRoomPendingApproval
+  conductorFlag?: string
+  conductorFallback?: boolean
   updatedAt: number
 }
 
@@ -1244,10 +1275,13 @@ export interface MobileSendCommand {
   attachments?: MobileOutboundAttachment[]
 }
 
+export type MobileRoomRoutingMode = 'auto' | 'continue' | 'team' | 'new_goal'
+
 export interface MobileRoomSendCommand {
   roomId: string
   text: string
   clientMessageId: string
+  routingMode?: MobileRoomRoutingMode
 }
 
 export interface MobileRoomCreateCommand {
@@ -1677,6 +1711,24 @@ export type MobileRelayCommand =
   | {
       kind: 'continueRoomGoal'
       roomId: string
+    }
+  | {
+      kind: 'retryRoomPeer'
+      roomId: string
+      botId: string
+    }
+  | {
+      kind: 'skipRoomPeer'
+      roomId: string
+      botId: string
+    }
+  | {
+      kind: 'resolveRoomApproval'
+      roomId: string
+      approvalId: string
+      approved: boolean
+      option?: string
+      note?: string
     }
   | {
       kind: 'decideApproval'

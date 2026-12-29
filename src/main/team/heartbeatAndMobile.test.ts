@@ -2,10 +2,13 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { TeamExecuteTurnCommand, TeamMemberInfo } from '@shared/teamEngine'
+import type { MobileSyncedRoom } from '@shared/mobileSync'
+import { MAX_MOBILE_WIDGET_HTML_CHARS } from '@shared/mobileWidgets'
+import type { TeamExecuteTurnCommand, TeamMemberInfo, TeamRoomState } from '@shared/teamEngine'
 import { MockConductor } from './conductor'
 import { TeamEngine } from './engine'
 import { JsonlEventLog, MemoryEventLog } from './eventLog'
+import { overlayTeamStateOnMobileRoom, projectTeamStateToMobileBoard } from './projection'
 import {
   acknowledgeDesktopExecuteTurn,
   createDesktopTransport
@@ -266,5 +269,214 @@ describe('Item 13 & Item 4: Desktop transport ack, availability, and renderer un
     expect(afterReload.items[0]?.timedOut).toBe(true)
     expect(afterReload.items[0]?.error).toContain('renderer reload')
     engine.dispose()
+  })
+})
+
+describe('Team v3 mobile projection parity & rich message preservation', () => {
+  function makeBaseMobileRoom(id = 'room_proj'): MobileSyncedRoom {
+    return {
+      id,
+      title: 'Team Room',
+      mode: 'team',
+      goal: '',
+      isFinal: false,
+      running: false,
+      turnLimit: 8,
+      taskCounts: { open: 0, working: 0, done: 0, failed: 0, total: 0 },
+      members: [],
+      tasks: [],
+      messages: [],
+      updatedAtMs: 100
+    }
+  }
+
+  function makeBaseTeamState(overrides: Partial<TeamRoomState> = {}): TeamRoomState {
+    return {
+      roomId: 'room_proj',
+      seq: 5,
+      epoch: 1,
+      frozen: false,
+      phase: 'executing',
+      taskId: 'task_1',
+      brief: 'Ship v3 parity',
+      wave: 2,
+      waveDispatchCount: 1,
+      members: ROSTER,
+      items: [],
+      leases: [],
+      messages: [],
+      staleNotes: [],
+      decisions: [],
+      openQuestions: [],
+      artifacts: [],
+      progressVersion: 1,
+      recentTurns: [],
+      completedAttemptIds: [],
+      knownAttemptIds: [],
+      updatedAt: 2_000,
+      ...overrides
+    }
+  }
+
+  it('preserves media, richWidgets, widgets, and tools (including widget-only empty-text messages) and sanitizes unsafe links/oversized HTML', () => {
+    const oversizedHtml = `<div>${'X'.repeat(MAX_MOBILE_WIDGET_HTML_CHARS + 5_000)}</div>`
+    const state = makeBaseTeamState({
+      messages: [
+        {
+          id: 'm_rich',
+          author: 'Grok',
+          authorBotId: 'grok',
+          text: '',
+          createdAt: 1_500,
+          media: [
+            { kind: 'image', path: 'data:image/png;base64,iVBORw0KGgo=', name: 'chart.png', mimeType: 'image/png' },
+            { kind: 'file', path: 'javascript:alert(1)', name: 'xss.js' },
+            { kind: 'file', path: 'data:text/html;base64,PHNjcmlwdD4=', name: 'bad.html' }
+          ],
+          richWidgets: [
+            { kind: 'html', widgetId: 'w_html', html: oversizedHtml },
+            {
+              kind: 'text_with_button',
+              widgetId: 'w_btn',
+              text: 'Choose action',
+              buttons: [
+                { label: 'Safe', url: 'https://example.com/ok?token=secret&keep=1' },
+                { label: 'Unsafe', url: 'javascript:alert(1)' }
+              ]
+            },
+            { kind: 'unknown_future_widget', widgetId: 'w_unknown', payload: { nested: true } }
+          ],
+          widgets: [
+            {
+              kind: 'option',
+              widgetId: 'opt_1',
+              options: ['Option A', 'Option B'],
+              buttonStyle: 'dotted_lines',
+              baseVersion: 1
+            }
+          ],
+          tools: [
+            { id: 't1', name: 'web_search', status: 'completed', summary: 'Found 3 docs' },
+            { id: 't2', name: 'browser', status: 'in_progress' }
+          ]
+        }
+      ]
+    })
+
+    const projected = overlayTeamStateOnMobileRoom(makeBaseMobileRoom(), state)
+    expect(projected.messages).toHaveLength(1)
+    const msg = projected.messages[0]!
+    expect(msg.text).toBe('')
+    expect(msg.media).toEqual([
+      { kind: 'image', path: 'data:image/png;base64,iVBORw0KGgo=', name: 'chart.png', mimeType: 'image/png' }
+    ])
+    expect(msg.richWidgets).toHaveLength(2)
+    const htmlWidget = msg.richWidgets![0]!
+    expect(htmlWidget.kind).toBe('html')
+    if (htmlWidget.kind === 'html') {
+      expect(htmlWidget.html.length).toBe(MAX_MOBILE_WIDGET_HTML_CHARS)
+    }
+    const btnWidget = msg.richWidgets![1]!
+    expect(btnWidget.kind).toBe('text_with_button')
+    if (btnWidget.kind === 'text_with_button') {
+      expect(btnWidget.buttons[0]?.url).toBe('https://example.com/ok?keep=1')
+      expect(btnWidget.buttons[1]?.url).toBeUndefined()
+    }
+    expect(msg.widgets).toHaveLength(1)
+    expect(msg.widgets![0]?.options).toEqual(['Option A', 'Option B'])
+    expect(msg.tools).toEqual([
+      { id: 't1', name: 'web_search', status: 'completed', summary: 'Found 3 docs' },
+      { id: 't2', name: 'browser', status: 'running' }
+    ])
+  })
+
+  it('projects waiting_user, frozen, idle, pendingApproval, stuck, no_output, and conductor metadata accurately', () => {
+    const waitingState = makeBaseTeamState({
+      phase: 'waiting_user',
+      waitingUserReason: 'External CI job running',
+      waitingUserOptions: ['Check CI', 'Wait'],
+      pendingApproval: {
+        id: 'appr_1',
+        taskId: 'task_1',
+        epoch: 1,
+        ownerBotId: 'grok',
+        ownerName: 'Grok',
+        summary: 'Deploy to staging?',
+        actionLabel: 'Deploy Now',
+        options: ['Staging', 'Canary'],
+        createdAt: 1_800
+      },
+      lastDecision: {
+        at: 1_900,
+        decision: { action: 'ask_user', to: [], asks: {}, flag: 'Awaiting deploy confirmation' },
+        provider: 'gemini-api',
+        fallbackUsed: true
+      },
+      items: [
+        {
+          id: 'item_stuck',
+          taskId: 'task_1',
+          epoch: 1,
+          wave: 1,
+          attemptId: 'att_1',
+          ownerBotId: 'grok',
+          ownerName: 'Grok',
+          summary: 'Run migration',
+          status: 'stuck',
+          lifecycle: 'unknown',
+          artifactUrls: [],
+          startedAt: 1_000,
+          lastHeartbeatAt: 1_100,
+          expiresAt: 1_500,
+          updatedAt: 1_600
+        },
+        {
+          id: 'item_no_out',
+          taskId: 'task_1',
+          epoch: 1,
+          wave: 1,
+          attemptId: 'att_2',
+          ownerBotId: 'hark',
+          ownerName: 'Hark',
+          summary: 'Inspect logs',
+          status: 'no_output',
+          lifecycle: 'completed',
+          artifactUrls: [],
+          startedAt: 1_000,
+          lastHeartbeatAt: 1_200,
+          expiresAt: 1_500,
+          updatedAt: 1_700
+        }
+      ]
+    })
+
+    const waitingBoard = projectTeamStateToMobileBoard(waitingState)!
+    expect(waitingBoard.phase).toBe('waiting_user')
+    expect(waitingBoard.waitingUserReason).toBe('External CI job running')
+    expect(waitingBoard.waitingUserOptions).toEqual(['Check CI', 'Wait'])
+    expect(waitingBoard.pendingApproval).toEqual({
+      id: 'appr_1',
+      ownerBotId: 'grok',
+      ownerName: 'Grok',
+      summary: 'Deploy to staging?',
+      actionLabel: 'Deploy Now',
+      options: ['Staging', 'Canary'],
+      createdAt: 1_800
+    })
+    expect(waitingBoard.conductorFlag).toBe('Awaiting deploy confirmation')
+    expect(waitingBoard.conductorFallback).toBe(true)
+    expect(waitingBoard.checkpoint?.kind).toBe('needs_user')
+    expect(waitingBoard.items.map((i) => i.status)).toEqual(['stuck', 'no_output'])
+
+    const frozenBoard = projectTeamStateToMobileBoard(
+      makeBaseTeamState({ phase: 'executing', frozen: true, frozenReason: 'Paused by user' })
+    )!
+    expect(frozenBoard.phase).toBe('frozen')
+    expect(frozenBoard.frozen).toBe(true)
+    expect(frozenBoard.checkpoint?.kind).toBe('checkpoint')
+    expect(frozenBoard.checkpoint?.reasons).toEqual(['Paused by user'])
+
+    const idleBoard = projectTeamStateToMobileBoard(makeBaseTeamState({ phase: 'idle' }))!
+    expect(idleBoard.phase).toBe('idle')
   })
 })

@@ -472,6 +472,17 @@ object UiText {
         "当前暂无 BotArk、Hark、Muse 或 Grok 定时任务。" to "BotArk、Hark、Muse、Grok のスケジュールはまだありません。",
         "当前暂无产出物、Muse 空间、Grok 文档、Dot 页面或 Hark 资料库文件。" to "成果物、Muse スペース、Grok ドキュメント、Dot ページ、Hark ライブラリはまだありません。",
         "当前暂无 Muse、Grok 或 Dot 记忆、技能或连接器记录。" to "Muse、Grok、Dot のメモリ、スキル、コネクターはまだありません。",
+        // Team v3 parity: frozen/waiting states, peer retry/skip, routing modes, scoped approvals
+        "已冻结" to "凍結済み",
+        "冻结" to "凍結",
+        "无输出" to "出力なし",
+        "跳过" to "スキップ",
+        "自动" to "自動",
+        "问团队" to "チームに聞く",
+        "新目标" to "新しい目標",
+        "重试成员失败" to "メンバーの再試行に失敗",
+        "跳过成员失败" to "メンバーのスキップに失敗",
+        "提交审批失败" to "承認の処理に失敗",
     )
 
     internal val rules: List<Pair<Regex, String>> = listOf(
@@ -564,6 +575,9 @@ object UiText {
         Regex("^执行信息流操作失败（HTTP (.+?)）$") to "フィード操作の実行に失敗（HTTP $1）",
         Regex("^切换定时任务失败（HTTP (.+?)）$") to "スケジュールの切り替えに失敗（HTTP $1）",
         Regex("^更新 Dot 目标失败（HTTP (.+?)）$") to "Dot 目標の更新に失敗（HTTP $1）",
+        Regex("^重试成员失败（HTTP (.+?)）$") to "メンバーの再試行に失敗（HTTP $1）",
+        Regex("^跳过成员失败（HTTP (.+?)）$") to "メンバーのスキップに失敗（HTTP $1）",
+        Regex("^提交审批失败（HTTP (.+?)）$") to "承認の処理に失敗（HTTP $1）",
     )
 
 
@@ -1015,6 +1029,17 @@ object UiText {
         "当前暂无 BotArk、Hark、Muse 或 Grok 定时任务。" to "BotArk, Hark, Muse, Grok 예약 작업이 아직 없어요.",
         "当前暂无产出物、Muse 空间、Grok 文档、Dot 页面或 Hark 资料库文件。" to "산출물, Muse 스페이스, Grok 문서, Dot 페이지, Hark 라이브러리 파일이 아직 없어요.",
         "当前暂无 Muse、Grok 或 Dot 记忆、技能或连接器记录。" to "Muse, Grok, Dot 메모리, 스킬, 커넥터 기록이 아직 없어요.",
+        // Team v3 parity: frozen/waiting states, peer retry/skip, routing modes, scoped approvals
+        "已冻结" to "동결됨",
+        "冻结" to "동결",
+        "无输出" to "출력 없음",
+        "跳过" to "건너뛰기",
+        "自动" to "자동",
+        "问团队" to "팀에 묻기",
+        "新目标" to "새 목표",
+        "重试成员失败" to "멤버 재시도에 실패했어요",
+        "跳过成员失败" to "멤버 건너뛰기에 실패했어요",
+        "提交审批失败" to "승인 처리에 실패했어요",
     )
 
     internal val koreanRules: List<Pair<Regex, String>> = listOf(
@@ -1106,6 +1131,9 @@ object UiText {
         Regex("^执行信息流操作失败（HTTP (.+?)）$") to "피드 작업을 실행하지 못했어요(HTTP $1)",
         Regex("^切换定时任务失败（HTTP (.+?)）$") to "예약 작업 상태를 변경하지 못했어요(HTTP $1)",
         Regex("^更新 Dot 目标失败（HTTP (.+?)）$") to "Dot 목표를 업데이트하지 못했어요(HTTP $1)",
+        Regex("^重试成员失败（HTTP (.+?)）$") to "멤버 재시도에 실패했어요(HTTP $1)",
+        Regex("^跳过成员失败（HTTP (.+?)）$") to "멤버 건너뛰기에 실패했어요(HTTP $1)",
+        Regex("^提交审批失败（HTTP (.+?)）$") to "승인 처리에 실패했어요(HTTP $1)",
     )
 
     internal val englishPlain: Map<String, String> = mapOf(
@@ -1555,6 +1583,17 @@ object UiText {
         "当前暂无 BotArk、Hark、Muse 或 Grok 定时任务。" to "No BotArk, Hark, Muse, or Grok schedules yet.",
         "当前暂无产出物、Muse 空间、Grok 文档、Dot 页面或 Hark 资料库文件。" to "No artifacts, Muse Spaces, Grok docs, Dot pages, or Hark library files yet.",
         "当前暂无 Muse、Grok 或 Dot 记忆、技能或连接器记录。" to "No Muse, Grok, or Dot memory, skills, or connectors yet.",
+        // Team v3 parity: frozen/waiting states, peer retry/skip, routing modes, scoped approvals
+        "已冻结" to "Frozen",
+        "冻结" to "Freeze",
+        "无输出" to "No output",
+        "跳过" to "Skip",
+        "自动" to "Auto",
+        "问团队" to "Ask Team",
+        "新目标" to "New Goal",
+        "重试成员失败" to "Couldn't retry member",
+        "跳过成员失败" to "Couldn't skip member",
+        "提交审批失败" to "Couldn't resolve approval",
     )
 
     internal val englishRules: List<Pair<Regex, String>> = listOf(
@@ -1646,6 +1685,9 @@ object UiText {
         Regex("^执行信息流操作失败（HTTP (.+?)）$") to "Couldn't run feed action (HTTP $1)",
         Regex("^切换定时任务失败（HTTP (.+?)）$") to "Couldn't toggle schedule (HTTP $1)",
         Regex("^更新 Dot 目标失败（HTTP (.+?)）$") to "Couldn't update Dot goal (HTTP $1)",
+        Regex("^重试成员失败（HTTP (.+?)）$") to "Couldn't retry member (HTTP $1)",
+        Regex("^跳过成员失败（HTTP (.+?)）$") to "Couldn't skip member (HTTP $1)",
+        Regex("^提交审批失败（HTTP (.+?)）$") to "Couldn't resolve approval (HTTP $1)",
     )
 
     fun tr(zh: String): String = tr(zh, language)

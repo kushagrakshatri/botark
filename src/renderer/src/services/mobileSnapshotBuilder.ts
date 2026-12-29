@@ -4,9 +4,7 @@ import {
   MOBILE_ALL_PLATFORM_IDS,
   MOBILE_ROOM_REFERENCE_MAX_CHARS,
   MOBILE_ROOM_REFERENCE_MAX_ITEMS,
-  type MobileOptionWidgetView,
   type MobilePlatformId,
-  type MobileRichWidgetView,
   type MobileSyncedAccount,
   type MobileSyncedApproval,
   type MobileSyncedBot,
@@ -50,31 +48,47 @@ const MAX_MEDIA_CACHE_ENTRIES = 512
 const MAX_MOBILE_IMAGE_BYTES = 6 * 1024 * 1024
 const MAX_MOBILE_VIDEO_BYTES = 8 * 1024 * 1024
 
-export const MAX_MOBILE_RICH_WIDGETS_PER_MESSAGE = 16
-export const MAX_MOBILE_OPTION_WIDGETS_PER_MESSAGE = 8
-export const MAX_MOBILE_WIDGET_HTML_CHARS = 32 * 1024
-export const MAX_MOBILE_WIDGET_MARKDOWN_CHARS = 32 * 1024
-export const MAX_MOBILE_WIDGET_TEXT_CHARS = 4_000
-export const MAX_MOBILE_WIDGET_LIST_ITEMS = 24
-export const MAX_MOBILE_OPTION_CHOICES = 32
-const MAX_MOBILE_WIDGET_ID_CHARS = 128
-const MAX_MOBILE_WIDGET_TITLE_CHARS = 300
-const MAX_MOBILE_WIDGET_SUBTITLE_CHARS = 600
-const MAX_MOBILE_WIDGET_LABEL_CHARS = 200
-const MAX_MOBILE_WIDGET_URL_CHARS = 2_000
+import {
+  MAX_MOBILE_OPTION_CHOICES,
+  MAX_MOBILE_OPTION_WIDGETS_PER_MESSAGE,
+  MAX_MOBILE_RICH_WIDGETS_PER_MESSAGE,
+  MAX_MOBILE_WIDGET_HTML_CHARS,
+  MAX_MOBILE_WIDGET_LIST_ITEMS,
+  MAX_MOBILE_WIDGET_MARKDOWN_CHARS,
+  MAX_MOBILE_WIDGET_TEXT_CHARS,
+  sanitizeMobileOptionWidgets,
+  sanitizeMobileRichWidgets
+} from '@shared/mobileWidgets'
 
-const SENSITIVE_WIDGET_QUERY_PARAM =
-  /^(?:(?:access|auth|id|refresh|session|csrf|oauth|api|bearer|security)[_-]?)?(?:token|secret|key|password|passwd|pwd|sig|signature|credential|credentials|authorization|cookie|jwt|apikey|awsaccesskeyid|googleaccessid|key-pair-id|policy|private_key)$|^x-(?:amz|goog)-(?:signature|credential|security-token|algorithm|signedheaders|expires|date)$|^auth$|^session[_-]?id$/i
+export {
+  MAX_MOBILE_OPTION_CHOICES,
+  MAX_MOBILE_OPTION_WIDGETS_PER_MESSAGE,
+  MAX_MOBILE_RICH_WIDGETS_PER_MESSAGE,
+  MAX_MOBILE_WIDGET_HTML_CHARS,
+  MAX_MOBILE_WIDGET_LIST_ITEMS,
+  MAX_MOBILE_WIDGET_MARKDOWN_CHARS,
+  MAX_MOBILE_WIDGET_TEXT_CHARS,
+  sanitizeMobileOptionWidgets,
+  sanitizeMobileRichWidgets
+}
 
-const UNSAFE_WIDGET_URI_SCHEME = /^\s*(?:javascript|vbscript|data|blob|file):/i
-
-const VALID_BOARD_PHASES = new Set<MobileSyncedRoomBoardPhase>(['kickoff', 'executing', 'reviewing', 'done'])
+const VALID_BOARD_PHASES = new Set<MobileSyncedRoomBoardPhase>([
+  'kickoff',
+  'executing',
+  'reviewing',
+  'done',
+  'waiting_user',
+  'frozen',
+  'idle'
+])
 const VALID_BOARD_ITEM_STATUSES = new Set<MobileSyncedRoomBoardItemStatus>([
   'pending',
   'running',
   'background',
   'done',
   'failed',
+  'stuck',
+  'no_output',
   'skipped'
 ])
 
@@ -269,524 +283,6 @@ function clampBoardText(raw: unknown, maxChars: number): string {
   if (typeof raw !== 'string') return ''
   const trimmed = raw.trim()
   return trimmed.length > maxChars ? sliceSafe(trimmed, 0, maxChars) : trimmed
-}
-
-function clampOptionalText(raw: unknown, maxChars: number): string | undefined {
-  const cleaned = clampBoardText(raw, maxChars)
-  return cleaned || undefined
-}
-
-function clampRawString(raw: unknown, maxChars: number): string {
-  if (typeof raw !== 'string') return ''
-  return raw.length > maxChars ? sliceSafe(raw, 0, maxChars) : raw
-}
-
-function sanitizeMobileWidgetUrl(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined
-  const trimmed = raw.trim()
-  if (!trimmed || UNSAFE_WIDGET_URI_SCHEME.test(trimmed)) return undefined
-  let parsed: URL
-  try {
-    parsed = new URL(trimmed)
-  } catch {
-    return undefined
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined
-  // Strip embedded credentials and signed/credential query parameters.
-  parsed.username = ''
-  parsed.password = ''
-  const toDelete: string[] = []
-  for (const key of parsed.searchParams.keys()) {
-    if (SENSITIVE_WIDGET_QUERY_PARAM.test(key)) toDelete.push(key)
-  }
-  for (const key of toDelete) parsed.searchParams.delete(key)
-  const serialized = parsed.toString()
-  return serialized.length <= MAX_MOBILE_WIDGET_URL_CHARS ? serialized : undefined
-}
-
-function sanitizeMobileWidgetPath(raw: unknown, maxChars = 1_000): string | undefined {
-  if (typeof raw !== 'string') return undefined
-  const trimmed = raw.trim()
-  if (!trimmed || UNSAFE_WIDGET_URI_SCHEME.test(trimmed)) return undefined
-  if (/^https?:\/\//i.test(trimmed)) return sanitizeMobileWidgetUrl(trimmed)
-  return trimmed.length > maxChars ? sliceSafe(trimmed, 0, maxChars) : trimmed
-}
-
-/**
- * Pure sanitizer for Mobile Sync rich widgets: preserves all 17 rich widget kinds
- * (Muse, Grok, Hark, Dot, Gemini), caps HTML/markdown/list/string sizes, and strips
- * unsafe URLs (`javascript:`, `data:`, etc.) plus embedded credentials / signed query params.
- */
-export function sanitizeMobileRichWidgets(
-  widgets: readonly ChatRichWidget[] | undefined
-): MobileRichWidgetView[] | undefined {
-  if (!Array.isArray(widgets) || widgets.length === 0) return undefined
-  const out: MobileRichWidgetView[] = []
-
-  for (const w of widgets) {
-    if (!w || typeof w !== 'object') continue
-    const widgetId = clampBoardText(w.widgetId, MAX_MOBILE_WIDGET_ID_CHARS) || `w_${out.length}`
-
-    switch (w.kind) {
-      case 'shopping_results':
-      case 'shopping_results_v2': {
-        const products: Array<{ name: string; url?: string; imageUrl?: string; price?: string; retailer?: string }> = []
-        for (const p of w.products ?? []) {
-          if (!p || typeof p !== 'object') continue
-          const name = clampBoardText(p.name, MAX_MOBILE_WIDGET_TITLE_CHARS)
-          if (!name) continue
-          const url = sanitizeMobileWidgetUrl(p.url)
-          const imageUrl = sanitizeMobileWidgetUrl(p.imageUrl)
-          const price = clampOptionalText(p.price, 120)
-          const retailer = clampOptionalText(p.retailer, 120)
-          products.push({
-            name,
-            ...(url ? { url } : {}),
-            ...(imageUrl ? { imageUrl } : {}),
-            ...(price ? { price } : {}),
-            ...(retailer ? { retailer } : {})
-          })
-          if (products.length >= MAX_MOBILE_WIDGET_LIST_ITEMS) break
-        }
-        out.push({ kind: w.kind, widgetId, products })
-        break
-      }
-      case 'shopping_cart': {
-        const items: Array<{ id: string; name: string; quantity: number; imageUrl?: string; linePrice?: string }> = []
-        for (const it of w.items ?? []) {
-          if (!it || typeof it !== 'object') continue
-          const name = clampBoardText(it.name, MAX_MOBILE_WIDGET_TITLE_CHARS)
-          if (!name) continue
-          const id = clampBoardText(it.id, MAX_MOBILE_WIDGET_ID_CHARS) || `item_${items.length}`
-          const quantity = typeof it.quantity === 'number' && Number.isFinite(it.quantity) ? it.quantity : 1
-          const imageUrl = sanitizeMobileWidgetUrl(it.imageUrl)
-          const linePrice = clampOptionalText(it.linePrice, 120)
-          items.push({
-            id,
-            name,
-            quantity,
-            ...(imageUrl ? { imageUrl } : {}),
-            ...(linePrice ? { linePrice } : {})
-          })
-          if (items.length >= MAX_MOBILE_WIDGET_LIST_ITEMS) break
-        }
-        const retailerName = clampOptionalText(w.retailerName, 120)
-        const subtotal = clampOptionalText(w.subtotal, 120)
-        out.push({
-          kind: 'shopping_cart',
-          widgetId,
-          ...(retailerName ? { retailerName } : {}),
-          ...(subtotal ? { subtotal } : {}),
-          items
-        })
-        break
-      }
-      case 'local_map': {
-        const places: Array<{ id: string; name: string; latitude: number; longitude: number; category?: string }> = []
-        for (const pl of w.places ?? []) {
-          if (!pl || typeof pl !== 'object') continue
-          const name = clampBoardText(pl.name, MAX_MOBILE_WIDGET_TITLE_CHARS)
-          if (!name || typeof pl.latitude !== 'number' || !Number.isFinite(pl.latitude) ||
-              typeof pl.longitude !== 'number' || !Number.isFinite(pl.longitude)) {
-            continue
-          }
-          const id = clampBoardText(pl.id, MAX_MOBILE_WIDGET_ID_CHARS) || `place_${places.length}`
-          const category = clampOptionalText(pl.category, 120)
-          places.push({
-            id,
-            name,
-            latitude: pl.latitude,
-            longitude: pl.longitude,
-            ...(category ? { category } : {})
-          })
-          if (places.length >= MAX_MOBILE_WIDGET_LIST_ITEMS) break
-        }
-        const html = typeof w.html === 'string' && w.html.length > 0
-          ? clampRawString(w.html, MAX_MOBILE_WIDGET_HTML_CHARS)
-          : undefined
-        out.push({
-          kind: 'local_map',
-          widgetId,
-          ...(html !== undefined ? { html } : {}),
-          places
-        })
-        break
-      }
-      case 'marketplace_map': {
-        const listings: Array<{
-          id: string
-          name: string
-          url?: string
-          price?: string
-          imageUrl?: string
-          latitude?: number
-          longitude?: number
-        }> = []
-        for (const l of w.listings ?? []) {
-          if (!l || typeof l !== 'object') continue
-          const name = clampBoardText(l.name, MAX_MOBILE_WIDGET_TITLE_CHARS)
-          if (!name) continue
-          const id = clampBoardText(l.id, MAX_MOBILE_WIDGET_ID_CHARS) || `listing_${listings.length}`
-          const url = sanitizeMobileWidgetUrl(l.url)
-          const price = clampOptionalText(l.price, 120)
-          const imageUrl = sanitizeMobileWidgetUrl(l.imageUrl)
-          const latitude = typeof l.latitude === 'number' && Number.isFinite(l.latitude) ? l.latitude : undefined
-          const longitude = typeof l.longitude === 'number' && Number.isFinite(l.longitude) ? l.longitude : undefined
-          listings.push({
-            id,
-            name,
-            ...(url ? { url } : {}),
-            ...(price ? { price } : {}),
-            ...(imageUrl ? { imageUrl } : {}),
-            ...(latitude !== undefined ? { latitude } : {}),
-            ...(longitude !== undefined ? { longitude } : {})
-          })
-          if (listings.length >= MAX_MOBILE_WIDGET_LIST_ITEMS) break
-        }
-        out.push({ kind: 'marketplace_map', widgetId, listings })
-        break
-      }
-      case 'html': {
-        if (typeof w.html !== 'string' || !w.html) continue
-        out.push({
-          kind: 'html',
-          widgetId,
-          html: clampRawString(w.html, MAX_MOBILE_WIDGET_HTML_CHARS),
-          ...(w.downloadable !== undefined ? { downloadable: Boolean(w.downloadable) } : {})
-        })
-        break
-      }
-      case 'google_search': {
-        if (typeof w.html !== 'string' || !w.html) continue
-        out.push({
-          kind: 'google_search',
-          widgetId,
-          html: clampRawString(w.html, MAX_MOBILE_WIDGET_HTML_CHARS)
-        })
-        break
-      }
-      case 'slides': {
-        const label = clampBoardText(w.label, MAX_MOBILE_WIDGET_TITLE_CHARS)
-        const slug = clampBoardText(w.slug, 256)
-        if (!label && !slug) continue
-        const path = sanitizeMobileWidgetPath(w.path, 512)
-        out.push({
-          kind: 'slides',
-          widgetId,
-          label: label || slug,
-          ...(path ? { path } : {}),
-          slug
-        })
-        break
-      }
-      case 'image_options': {
-        const images: Array<{ path: string; imageId?: string }> = []
-        for (const img of w.images ?? []) {
-          if (!img || typeof img !== 'object') continue
-          const path = sanitizeMobileWidgetPath(img.path, 1_000)
-          if (!path) continue
-          const imageId = clampOptionalText(img.imageId, MAX_MOBILE_WIDGET_ID_CHARS)
-          images.push({ path, ...(imageId ? { imageId } : {}) })
-          if (images.length >= MAX_MOBILE_WIDGET_LIST_ITEMS) break
-        }
-        const selectedPath = w.selectedPath === null
-          ? null
-          : w.selectedPath !== undefined
-            ? sanitizeMobileWidgetPath(w.selectedPath, 1_000)
-            : undefined
-        const selectedIndices = Array.isArray(w.selectedIndices)
-          ? (w.selectedIndices as unknown[])
-              .filter((n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0)
-              .slice(0, MAX_MOBILE_WIDGET_LIST_ITEMS)
-          : undefined
-        const baseVersion = typeof w.baseVersion === 'number' && Number.isFinite(w.baseVersion) ? w.baseVersion : 0
-        out.push({
-          kind: 'image_options',
-          widgetId,
-          images,
-          ...(w.multiSelect !== undefined ? { multiSelect: Boolean(w.multiSelect) } : {}),
-          ...(selectedPath !== undefined ? { selectedPath } : {}),
-          ...(selectedIndices ? { selectedIndices } : {}),
-          baseVersion
-        })
-        break
-      }
-      case 'text_with_button': {
-        const text = clampBoardText(w.text, MAX_MOBILE_WIDGET_TEXT_CHARS)
-        const buttons: Array<{ label: string; actionText?: string; url?: string; command?: string }> = []
-        for (const b of w.buttons ?? []) {
-          if (!b || typeof b !== 'object') continue
-          const label = clampBoardText(b.label, MAX_MOBILE_WIDGET_LABEL_CHARS)
-          if (!label) continue
-          const actionText = clampOptionalText(b.actionText, 1_000)
-          const url = sanitizeMobileWidgetUrl(b.url)
-          const command = clampOptionalText(b.command, 256)
-          buttons.push({
-            label,
-            ...(actionText ? { actionText } : {}),
-            ...(url ? { url } : {}),
-            ...(command ? { command } : {})
-          })
-          if (buttons.length >= MAX_MOBILE_WIDGET_LIST_ITEMS) break
-        }
-        if (!text && buttons.length === 0) continue
-        out.push({ kind: 'text_with_button', widgetId, text, buttons })
-        break
-      }
-      case 'generic_list': {
-        const title = clampOptionalText(w.title, MAX_MOBILE_WIDGET_TITLE_CHARS)
-        const items: Array<{ id: string; title: string; subtitle?: string; sendText?: string; url?: string }> = []
-        for (const it of w.items ?? []) {
-          if (!it || typeof it !== 'object') continue
-          const itemTitle = clampBoardText(it.title, MAX_MOBILE_WIDGET_TITLE_CHARS)
-          if (!itemTitle) continue
-          const id = clampBoardText(it.id, MAX_MOBILE_WIDGET_ID_CHARS) || `list_${items.length}`
-          const subtitle = clampOptionalText(it.subtitle, MAX_MOBILE_WIDGET_SUBTITLE_CHARS)
-          const sendText = clampOptionalText(it.sendText, 1_000)
-          const url = sanitizeMobileWidgetUrl(it.url)
-          items.push({
-            id,
-            title: itemTitle,
-            ...(subtitle ? { subtitle } : {}),
-            ...(sendText ? { sendText } : {}),
-            ...(url ? { url } : {})
-          })
-          if (items.length >= MAX_MOBILE_WIDGET_LIST_ITEMS) break
-        }
-        out.push({
-          kind: 'generic_list',
-          widgetId,
-          ...(title ? { title } : {}),
-          items
-        })
-        break
-      }
-      case 'voice_options': {
-        const voices: Array<{ id: string; name: string; description?: string; selected?: boolean }> = []
-        for (const v of w.voices ?? []) {
-          if (!v || typeof v !== 'object') continue
-          const name = clampBoardText(v.name, MAX_MOBILE_WIDGET_LABEL_CHARS)
-          if (!name) continue
-          const id = clampBoardText(v.id, MAX_MOBILE_WIDGET_ID_CHARS) || `voice_${voices.length}`
-          const description = clampOptionalText(v.description, MAX_MOBILE_WIDGET_SUBTITLE_CHARS)
-          voices.push({
-            id,
-            name,
-            ...(description ? { description } : {}),
-            ...(v.selected !== undefined ? { selected: Boolean(v.selected) } : {})
-          })
-          if (voices.length >= MAX_MOBILE_WIDGET_LIST_ITEMS) break
-        }
-        out.push({ kind: 'voice_options', widgetId, voices })
-        break
-      }
-      case 'markdown': {
-        const title = clampOptionalText(w.title, MAX_MOBILE_WIDGET_TITLE_CHARS)
-        const markdown = clampRawString(w.markdown, MAX_MOBILE_WIDGET_MARKDOWN_CHARS)
-        const path = sanitizeMobileWidgetPath(w.path, 512)
-        if (!markdown && !title && !path) continue
-        out.push({
-          kind: 'markdown',
-          widgetId,
-          ...(title ? { title } : {}),
-          markdown,
-          ...(path ? { path } : {})
-        })
-        break
-      }
-      case 'hotel_results': {
-        const hotels: Array<{ name: string; price?: string; rating?: string; url?: string; imageUrl?: string; location?: string }> = []
-        for (const h of w.hotels ?? []) {
-          if (!h || typeof h !== 'object') continue
-          const name = clampBoardText(h.name, MAX_MOBILE_WIDGET_TITLE_CHARS)
-          if (!name) continue
-          const price = clampOptionalText(h.price, 120)
-          const rating = clampOptionalText(h.rating, 64)
-          const url = sanitizeMobileWidgetUrl(h.url)
-          const imageUrl = sanitizeMobileWidgetUrl(h.imageUrl)
-          const location = clampOptionalText(h.location, 200)
-          hotels.push({
-            name,
-            ...(price ? { price } : {}),
-            ...(rating ? { rating } : {}),
-            ...(url ? { url } : {}),
-            ...(imageUrl ? { imageUrl } : {}),
-            ...(location ? { location } : {})
-          })
-          if (hotels.length >= MAX_MOBILE_WIDGET_LIST_ITEMS) break
-        }
-        out.push({ kind: 'hotel_results', widgetId, hotels })
-        break
-      }
-      case 'idea_cards': {
-        const cards: Array<{ id: string; title: string; subtitle?: string; prompt?: string }> = []
-        for (const c of w.cards ?? []) {
-          if (!c || typeof c !== 'object') continue
-          const title = clampBoardText(c.title, MAX_MOBILE_WIDGET_TITLE_CHARS)
-          if (!title) continue
-          const id = clampBoardText(c.id, MAX_MOBILE_WIDGET_ID_CHARS) || `card_${cards.length}`
-          const subtitle = clampOptionalText(c.subtitle, MAX_MOBILE_WIDGET_SUBTITLE_CHARS)
-          const prompt = clampOptionalText(c.prompt, 2_000)
-          cards.push({
-            id,
-            title,
-            ...(subtitle ? { subtitle } : {}),
-            ...(prompt ? { prompt } : {})
-          })
-          if (cards.length >= MAX_MOBILE_WIDGET_LIST_ITEMS) break
-        }
-        out.push({ kind: 'idea_cards', widgetId, cards })
-        break
-      }
-      case 'grok_form': {
-        const formKind =
-          w.formKind === 'user-form' || w.formKind === 'secret-request' || w.formKind === 'messaging-card'
-            ? w.formKind
-            : 'user-form'
-        const entryId = clampBoardText(w.entryId, MAX_MOBILE_WIDGET_ID_CHARS)
-        const cardVersion = typeof w.cardVersion === 'number' && Number.isFinite(w.cardVersion) ? w.cardVersion : undefined
-        const title = clampOptionalText(w.title, MAX_MOBILE_WIDGET_TITLE_CHARS)
-        const subtitle = clampOptionalText(w.subtitle, MAX_MOBILE_WIDGET_SUBTITLE_CHARS)
-        const fields: Array<{
-          id: string
-          label: string
-          type?: string
-          required?: boolean
-          placeholder?: string
-          secret?: boolean
-          options?: Array<{ id: string; label: string }>
-        }> = []
-        for (const f of w.fields ?? []) {
-          if (!f || typeof f !== 'object') continue
-          const id = clampBoardText(f.id, MAX_MOBILE_WIDGET_ID_CHARS)
-          const label = clampBoardText(f.label, MAX_MOBILE_WIDGET_LABEL_CHARS)
-          if (!id && !label) continue
-          const type = clampOptionalText(f.type, 64)
-          const placeholder = clampOptionalText(f.placeholder, 200)
-          const options = Array.isArray(f.options)
-            ? (f.options as unknown[])
-                .filter((opt: unknown): opt is { id: string; label: string } => Boolean(opt && typeof opt === 'object'))
-                .map((opt: { id: string; label: string }, idx: number) => ({
-                  id: clampBoardText(opt.id, MAX_MOBILE_WIDGET_ID_CHARS) || `opt_${idx}`,
-                  label: clampBoardText(opt.label, MAX_MOBILE_WIDGET_LABEL_CHARS)
-                }))
-                .filter((opt: { id: string; label: string }) => Boolean(opt.label))
-                .slice(0, MAX_MOBILE_OPTION_CHOICES)
-            : undefined
-          fields.push({
-            id: id || `field_${fields.length}`,
-            label: label || id,
-            ...(type ? { type } : {}),
-            ...(f.required !== undefined ? { required: Boolean(f.required) } : {}),
-            ...(placeholder ? { placeholder } : {}),
-            ...(f.secret !== undefined ? { secret: Boolean(f.secret) } : {}),
-            ...(options && options.length > 0 ? { options } : {})
-          })
-          if (fields.length >= MAX_MOBILE_WIDGET_LIST_ITEMS) break
-        }
-        out.push({
-          kind: 'grok_form',
-          widgetId,
-          formKind,
-          entryId,
-          ...(cardVersion !== undefined ? { cardVersion } : {}),
-          ...(title ? { title } : {}),
-          ...(subtitle ? { subtitle } : {}),
-          fields,
-          ...(w.submitted !== undefined ? { submitted: Boolean(w.submitted) } : {})
-        })
-        break
-      }
-      case 'session_card': {
-        const cardType =
-          w.cardType === 'browser' || w.cardType === 'computer' || w.cardType === 'vault'
-            ? w.cardType
-            : 'browser'
-        const title = clampBoardText(w.title, MAX_MOBILE_WIDGET_TITLE_CHARS)
-        if (!title) continue
-        const subtitle = clampOptionalText(w.subtitle, MAX_MOBILE_WIDGET_SUBTITLE_CHARS)
-        const status = clampOptionalText(w.status, 120)
-        const url = sanitizeMobileWidgetUrl(w.url)
-        const taskId = clampOptionalText(w.taskId, MAX_MOBILE_WIDGET_ID_CHARS)
-        const previewSha256 = clampOptionalText(w.previewSha256, MAX_MOBILE_WIDGET_ID_CHARS)
-        const actionLabel = clampOptionalText(w.actionLabel, MAX_MOBILE_WIDGET_LABEL_CHARS)
-        out.push({
-          kind: 'session_card',
-          widgetId,
-          cardType,
-          title,
-          ...(subtitle ? { subtitle } : {}),
-          ...(status ? { status } : {}),
-          ...(url ? { url } : {}),
-          ...(taskId ? { taskId } : {}),
-          ...(previewSha256 ? { previewSha256 } : {}),
-          ...(actionLabel ? { actionLabel } : {})
-        })
-        break
-      }
-    }
-    if (out.length >= MAX_MOBILE_RICH_WIDGETS_PER_MESSAGE) break
-  }
-
-  return out.length > 0 ? out : undefined
-}
-
-/** Pure sanitizer for Mobile Sync option widgets (`MuseOptionWidgetView`). */
-export function sanitizeMobileOptionWidgets(
-  widgets: readonly ChatOptionWidget[] | undefined
-): MobileOptionWidgetView[] | undefined {
-  if (!Array.isArray(widgets) || widgets.length === 0) return undefined
-  const out: MobileOptionWidgetView[] = []
-
-  for (const w of widgets) {
-    if (!w || typeof w !== 'object' || w.kind !== 'option') continue
-    const widgetId = clampBoardText(w.widgetId, MAX_MOBILE_WIDGET_ID_CHARS) || `opt_${out.length}`
-    const rawOptions = Array.isArray(w.options) ? w.options : []
-    const rawOptionValues = Array.isArray(w.optionValues) ? w.optionValues : undefined
-    const options: string[] = []
-    const optionValues: string[] = []
-    for (let i = 0; i < rawOptions.length; i++) {
-      const label = clampBoardText(rawOptions[i], MAX_MOBILE_WIDGET_LABEL_CHARS)
-      if (!label) continue
-      options.push(label)
-      if (rawOptionValues) {
-        optionValues.push(clampBoardText(rawOptionValues[i] ?? label, 1_000) || label)
-      }
-      if (options.length >= MAX_MOBILE_OPTION_CHOICES) break
-    }
-    const customInputPlaceholder = clampOptionalText(w.customInputPlaceholder, 200)
-    if (options.length === 0 && !customInputPlaceholder) continue
-    const entryId = clampOptionalText(w.entryId, MAX_MOBILE_WIDGET_ID_CHARS)
-    const cardVersion = typeof w.cardVersion === 'number' && Number.isFinite(w.cardVersion) ? w.cardVersion : undefined
-    const widgetSource =
-      w.widgetSource === 'muse' || w.widgetSource === 'grok-widget' || w.widgetSource === 'grok-card'
-        ? w.widgetSource
-        : undefined
-    const buttonStyle: MobileOptionWidgetView['buttonStyle'] =
-      w.buttonStyle === 'center_aligned_filled' ? 'center_aligned_filled' : 'dotted_lines'
-    const selectedText = w.selectedText === null
-      ? null
-      : w.selectedText !== undefined
-        ? clampOptionalText(w.selectedText, MAX_MOBILE_WIDGET_LABEL_CHARS)
-        : undefined
-    const baseVersion = typeof w.baseVersion === 'number' && Number.isFinite(w.baseVersion) ? w.baseVersion : 0
-    out.push({
-      kind: 'option',
-      widgetId,
-      options,
-      ...(rawOptionValues ? { optionValues } : {}),
-      ...(entryId ? { entryId } : {}),
-      ...(cardVersion !== undefined ? { cardVersion } : {}),
-      ...(widgetSource ? { widgetSource } : {}),
-      buttonStyle,
-      ...(customInputPlaceholder ? { customInputPlaceholder } : {}),
-      ...(selectedText !== undefined ? { selectedText } : {}),
-      baseVersion
-    })
-    if (out.length >= MAX_MOBILE_OPTION_WIDGETS_PER_MESSAGE) break
-  }
-
-  return out.length > 0 ? out : undefined
 }
 
 /** Bounds and clones active parallel speakers for the mobile wire. */

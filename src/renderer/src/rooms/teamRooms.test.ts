@@ -465,7 +465,7 @@ describe('Team v3 renderer view + main-process TeamEngine integration', () => {
       },
       engine.getState(room.id)!
     )
-    expect(mobileRoom.board?.items[0]?.status).toBe('failed')
+    expect(mobileRoom.board?.items[0]?.status).toBe('no_output')
     expect(mobileRoom.goal).toBe('Check logs')
 
     // Retry works and Skip + Mark done work

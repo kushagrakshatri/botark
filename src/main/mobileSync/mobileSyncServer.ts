@@ -2570,12 +2570,21 @@ export class MobileSyncServer {
           sendJson(res, 400, { ok: false, message: 'Invalid client message ID' })
           return
         }
+        const rawRoutingMode = body['routingMode']
+        const routingMode =
+          rawRoutingMode === 'auto' ||
+          rawRoutingMode === 'continue' ||
+          rawRoutingMode === 'team' ||
+          rawRoutingMode === 'new_goal'
+            ? rawRoutingMode
+            : undefined
         const result = await this.queueSend(
           device.deviceId,
           {
             roomId,
             text,
-            clientMessageId: id ?? `mobile_${randomUUID()}`
+            clientMessageId: id ?? `mobile_${randomUUID()}`,
+            ...(routingMode ? { routingMode } : {})
           },
           this.options.onSendRoomMessage
         )
@@ -2627,6 +2636,89 @@ export class MobileSyncServer {
           return
         }
         this.options.onCommand?.({ kind: 'continueRoomGoal', roomId })
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
+      const roomPeerRetryMatch = /^\/api\/mobile\/v1\/rooms\/([^/]+)\/peers\/([^/]+)\/retry$/.exec(pathname)
+      if (method === 'POST' && roomPeerRetryMatch) {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        const roomId = safeDecodePathSegment(roomPeerRetryMatch[1]!)
+        const botId = safeDecodePathSegment(roomPeerRetryMatch[2]!)
+        if (!roomId || !botId) {
+          sendJson(res, 400, { ok: false, message: 'Invalid room or bot ID' })
+          return
+        }
+        this.options.onCommand?.({ kind: 'retryRoomPeer', roomId, botId })
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
+      const roomPeerSkipMatch = /^\/api\/mobile\/v1\/rooms\/([^/]+)\/peers\/([^/]+)\/skip$/.exec(pathname)
+      if (method === 'POST' && roomPeerSkipMatch) {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        const roomId = safeDecodePathSegment(roomPeerSkipMatch[1]!)
+        const botId = safeDecodePathSegment(roomPeerSkipMatch[2]!)
+        if (!roomId || !botId) {
+          sendJson(res, 400, { ok: false, message: 'Invalid room or bot ID' })
+          return
+        }
+        this.options.onCommand?.({ kind: 'skipRoomPeer', roomId, botId })
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
+      const roomApprovalMatch = /^\/api\/mobile\/v1\/rooms\/([^/]+)\/approval$/.exec(pathname)
+      if (method === 'POST' && roomApprovalMatch) {
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        const roomId = safeDecodePathSegment(roomApprovalMatch[1]!)
+        if (!roomId) {
+          sendJson(res, 400, { ok: false, message: 'Invalid room ID' })
+          return
+        }
+        let body: Record<string, unknown>
+        try {
+          body = await readJsonBody(req)
+        } catch (error) {
+          sendJson(res, 400, {
+            ok: false,
+            message: error instanceof Error ? error.message : 'Invalid JSON body'
+          })
+          return
+        }
+        const approvalId = typeof body['approvalId'] === 'string' ? body['approvalId'].trim() : ''
+        const approved = body['approved']
+        if (!approvalId || typeof approved !== 'boolean') {
+          sendJson(res, 400, { ok: false, message: 'approvalId (non-empty string) and approved (boolean) are required' })
+          return
+        }
+        if (body['option'] !== undefined && typeof body['option'] !== 'string') {
+          sendJson(res, 400, { ok: false, message: 'option must be a string' })
+          return
+        }
+        if (body['note'] !== undefined && typeof body['note'] !== 'string') {
+          sendJson(res, 400, { ok: false, message: 'note must be a string' })
+          return
+        }
+        const option = typeof body['option'] === 'string' && body['option'].trim() ? body['option'].trim() : undefined
+        const note = typeof body['note'] === 'string' && body['note'].trim() ? body['note'].trim() : undefined
+        this.options.onCommand?.({
+          kind: 'resolveRoomApproval',
+          roomId,
+          approvalId,
+          approved,
+          ...(option ? { option } : {}),
+          ...(note ? { note } : {})
+        })
         sendJson(res, 200, { ok: true })
         return
       }
@@ -3568,7 +3660,10 @@ export class MobileSyncServer {
       a.mimeType,
       sha256Hex(a.dataUrl)
     ])
-    const fingerprint = sha256Hex(JSON.stringify([targetId, command.text, attSig]))
+    const routingSig = 'routingMode' in command && command.routingMode ? command.routingMode : undefined
+    const fingerprint = sha256Hex(
+      JSON.stringify(routingSig ? [targetId, command.text, attSig, routingSig] : [targetId, command.text, attSig])
+    )
     const previous = this.sends.get(key)
     if (previous) {
       return previous.fingerprint === fingerprint

@@ -563,6 +563,18 @@ data class SyncedRoomBoardCheckpoint(
     val reasons: List<String> = emptyList()
 )
 
+/** Mirrors `MobileSyncedRoomPendingApproval` in src/shared/mobileSync.ts. */
+@Serializable
+data class SyncedRoomPendingApproval(
+    val id: String = "",
+    val ownerBotId: String = "",
+    val ownerName: String = "",
+    val summary: String = "",
+    val actionLabel: String? = null,
+    val options: List<String> = emptyList(),
+    val createdAt: Long = 0L
+)
+
 /** Mirrors `MobileSyncedRoomBoard` in src/shared/mobileSync.ts. */
 @Serializable
 data class SyncedRoomBoard(
@@ -576,6 +588,12 @@ data class SyncedRoomBoard(
     val openQuestions: List<String> = emptyList(),
     val checkpoint: SyncedRoomBoardCheckpoint? = null,
     val verificationNotes: List<String> = emptyList(),
+    val frozen: Boolean = false,
+    val waitingUserReason: String? = null,
+    val waitingUserOptions: List<String> = emptyList(),
+    val pendingApproval: SyncedRoomPendingApproval? = null,
+    val conductorFlag: String? = null,
+    val conductorFallback: Boolean = false,
     val updatedAt: Double = 0.0
 )
 

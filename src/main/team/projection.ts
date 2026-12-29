@@ -3,8 +3,15 @@ import type {
   MobileSyncedRoomBoard,
   MobileSyncedRoomBoardItemStatus,
   MobileSyncedRoomBoardPhase,
-  MobileSyncedRoomMessage
+  MobileSyncedRoomMessage,
+  MobileSyncedRoomPendingApproval
 } from '@shared/mobileSync'
+import {
+  sanitizeMobileMedia,
+  sanitizeMobileOptionWidgets,
+  sanitizeMobileRichWidgets,
+  sanitizeMobileTools
+} from '@shared/mobileWidgets'
 import type { TeamItemStatus, TeamRoomState } from '@shared/teamEngine'
 import { getInFlightItems } from './reducer'
 
@@ -15,23 +22,27 @@ function mapItemStatusToMobile(status: TeamItemStatus): MobileSyncedRoomBoardIte
     case 'background':
     case 'done':
     case 'failed':
-    case 'skipped':
-      return status
     case 'stuck':
     case 'no_output':
-      return 'failed'
+    case 'skipped':
+      return status
   }
 }
 
 function mapPhaseToMobile(state: TeamRoomState): MobileSyncedRoomBoardPhase {
+  if (state.frozen) return 'frozen'
+  if (state.pendingApproval) return 'waiting_user'
   switch (state.phase) {
     case 'done':
       return 'done'
     case 'executing':
-    case 'waiting_user':
-    case 'frozen':
-    case 'idle':
       return 'executing'
+    case 'waiting_user':
+      return 'waiting_user'
+    case 'frozen':
+      return 'frozen'
+    case 'idle':
+      return 'idle'
   }
 }
 
@@ -47,6 +58,47 @@ export function projectTeamStateToMobileBoard(
   } else if (state.waitingUserReason) {
     checkpointReasons.push(state.waitingUserReason)
   }
+
+  const waitingUserReason =
+    typeof state.waitingUserReason === 'string' && state.waitingUserReason.trim()
+      ? state.waitingUserReason.trim()
+      : undefined
+  const waitingUserOptions = Array.isArray(state.waitingUserOptions)
+    ? state.waitingUserOptions
+        .filter((opt): opt is string => typeof opt === 'string' && Boolean(opt.trim()))
+        .map((opt) => opt.trim())
+        .slice(0, 12)
+    : undefined
+
+  let pendingApproval: MobileSyncedRoomPendingApproval | undefined
+  if (state.pendingApproval) {
+    const options = Array.isArray(state.pendingApproval.options)
+      ? state.pendingApproval.options
+          .filter((opt): opt is string => typeof opt === 'string' && Boolean(opt.trim()))
+          .map((opt) => opt.trim())
+          .slice(0, 12)
+      : undefined
+    pendingApproval = {
+      id: state.pendingApproval.id,
+      ownerBotId: state.pendingApproval.ownerBotId,
+      ownerName: state.pendingApproval.ownerName,
+      summary: state.pendingApproval.summary,
+      ...(state.pendingApproval.actionLabel?.trim()
+        ? { actionLabel: state.pendingApproval.actionLabel.trim() }
+        : {}),
+      ...(options && options.length > 0 ? { options } : {}),
+      createdAt: state.pendingApproval.createdAt
+    }
+  }
+
+  const conductorFlag =
+    typeof state.lastDecision?.decision.flag === 'string' && state.lastDecision.decision.flag.trim()
+      ? state.lastDecision.decision.flag.trim()
+      : undefined
+  const conductorFallback =
+    typeof state.lastDecision?.fallbackUsed === 'boolean'
+      ? state.lastDecision.fallbackUsed
+      : undefined
 
   return {
     taskId: state.taskId,
@@ -67,24 +119,41 @@ export function projectTeamStateToMobileBoard(
     ...(checkpointReasons.length > 0
       ? {
           checkpoint: {
-            kind: state.pendingApproval || state.phase === 'waiting_user' ? ('needs_user' as const) : ('checkpoint' as const),
+            kind:
+              state.pendingApproval || state.phase === 'waiting_user'
+                ? ('needs_user' as const)
+                : ('checkpoint' as const),
             at: state.updatedAt,
             reasons: checkpointReasons.slice(0, 10)
           }
         }
       : {}),
+    ...(state.frozen ? { frozen: true } : {}),
+    ...(waitingUserReason ? { waitingUserReason } : {}),
+    ...(waitingUserOptions && waitingUserOptions.length > 0 ? { waitingUserOptions } : {}),
+    ...(pendingApproval ? { pendingApproval } : {}),
+    ...(conductorFlag ? { conductorFlag } : {}),
+    ...(conductorFallback !== undefined ? { conductorFallback } : {}),
     updatedAt: state.updatedAt
   }
 }
 
 function mapTeamMessageToMobile(msg: TeamRoomState['messages'][number]): MobileSyncedRoomMessage {
+  const media = sanitizeMobileMedia(msg.media)
+  const richWidgets = sanitizeMobileRichWidgets(msg.richWidgets)
+  const widgets = sanitizeMobileOptionWidgets(msg.widgets)
+  const tools = sanitizeMobileTools(msg.tools)
   return {
     id: msg.id,
     author: msg.author,
-    text: msg.text,
+    text: typeof msg.text === 'string' ? msg.text : '',
     ...(msg.authorBotId ? { authorBotId: msg.authorBotId } : {}),
     ...(msg.notice ? { notice: true } : {}),
     ...(msg.references?.length ? { references: msg.references } : {}),
+    ...(media ? { media } : {}),
+    ...(richWidgets ? { richWidgets } : {}),
+    ...(widgets ? { widgets } : {}),
+    ...(tools ? { tools } : {}),
     createdAt: msg.createdAt
   }
 }

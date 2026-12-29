@@ -1609,6 +1609,41 @@ export function dispatchMobileCommand(
         })
         return
       }
+      if (command.kind === 'retryRoomPeer') {
+        void team.handleIntent({
+          type: 'retry_peer',
+          roomId: command.roomId,
+          botId: command.botId
+        })
+        return
+      }
+      if (command.kind === 'skipRoomPeer') {
+        void team.handleIntent({
+          type: 'skip_peer',
+          roomId: command.roomId,
+          botId: command.botId
+        })
+        return
+      }
+      if (command.kind === 'resolveRoomApproval') {
+        void team.handleIntent(
+          command.approved
+            ? {
+                type: 'approve',
+                roomId: command.roomId,
+                approvalId: command.approvalId,
+                ...(command.option ? { option: command.option } : {}),
+                ...(command.note ? { note: command.note } : {})
+              }
+            : {
+                type: 'deny',
+                roomId: command.roomId,
+                approvalId: command.approvalId,
+                ...(command.note ? { note: command.note } : {})
+              }
+        )
+        return
+      }
     }
   }
   forwardToRenderer(command)
@@ -1635,7 +1670,8 @@ export async function handleMobileSendRoomMessage(
       roomId: command.roomId,
       messageId: command.clientMessageId,
       author: 'User',
-      text
+      text,
+      ...(command.routingMode ? { routingMode: command.routingMode } : {})
     })
     return { ok: true, messageId: command.clientMessageId }
   }
