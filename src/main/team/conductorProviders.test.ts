@@ -6,7 +6,7 @@ import type { ChildProcess } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { TeamMemberInfo } from '@shared/teamEngine'
 import { AgyCliConductor, DEFAULT_AGY_BINARY_PATH, extractAgyCliPayload } from './agyCliConductor'
-import { MockConductor } from './conductor'
+import { MockConductor, parseConductorOutput } from './conductor'
 import {
   createConductorProvider,
   loadConductorSettings,
@@ -14,7 +14,11 @@ import {
 } from './conductorSettings'
 import { TeamEngine } from './engine'
 import { MemoryEventLog } from './eventLog'
-import { DEFAULT_CONDUCTOR_MODEL, GeminiConductorProvider } from './geminiConductor'
+import {
+  buildConductorResponseSchema,
+  DEFAULT_CONDUCTOR_MODEL,
+  GeminiConductorProvider
+} from './geminiConductor'
 import { createTeamEngineMcpLeaseHooks } from './mcpBridge'
 import { createInitialTeamRoomState } from './reducer'
 import { parseLeaseRoomScope, ResourceLeaseRegistry } from '../mcp/resourceLeases'
@@ -296,5 +300,156 @@ describe('MCP claim_resource / release_resource / request_action_approval -> Tea
     expect(engine.getState('room_mcp')?.leases).toHaveLength(0)
 
     engine.dispose()
+  })
+})
+
+describe('Gemini Conductor structured assignments schema & parsing (Dec 28 bot_acc_* fix)', () => {
+  const MIXED_ROSTER: TeamMemberInfo[] = [
+    { botId: 'bot_my2qtin85m0t4uo', accountId: 'acc_grok', platform: 'grok', name: 'Grok Bot' },
+    { botId: 'bot_acc_dot_my2sr56o9a9pu8j', accountId: 'acc_dot', platform: 'dot', name: 'Dot' },
+    { botId: 'bot_my2stlxlb4mttck', accountId: 'acc_muse', platform: 'meta-muse', name: 'Muse' },
+    { botId: 'bot_acc_hark_my2vl7ks3i81ok6b', accountId: 'acc_hark', platform: 'hark', name: 'Hark' }
+  ]
+
+  it('buildConductorResponseSchema emits assignments array with required botId/ask and enum covering bot_acc_* members', () => {
+    const schema = buildConductorResponseSchema(MIXED_ROSTER) as {
+      required: string[]
+      properties: {
+        to: { items: { enum: string[] } }
+        assignments: {
+          type: string
+          items: {
+            type: string
+            required: string[]
+            properties: {
+              botId: { type: string; enum: string[] }
+              ask: { type: string }
+              claim: { type: string }
+            }
+          }
+        }
+      }
+    }
+
+    expect(schema.required).toEqual(expect.arrayContaining(['action', 'to', 'assignments', 'flag']))
+    expect(schema.properties.assignments.type).toBe('ARRAY')
+    expect(schema.properties.assignments.items.required).toEqual(['botId', 'ask'])
+    expect(schema.properties.assignments.items.properties.botId.enum).toEqual([
+      'bot_my2qtin85m0t4uo',
+      'bot_acc_dot_my2sr56o9a9pu8j',
+      'bot_my2stlxlb4mttck',
+      'bot_acc_hark_my2vl7ks3i81ok6b'
+    ])
+    expect(schema.properties.assignments.items.properties.ask).toEqual({ type: 'STRING' })
+    expect(schema.properties.assignments.items.properties.claim).toEqual({ type: 'STRING' })
+    expect((schema.properties as Record<string, unknown>).asks).toBeUndefined()
+    expect((schema.properties as Record<string, unknown>).claims).toBeUndefined()
+  })
+
+  it('parseConductorOutput populates to, asks, and claims from assignments (with full, partial, or empty to) and still supports legacy payloads', () => {
+    // 1. Full `to` + `assignments` including bot_acc_dot_* and bot_acc_hark_*
+    const full = parseConductorOutput(
+      {
+        action: 'dispatch',
+        to: ['bot_my2qtin85m0t4uo', 'bot_acc_dot_my2sr56o9a9pu8j', 'bot_acc_hark_my2vl7ks3i81ok6b'],
+        assignments: [
+          { botId: 'bot_my2qtin85m0t4uo', ask: 'Compare PR #6 and PR #7', claim: 'pr:7' },
+          { botId: 'bot_acc_dot_my2sr56o9a9pu8j', ask: 'Verify local build on Mac' },
+          { botId: 'bot_acc_hark_my2vl7ks3i81ok6b', ask: 'Check CI screenshots in browser' }
+        ],
+        flag: 'Sync PR review'
+      },
+      MIXED_ROSTER
+    )
+    expect(full).toEqual({
+      action: 'dispatch',
+      to: ['bot_my2qtin85m0t4uo', 'bot_acc_dot_my2sr56o9a9pu8j', 'bot_acc_hark_my2vl7ks3i81ok6b'],
+      asks: {
+        bot_my2qtin85m0t4uo: 'Compare PR #6 and PR #7',
+        bot_acc_dot_my2sr56o9a9pu8j: 'Verify local build on Mac',
+        bot_acc_hark_my2vl7ks3i81ok6b: 'Check CI screenshots in browser'
+      },
+      claims: {
+        bot_my2qtin85m0t4uo: 'pr:7'
+      },
+      flag: 'Sync PR review'
+    })
+
+    // 2. Empty/partial `to` -> valid botIds in `assignments` are merged into `to` preserving order and deduping
+    const partial = parseConductorOutput(
+      {
+        action: 'continue_task',
+        to: ['bot_my2qtin85m0t4uo'],
+        assignments: [
+          { botId: 'bot_my2qtin85m0t4uo', ask: 'Grok task' },
+          { botId: 'bot_acc_dot_my2sr56o9a9pu8j', ask: 'Dot task' },
+          { botId: 'bot_acc_hark_my2vl7ks3i81ok6b', ask: 'Hark task', claim: 'browser:ci' },
+          { botId: 'bot_acc_dot_my2sr56o9a9pu8j', ask: 'Dot updated task' }
+        ],
+        flag: 'Partial to synced from assignments'
+      },
+      MIXED_ROSTER
+    )
+    expect(partial).toEqual({
+      action: 'continue_task',
+      to: ['bot_my2qtin85m0t4uo', 'bot_acc_dot_my2sr56o9a9pu8j', 'bot_acc_hark_my2vl7ks3i81ok6b'],
+      asks: {
+        bot_my2qtin85m0t4uo: 'Grok task',
+        bot_acc_dot_my2sr56o9a9pu8j: 'Dot updated task',
+        bot_acc_hark_my2vl7ks3i81ok6b: 'Hark task'
+      },
+      claims: {
+        bot_acc_hark_my2vl7ks3i81ok6b: 'browser:ci'
+      },
+      flag: 'Partial to synced from assignments'
+    })
+
+    // 3. Empty `to` completely populated from `assignments`
+    const emptyTo = parseConductorOutput(
+      {
+        action: 'dispatch',
+        to: [],
+        assignments: [
+          { botId: 'bot_acc_dot_my2sr56o9a9pu8j', ask: 'Check build' },
+          { botId: 'bot_acc_hark_my2vl7ks3i81ok6b', ask: 'Check CI' }
+        ],
+        flag: 'Empty to'
+      },
+      MIXED_ROSTER
+    )
+    expect(emptyTo?.to).toEqual(['bot_acc_dot_my2sr56o9a9pu8j', 'bot_acc_hark_my2vl7ks3i81ok6b'])
+    expect(emptyTo?.asks).toEqual({
+      bot_acc_dot_my2sr56o9a9pu8j: 'Check build',
+      bot_acc_hark_my2vl7ks3i81ok6b: 'Check CI'
+    })
+
+    // 4. Legacy `{ action, to, asks, claims, flag }` still parses cleanly
+    const legacy = parseConductorOutput(
+      {
+        action: 'dispatch',
+        to: ['bot_my2qtin85m0t4uo', 'bot_acc_dot_my2sr56o9a9pu8j'],
+        asks: {
+          bot_my2qtin85m0t4uo: 'Legacy grok ask',
+          bot_acc_dot_my2sr56o9a9pu8j: 'Legacy dot ask'
+        },
+        claims: {
+          bot_my2qtin85m0t4uo: 'repo:hearsay'
+        },
+        flag: 'Legacy format'
+      },
+      MIXED_ROSTER
+    )
+    expect(legacy).toEqual({
+      action: 'dispatch',
+      to: ['bot_my2qtin85m0t4uo', 'bot_acc_dot_my2sr56o9a9pu8j'],
+      asks: {
+        bot_my2qtin85m0t4uo: 'Legacy grok ask',
+        bot_acc_dot_my2sr56o9a9pu8j: 'Legacy dot ask'
+      },
+      claims: {
+        bot_my2qtin85m0t4uo: 'repo:hearsay'
+      },
+      flag: 'Legacy format'
+    })
   })
 })

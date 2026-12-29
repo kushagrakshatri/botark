@@ -27,14 +27,8 @@ export interface GeminiConductorConfig {
 
 export function buildConductorResponseSchema(members: readonly TeamMemberInfo[]): Record<string, unknown> {
   const memberIds = members.map((m) => m.botId)
-  const asksProperties: Record<string, unknown> = {}
-  const claimsProperties: Record<string, unknown> = {}
-  for (const id of memberIds) {
-    asksProperties[id] = { type: 'STRING' }
-    claimsProperties[id] = { type: 'STRING' }
-  }
 
-  const schema: Record<string, unknown> = {
+  return {
     type: 'OBJECT',
     properties: {
       action: {
@@ -45,25 +39,24 @@ export function buildConductorResponseSchema(members: readonly TeamMemberInfo[])
         type: 'ARRAY',
         items: memberIds.length > 0 ? { type: 'STRING', enum: memberIds } : { type: 'STRING' }
       },
+      assignments: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            botId: memberIds.length > 0 ? { type: 'STRING', enum: memberIds } : { type: 'STRING' },
+            ask: { type: 'STRING' },
+            claim: { type: 'STRING' }
+          },
+          required: ['botId', 'ask']
+        }
+      },
       flag: {
         type: 'STRING'
       }
     },
-    required: ['action', 'to', 'flag']
+    required: ['action', 'to', 'assignments', 'flag']
   }
-
-  if (memberIds.length > 0) {
-    ;(schema.properties as Record<string, unknown>).asks = {
-      type: 'OBJECT',
-      properties: asksProperties
-    }
-    ;(schema.properties as Record<string, unknown>).claims = {
-      type: 'OBJECT',
-      properties: claimsProperties
-    }
-  }
-
-  return schema
 }
 
 interface GeminiGenerateContentResponse {

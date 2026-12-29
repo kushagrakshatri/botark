@@ -228,6 +228,17 @@ function productionDotExecutor(): MainDotTeamExecutor {
         void ensureTeamEngine()
           .handleAdapterEvent(ev)
           .catch((err) => console.error('[team-ipc] dot executor event error', err))
+      },
+      requestApproval: (params) => {
+        void ensureTeamEngine()
+          .requestApproval(params.roomId, {
+            ownerBotId: params.ownerBotId,
+            ownerName: params.ownerName,
+            summary: params.summary,
+            actionLabel: params.actionLabel,
+            approvalId: params.approvalId
+          })
+          .catch((err) => console.error('[team-ipc] dot executor approval error', err))
       }
     })
   }

@@ -1045,3 +1045,145 @@ describe('Conductor sees attachments on agent replies (matrix live round 40)', (
     expect(entry(1)).not.toContain('attachments=')
   })
 })
+
+describe('Prevent silent executing deadlock on wait/ignore with nothing in flight (Dec 28 room_my826s5c7xn90ya)', () => {
+  it('replays Dec 28 seq 105->106 (Grok PeerCompleted + Conductor wait with zero in-flight -> ask_user)', async () => {
+    const dispatched: TeamExecuteTurnCommand[] = []
+    const waitFlag =
+      "Waiting for Grok Bot's external Cursor agent (bc-cce73ad7-4970-5893-8634-19a5a0d1b73d) to finish the LFM3 names fix"
+    const conductor = new MockConductor([
+      { action: 'dispatch', to: ['grok'], asks: { grok: 'Kick off LFM3 names fix' }, flag: 'Start' },
+      { action: 'wait', to: [], asks: {}, flag: waitFlag }
+    ])
+    const engine = new TeamEngine({
+      eventLog: new MemoryEventLog(),
+      conductor,
+      transport: {
+        async dispatchTurn(cmd) {
+          dispatched.push(cmd)
+        }
+      },
+      config: { reapIntervalMs: 0 }
+    })
+    await engine.syncRoster('room_my826s5c7xn90ya', ROSTER)
+    await engine.handleIntent({ type: 'user_message', roomId: 'room_my826s5c7xn90ya', text: 'Fix LFM3 names' })
+    const cmd = dispatched[0]!
+
+    const after = await engine.handleAdapterEvent({
+      type: 'completed',
+      roomId: 'room_my826s5c7xn90ya',
+      taskId: cmd.taskId,
+      epoch: cmd.epoch,
+      attemptId: cmd.attemptId,
+      botId: 'grok',
+      botName: 'Grok',
+      messageId: 'grok_t690s2925',
+      text: 'The Hearsay LFM3 names fix agent is still running (just kicked off a minute ago).',
+      lifecycle: 'completed'
+    })
+
+    expect(after.lastDecision?.overriddenAction).toBe('ask_user')
+    expect(after.lastDecision?.decision.action).toBe('ask_user')
+    expect(after.lastDecision?.validationNotes?.[0]).toMatch(/nothing is in flight/i)
+    expect(after.phase).toBe('waiting_user')
+    expect(after.waitingUserReason).toBe(waitFlag)
+    engine.dispose()
+  })
+
+  it('replays Dec 28 seq 166->167 (Grok PeerCompleted + Conductor ignore with zero in-flight -> ask_user)', async () => {
+    const dispatched: TeamExecuteTurnCommand[] = []
+    const ignoreFlag =
+      'Grok Bot just kicked off both Cursor agents for PR #7 and PR #5 SHA-256 check; waiting for user or external agent completion rather than polling 2s later'
+    const conductor = new MockConductor([
+      { action: 'dispatch', to: ['grok'], asks: { grok: 'Start both Cursor agents' }, flag: 'Start' },
+      { action: 'ignore', to: [], asks: {}, flag: ignoreFlag }
+    ])
+    const engine = new TeamEngine({
+      eventLog: new MemoryEventLog(),
+      conductor,
+      transport: {
+        async dispatchTurn(cmd) {
+          dispatched.push(cmd)
+        }
+      },
+      config: { reapIntervalMs: 0 }
+    })
+    await engine.syncRoster('room_my826s5c7xn90ya', ROSTER)
+    await engine.handleIntent({ type: 'user_message', roomId: 'room_my826s5c7xn90ya', text: 'Run both checks' })
+    const cmd = dispatched[0]!
+
+    const after = await engine.handleAdapterEvent({
+      type: 'completed',
+      roomId: 'room_my826s5c7xn90ya',
+      taskId: cmd.taskId,
+      epoch: cmd.epoch,
+      attemptId: cmd.attemptId,
+      botId: 'grok',
+      botName: 'Grok',
+      messageId: 'grok_t693s2948',
+      text: 'Both updates are underway, and neither will be merged or touch main.',
+      lifecycle: 'completed'
+    })
+
+    expect(after.lastDecision?.overriddenAction).toBe('ask_user')
+    expect(after.lastDecision?.decision.action).toBe('ask_user')
+    expect(after.lastDecision?.validationNotes?.[0]).toMatch(/nothing is in flight/i)
+    expect(after.phase).toBe('waiting_user')
+    expect(after.waitingUserReason).toBe(ignoreFlag)
+    engine.dispose()
+  })
+
+  it('preserves wait when work is in flight and preserves ignore in done/idle/frozen/waiting_user phases', async () => {
+    const dispatched: TeamExecuteTurnCommand[] = []
+    const conductor = new MockConductor([
+      { action: 'dispatch', to: ['grok', 'hark'], asks: { grok: 'A', hark: 'B' }, flag: 'Parallel' },
+      { action: 'wait', to: [], asks: {}, flag: 'Waiting for Hark' }
+    ])
+    const engine = new TeamEngine({
+      eventLog: new MemoryEventLog(),
+      conductor,
+      transport: {
+        async dispatchTurn(cmd) {
+          dispatched.push(cmd)
+        }
+      },
+      config: { reapIntervalMs: 0 }
+    })
+    await engine.syncRoster('room_inflight', ROSTER)
+    await engine.handleIntent({ type: 'user_message', roomId: 'room_inflight', text: 'Run both' })
+    const grokCmd = dispatched.find((c) => c.member.botId === 'grok')!
+
+    const afterGrok = await engine.handleAdapterEvent({
+      type: 'completed',
+      roomId: 'room_inflight',
+      taskId: grokCmd.taskId,
+      epoch: grokCmd.epoch,
+      attemptId: grokCmd.attemptId,
+      botId: 'grok',
+      botName: 'Grok',
+      messageId: 'm_grok',
+      text: 'Grok done',
+      lifecycle: 'completed'
+    })
+    expect(afterGrok.lastDecision?.overriddenAction).toBeUndefined()
+    expect(afterGrok.lastDecision?.decision.action).toBe('wait')
+    expect(afterGrok.phase).toBe('executing')
+    engine.dispose()
+
+    // Non-executing phases preserve `ignore`
+    for (const [phase, frozen] of [
+      ['idle', false],
+      ['done', false],
+      ['waiting_user', false],
+      ['frozen', true]
+    ] as const) {
+      const s = createInitialTeamRoomState(`room_${phase}`)
+      s.members = ROSTER
+      s.phase = phase
+      s.frozen = frozen
+      const res = validateConductorDecision(s, { action: 'ignore', to: [], asks: {}, flag: 'Noise' })
+      expect(res.overriddenAction).toBeUndefined()
+      expect(res.decision.action).toBe('ignore')
+    }
+  })
+})

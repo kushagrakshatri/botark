@@ -122,4 +122,125 @@ describe('Hark main-process executor wired into TeamEngine', () => {
     expect(restarted.getState('room_cold')?.items[0]?.status).toBe('stuck')
     restarted.dispose()
   })
+
+  it('2-bubble Hark turn shows bubble 1 live as PeerInterim and renders each bubble exactly once in TeamEngine state.messages', async () => {
+    let releaseContinuation!: () => void
+    const continuationGate = new Promise<void>((r) => { releaseContinuation = r })
+    const driver: HarkTurnDriver = {
+      async createConversation() { return 'conv_1' },
+      async workspacePortalSuffix() { return '' },
+      async send() { return { responseMessageId: 'r1' } },
+      async watch(_a, _c, opts) {
+        opts.onUpdate({
+          messageId: 'hark_b1',
+          text: 'Opening the PRs now.',
+          done: false,
+          streaming: false
+        })
+        await continuationGate
+        opts.onUpdate({
+          messageId: 'hark_b2',
+          text: 'PR #7 passes all checks.',
+          done: true,
+          streaming: false
+        })
+        return { outcome: 'completed' }
+      }
+    }
+
+    const eventLog = new MemoryEventLog()
+    let engine!: TeamEngine
+    const exec = new MainHarkTeamExecutor(driver, {
+      adapterEvent: (ev) => void engine.handleAdapterEvent(ev),
+      taskStatus: (r) => void engine.handleTaskStatus(r)
+    }, { rewatchDelayMs: 5, heartbeatIntervalMs: 60_000 })
+    const transport = createDesktopTransport({
+      isMounted: () => false,
+      send: () => false,
+      isMemberBusy: () => false,
+      mainExecutors: { hark: exec }
+    })
+    const conductor = new MockConductor([
+      { action: 'dispatch', to: ['hark'], asks: { hark: 'review PR #7' }, flag: 'Go' },
+      { action: 'finish', to: [], asks: {}, flag: 'Done' }
+    ])
+    engine = new TeamEngine({ eventLog, conductor, transport, config: { reapIntervalMs: 0 } })
+    await engine.syncRoster('room_2b', [HARK])
+    await engine.handleIntent({ type: 'user_message', roomId: 'room_2b', text: 'check PR #7' })
+
+    // Bubble 1 appears live as PeerInterim before turn completion
+    await until(() => eventLog.readAll('room_2b').some((e) => e.type === 'PeerInterim'))
+    const midState = engine.getState('room_2b')!
+    const midHarkMsgs = midState.messages.filter((m) => m.authorBotId === 'hark')
+    expect(midHarkMsgs).toHaveLength(1)
+    expect(midHarkMsgs[0]).toMatchObject({ id: 'hark_b1', text: 'Opening the PRs now.', lifecycle: 'interim' })
+    expect(eventLog.readAll('room_2b').some((e) => e.type === 'PeerCompleted')).toBe(false)
+
+    // Release continuation bubble 2 and verify exact-once rendering of both bubbles
+    releaseContinuation()
+    await until(() => eventLog.readAll('room_2b').some((e) => e.type === 'PeerCompleted'))
+    await until(() => exec.activeCount === 0)
+
+    const finalState = engine.getState('room_2b')!
+    const finalHarkMsgs = finalState.messages.filter((m) => m.authorBotId === 'hark')
+    expect(finalHarkMsgs).toHaveLength(2)
+    expect(finalHarkMsgs[0]).toMatchObject({ id: 'hark_b1', text: 'Opening the PRs now.', lifecycle: 'interim' })
+    expect(finalHarkMsgs[1]).toMatchObject({ id: 'hark_b2', text: 'PR #7 passes all checks.', lifecycle: 'completed' })
+    engine.dispose()
+  })
+
+  it('single-bubble send_bubble + empty continuation upgrades the live interim in place with zero duplication', async () => {
+    let releaseEmptyCont!: () => void
+    const contGate = new Promise<void>((r) => { releaseEmptyCont = r })
+    let watchNum = 0
+    const driver: HarkTurnDriver = {
+      async createConversation() { return 'conv_1' },
+      async workspacePortalSuffix() { return '' },
+      async send() { return { responseMessageId: 'r1' } },
+      async watch(_a, _c, opts) {
+        if (watchNum++ === 0) {
+          opts.onUpdate({ messageId: 'hark_b1', text: 'Single bubble answer.', done: false, streaming: false })
+          opts.onUpdate({ messageId: 'hark_cont', text: '', done: false, streaming: true })
+          await contGate
+          return { outcome: 'timed-out', followedMessageId: 'cont' }
+        }
+        opts.onUpdate({ messageId: 'hark_b1', text: 'Single bubble answer.', done: true, streaming: false })
+        return { outcome: 'completed' }
+      }
+    }
+
+    const eventLog = new MemoryEventLog()
+    let engine!: TeamEngine
+    const exec = new MainHarkTeamExecutor(driver, {
+      adapterEvent: (ev) => void engine.handleAdapterEvent(ev),
+      taskStatus: (r) => void engine.handleTaskStatus(r)
+    }, { rewatchDelayMs: 5, heartbeatIntervalMs: 60_000 })
+    const transport = createDesktopTransport({
+      isMounted: () => false,
+      send: () => false,
+      isMemberBusy: () => false,
+      mainExecutors: { hark: exec }
+    })
+    const conductor = new MockConductor([
+      { action: 'dispatch', to: ['hark'], asks: { hark: 'check' }, flag: 'Go' },
+      { action: 'finish', to: [], asks: {}, flag: 'Done' }
+    ])
+    engine = new TeamEngine({ eventLog, conductor, transport, config: { reapIntervalMs: 0 } })
+    await engine.syncRoster('room_1b', [HARK])
+    await engine.handleIntent({ type: 'user_message', roomId: 'room_1b', text: 'check' })
+
+    await until(() => eventLog.readAll('room_1b').some((e) => e.type === 'PeerInterim'))
+    releaseEmptyCont()
+    await until(() => eventLog.readAll('room_1b').some((e) => e.type === 'PeerCompleted'))
+    await until(() => exec.activeCount === 0)
+
+    const finalHarkMsgs = engine.getState('room_1b')!.messages.filter((m) => m.authorBotId === 'hark')
+    expect(finalHarkMsgs).toHaveLength(1)
+    expect(finalHarkMsgs[0]).toMatchObject({
+      id: 'hark_b1',
+      text: 'Single bubble answer.',
+      lifecycle: 'completed'
+    })
+    engine.dispose()
+  })
 })

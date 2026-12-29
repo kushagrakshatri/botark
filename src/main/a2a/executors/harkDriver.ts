@@ -11,6 +11,7 @@ function toUpdate(msg: HarkChatMessage, done: boolean, activity?: string): HarkT
     messageId: `hark_${msg.id}`,
     text: msg.content.trim(),
     done,
+    ...(msg.isStreaming !== undefined ? { streaming: msg.isStreaming } : {}),
     ...(activity ? { activity } : {}),
     ...(tools ? { tools } : {}),
     ...(media ? { media } : {}),

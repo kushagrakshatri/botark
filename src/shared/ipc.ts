@@ -1117,6 +1117,9 @@ export type DotMainEvent =
       text: string
       done: boolean
       stillBusy?: boolean
+      /** Set when the message carries a structured interactive/permission widget attachment (`type: 'widget'`). */
+      requiresApproval?: boolean
+      approvalWidgetId?: string
       tools?: MuseToolCallView[]
       media?: MuseMediaPartView[]
       richWidgets?: MuseRichWidgetView[]

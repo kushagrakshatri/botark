@@ -142,6 +142,64 @@ describe('MainHarkTeamExecutor', () => {
     await h.until(() => h.events.some((e) => e.type === 'completed'))
     expect(h.events.find((e) => e.type === 'completed')).toMatchObject({ text: 'final answer' })
   })
+
+  it('publishes finalized send_bubble live as interim without duplicating it on completion, and skips token-by-token streaming interims', async () => {
+    const h = harness([
+      {
+        updates: [
+          { messageId: 'hark_b1', text: 'Checking both PRs now.', done: false, streaming: false },
+          { messageId: 'hark_b2', text: 'PR #7 ', done: false, streaming: true },
+          { messageId: 'hark_b2', text: 'PR #7 is ready.', done: false, streaming: true },
+          { messageId: 'hark_b2', text: 'PR #7 is ready.', done: true, streaming: false }
+        ],
+        result: { outcome: 'completed' }
+      }
+    ])
+    h.exec.dispatch(cmd({ sessionId: 'conv_1' }))
+    await h.until(() => h.events.some((e) => e.type === 'completed'))
+    const interims = h.events.filter((e) => e.type === 'interim')
+    expect(interims).toEqual([
+      expect.objectContaining({ messageId: 'hark_b1', text: 'Checking both PRs now.', lifecycle: 'interim' })
+    ])
+    const completed = h.events.filter((e) => e.type === 'completed')
+    expect(completed).toHaveLength(1)
+    expect(completed[0]).toMatchObject({
+      messageId: 'hark_b2',
+      text: 'PR #7 is ready.',
+      lifecycle: 'completed'
+    })
+  })
+
+  it('single-bubble send_bubble followed by empty continuation emits live interim and completes with that bubble text and id', async () => {
+    const h = harness([
+      {
+        updates: [
+          { messageId: 'hark_b1', text: 'On it — all checks passed.', done: false, streaming: false },
+          { messageId: 'hark_cont', text: '', done: false, streaming: true }
+        ],
+        result: { outcome: 'timed-out' }
+      },
+      {
+        updates: [
+          { messageId: 'hark_b1', text: 'On it — all checks passed.', done: true, streaming: false }
+        ],
+        result: { outcome: 'completed' }
+      }
+    ])
+    h.exec.dispatch(cmd({ sessionId: 'conv_1' }))
+    await h.until(() => h.events.some((e) => e.type === 'completed'))
+    const interims = h.events.filter((e) => e.type === 'interim')
+    expect(interims).toEqual([
+      expect.objectContaining({ messageId: 'hark_b1', text: 'On it — all checks passed.', lifecycle: 'interim' })
+    ])
+    const completed = h.events.filter((e) => e.type === 'completed')
+    expect(completed).toHaveLength(1)
+    expect(completed[0]).toMatchObject({
+      messageId: 'hark_b1',
+      text: 'On it — all checks passed.',
+      lifecycle: 'completed'
+    })
+  })
 })
 
 describe('MainHarkTeamExecutor: no sign from Hark (Dec 28 repro)', () => {

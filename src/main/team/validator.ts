@@ -304,6 +304,50 @@ export function validateConductorDecision(
     }
   }
 
+  // Rule 1b: Never leave an active executing room silently hung on `wait` / `ignore` with nothing in flight.
+  if (rawDecision.action === 'wait' && inFlight.length === 0) {
+    const note = 'Refused wait while nothing is in flight; needs user input'
+    validationNotes.push(note)
+    return {
+      decision: {
+        action: 'ask_user',
+        to: [],
+        asks: {},
+        flag:
+          rawDecision.flag ||
+          'Nothing is running in this room; choose Continue, Ask Team, or Mark Done'
+      },
+      rawDecision: clonedRaw,
+      overriddenAction: 'ask_user',
+      validationNotes,
+      skippedTargets
+    }
+  }
+
+  if (
+    rawDecision.action === 'ignore' &&
+    !state.frozen &&
+    state.phase === 'executing' &&
+    inFlight.length === 0
+  ) {
+    const note = 'Refused ignore during executing phase while nothing is in flight; needs user input'
+    validationNotes.push(note)
+    return {
+      decision: {
+        action: 'ask_user',
+        to: [],
+        asks: {},
+        flag:
+          rawDecision.flag ||
+          'No active work is running; choose Continue, Ask Team, or Mark Done'
+      },
+      rawDecision: clonedRaw,
+      overriddenAction: 'ask_user',
+      validationNotes,
+      skippedTargets
+    }
+  }
+
   // Actions that dispatch bots: `dispatch` and `continue_task`
   const isDispatchAction =
     rawDecision.action === 'dispatch' || rawDecision.action === 'continue_task'

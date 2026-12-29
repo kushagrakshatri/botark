@@ -11,6 +11,8 @@ export interface HarkTurnUpdate {
   text: string
   /** Hark's own turn-level done (job settled, no running tool, answer after last tool). */
   done: boolean
+  /** Whether this specific bubble is still streaming text (`false` for finalized `send_bubble` messages). */
+  streaming?: boolean
   activity?: string
   tools?: MuseToolCallView[]
   media?: MuseMediaPartView[]
@@ -142,12 +144,29 @@ export class MainHarkTeamExecutor {
     const turn: ActiveTurn = { cmd, controller, coord: undefined as unknown as TaskCompletionCoordinator }
     const bubbles = new Map<string, Bubble>()
     const order: string[] = []
+    /** Text each bubble was last posted to the room with as its own interim. */
+    const posted = new Map<string, string>()
     let lastStatus: A2aTaskStateJson | undefined
     let failureMessage: string | undefined
     let lastActivity: string | undefined
     let sessionId = cmd.member.sessionId
 
     const base = { roomId: cmd.roomId, taskId: cmd.taskId, epoch: cmd.epoch, attemptId: cmd.attemptId, botId: cmd.member.botId }
+
+    const emitInterim = (id: string, rawText: string): void => {
+      const text = rawText.trim()
+      if (!text || posted.get(id) === text) return
+      posted.set(id, text)
+      this.sink.adapterEvent({
+        type: 'interim',
+        ...base,
+        botName: cmd.member.name,
+        messageId: id,
+        text,
+        lifecycle: 'interim',
+        ...(sessionId ? { sessionId } : {})
+      })
+    }
 
     const onCoord = (ev: CoordinatorEvent): void => {
       if (ev.type !== 'status') return
@@ -174,11 +193,24 @@ export class MainHarkTeamExecutor {
         case 'TASK_STATE_COMPLETED': {
           const closed = order.map((id) => [id, bubbles.get(id)!] as const).filter(([, b]) => b.closed)
           const withContent = closed.filter(([, b]) => b.text.trim() || b.media?.length || b.richWidgets?.length)
-          const text = withContent.map(([, b]) => b.text.trim()).filter(Boolean).join('\n\n')
+          const lastId = (withContent.at(-1) ?? closed.at(-1))?.[0]
+          // The completion takes over the last bubble's id, upgrading that interim in place.
+          // Earlier bubbles already posted as their own interims stay in the room without being
+          // duplicated in the final bubble; if an earlier posted bubble's final text changed,
+          // upgrade it in place by its own id first.
+          for (const [id, b] of withContent) {
+            const t = b.text.trim()
+            if (id === lastId || !posted.has(id) || !t || posted.get(id) === t) continue
+            emitInterim(id, t)
+          }
+          const text = withContent
+            .filter(([id]) => id === lastId || !posted.has(id))
+            .map(([, b]) => b.text.trim())
+            .filter(Boolean)
+            .join('\n\n')
           const media = closed.flatMap(([, b]) => b.media ?? [])
           const richWidgets = closed.flatMap(([, b]) => b.richWidgets ?? [])
           const tools = closed.flatMap(([, b]) => b.tools ?? [])
-          const lastId = (withContent.at(-1) ?? closed.at(-1))?.[0]
           this.sink.adapterEvent({
             type: 'completed',
             ...base,
@@ -252,6 +284,16 @@ export class MainHarkTeamExecutor {
           b.closed = false
           coord.observe({ kind: 'text_delta', bubbleId: u.messageId, text: u.text })
         }
+        // Any earlier bubble in this turn is no longer streaming once a newer bubble arrives -> publish it live.
+        for (const id of order) {
+          if (id === u.messageId) break
+          const prev = bubbles.get(id)!
+          if (prev.text.trim()) emitInterim(id, prev.text)
+        }
+        // A finalized non-streaming bubble (e.g. Hark send_bubble with isStreaming: false) is published live.
+        if (u.streaming === false && u.text.trim()) {
+          emitInterim(u.messageId, u.text)
+        }
         return
       }
       for (const id of order) {
@@ -263,6 +305,13 @@ export class MainHarkTeamExecutor {
       }
       coord.observe({ kind: 'platform_idle' })
       coord.observe({ kind: 'stream_closed', hasTerminalSignal: true })
+      // If the coordinator is still settling (e.g. running tools or quiet window), show closed bubbles live.
+      if (!coord.isClosed) {
+        for (const id of order) {
+          const bb = bubbles.get(id)!
+          if (bb.closed && bb.text.trim()) emitInterim(id, bb.text)
+        }
+      }
     }
 
     const signal = controller.signal

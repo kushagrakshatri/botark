@@ -58,6 +58,17 @@ const dotId = (id: string): string => (id.startsWith('dot_') ? id : `dot_${id}`)
 const hasContent = (b: Pick<Bubble, 'text' | 'media' | 'richWidgets' | 'tools'>): boolean =>
   Boolean(b.text.trim() || b.media?.length || b.richWidgets?.length || b.tools?.length)
 
+export interface DotExecutorSink extends Pick<TeamExecutorSink, 'adapterEvent'> {
+  requestApproval?: (params: {
+    roomId: string
+    ownerBotId: string
+    ownerName: string
+    summary: string
+    actionLabel?: string
+    approvalId?: string
+  }) => void
+}
+
 /**
  * Runs Dot team turns in the main process, so a renderer reload (Cmd+R) cannot drop them.
  * Same lifecycle rules as the renderer DotAdapter: a stream "done" while Dot is still busy is
@@ -70,7 +81,7 @@ export class MainDotTeamExecutor {
 
   constructor(
     private readonly driver: DotTurnDriver,
-    private readonly sink: Pick<TeamExecutorSink, 'adapterEvent'>
+    private readonly sink: DotExecutorSink
   ) {}
 
   /** Turns whose room has workspace tools stay on the renderer path ([TOOL] hops need the approval UI). */
@@ -134,6 +145,7 @@ export class MainDotTeamExecutor {
     const order: string[] = []
     /** Text each bubble was last posted to the room with as its own interim. */
     const posted = new Map<string, string>()
+    const requestedApprovals = new Set<string>()
     let sessionId = cmd.member.sessionId
 
     const heartbeat = (activityLabel?: string): void => {
@@ -155,8 +167,22 @@ export class MainDotTeamExecutor {
       }
       if (ev.type !== 'stream') return
       const id = dotId(ev.messageId)
+      if (ev.requiresApproval && this.sink.requestApproval) {
+        const approvalId = ev.approvalWidgetId ? `dot_appr_${ev.approvalWidgetId}` : `dot_appr_${id}`
+        if (!requestedApprovals.has(approvalId)) {
+          requestedApprovals.add(approvalId)
+          this.sink.requestApproval({
+            roomId: cmd.roomId,
+            ownerBotId: cmd.member.botId,
+            ownerName: cmd.member.name,
+            summary: (ev.text ?? '').trim() || `${cmd.member.name} requires approval in Dot`,
+            actionLabel: 'Approve in Dot',
+            approvalId
+          })
+        }
+      }
       const keepBusy = Boolean(ev.stillBusy) || hasInFlightTools(ev.tools)
-      heartbeat(runningToolActivityLabel(ev.tools))
+      heartbeat(ev.requiresApproval ? 'Waiting for approval' : runningToolActivityLabel(ev.tools))
       if (!ev.done) return
       const b: Bubble = {
         text: (ev.text ?? '').trim(),
@@ -223,12 +249,25 @@ export class MainDotTeamExecutor {
       }
 
       const all = order.map((id) => [id, bubbles.get(id)!] as const).filter(([, b]) => hasContent(b))
-      const tools = all.flatMap(([, b]) => b.tools ?? [])
-      if (hasInFlightTools(tools)) {
-        // Native mode can resolve with a tool still running: stay in flight (engine idle fence bounds it).
-        heartbeat(runningToolActivityLabel(tools))
+      const rawTools = all.flatMap(([, b]) => b.tools ?? [])
+      const hasUsableContent = all.some(
+        ([, b]) => Boolean(b.text.trim() || b.media?.length || b.richWidgets?.length)
+      )
+      if (hasInFlightTools(rawTools) && !hasUsableContent) {
+        this.sink.adapterEvent({
+          type: 'failed',
+          ...base,
+          botName: cmd.member.name,
+          error: 'Dot RPC ended with unfinished tools and no reply',
+          reason: 'no_output'
+        })
         return
       }
+      // driver.send resolving is Dot's authoritative terminal RPC signal; normalize any stale
+      // running/pending tool status once usable reply content is present so the reply is never lost.
+      const tools = hasInFlightTools(rawTools)
+        ? rawTools.map((t) => (hasInFlightTools([t]) ? { ...t, status: 'completed' as const } : t))
+        : rawTools
       const lastId = all.at(-1)?.[0]
       // The completion takes over the last bubble's id. Bubbles already posted as their own
       // interim stay in the room, so the completion carries only what the room has not shown

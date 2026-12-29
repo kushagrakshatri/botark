@@ -18,6 +18,7 @@ import {
   disconnectDotAccount,
   DotApiError,
   dotAttachmentsToMedia,
+  dotWidgetAttachment,
   downloadDotFile,
   exportDotMemorySnapshot,
   getDot,
@@ -250,6 +251,7 @@ export async function runDotRpc(req: DotTurnRequest): Promise<DotRpcResponse> {
           },
           onMessage: (msg, done, stillBusy, target) => {
             const media = dotAttachmentsToMedia(msg.attachments)
+            const widgetAtt = dotWidgetAttachment(msg.attachments)
             const msgId = msg.id.startsWith('dot_') ? msg.id : `dot_${msg.id}`
             broadcast({
               type: 'stream',
@@ -262,6 +264,12 @@ export async function runDotRpc(req: DotTurnRequest): Promise<DotRpcResponse> {
               text: msg.text,
               done,
               ...(stillBusy ? { stillBusy: true } : {}),
+              ...(widgetAtt
+                ? {
+                    requiresApproval: true,
+                    ...(widgetAtt.attachmentId ? { approvalWidgetId: widgetAtt.attachmentId } : {})
+                  }
+                : {}),
               ...(media ? { media } : {})
             })
           }
@@ -449,6 +457,7 @@ export function registerDotIpc(): void {
       (ev.message.text || (ev.message.attachments && ev.message.attachments.length > 0))
     ) {
       const media = dotAttachmentsToMedia(ev.message.attachments)
+      const widgetAtt = dotWidgetAttachment(ev.message.attachments)
       const stillBusy = isDotAckMessage(ev.message)
       const msgId = ev.message.id.startsWith('dot_') ? ev.message.id : `dot_${ev.message.id}`
       broadcast({
@@ -461,6 +470,12 @@ export function registerDotIpc(): void {
         text: ev.message.text,
         done: ev.done,
         ...(stillBusy ? { stillBusy: true } : {}),
+        ...(widgetAtt
+          ? {
+              requiresApproval: true,
+              ...(widgetAtt.attachmentId ? { approvalWidgetId: widgetAtt.attachmentId } : {})
+            }
+          : {}),
         ...(media ? { media } : {})
       })
     } else if (ev.type === 'activity') {

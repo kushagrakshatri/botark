@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { DotRpcResponse } from '@shared/ipc'
 import type { DotTurnEvent } from '@shared/dotTarget'
-import type { TeamAdapterCallbackEvent, TeamExecuteTurnCommand, TeamMemberInfo } from '@shared/teamEngine'
+import { hasInFlightTools, type TeamAdapterCallbackEvent, type TeamExecuteTurnCommand, type TeamMemberInfo } from '@shared/teamEngine'
+import { dotWidgetAttachment, normalizeRoomMessage } from '../../dot/dotNormalizers'
 import { MockConductor } from '../../team/conductor'
 import { TeamEngine } from '../../team/engine'
 import { MemoryEventLog } from '../../team/eventLog'
@@ -167,6 +168,67 @@ describe('MainDotTeamExecutor', () => {
     const exec2 = new MainDotTeamExecutor(manualDriver().driver, { adapterEvent: () => undefined })
     expect(await exec2.canRun(cmd())).toBe(true)
   })
+
+  it('terminal RPC with running tool + usable reply text settles as completed with no in-flight tools', async () => {
+    const d = manualDriver()
+    const events: TeamAdapterCallbackEvent[] = []
+    const exec = new MainDotTeamExecutor(d.driver, { adapterEvent: (e) => events.push(e) })
+    exec.dispatch(cmd())
+    await until(() => d.sends.length === 1)
+
+    d.resolve(
+      ok({
+        mode: 'native',
+        threadId: 'thread_1',
+        reply: {
+          id: 'm1',
+          text: 'Build verified cleanly.',
+          tools: [{ id: 't1', name: 'shell', status: 'running' }]
+        }
+      })
+    )
+    await until(() => events.some((e) => e.type === 'completed'))
+    const completed = events.filter((e) => e.type === 'completed')
+    expect(completed).toHaveLength(1)
+    expect(completed[0]).toMatchObject({
+      messageId: 'dot_m1',
+      text: 'Build verified cleanly.',
+      lifecycle: 'completed',
+      sessionId: 'thread_1'
+    })
+    expect(hasInFlightTools((completed[0] as { tools?: unknown[] }).tools)).toBe(false)
+    expect(events.some((e) => e.type === 'failed')).toBe(false)
+    await until(() => exec.activeCount === 0)
+  })
+
+  it('terminal RPC with running tool + no reply content settles immediately as failed (no_output) instead of hanging', async () => {
+    const d = manualDriver()
+    const events: TeamAdapterCallbackEvent[] = []
+    const exec = new MainDotTeamExecutor(d.driver, { adapterEvent: (e) => events.push(e) })
+    exec.dispatch(cmd())
+    await until(() => d.sends.length === 1)
+
+    d.resolve(
+      ok({
+        mode: 'native',
+        threadId: 'thread_2',
+        reply: {
+          id: 'm2',
+          text: '',
+          tools: [{ id: 't1', name: 'shell', status: 'running' }]
+        }
+      })
+    )
+    await until(() => events.some((e) => e.type === 'failed'))
+    const failed = events.filter((e) => e.type === 'failed')
+    expect(failed).toHaveLength(1)
+    expect(failed[0]).toMatchObject({
+      reason: 'no_output',
+      error: 'Dot RPC ended with unfinished tools and no reply'
+    })
+    expect(events.some((e) => e.type === 'completed')).toBe(false)
+    await until(() => exec.activeCount === 0)
+  })
 })
 
 describe('Dot main-process executor wired into TeamEngine', () => {
@@ -207,6 +269,72 @@ describe('Dot main-process executor wired into TeamEngine', () => {
     expect(completed[0]).toMatchObject({ text: 'On it — hi!' })
     expect(events.filter((e) => e.type === 'WaveDispatched')).toHaveLength(1)
     expect(events.some((e) => e.type === 'PeerTimedOut')).toBe(false)
+    engine.dispose()
+  })
+
+  it('surfaces structured widget approval prompt as ApprovalRequested (waiting_user) instead of hanging silently', async () => {
+    // Verify dotNormalizers preserves structured `type: 'widget'` attachments for Dot permission cards
+    const normalized = normalizeRoomMessage(
+      {
+        id: 'Sentinel_8d230286',
+        room_id: 'room_dot_1',
+        role: 'assistant',
+        content: {
+          text: 'Allow Computer Use to use "BotArk"?',
+          attachments: [{ attachment_id: 'w_cu_1', type: 'widget' }]
+        }
+      },
+      'room_dot_1'
+    )
+    const widget = dotWidgetAttachment(normalized.attachments)
+    expect(widget).toMatchObject({ attachmentId: 'w_cu_1', type: 'widget' })
+
+    const eventLog = new MemoryEventLog()
+    const d = manualDriver()
+    let engine!: TeamEngine
+    const exec = new MainDotTeamExecutor(d.driver, {
+      adapterEvent: (ev) => void engine.handleAdapterEvent(ev),
+      requestApproval: (params) => void engine.requestApproval(params.roomId, params)
+    })
+    const transport = createDesktopTransport({
+      isMounted: () => false,
+      send: () => false,
+      isMemberBusy: () => false,
+      mainExecutors: { dot: exec }
+    })
+    const conductor = new MockConductor([
+      { action: 'dispatch', to: ['dot'], asks: { dot: 'verify reload' }, flag: 'Go' },
+      { action: 'finish', to: [], asks: {}, flag: 'Done' }
+    ])
+    engine = new TeamEngine({ eventLog, conductor, transport, config: { reapIntervalMs: 0 } })
+    await engine.syncRoster('room_appr', [DOT])
+    await engine.handleIntent({ type: 'user_message', roomId: 'room_appr', text: 'check BotArk reload' })
+    await until(() => d.sends.length === 1)
+
+    d.emit({
+      type: 'stream',
+      accountId: 'acc_dot',
+      messageId: 'dot_Sentinel_8d230286',
+      text: 'Allow Computer Use to use "BotArk"?',
+      done: true,
+      stillBusy: true,
+      requiresApproval: true,
+      approvalWidgetId: 'w_cu_1'
+    } as DotTurnEvent)
+
+    await until(() => eventLog.readAll('room_appr').some((e) => e.type === 'ApprovalRequested'))
+    const state = engine.getState('room_appr')!
+    expect(state.phase).toBe('waiting_user')
+    expect(state.pendingApproval).toMatchObject({
+      id: 'dot_appr_w_cu_1',
+      ownerBotId: 'dot',
+      ownerName: 'Dot',
+      summary: 'Allow Computer Use to use "BotArk"?',
+      actionLabel: 'Approve in Dot'
+    })
+
+    // Cleanup active turn
+    exec.cancelAll()
     engine.dispose()
   })
 })

@@ -111,6 +111,13 @@ export function isDotAckMessage(msg: DotRoomMessage): boolean {
   return false
 }
 
+export function dotWidgetAttachment(
+  attachments?: DotRoomAttachment[]
+): DotRoomAttachment | undefined {
+  if (!attachments || attachments.length === 0) return undefined
+  return attachments.find((att) => att.type === 'widget')
+}
+
 export function dotAttachmentsToMedia(
   attachments?: DotRoomAttachment[]
 ): MuseMediaPartView[] | undefined {
@@ -195,7 +202,7 @@ export function normalizeRoomMessage(raw: Record<string, unknown>, fallbackRoomI
       (typeof ao['download_url'] === 'string' && ao['download_url']) ||
       (typeof ao['url'] === 'string' && ao['url']) ||
       undefined
-    const attachmentId = str(ao['attachment_id'] ?? fileObj['id'] ?? fileId)
+    const attachmentId = str(ao['attachment_id'] ?? ao['widget_id'] ?? ao['id'] ?? fileObj['id'] ?? fileId)
     const dedupKey = fileId || attachmentId || (downloadUrl ? stripUrlSignatureParams(downloadUrl) : '') || name || ''
     if (!dedupKey) continue
     const existing = attByKey.get(dedupKey)
