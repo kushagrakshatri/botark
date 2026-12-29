@@ -6,7 +6,12 @@ import type { ChildProcess } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { TeamMemberInfo } from '@shared/teamEngine'
 import { AgyCliConductor, DEFAULT_AGY_BINARY_PATH, extractAgyCliPayload } from './agyCliConductor'
-import { MockConductor, parseConductorOutput } from './conductor'
+import {
+  buildConductorSystemInstruction,
+  DEFAULT_PLATFORM_CAPABILITIES,
+  MockConductor,
+  parseConductorOutput
+} from './conductor'
 import {
   createConductorProvider,
   loadConductorSettings,
@@ -503,5 +508,77 @@ describe('Gemini Conductor structured assignments schema & parsing (Dec 28 bot_a
       MIXED_ROSTER
     )
     expect(emptyOpts?.options).toBeUndefined()
+  })
+})
+
+describe('buildConductorSystemInstruction capabilities & parallelism guidance', () => {
+  const FULL_ROSTER: TeamMemberInfo[] = [
+    { botId: 'bot_grok', accountId: 'acc_grok', platform: 'grok', name: 'Grok' },
+    { botId: 'bot_dot', accountId: 'acc_dot', platform: 'dot', name: 'Dot' },
+    { botId: 'bot_muse', accountId: 'acc_muse', platform: 'meta-muse', name: 'Muse' },
+    { botId: 'bot_hark', accountId: 'acc_hark', platform: 'hark', name: 'Hark' }
+  ]
+
+  it('includes default platform capability descriptions for grok, dot, meta-muse, and hark when capabilities is omitted', () => {
+    const sys = buildConductorSystemInstruction(FULL_ROSTER)
+
+    expect(sys).toContain(
+      `- bot_grok (Grok, platform=grok): ${DEFAULT_PLATFORM_CAPABILITIES.grok}`
+    )
+    expect(sys).toContain(
+      `- bot_dot (Dot, platform=dot): ${DEFAULT_PLATFORM_CAPABILITIES.dot}`
+    )
+    expect(sys).toContain(
+      `- bot_muse (Muse, platform=meta-muse): ${DEFAULT_PLATFORM_CAPABILITIES['meta-muse']}`
+    )
+    expect(sys).toContain(
+      `- bot_hark (Hark, platform=hark): ${DEFAULT_PLATFORM_CAPABILITIES.hark}`
+    )
+  })
+
+  it('lets explicit m.capabilities override default platform descriptions and leaves unknown platforms without a suffix', () => {
+    const roster: TeamMemberInfo[] = [
+      {
+        botId: 'bot_grok',
+        accountId: 'acc_grok',
+        platform: 'grok',
+        name: 'Grok',
+        capabilities: 'custom release automation & terraform'
+      },
+      {
+        botId: 'bot_dot',
+        accountId: 'acc_dot',
+        platform: 'dot',
+        name: 'Dot',
+        capabilities: '   '
+      },
+      {
+        botId: 'bot_custom',
+        accountId: 'acc_custom',
+        platform: 'unknown-platform' as TeamMemberInfo['platform'],
+        name: 'Mystery'
+      }
+    ]
+
+    const sys = buildConductorSystemInstruction(roster)
+
+    expect(sys).toContain('- bot_grok (Grok, platform=grok): custom release automation & terraform')
+    expect(sys).not.toContain(DEFAULT_PLATFORM_CAPABILITIES.grok)
+    expect(sys).toContain(
+      `- bot_dot (Dot, platform=dot): ${DEFAULT_PLATFORM_CAPABILITIES.dot}`
+    )
+    expect(sys).toContain('- bot_custom (Mystery, platform=unknown-platform)\n')
+  })
+
+  it('includes parallel multi-peer split guidance and single-bot atomic-action rule', () => {
+    const sys = buildConductorSystemInstruction(FULL_ROSTER)
+
+    expect(sys).toContain('Collaboration & Parallelism:')
+    expect(sys).toContain('Parallelize by default')
+    expect(sys).toContain('2-4 available peers in parallel')
+    expect(sys).toContain('Never give two bots identical overlapping tasks')
+    expect(sys).toContain('Give each peer ownership')
+    expect(sys).toContain('Use a single bot ONLY for narrow, atomic, single-owner actions')
+    expect(sys).toContain('Cross-check across waves')
   })
 })
