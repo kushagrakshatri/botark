@@ -942,3 +942,59 @@ describe('team turn resumed after subagents (live round 76)', () => {
     expect(result?.messages?.map((m) => m.messageId) ?? []).not.toContain('grok_other')
   })
 })
+
+describe('team turn resumed by a continuation that writes no row (live round 77)', () => {
+  // Round 77 on b434c8d: prompt run 'turn' settles with subagents; continuation 'cont' writes
+  // the answer and settles still flagging a running subagent; a third run 'cont2' (the last
+  // subagent's result) only thinks and settles without a row. Its id was never learned from a
+  // row, so its settlement was not taken as this turn's and the watch hung (no-progress cap).
+  const live = (fields: Record<string, unknown>) => ({
+    agentState: { live: [{ agentId: scope.agentId, updatedAtMs: '1', staleAfterMs: '30000', ...fields }] }
+  })
+  const wait = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+  })
+
+  it('completes on the row-less continuation settlement with the earlier answer', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    const delivered = vi.fn()
+    const watchTranscripts = async function* (_params: unknown, signal: AbortSignal) {
+      yield live({ isRunning: true, lastTurnSettlement: { turnId: 'before', outcome: 'success' } })
+      yield rows([user])
+      if (!signal.aborted) await wait(5_000, signal)
+      yield rows([reply('ack', '9', { request_id: 'turn', content: 'Running both checks in parallel now.' })])
+      yield live({ isRunning: true, activity: { kind: 'tool' } })
+      if (!signal.aborted) await wait(10_000, signal)
+      yield live({ activity: { kind: 'tool' }, hasRunningSubagents: true, lastTurnSettlement: { turnId: 'turn', outcome: 'success' } })
+      if (!signal.aborted) await wait(3_000, signal)
+      yield live({ isRunning: true, activity: { kind: 'tool' } })
+      if (!signal.aborted) await wait(30_000, signal)
+      yield rows([reply('answer', '10', { request_id: 'cont', content: 'Example Domain | sub-77' })])
+      yield live({ hasRunningSubagents: true, lastTurnSettlement: { turnId: 'cont', outcome: 'success' } })
+      if (!signal.aborted) await wait(1_500, signal)
+      yield live({ isRunning: true })
+      yield live({ isRunning: true, activity: { kind: 'thinking' } })
+      if (!signal.aborted) await wait(7_000, signal)
+      yield live({ lastTurnSettlement: { turnId: 'cont2', outcome: 'success' } })
+      await wait(600_000, signal)
+    }
+    const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+      ...scope, conversationId: 'team-turn-subagents-rowless', afterMessageId: 'nonce', timeoutMs: 600_000, signal: controller.signal
+    }).then(delivered, () => undefined)
+    try {
+      await vi.advanceTimersByTimeAsync(56_000)
+      expect(delivered).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(4_000)
+      expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        terminalIdle: true,
+        messages: [expect.objectContaining({ messageId: 'grok_ack' }), expect.objectContaining({ messageId: 'grok_answer' })]
+      }))
+    } finally {
+      controller.abort()
+      await pending
+      vi.useRealTimers()
+    }
+  })
+})

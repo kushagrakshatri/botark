@@ -228,6 +228,8 @@ export async function watchUntilReply(
   let continuationOpen = false
   const continuationRequestIds = new Set<string>()
   let lastSettlement: { turnId: string; outcome: string } | undefined
+  /** Every settlement turn id seen so far; a continuation's is one never seen before it opened. */
+  const seenSettlements = new Set<string>()
   let settleTimer: ReturnType<typeof setTimeout> | undefined
   let roomProgressUntil: number | undefined
 
@@ -524,6 +526,15 @@ export async function watchUntilReply(
       hasRunningSubagents = live.subagents
       if (isTeamTurn && anchor && live.subagents) subagentsSinceSettle = true
       if (live.settlement) lastSettlement = live.settlement
+      // A continuation run can write no row of its own (live round 77: a second subagent
+      // finished after the answer run settled; the run it triggered only thought and settled).
+      // Its settlement is the first new one after it opened, before any user prompt.
+      if (isTeamTurn && live.settlement && continuationOpen && !settledAnchor && !nextPrompt && !isAgentRunning &&
+          !isMyTurn(live.settlement.turnId) && !seenSettlements.has(live.settlement.turnId)) {
+        continuationRequestIds.add(live.settlement.turnId)
+        gtrace('grok_continuation', { req: live.settlement.turnId.slice(-8), bySettlement: true })
+      }
+      if (live.settlement) seenSettlements.add(live.settlement.turnId)
       // Once a continuation is open, the prompt run's settlement no longer ends the turn.
       const ownSettlement = live.settlement && isMyTurn(live.settlement.turnId) &&
         (!continuationOpen || continuationRequestIds.has(live.settlement.turnId))
