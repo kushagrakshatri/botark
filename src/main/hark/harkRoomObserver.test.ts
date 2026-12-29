@@ -699,4 +699,39 @@ describe('HarkRoomAsyncObserver', () => {
     expect(h2.readHarkStream).toHaveBeenCalledTimes(1)
     expect(h2.pollMock).toHaveBeenCalledTimes(1)
   })
+
+  it('7. does not block unsolicited follow-ups when an earlier tool is waiting_for_input', async () => {
+    const h = makeHarness()
+    activeObservers.push(h.observer)
+
+    h.observer.syncDesiredRooms([makeRoomState({ roomId: 'r_wait_input', phase: 'waiting_user' })])
+    await vi.waitFor(() => expect(h.streams).toHaveLength(1))
+
+    h.streams[0]!.pushFrame(
+      snapshotFrame([
+        {
+          id: 'aaa53074',
+          role: 'assistant',
+          content: '',
+          isStreaming: false,
+          toolCalls: [{ dispatchId: 'tc_1', toolName: 'browser', status: 'waiting_for_input' }]
+        }
+      ])
+    )
+    h.streams[0]!.pushFrame(
+      addMessageFrame('57d6a0e3', {
+        id: '57d6a0e3',
+        role: 'assistant',
+        content: 'Need your confirmation to continue.',
+        isStreaming: false,
+        inputNeeded: true
+      })
+    )
+
+    expect(h.emitted).toHaveLength(1)
+    expect(h.emitted[0]).toMatchObject({
+      messageId: 'hark_57d6a0e3',
+      text: 'Need your confirmation to continue.'
+    })
+  })
 })

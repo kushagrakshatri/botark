@@ -826,3 +826,169 @@ it('redirected send: completes with the bubble triggered by our user message, no
   expect(onUpdate.mock.calls.every((call) => call[0].id === '4cecaf52')).toBe(true)
 })
 
+it('parses inputNeeded and input_needed from snapshots and message_update patches', () => {
+  const state = new HarkConversationSyncState()
+  state.applyFrame(snapshot([
+    { id: 'm1', role: 'assistant', content: 'Which option?', isStreaming: false, inputNeeded: true },
+    { id: 'm2', role: 'assistant', content: 'Snake case', isStreaming: false, input_needed: true },
+    { id: 'm3', role: 'assistant', content: 'Pending', isStreaming: true }
+  ]))
+  expect(state.messages.get('m1')?.inputNeeded).toBe(true)
+  expect(state.messages.get('m2')?.inputNeeded).toBe(true)
+  expect(state.messages.get('m3')?.inputNeeded).toBeUndefined()
+
+  state.applyFrame(patch('m3', { content: 'Need your OK', isStreaming: false, inputNeeded: true }))
+  expect(state.messages.get('m3')?.inputNeeded).toBe(true)
+})
+
+it('Dec 29 live repro: waiting_for_input tool waits across the child_ag gap, then settles promptly on inputNeeded reply', async () => {
+  const interimText = 'I opened the dashboard and started running the verification flow; one moment while I check.' // 91 chars
+  const finalQuestion = 'I reached the confirmation step and need your input before continuing. ' + 'q'.repeat(415) // 486 chars
+
+  const sse = openStream([snapshot([
+    { id: '4073e51b', role: 'user', content: 'run the check', source: 'web' },
+    {
+      id: 'aaa53074',
+      role: 'assistant',
+      content: '',
+      isStreaming: false,
+      toolCalls: [{ dispatchId: 'tc_1', toolName: 'browser', status: 'running' }]
+    },
+    { id: 'ba4035e4', role: 'assistant', content: interimText, isStreaming: false, source: 'send_bubble', triggeredByMessageId: '4073e51b' },
+    { id: 'ae6c2204', role: 'assistant', content: '', isStreaming: false }
+  ])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+
+  const seen: Array<{ id: string; done: boolean; textLen: number; toolStatuses?: string[] }> = []
+  const watched = watchHarkConversationSync('acc_dec29_watch', 'bda6c4eb', {
+    responseMessageId: 'aaa53074',
+    settleWindowMs: 250,
+    noTextSettleWindowMs: 1_500,
+    timeoutMs: 5_000,
+    onUpdate: (msg, _state, done) => {
+      seen.push({
+        id: msg.id,
+        done,
+        textLen: msg.content.length,
+        toolStatuses: msg.toolCalls?.map((t) => t.status)
+      })
+    }
+  })
+
+  await vi.waitFor(() => expect(seen.length).toBeGreaterThan(0))
+
+  // 12:23:11.445: tool flips running -> waiting_for_input while only the stale 87-char ba4035e4 exists.
+  sse.stream.enqueue(encodeEvent(JSON.stringify({
+    type: 'patches',
+    data: [{ op: 'tool_update', id: 'aaa53074', dispatchId: 'tc_1', fields: { status: 'waiting_for_input' } }]
+  })))
+
+  // Must NOT settle prematurely during the 2.6s (simulated 100ms < 250ms settle window) gap with only ba4035e4.
+  await new Promise((r) => setTimeout(r, 100))
+  expect(seen.filter((s) => s.done)).toHaveLength(0)
+  expect(isHarkMemberBusy('acc_dec29_watch', 'bda6c4eb')).toBe(true)
+
+  // 12:23:14.068: child agent 55b942b9 starts running -> cancels settle timer and follows active child run.
+  sse.stream.enqueue(encodeEvent(addMessage('55b942b9', {
+    role: 'assistant',
+    content: '',
+    isStreaming: true,
+    jobStatus: 'running',
+    source: 'child_ag',
+    triggeredByMessageId: '4073e51b'
+  })))
+
+  // Wait past the original 250ms settle window to prove the settle timer was cancelled.
+  await new Promise((r) => setTimeout(r, 220))
+  expect(seen.filter((s) => s.done)).toHaveLength(0)
+
+  // 12:23:23.766 -> 12:23:24.180: 57d6a0e3 (inputNeeded: true, 486 chars) arrives, 55b942b9 completes, 6a0b377e runs.
+  sse.stream.enqueue(encodeEvent(JSON.stringify({
+    type: 'patches',
+    data: [
+      {
+        op: 'message_add',
+        id: '57d6a0e3',
+        value: {
+          role: 'assistant',
+          content: finalQuestion,
+          isStreaming: false,
+          inputNeeded: true,
+          source: 'send_bubble',
+          triggeredByMessageId: '4073e51b'
+        }
+      },
+      { op: 'message_update', id: '55b942b9', fields: { isStreaming: false, jobStatus: 'completed' } },
+      {
+        op: 'message_add',
+        id: '6a0b377e',
+        value: {
+          role: 'assistant',
+          content: '',
+          isStreaming: true,
+          jobStatus: 'running',
+          source: 'child_ag',
+          triggeredByMessageId: '4073e51b'
+        }
+      }
+    ]
+  })))
+
+  await new Promise((r) => setTimeout(r, 40))
+  expect(seen.filter((s) => s.done)).toHaveLength(0)
+
+  // 12:23:26.899: 6a0b377e completes -> settles immediately with 57d6a0e3 (no settle delay or timeout).
+  const completedAt = Date.now()
+  sse.stream.enqueue(encodeEvent(patch('6a0b377e', { isStreaming: false, jobStatus: 'completed' })))
+
+  await expect(watched).resolves.toMatchObject({
+    outcome: 'completed',
+    reply: { id: '57d6a0e3', content: finalQuestion, inputNeeded: true }
+  })
+  expect(Date.now() - completedAt).toBeLessThan(150)
+  expect(seen.filter((s) => s.done)).toHaveLength(1)
+  expect(seen.some((s) => s.id === 'ba4035e4' && !s.done)).toBe(true)
+  expect(isHarkMemberBusy('acc_dec29_watch', 'bda6c4eb')).toBe(false)
+})
+
+it('Dec 29 w41 fresh-snapshot repro: waiting_for_input tool + settled inputNeeded reply settles immediately', async () => {
+  const interimText = 'Started the check; waiting on confirmation.'
+  const finalQuestion = 'Please approve the next step: ' + 'a'.repeat(456)
+
+  const sse = openStream([snapshot([
+    { id: '4073e51b', role: 'user', content: 'run the check', source: 'web' },
+    {
+      id: 'aaa53074',
+      role: 'assistant',
+      content: '',
+      isStreaming: false,
+      toolCalls: [{ dispatchId: 'tc_1', toolName: 'browser', status: 'waiting_for_input' }]
+    },
+    { id: 'ba4035e4', role: 'assistant', content: interimText, isStreaming: false, source: 'send_bubble', triggeredByMessageId: '4073e51b' },
+    { id: 'ae6c2204', role: 'assistant', content: '', isStreaming: false },
+    { id: '55b942b9', role: 'assistant', content: '', isStreaming: false },
+    { id: '57d6a0e3', role: 'assistant', content: finalQuestion, isStreaming: false, inputNeeded: true, source: 'send_bubble', triggeredByMessageId: '4073e51b' },
+    { id: '6a0b377e', role: 'assistant', content: '', isStreaming: false }
+  ])])
+  sessionFetch.mockResolvedValueOnce(sse.response)
+
+  const updates: Array<{ id: string; done: boolean }> = []
+  const started = Date.now()
+  const res = await watchHarkConversationSync('acc_dec29_w41', 'bda6c4eb', {
+    responseMessageId: 'aaa53074',
+    resumed: true,
+    settleWindowMs: 8_000,
+    timeoutMs: 90_000,
+    onUpdate: (msg, _state, done) => updates.push({ id: msg.id, done })
+  })
+
+  expect(Date.now() - started).toBeLessThan(500)
+  expect(res).toMatchObject({
+    outcome: 'completed',
+    reply: { id: '57d6a0e3', content: finalQuestion, inputNeeded: true }
+  })
+  expect(updates.some((u) => u.id === 'aaa53074' && !u.done)).toBe(true)
+  expect(updates.some((u) => u.id === 'ba4035e4' && !u.done)).toBe(true)
+  expect(updates.filter((u) => u.done)).toEqual([{ id: '57d6a0e3', done: true }])
+})
+

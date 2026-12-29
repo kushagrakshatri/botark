@@ -182,8 +182,9 @@ it.each([
   ['errored job', { jobStatus: 'errored' }],
   ['cost-capped job', { jobStatus: 'cost_capped' }],
   ['running tool', { toolCalls: [{ dispatchId: 't1', name: 'Browser', status: 'running' }] }],
-  ['pending tool', { toolCalls: [{ id: 't1', name: 'Browser', status: 'pending' }] }],
-  ['waiting tool', { toolCalls: [{ dispatchId: 't1', name: 'Browser', status: 'waiting_for_input' }] }]
+  ['pending tool', { toolCalls: [{ id: 't1', name: 'Browser', status: 'pending' }] }]
+  // Note: waiting_for_input / awaiting_input tools are paused waiting on the user's reply and must NOT
+  // block turn completion (treating them as running deadlocks Hark turns until timeout).
 ])('does not treat a %s snapshot row as final after poll timeout', async (_label, patch) => {
   let snapshots = 0
   const { adapter, onMessage } = setupHarkAdapter(async (req) => {
@@ -203,6 +204,40 @@ it.each([
   })
   await expect(adapter.sendMessage(turn)).resolves.toMatchObject({ noReply: true })
   expect(onMessage).not.toHaveBeenCalled()
+})
+
+it('treats a waiting_for_input tool snapshot row as settled so Hark turns do not deadlock waiting on user input', async () => {
+  let snapshots = 0
+  const { adapter, onMessage } = setupHarkAdapter(async (req) => {
+    if (req.op === 'conversationSnapshot') {
+      snapshots += 1
+      if (snapshots === 1) return { ok: true, data: { conversationId: 'project', messages: [{ id: 'old' }] } }
+      return {
+        ok: true,
+        data: {
+          conversationId: 'project',
+          messages: [
+            { id: 'old', role: 'assistant', content: 'Old' },
+            {
+              id: 'paused',
+              role: 'assistant',
+              content: 'Please confirm which branch to deploy.',
+              toolCalls: [{ dispatchId: 't1', name: 'Browser', status: 'waiting_for_input' }]
+            }
+          ]
+        }
+      }
+    }
+    if (req.op === 'sendMessage') return { ok: true, data: { responseMessageId: 'answer', idempotencyKey: 'sent-id' } }
+    return { ok: true, data: { outcome: 'timed-out', reply: null } }
+  })
+  const result = await adapter.sendMessage(turn)
+  expect(result.noReply).toBeFalsy()
+  expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({
+    id: 'hark_paused',
+    text: 'Please confirm which branch to deploy.',
+    tools: [expect.objectContaining({ id: 't1', name: 'Browser', status: 'completed' })]
+  }))
 })
 
 it('recovers terminal media-only snapshot replies and maps raw Hark tools, media, and rich widgets', async () => {

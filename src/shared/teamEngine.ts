@@ -624,7 +624,7 @@ export interface TeamEngineBridge {
 }
 
 const IN_FLIGHT_TOOL_STATUS_RE =
-  /^(running|pending|active|started|in_progress|queued|waiting_for_input|awaiting_input)$/i
+  /^(running|pending|active|started|in_progress|queued)$/i
 
 /**
  * Returns true if a structured tools array contains any tool whose status

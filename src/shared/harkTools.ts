@@ -11,8 +11,12 @@ export interface HarkRawToolCall {
   summary?: string
 }
 
+export function isHarkToolWaitingForInput(status: string): boolean {
+  return /^(waiting_for_input|awaiting_input)$/i.test(status.trim())
+}
+
 export function isHarkToolRunning(status: string): boolean {
-  return /^(running|pending|active|started|in_progress|queued|waiting_for_input|awaiting_input)$/i.test(status.trim())
+  return /^(running|pending|active|started|in_progress|queued)$/i.test(status.trim())
 }
 
 export function hasRunningHarkTools(toolCalls?: ReadonlyArray<{ status?: string }>): boolean {

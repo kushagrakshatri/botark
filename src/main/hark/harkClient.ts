@@ -825,6 +825,8 @@ export type HarkChatMessage = {
   createdAt?: string | number | null
   /** The user message this assistant message answers (Hark sync field). */
   triggeredByMessageId?: string
+  /** True when Hark explicitly marks a bubble as awaiting user input (`inputNeeded` / `input_needed`). */
+  inputNeeded?: boolean
   toolCalls?: Array<{
     dispatchId: string
     name: string
@@ -1088,12 +1090,19 @@ export class HarkConversationSyncState {
               : terminalJob
                 ? false
                 : existing.isStreaming
+          const nextInputNeeded =
+            typeof fields['inputNeeded'] === 'boolean'
+              ? fields['inputNeeded']
+              : typeof fields['input_needed'] === 'boolean'
+                ? fields['input_needed']
+                : undefined
           const updated: HarkChatMessage = {
             ...existing,
             ...(nextContent !== undefined && (nextContent || !existing.content)
               ? { content: nextContent }
               : {}),
             ...(nextStreaming !== undefined ? { isStreaming: nextStreaming } : {}),
+            ...(nextInputNeeded !== undefined ? { inputNeeded: nextInputNeeded } : {}),
             ...(typeof fields['error'] === 'string' ? { error: fields['error'] } : {}),
             ...(typeof fields['thought'] === 'string' ? { thought: fields['thought'] } : {}),
             ...(typeof fields['narration'] === 'string' ? { narration: fields['narration'] } : {}),
@@ -1854,6 +1863,12 @@ function normalizeSyncMessage(id: string, raw: Record<string, unknown>): HarkCha
 
   const jobStatus = typeof raw['jobStatus'] === 'string' ? raw['jobStatus'] : undefined
   const errorText = typeof raw['error'] === 'string' ? raw['error'] : undefined
+  const inputNeeded =
+    raw['inputNeeded'] === true || raw['input_needed'] === true
+      ? true
+      : raw['inputNeeded'] === false || raw['input_needed'] === false
+        ? false
+        : undefined
 
   return {
     id,
@@ -1862,6 +1877,7 @@ function normalizeSyncMessage(id: string, raw: Record<string, unknown>): HarkCha
     isStreaming: typeof raw['isStreaming'] === 'boolean' ? raw['isStreaming'] : undefined,
     ...(jobStatus ? { jobStatus } : {}),
     ...(errorText ? { error: errorText } : {}),
+    ...(inputNeeded !== undefined ? { inputNeeded } : {}),
     thought: typeof raw['thought'] === 'string' ? raw['thought'] : undefined,
     narration: typeof raw['narration'] === 'string' ? raw['narration'] : undefined,
     ...(typeof raw['triggeredByMessageId'] === 'string' && raw['triggeredByMessageId']
@@ -2126,6 +2142,7 @@ export async function watchHarkConversationSync(
         m.content.length,
         m.jobStatus ?? null,
         m.isStreaming ?? null,
+        m.inputNeeded ?? null,
         m.error ?? null,
         m.toolCalls?.map((t) => [t.dispatchId, t.status]) ?? null,
         m.artifacts?.length ?? 0,
@@ -2134,6 +2151,20 @@ export async function watchHarkConversationSync(
       syncState.narration,
       syncState.activeActivity
     ])
+  const publishIntermediateBubbles = (fromId: string, toId: string, includeFrom = false): void => {
+    const fromIdx = syncState.order.indexOf(fromId)
+    const toIdx = syncState.order.indexOf(toId)
+    if (fromIdx < 0 || toIdx <= fromIdx) return
+    const claimed = activeHarkWatches.claimedByOthers(accountId, watchToken)
+    const start = includeFrom ? fromIdx : fromIdx + 1
+    for (let i = start; i < toIdx; i++) {
+      const id = syncState.order[i]!
+      const bubble = syncState.messages.get(id)
+      if (!bubble || afterIds.has(id) || claimed.has(id) || !isAssistantRole(bubble)) continue
+      if (!bubble.content.trim() && !bubble.toolCalls?.length && !bubble.artifacts?.length) continue
+      opts.onUpdate?.(bubble, syncState, false)
+    }
+  }
   /**
    * Returns the message to publish as the completed reply, or `undefined` to keep waiting.
    * Turns that never used tools keep the existing terminal rule unchanged.
@@ -2160,7 +2191,11 @@ export async function watchHarkConversationSync(
       if (turn[i]!.content.trim()) { finalIdx = i; break }
     }
     const finalMsg = finalIdx >= 0 ? turn[finalIdx] : undefined
-    if (finalMsg && isHarkTerminalCompleted(finalMsg)) {
+    if (
+      finalMsg &&
+      (isHarkTerminalCompleted(finalMsg) ||
+        (finalMsg.inputNeeded === true && finalMsg.isStreaming !== true && !syncState.activeActivity))
+    ) {
       clearSettle()
       return finalMsg
     }
@@ -2231,8 +2266,13 @@ export async function watchHarkConversationSync(
     }
     const withReply = mine.filter((m) => m.content.trim() || m.artifacts?.length)
     if (!withReply.length) return
-    if (settleExpiredSignature === signature) {
-      const final = withReply[withReply.length - 1]!
+    const latestReply = withReply[withReply.length - 1]!
+    if (
+      settleExpiredSignature === signature ||
+      (latestReply.inputNeeded === true && latestReply.isStreaming !== true && !syncState.activeActivity)
+    ) {
+      clearSettle()
+      const final = latestReply
       for (const m of withReply) if (m !== final) opts.onUpdate?.(m, syncState, false)
       targetId = final.id
       result.outcome = 'completed'
@@ -2342,17 +2382,7 @@ export async function watchHarkConversationSync(
           // Hark streams a multi-bubble reply as separate assistant messages after the
           // placeholder. Publish every earlier bubble of this turn before switching to the
           // last one, so the turn's answer is all of its bubbles, not only the final one.
-          const placeholderIdx = syncState.order.indexOf(candidate.id)
-          const nextIdx = syncState.order.indexOf(nextId)
-          if (placeholderIdx >= 0 && nextIdx > placeholderIdx) {
-            for (let i = placeholderIdx + 1; i < nextIdx; i++) {
-              const id = syncState.order[i]!
-              const bubble = syncState.messages.get(id)
-              if (!bubble || afterIds.has(id) || claimed.has(id) || !isAssistantRole(bubble)) continue
-              if (!bubble.content.trim() && !bubble.toolCalls?.length && !bubble.artifacts?.length) continue
-              opts.onUpdate?.(bubble, syncState, false)
-            }
-          }
+          publishIntermediateBubbles(candidate.id, nextId, false)
           targetId = nextId
           activeHarkWatches.claim(accountId, watchToken, nextId)
           candidate = syncState.messages.get(nextId)
@@ -2365,8 +2395,11 @@ export async function watchHarkConversationSync(
       if (outcome === 'completed') {
         const stillRunning = findRunningTurnMessage(candidate.id)
         if (stillRunning) {
+          clearSettle()
+          if (candidate.toolCalls?.length) turnUsedTools = true
           runningTurnMessage = stillRunning
           if (stillRunning.id !== candidate.id) {
+            publishIntermediateBubbles(candidate.id, stillRunning.id, true)
             targetId = stillRunning.id
             activeHarkWatches.claim(accountId, watchToken, stillRunning.id)
           }
@@ -2378,6 +2411,7 @@ export async function watchHarkConversationSync(
       result.outcome = outcome
       if (outcome === 'completed' && completedReply) {
         if (completedReply.id !== candidate.id) {
+          publishIntermediateBubbles(candidate.id, completedReply.id, true)
           targetId = completedReply.id
           activeHarkWatches.claim(accountId, watchToken, completedReply.id)
         }
@@ -2430,6 +2464,9 @@ export async function watchHarkConversationSync(
           ? gateCompletion(latest)
           : undefined
         if (gatedLatest) {
+          if (gatedLatest.id !== targetId) {
+            publishIntermediateBubbles(targetId, gatedLatest.id, true)
+          }
           targetId = gatedLatest.id
           activeHarkWatches.claim(accountId, watchToken, gatedLatest.id)
           result.outcome = 'completed'

@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { TeamAdapterCallbackEvent, TeamExecuteTurnCommand } from '@shared/teamEngine'
+import { hasInFlightTools, type TeamAdapterCallbackEvent, type TeamExecuteTurnCommand, type TeamMemberInfo } from '@shared/teamEngine'
+import { MockConductor } from '../../team/conductor'
+import { TeamEngine } from '../../team/engine'
+import { MemoryEventLog } from '../../team/eventLog'
+import { createDesktopTransport } from '../../team/teamIpc'
 import { MainHarkTeamExecutor } from './harkExecutor'
 import { realHarkTurnDriver } from './harkDriver'
 
@@ -167,5 +171,254 @@ describe('Hark re-watch after a watch timeout follows the continuation (Dec 28 t
     expect(t.events.filter((e) => e.type === 'failed')).toEqual([])
     expect(Date.now() - started).toBeGreaterThan(700)
     expect(t.events.filter((e) => e.type === 'completed')).toMatchObject([{ text: text1 }])
+  })
+})
+
+describe('Hark waiting_for_input live replay through MainHarkTeamExecutor + TeamEngine (Dec 29 att_my95gqxub50vtdic)', () => {
+  const USER_ID = '4073e51b'
+  const ROOT_ID = 'aaa53074-dd1f-4ee5-bffd-ece6655ce2a3'
+  const INTERIM_ID = 'ba4035e4-1111-4444-8888-000000000001'
+  const AE_ID = 'ae6c2204-1111-4444-8888-000000000002'
+  const CHILD1_ID = '55b942b9-1111-4444-8888-000000000003'
+  const FINAL_ID = '57d6a0e3-1111-4444-8888-000000000004'
+  const CHILD2_ID = '6a0b377e-1111-4444-8888-000000000005'
+
+  const INTERIM_TEXT = 'Started checking the deployment target; I will report back once the form finishes.' // 82 chars
+  const FINAL_TEXT = 'I reached the confirmation prompt and need your input before submitting. ' + 'x'.repeat(413) // 486 chars
+
+  const until = async (pred: () => boolean, ms = 5_000): Promise<void> => {
+    const end = Date.now() + ms
+    while (!pred() && Date.now() < end) await new Promise((r) => setTimeout(r, 10))
+  }
+
+  function wireEngine(accountId: string, opts?: { watchTimeoutMs?: number }) {
+    const eventLog = new MemoryEventLog()
+    const member: TeamMemberInfo = {
+      botId: 'hark',
+      accountId,
+      platform: 'hark',
+      name: 'Hark',
+      sessionId: 'bda6c4eb-9bba-4a61-a619-f561419c1bc5'
+    }
+    let engine!: TeamEngine
+    const exec = new MainHarkTeamExecutor(
+      { ...realHarkTurnDriver, async send() { return { responseMessageId: ROOT_ID, userMessageId: USER_ID } } },
+      {
+        adapterEvent: (ev) => void engine.handleAdapterEvent(ev),
+        taskStatus: (r) => void engine.handleTaskStatus(r)
+      },
+      { watchTimeoutMs: opts?.watchTimeoutMs ?? 15_000, noSignAfterMs: 30_000, heartbeatIntervalMs: 60_000, rewatchDelayMs: 5 }
+    )
+    const conductor = new MockConductor([
+      { action: 'dispatch', to: ['hark'], asks: { hark: 'run the check' }, flag: 'Go' },
+      { action: 'finish', to: [], asks: {}, flag: 'Done' }
+    ])
+    engine = new TeamEngine({
+      eventLog,
+      conductor,
+      transport: createDesktopTransport({
+        isMounted: () => false,
+        send: () => false,
+        isMemberBusy: () => false,
+        mainExecutors: { hark: exec }
+      }),
+      config: { reapIntervalMs: 0 }
+    })
+    return { engine, eventLog, exec, member }
+  }
+
+  it('replays Dec 29 12:20->12:23:26 wire sequence: waits across the 2.6s gap, settles cleanly on 57d6a0e3, delivers once each with zero running tools, and wakes Conductor', async () => {
+    let ctl!: ReadableStreamDefaultController<Uint8Array>
+    const open = new Promise<void>((resolve) => {
+      sessionFetch.mockImplementationOnce(async () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            ctl = c
+            // 12:20:00 -> 12:20:03: user 4073e51b, aaa53074 tool running, 87-char interim ba4035e4, ae6c2204 settled.
+            c.enqueue(encode(snapshot([
+              { id: USER_ID, role: 'user', content: 'run the check', source: 'web' },
+              {
+                id: ROOT_ID,
+                role: 'assistant',
+                content: '',
+                isStreaming: false,
+                toolCalls: [{ dispatchId: 'tc_live', toolName: 'browser', status: 'running' }],
+                triggeredByMessageId: USER_ID
+              },
+              { id: INTERIM_ID, role: 'assistant', content: INTERIM_TEXT, isStreaming: false, source: 'send_bubble', triggeredByMessageId: USER_ID },
+              { id: AE_ID, role: 'assistant', content: '', isStreaming: false, jobStatus: 'running', triggeredByMessageId: USER_ID }
+            ])))
+            c.enqueue(encode(patches([
+              { op: 'message_update', id: AE_ID, fields: { jobStatus: 'completed', isStreaming: false } },
+              { op: 'message_update', id: AE_ID, fields: { jobStatus: '' } }
+            ])))
+            resolve()
+          }
+        })
+        return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
+      })
+    })
+
+    const { engine, eventLog, exec, member } = wireEngine('acc_dec29_live')
+    try {
+      await engine.syncRoster('room_dec29_live', [member])
+      await engine.handleIntent({ type: 'user_message', roomId: 'room_dec29_live', text: 'run the check' })
+      await open
+
+      // 12:23:11.445: tool transitions running -> waiting_for_input (before child_ag 55b942b9 starts 2.6s later).
+      ctl.enqueue(encode(patches([
+        { op: 'tool_update', id: ROOT_ID, dispatchId: 'tc_live', fields: { status: 'waiting_for_input' } }
+      ])))
+
+      // Must NOT settle prematurely with only ba4035e4 during the gap.
+      await new Promise((r) => setTimeout(r, 200))
+      expect(eventLog.readAll('room_dec29_live').filter((e) => e.type === 'PeerCompleted')).toHaveLength(0)
+      expect(exec.activeCount).toBe(1)
+
+      // 12:23:14.068: child_ag 55b942b9 starts running -> cancels settle timer and publishes ba4035e4 as interim.
+      ctl.enqueue(encode(patches([
+        {
+          op: 'message_add',
+          id: CHILD1_ID,
+          value: {
+            id: CHILD1_ID,
+            role: 'assistant',
+            content: '',
+            isStreaming: true,
+            jobStatus: 'running',
+            source: 'child_ag',
+            triggeredByMessageId: USER_ID
+          }
+        }
+      ])))
+
+      await until(() => eventLog.readAll('room_dec29_live').some((e) => e.type === 'PeerInterim'))
+      expect(eventLog.readAll('room_dec29_live').filter((e) => e.type === 'PeerCompleted')).toHaveLength(0)
+
+      // 12:23:23.766 -> 12:23:24.180: 57d6a0e3 (send_bubble, inputNeeded: true, 486 chars) arrives, 55b942b9 completes, 6a0b377e runs.
+      ctl.enqueue(encode(patches([
+        {
+          op: 'message_add',
+          id: FINAL_ID,
+          value: {
+            id: FINAL_ID,
+            role: 'assistant',
+            content: FINAL_TEXT,
+            isStreaming: false,
+            inputNeeded: true,
+            source: 'send_bubble',
+            triggeredByMessageId: USER_ID
+          }
+        },
+        { op: 'message_update', id: CHILD1_ID, fields: { isStreaming: false, jobStatus: 'completed' } },
+        {
+          op: 'message_add',
+          id: CHILD2_ID,
+          value: {
+            id: CHILD2_ID,
+            role: 'assistant',
+            content: '',
+            isStreaming: true,
+            jobStatus: 'running',
+            source: 'child_ag',
+            triggeredByMessageId: USER_ID
+          }
+        }
+      ])))
+
+      await new Promise((r) => setTimeout(r, 60))
+      expect(eventLog.readAll('room_dec29_live').filter((e) => e.type === 'PeerCompleted')).toHaveLength(0)
+
+      // 12:23:26.899: 6a0b377e completes -> settles promptly without timing out!
+      const finishedAt = Date.now()
+      ctl.enqueue(encode(patches([
+        { op: 'message_update', id: CHILD2_ID, fields: { isStreaming: false, jobStatus: 'completed' } }
+      ])))
+
+      await until(() => engine.getState('room_dec29_live')?.phase === 'done')
+      await until(() => exec.activeCount === 0)
+      expect(Date.now() - finishedAt).toBeLessThan(1_000)
+
+      const events = eventLog.readAll('room_dec29_live')
+      const completed = events.filter((e) => e.type === 'PeerCompleted')
+      expect(completed).toHaveLength(1)
+      expect(completed[0]).toMatchObject({
+        messageId: `hark_${FINAL_ID}`,
+        text: FINAL_TEXT
+      })
+      expect(hasInFlightTools((completed[0] as { tools?: unknown[] }).tools)).toBe(false)
+
+      const state = engine.getState('room_dec29_live')!
+      expect(state.phase).toBe('done')
+      const harkMsgs = state.messages.filter((m) => m.authorBotId === 'hark')
+      expect(harkMsgs).toHaveLength(2)
+      expect(harkMsgs[0]).toMatchObject({ id: `hark_${INTERIM_ID}`, text: INTERIM_TEXT, lifecycle: 'interim' })
+      expect(harkMsgs[1]).toMatchObject({ id: `hark_${FINAL_ID}`, text: FINAL_TEXT, lifecycle: 'completed' })
+    } finally {
+      exec.cancelAll()
+      engine.dispose()
+    }
+  })
+
+  it('fresh-snapshot re-watch (w41): settles immediately when aaa53074 is already waiting_for_input and 57d6a0e3 (inputNeeded: true) is already in snapshot', async () => {
+    const runningSnapshot = snapshot([
+      { id: USER_ID, role: 'user', content: 'run the check', source: 'web' },
+      {
+        id: ROOT_ID,
+        role: 'assistant',
+        content: '',
+        isStreaming: false,
+        toolCalls: [{ dispatchId: 'tc_live', toolName: 'browser', status: 'running' }],
+        triggeredByMessageId: USER_ID
+      },
+      { id: INTERIM_ID, role: 'assistant', content: INTERIM_TEXT, isStreaming: false, source: 'send_bubble', triggeredByMessageId: USER_ID }
+    ])
+    const w41SettledSnapshot = snapshot([
+      { id: USER_ID, role: 'user', content: 'run the check', source: 'web' },
+      {
+        id: ROOT_ID,
+        role: 'assistant',
+        content: '',
+        isStreaming: false,
+        toolCalls: [{ dispatchId: 'tc_live', toolName: 'browser', status: 'waiting_for_input' }],
+        triggeredByMessageId: USER_ID
+      },
+      { id: INTERIM_ID, role: 'assistant', content: INTERIM_TEXT, isStreaming: false, source: 'send_bubble', triggeredByMessageId: USER_ID },
+      { id: AE_ID, role: 'assistant', content: '', isStreaming: false, triggeredByMessageId: USER_ID },
+      { id: CHILD1_ID, role: 'assistant', content: '', isStreaming: false, triggeredByMessageId: USER_ID },
+      { id: FINAL_ID, role: 'assistant', content: FINAL_TEXT, isStreaming: false, inputNeeded: true, source: 'send_bubble', triggeredByMessageId: USER_ID },
+      { id: CHILD2_ID, role: 'assistant', content: '', isStreaming: false, triggeredByMessageId: USER_ID }
+    ])
+
+    let w41StartedAt = 0
+    serveWatches((i) => {
+      if (i === 0) return { frames: [runningSnapshot] }
+      w41StartedAt = Date.now()
+      return { frames: [w41SettledSnapshot] }
+    })
+
+    const { engine, eventLog, exec, member } = wireEngine('acc_dec29_w41_engine', { watchTimeoutMs: 120 })
+    try {
+      await engine.syncRoster('room_dec29_w41', [member])
+      await engine.handleIntent({ type: 'user_message', roomId: 'room_dec29_w41', text: 'run the check' })
+
+      await until(() => engine.getState('room_dec29_w41')?.phase === 'done')
+      await until(() => exec.activeCount === 0)
+      expect(w41StartedAt).toBeGreaterThan(0)
+      expect(Date.now() - w41StartedAt).toBeLessThan(1_000)
+
+      const completed = eventLog.readAll('room_dec29_w41').filter((e) => e.type === 'PeerCompleted')
+      expect(completed).toHaveLength(1)
+      expect(completed[0]).toMatchObject({ messageId: `hark_${FINAL_ID}`, text: FINAL_TEXT })
+      expect(hasInFlightTools((completed[0] as { tools?: unknown[] }).tools)).toBe(false)
+
+      const harkMsgs = engine.getState('room_dec29_w41')!.messages.filter((m) => m.authorBotId === 'hark')
+      expect(harkMsgs).toHaveLength(2)
+      expect(harkMsgs[0]).toMatchObject({ id: `hark_${INTERIM_ID}`, text: INTERIM_TEXT, lifecycle: 'interim' })
+      expect(harkMsgs[1]).toMatchObject({ id: `hark_${FINAL_ID}`, text: FINAL_TEXT, lifecycle: 'completed' })
+    } finally {
+      exec.cancelAll()
+      engine.dispose()
+    }
   })
 })
