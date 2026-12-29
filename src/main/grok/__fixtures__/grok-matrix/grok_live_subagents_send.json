@@ -1,0 +1,181 @@
+{
+ "case": "grok_live_subagents_send",
+ "watches": [
+  {
+   "attemptId": "att_my7xryu99ku6gbus",
+   "anchorReq": "1f409484",
+   "events": [
+    {
+     "at": 2,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 33,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 1388,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 1913,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 4461,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 7635,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 18488,
+     "row": {
+      "id": "676s2883",
+      "req": "1f409484",
+      "role": "assistant",
+      "seq": "2883",
+      "streaming": false,
+      "textLen": 89,
+      "media": 0
+     }
+    },
+    {
+     "at": 18604,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 19206,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 19475,
+     "live": {
+      "subagents": true,
+      "activity": "tool",
+      "turnId": "1f409484",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 19748,
+     "live": {
+      "subagents": true,
+      "activity": "tool",
+      "turnId": "1f409484",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 49744,
+     "live": {
+      "subagents": true,
+      "activity": "tool",
+      "turnId": "1f409484",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 52179,
+     "live": {
+      "activity": "tool",
+      "turnId": "1f409484",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 53569,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 54432,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 58251,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 64488,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 65080,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 68246,
+     "row": {
+      "id": "676s2884",
+      "req": "f4db516a",
+      "role": "assistant",
+      "seq": "2884",
+      "streaming": false,
+      "textLen": 473,
+      "media": 0
+     }
+    },
+    {
+     "at": 68411,
+     "live": {
+      "turnId": "f4db516a",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 68626,
+     "live": {
+      "turnId": "f4db516a",
+      "outcome": "success"
+     }
+    }
+   ],
+   "expect": {
+    "terminalIdle": true,
+    "messageIds": [
+     "676s2883",
+     "676s2884"
+    ],
+    "note": "live 15:57 (real room, structured trace only): early completion led the conductor to re-dispatch an SMS send; corrected expectation"
+   }
+  }
+ ]
+}
