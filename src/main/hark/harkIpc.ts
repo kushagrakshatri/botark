@@ -8,10 +8,7 @@ import {
   type HarkAuthStatus,
   type HarkImportCredentialsRequest,
   type HarkOpenLoginRequest,
-  type HarkRpcResponse,
-  type MuseMediaPartView,
-  type MuseRichWidgetView,
-  type MuseToolCallView
+  type HarkRpcResponse
 } from '@shared/ipc'
 import {
   callHarkApi,
@@ -45,13 +42,12 @@ import {
 } from './harkClient'
 import { cancelHarkLogin, completeHarkCredentialImport, onHarkLoginEvent, openHarkLoginWindow } from './harkLogin'
 import { loadAccountProxyUrl } from '../muse/accountProxy'
-import { guessMediaMimeFromName } from '../mediaMime'
 import { probeHarkSession } from './harkSession'
 import { harkWebViewUrlAfterSignIn } from './harkWebView'
 import { reloadAccountWebViews } from '../webViewIpc'
 import { harkCreateProjectBody, harkProjectId } from '@shared/harkProjects'
 import { validateHarkAssetUrl } from '@shared/harkHomeCards'
-import { mapHarkToolCalls } from '@shared/harkTools'
+import { mapHarkMedia, mapHarkRichWidgets, mapHarkTools } from './harkMessageMapper'
 import { asObj } from '@shared/parse'
 import {
   fetchHarkStyleSheet,
@@ -194,49 +190,7 @@ export function summarizeHarkWidgetCards(
   return out
 }
 
-export function mapHarkTools(msg: HarkChatMessage): MuseToolCallView[] | undefined {
-  return mapHarkToolCalls(msg.toolCalls)
-}
-
-export function mapHarkMedia(msg: HarkChatMessage): MuseMediaPartView[] | undefined {
-  if (!msg.artifacts || msg.artifacts.length === 0) return undefined
-  const out: MuseMediaPartView[] = []
-  const seen = new Set<string>()
-  for (const a of msg.artifacts) {
-    const path = a.downloadUrl || (a.s3Key ? `harkatt://${a.s3Key}` : a.path)
-    if (!path || seen.has(path)) continue
-    seen.add(path)
-    const name = a.name || a.path.split(/[?#]/, 1)[0]?.split('/').pop() || 'artifact'
-    const mimeType = a.mimeType || guessMediaMimeFromName(name || a.path)
-    const isImg =
-      Boolean(mimeType && mimeType.toLowerCase().startsWith('image/')) ||
-      /\.(png|jpe?g|gif|webp|svg|avif|bmp)(?:[?#].*)?$/i.test(name || a.path || '')
-    out.push({
-      kind: isImg ? 'image' : 'file',
-      path,
-      name,
-      mimeType
-    })
-  }
-  return out.length > 0 ? out : undefined
-}
-
-export function mapHarkRichWidgets(msg: HarkChatMessage): MuseRichWidgetView[] | undefined {
-  if (!msg.actions || msg.actions.length === 0) return undefined
-  return [
-    {
-      kind: 'text_with_button',
-      widgetId: `hark_act_${msg.id}`,
-      text: '',
-      buttons: msg.actions.map((a) => ({
-        label: a.label || `Connect ${a.connector ?? ''}`,
-        actionText: a.connector ? `Connect ${a.connector}` : a.label,
-        // The renderer asks Hark for the provider's auth link on click instead of posting the action text.
-        ...(a.connector ? { command: `hark:connect:${a.connector}` } : {})
-      }))
-    }
-  ]
-}
+export { mapHarkMedia, mapHarkRichWidgets, mapHarkTools }
 
 function historyView(messages: HarkChatMessage[]) {
   return messages.map((m) => ({

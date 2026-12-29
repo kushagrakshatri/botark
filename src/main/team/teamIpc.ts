@@ -10,6 +10,8 @@ import {
 } from '@shared/teamEngine'
 import { credentials as geminiCredentials, listAccounts as listGeminiAccounts } from '../gemini/geminiStore'
 import { isProductionMemberBusy } from './adapterBusy'
+import * as harkClient from '../hark/harkClient'
+import { HarkRoomAsyncObserver } from '../hark/harkRoomObserver'
 import { harkTraceEnabled, traceHark } from '../hark/harkWatchTrace'
 import { MainHarkTeamExecutor } from '../a2a/executors/harkExecutor'
 import { realHarkTurnDriver } from '../a2a/executors/harkDriver'
@@ -60,6 +62,7 @@ const pendingExecuteTurnAcks = new Map<
   }
 >()
 let stateThrottler: KeyedThrottler<TeamRoomState> | null = null
+let harkRoomObserver: HarkRoomAsyncObserver | null = null
 const asyncPeerUnsubscribers: Array<() => void> = []
 
 function sendToMainWindow(channel: string, payload: unknown): boolean {
@@ -329,24 +332,63 @@ export function ensureTeamEngine(): TeamEngine {
         console.error('[team-ipc] mobile observer error', err)
       }
     })
+    const currentEngine = engine
+    const isBusyInExecutor = (
+      exec: Pick<ConditionalMainExecutor, 'isBusy'> | null,
+      accountId: string
+    ): boolean => Boolean(exec?.isBusy({ accountId } as TeamMemberInfo))
+
+    if (
+      typeof harkClient.HarkConversationSyncState === 'function' &&
+      typeof harkClient.readHarkStream === 'function' &&
+      typeof harkClient.pollHarkConversation === 'function' &&
+      typeof harkClient.preparedSessionForAccount === 'function'
+    ) {
+      harkRoomObserver = new HarkRoomAsyncObserver({
+        isBusy: (accountId, conversationId) =>
+          isBusyInExecutor(harkExecutor, accountId) ||
+          (typeof harkClient.isHarkMemberBusy === 'function' &&
+            harkClient.isHarkMemberBusy(accountId, conversationId)),
+        onUnsolicitedMessage: (update) => {
+          void currentEngine
+            .handleAsyncPeerMessage({
+              platform: 'hark',
+              accountId: update.accountId,
+              sessionId: update.conversationId,
+              messageId: update.messageId,
+              text: update.text,
+              unsolicited: true,
+              ...(update.media?.length ? { media: update.media } : {}),
+              ...(update.richWidgets?.length ? { richWidgets: update.richWidgets } : {})
+            })
+            .catch((err) => console.error('[team-ipc] hark async update error', err))
+        },
+        onError: (err, ctx) => {
+          if (!process.env.VITEST) {
+            console.error(
+              `[team-ipc] hark room observer error (${ctx.accountId}/${ctx.conversationId})`,
+              err
+            )
+          }
+        }
+      })
+    }
+
     engine.subscribe((state) => {
       stateThrottler?.push(state.roomId, state)
+      harkRoomObserver?.syncDesiredRooms(currentEngine.listStates())
     })
     engine.onRoomDeleted((roomId) => {
       stateThrottler?.clearKey(roomId)
       mainOwnedAttempts.delete(roomId)
+      harkRoomObserver?.syncDesiredRooms(currentEngine.listStates())
       try {
         mobileDeletedObserver?.(roomId)
       } catch (err) {
         console.error('[team-ipc] mobile deleted observer error', err)
       }
     })
-
-    const currentEngine = engine
-    const isBusyInExecutor = (
-      exec: ConditionalMainExecutor | null,
-      accountId: string
-    ): boolean => Boolean(exec?.isBusy({ accountId } as TeamMemberInfo))
+    harkRoomObserver?.syncDesiredRooms(currentEngine.listStates())
 
     if (typeof onGrokUnsolicitedUpdateInMain === 'function') {
       asyncPeerUnsubscribers.push(
@@ -577,6 +619,8 @@ export function notifyTeamRendererUnavailable(): void {
 
 export function disposeTeamEngine(): void {
   setDesktopRendererBridgeMounted(false)
+  harkRoomObserver?.dispose()
+  harkRoomObserver = null
   while (asyncPeerUnsubscribers.length > 0) {
     const unsub = asyncPeerUnsubscribers.pop()
     try {
