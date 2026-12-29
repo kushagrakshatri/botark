@@ -8,7 +8,7 @@ import {
   type WebViewBounds
 } from '@shared/ipc'
 import { WebContentsViewManager } from '../webContentsViewManager'
-import { MuseSessionManager } from './museSessionManager'
+import { MuseSessionManager, type MuseUnsolicitedUpdate } from './museSessionManager'
 import {
   assignProxyPoolToAccounts,
   clearProxyPool,
@@ -27,6 +27,17 @@ import { rebindDotAccountNetwork } from '../dot/dotClient'
 import { cancelHarkWatch } from '../hark/harkClient'
 
 const managers = new Map<number, MuseSessionManager>()
+const mainUnsolicitedListeners = new Set<(update: MuseUnsolicitedUpdate) => void>()
+
+/** Main-process listener hook for settled unsolicited Muse assistant messages on persistent sessions. */
+export function onMuseUnsolicitedUpdateInMain(
+  listener: (update: MuseUnsolicitedUpdate) => void
+): () => void {
+  mainUnsolicitedListeners.add(listener)
+  return () => {
+    mainUnsolicitedListeners.delete(listener)
+  }
+}
 
 export function isMuseMemberBusy(accountId: string, sessionId?: string): boolean {
   for (const mgr of managers.values()) {
@@ -68,6 +79,17 @@ export function attachMuseSessionManager(window: BrowserWindow, views: WebConten
   manager.onEvent((event) => {
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
       window.webContents.send(MUSE_CHANNELS.event, event)
+    }
+  })
+
+  // Forward settled unsolicited assistant updates to main-process subscribers (TeamEngine async router).
+  manager.onUnsolicitedUpdate((update) => {
+    for (const listener of mainUnsolicitedListeners) {
+      try {
+        listener(update)
+      } catch (err) {
+        console.error('[muse-ipc] unsolicited update listener error', err)
+      }
     }
   })
   return manager

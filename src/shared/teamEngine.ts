@@ -1,4 +1,10 @@
 import type { A2aTaskStateJson, BotArkStatusSignal } from './a2aTypes'
+import type {
+  MuseMediaPartView,
+  MuseOptionWidgetView,
+  MuseRichWidgetView,
+  MuseToolCallView
+} from './ipc'
 export type TeamPlatformId =
   | 'meta-muse'
   | 'grok'
@@ -315,6 +321,22 @@ export interface PeerCompletedEvent extends TeamEventBase {
   tools?: unknown[]
 }
 
+export interface PeerAsyncUpdateEvent extends TeamEventBase {
+  type: 'PeerAsyncUpdate'
+  taskId: string
+  epoch: number
+  botId: string
+  botName: string
+  messageId: string
+  text: string
+  sessionId?: string
+  matchReason?: string
+  media?: MuseMediaPartView[]
+  widgets?: MuseOptionWidgetView[]
+  richWidgets?: MuseRichWidgetView[]
+  tools?: MuseToolCallView[]
+}
+
 export interface PeerFailedEvent extends TeamEventBase {
   type: 'PeerFailed'
   taskId: string
@@ -471,6 +493,7 @@ export type TeamEvent =
   | WaveDispatchedEvent
   | PeerInterimEvent
   | PeerCompletedEvent
+  | PeerAsyncUpdateEvent
   | PeerFailedEvent
   | PeerHeartbeatEvent
   | PeerTimedOutEvent

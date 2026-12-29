@@ -16,6 +16,11 @@ import {
   type TaskStatusUpdatedEvent
 } from '@shared/teamEngine'
 import {
+  memberMatchesIncoming,
+  routeAsyncPeerMessage,
+  type IncomingAsyncPeerMessage
+} from './asyncRouter'
+import {
   fallbackConductorDecision,
   type ConductorProvider
 } from './conductor'
@@ -934,6 +939,73 @@ export class TeamEngine {
         final: report.final
       }))
       return structuredClone(this.ensureState(report.roomId))
+    })
+  }
+
+  private hasInFlightAttemptForIncoming(incoming: IncomingAsyncPeerMessage): boolean {
+    for (const state of this.states.values()) {
+      if (state.frozen || state.phase === 'done' || state.phase === 'idle') continue
+      const inFlight = getInFlightItems(state)
+      if (inFlight.length === 0) continue
+      const memberById = new Map(state.members.map((m) => [m.botId, m]))
+      for (const item of inFlight) {
+        const member = memberById.get(item.ownerBotId)
+        if (member && memberMatchesIncoming(member, incoming)) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  /**
+   * Handles a relevance-gated unsolicited async message from a peer provider
+   * (e.g., Grok waking up when an external Cursor Cloud Agent completes).
+   * Returns the matched roomId when ingested, or null when dropped.
+   */
+  async handleAsyncPeerMessage(incoming: IncomingAsyncPeerMessage): Promise<string | null> {
+    if (!incoming.messageId?.trim()) return null
+    if (!hasUsablePeerOutput(incoming)) return null
+    if (this.hasInFlightAttemptForIncoming(incoming)) return null
+
+    const match = routeAsyncPeerMessage(this.listStates(), incoming)
+    if (!match) return null
+
+    return this.enqueueRoom(match.roomId, async () => {
+      if (this.deletedRoomIds.has(match.roomId) || this.preemptedRooms.has(match.roomId)) {
+        return null
+      }
+      const current = this.ensureState(match.roomId)
+      if (current.frozen || !current.taskId) return null
+      if (current.phase !== 'executing' && current.phase !== 'waiting_user') return null
+      if (current.messages.some((m) => m.id === incoming.messageId)) return null
+
+      const member = current.members.find((m) => m.botId === match.member.botId)
+      if (!member) return null
+      if (getInFlightItems(current).some((item) => item.ownerBotId === member.botId)) {
+        return null
+      }
+      if (this.hasInFlightAttemptForIncoming(incoming)) return null
+
+      const { event } = this.appendAndReduce(match.roomId, (base) => ({
+        ...base,
+        type: 'PeerAsyncUpdate',
+        taskId: current.taskId!,
+        epoch: current.epoch,
+        botId: member.botId,
+        botName: member.name,
+        messageId: incoming.messageId,
+        text: incoming.text,
+        ...(incoming.sessionId ? { sessionId: incoming.sessionId } : {}),
+        ...(match.matchReason ? { matchReason: match.matchReason } : {}),
+        ...(incoming.media?.length ? { media: incoming.media } : {}),
+        ...(incoming.widgets?.length ? { widgets: incoming.widgets } : {}),
+        ...(incoming.richWidgets?.length ? { richWidgets: incoming.richWidgets } : {}),
+        ...(incoming.tools?.length ? { tools: incoming.tools } : {})
+      }))
+
+      await this.runConductorCycle(match.roomId, event)
+      return match.roomId
     })
   }
 

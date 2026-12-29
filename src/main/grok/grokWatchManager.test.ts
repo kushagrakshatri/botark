@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { GrokMainEvent } from '@shared/ipc'
 import {
   ensureGrokAccountWatch,
+  onGrokUnsolicitedUpdateInMain,
   restartGrokAccountWatch,
-  stopGrokAccountWatch
+  stopGrokAccountWatch,
+  type GrokUnsolicitedUpdate
 } from './grokWatchManager'
 import { GrokConnectError, type GrokConnectClient } from './connectClient'
 
@@ -946,5 +948,316 @@ describe('presigned read cache and frame tap', () => {
     expect((seen[1]!['turn_failed'] as Record<string, unknown>)['code']).toBe('LIMIT')
     expect(states).toEqual([false, true])
     unsubscribe?.()
+  })
+})
+
+describe('unsolicited async update detection (subs: 0)', () => {
+  const accountId = 'acc_unsolicited_test'
+
+  afterEach(() => stopGrokAccountWatch(accountId))
+
+  it('Case A: emits one unsolicited update after settlement when isRunning -> assistant row -> lastTurnSettlement occurs with no user row', async () => {
+    const updates: GrokUnsolicitedUpdate[] = []
+    const off = onGrokUnsolicitedUpdateInMain((u) => {
+      if (u.accountId === accountId) updates.push(u)
+    })
+
+    try {
+      const client = {
+        resolveAttachmentReads: async () => ({ reads: [] }),
+        listTranscriptEntries: async () => ({
+          generation: 1,
+          current_updated_seq: '2973',
+          entries: []
+        }),
+        watchTranscripts: async function* (_req: unknown, signal?: AbortSignal) {
+          yield {
+            agentState: {
+              live: [{ agentId: 'agent_d2bed2', isRunning: true }]
+            }
+          }
+          yield {
+            rows: {
+              agent_id: 'agent_d2bed2',
+              generation: 1,
+              entries: [
+                {
+                  seq: '2974',
+                  updated_seq: '2974',
+                  entry_kind: 'send-message',
+                  entry_id: 't695s2974',
+                  body: b64Json({
+                    kind: 'send-message',
+                    id: 't695s2974',
+                    message: {
+                      type: 'text',
+                      content: 'Cursor agent bc-cce73ad7-4970-5893-8634-19a5a0d1b73d finished and opened PR #9.'
+                    }
+                  })
+                }
+              ]
+            }
+          }
+          yield {
+            agentState: {
+              live: [
+                {
+                  agentId: 'agent_d2bed2',
+                  lastTurnSettlement: { turnId: '8cded703', outcome: 'success' }
+                }
+              ]
+            }
+          }
+          // Duplicate settlement frame (seen in live Dec 28 trace 250ms later) must not emit twice
+          yield {
+            agentState: {
+              live: [
+                {
+                  agentId: 'agent_d2bed2',
+                  lastTurnSettlement: { turnId: '8cded703', outcome: 'success' }
+                }
+              ]
+            }
+          }
+          await untilAborted(signal)
+        }
+      } as unknown as GrokConnectClient
+
+      ensureGrokAccountWatch({
+        accountId,
+        agentIds: ['agent_d2bed2'],
+        createClient: async () => client,
+        emit: vi.fn()
+      })
+
+      await vi.waitFor(() => expect(updates).toHaveLength(1))
+      await new Promise((r) => setTimeout(r, 40))
+      expect(updates).toHaveLength(1)
+      expect(updates[0]).toMatchObject({
+        accountId,
+        agentId: 'agent_d2bed2',
+        messageId: 'grok_t695s2974',
+        text: 'Cursor agent bc-cce73ad7-4970-5893-8634-19a5a0d1b73d finished and opened PR #9.'
+      })
+    } finally {
+      off()
+    }
+  })
+
+  it('Case B: suppresses user-prompted runs (user row -> isRunning -> assistant -> settlement), then allows a subsequent unsolicited run', async () => {
+    const updates: GrokUnsolicitedUpdate[] = []
+    const off = onGrokUnsolicitedUpdateInMain((u) => {
+      if (u.accountId === accountId) updates.push(u)
+    })
+
+    try {
+      const client = {
+        resolveAttachmentReads: async () => ({ reads: [] }),
+        listTranscriptEntries: async () => ({
+          generation: 1,
+          current_updated_seq: '10',
+          entries: []
+        }),
+        watchTranscripts: async function* (_req: unknown, signal?: AbortSignal) {
+          // Run 1: user-prompted 1:1 DM
+          yield {
+            rows: {
+              agent_id: 'agent_dm',
+              generation: 1,
+              entries: [
+                {
+                  seq: '11',
+                  updated_seq: '11',
+                  role: 'user',
+                  entry_kind: 'message',
+                  entry_id: 'u_11',
+                  body: b64Json({
+                    kind: 'message',
+                    id: 'u_11',
+                    role: 'user',
+                    message: { type: 'text', content: 'Check PR #9 in private DM' }
+                  })
+                }
+              ]
+            }
+          }
+          yield {
+            agentState: {
+              live: [{ agentId: 'agent_dm', isRunning: true }]
+            }
+          }
+          yield {
+            rows: {
+              agent_id: 'agent_dm',
+              generation: 1,
+              entries: [
+                {
+                  seq: '12',
+                  updated_seq: '12',
+                  entry_kind: 'send-message',
+                  entry_id: 'a_12',
+                  body: b64Json({
+                    kind: 'send-message',
+                    id: 'a_12',
+                    message: { type: 'text', content: 'Private reply mentioning bc-cce73ad7-4970-5893-8634-19a5a0d1b73d' }
+                  })
+                }
+              ]
+            }
+          }
+          yield {
+            agentState: {
+              live: [
+                {
+                  agentId: 'agent_dm',
+                  lastTurnSettlement: { turnId: 'dm_turn_1', outcome: 'success' }
+                }
+              ]
+            }
+          }
+
+          // Run 2: later unsolicited background wake-up with NO user row
+          yield {
+            agentState: {
+              live: [{ agentId: 'agent_dm', isRunning: true }]
+            }
+          }
+          yield {
+            rows: {
+              agent_id: 'agent_dm',
+              generation: 1,
+              entries: [
+                {
+                  seq: '13',
+                  updated_seq: '13',
+                  entry_kind: 'send-message',
+                  entry_id: 'a_13',
+                  body: b64Json({
+                    kind: 'send-message',
+                    id: 'a_13',
+                    message: { type: 'text', content: 'Unsolicited completion for bc-cce73ad7-4970-5893-8634-19a5a0d1b73d' }
+                  })
+                }
+              ]
+            }
+          }
+          yield {
+            agentState: {
+              live: [
+                {
+                  agentId: 'agent_dm',
+                  lastTurnSettlement: { turnId: 'async_turn_2', outcome: 'success' }
+                }
+              ]
+            }
+          }
+          await untilAborted(signal)
+        }
+      } as unknown as GrokConnectClient
+
+      ensureGrokAccountWatch({
+        accountId,
+        agentIds: ['agent_dm'],
+        createClient: async () => client,
+        emit: vi.fn()
+      })
+
+      await vi.waitFor(() => expect(updates).toHaveLength(1))
+      expect(updates[0]!.messageId).toBe('grok_a_13')
+      expect(updates[0]!.text).toContain('Unsolicited completion')
+    } finally {
+      off()
+    }
+  })
+
+  it('Case C: never emits unsolicited updates for initial seed or cursor_too_old backfill rows', async () => {
+    const updates: GrokUnsolicitedUpdate[] = []
+    const off = onGrokUnsolicitedUpdateInMain((u) => {
+      if (u.accountId === accountId) updates.push(u)
+    })
+
+    try {
+      let listCalls = 0
+      let watchAttempt = 0
+      const client = {
+        resolveAttachmentReads: async () => ({ reads: [] }),
+        listTranscriptEntries: async () => {
+          listCalls++
+          if (listCalls === 1) {
+            return {
+              generation: 1,
+              current_updated_seq: '5',
+              entries: [
+                {
+                  seq: '5',
+                  updated_seq: '5',
+                  entry_kind: 'send-message',
+                  entry_id: 'seed_5',
+                  body: b64Json({
+                    kind: 'send-message',
+                    id: 'seed_5',
+                    message: { type: 'text', content: 'Initial seeded history message' }
+                  })
+                }
+              ]
+            }
+          }
+          // cursor_too_old backfill gap
+          return {
+            generation: 1,
+            current_updated_seq: '12',
+            entries: [
+              {
+                seq: '12',
+                updated_seq: '12',
+                entry_kind: 'send-message',
+                entry_id: 'backfill_12',
+                body: b64Json({
+                  kind: 'send-message',
+                  id: 'backfill_12',
+                  message: { type: 'text', content: 'Backfilled message after cursor_too_old' }
+                })
+              }
+            ]
+          }
+        },
+        watchTranscripts: async function* (_req: unknown, signal?: AbortSignal) {
+          watchAttempt++
+          if (watchAttempt === 1) {
+            yield {
+              cursor_too_old: {
+                agent_id: 'agent_seed',
+                oldest_available_updated_seq: '10'
+              }
+            }
+          } else {
+            yield {
+              agentState: {
+                live: [
+                  {
+                    agentId: 'agent_seed',
+                    lastTurnSettlement: { turnId: 'after_backfill', outcome: 'success' }
+                  }
+                ]
+              }
+            }
+          }
+          await untilAborted(signal)
+        }
+      } as unknown as GrokConnectClient
+
+      ensureGrokAccountWatch({
+        accountId,
+        agentIds: ['agent_seed'],
+        createClient: async () => client,
+        emit: vi.fn()
+      })
+
+      await vi.waitFor(() => expect(watchAttempt).toBe(2))
+      await new Promise((r) => setTimeout(r, 80))
+      expect(updates).toHaveLength(0)
+    } finally {
+      off()
+    }
   })
 })

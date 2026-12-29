@@ -17,7 +17,13 @@
 
 import { traceHark } from '../hark/harkWatchTrace'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { GrokMainEvent, MuseMediaPartView, MuseToolCallView } from '@shared/ipc'
+import type {
+  GrokMainEvent,
+  MuseMediaPartView,
+  MuseOptionWidgetView,
+  MuseRichWidgetView,
+  MuseToolCallView
+} from '@shared/ipc'
 import type { GrokWatchTarget } from '../../adapters/grokbot/grokRequests'
 import { GrokConnectError, isGrokAuthError, type GrokConnectClient } from './connectClient'
 import {
@@ -54,6 +60,55 @@ interface PresignedCacheEntry {
   contentType?: string
 }
 
+export interface GrokUnsolicitedUpdate {
+  accountId: string
+  agentId: string
+  sessionId?: string
+  messageId: string
+  text: string
+  media?: MuseMediaPartView[]
+  widgets?: MuseOptionWidgetView[]
+  richWidgets?: MuseRichWidgetView[]
+  tools?: MuseToolCallView[]
+}
+
+interface UnsolicitedBubble {
+  messageId: string
+  text: string
+  media?: MuseMediaPartView[]
+  widgets?: MuseOptionWidgetView[]
+  richWidgets?: MuseRichWidgetView[]
+  tools?: MuseToolCallView[]
+}
+
+interface UnsolicitedRunState {
+  agentId: string
+  sessionId: string
+  userPrompted: boolean
+  running: boolean
+  subagents: boolean
+  bubbles: UnsolicitedBubble[]
+  settleTimer?: ReturnType<typeof setTimeout>
+}
+
+const UNSOLICITED_SETTLE_FALLBACK_MS = 1_200
+const MAX_EMITTED_UNSOLICITED_IDS = 512
+
+const unsolicitedListeners = new Set<(update: GrokUnsolicitedUpdate) => void>()
+
+/**
+ * Main-process listener hook for settled unsolicited Grok Bot updates
+ * (e.g. background Cursor Cloud Agent completions waking Grok with no new user prompt).
+ */
+export function onGrokUnsolicitedUpdateInMain(
+  listener: (update: GrokUnsolicitedUpdate) => void
+): () => void {
+  unsolicitedListeners.add(listener)
+  return () => {
+    unsolicitedListeners.delete(listener)
+  }
+}
+
 export interface GrokAccountWatchHandle {
   accountId: string
   stop: () => void
@@ -61,6 +116,8 @@ export interface GrokAccountWatchHandle {
   watchesSession: (agentId: string, sessionId: string) => boolean
   isAgentBusy: (agentId?: string, sessionId?: string) => boolean
   getWatermark: (agentId: string, sessionId: string) => string | undefined
+  /** Marks the current/next run for `(agentId, sessionId)` as user-prompted so its reply is never emitted as unsolicited. */
+  noteUserPromptSent?: (agentId: string, sessionId: string) => void
   /**
    * Tap raw `WatchGrokBotTranscripts` frames for an already-watched session so
    * per-turn reply waiters do not need to open a duplicate stream. Returns
@@ -156,6 +213,8 @@ class AccountWatchController implements GrokAccountWatchHandle {
   private readonly recentTools = new Map<string, Map<string, MuseToolCallView>>()
   private readonly busyScopes = new Map<string, { agentId: string; sessionId: string }>()
   private readonly frameSubscribers = new Set<FrameSubscriber>()
+  private readonly unsolicitedRuns = new Map<string, UnsolicitedRunState>()
+  private readonly emittedUnsolicitedIds = new Set<string>()
 
   private stopped = false
   private streaming = false
@@ -237,6 +296,229 @@ class AccountWatchController implements GrokAccountWatchHandle {
       if (scope.agentId === agentId) return true
     }
     return false
+  }
+
+  private hasFrameSubscriberFor(agentId: string, sessionId: string): boolean {
+    for (const sub of this.frameSubscribers) {
+      if (sub.agentId !== agentId) continue
+      if (sub.sessionId === sessionId || sub.sessionId === '' || sessionId === '') {
+        return true
+      }
+    }
+    return false
+  }
+
+  private getOrCreateUnsolicitedRun(agentId: string, sessionId: string): UnsolicitedRunState {
+    const key = grokSessionKey(agentId, sessionId)
+    let run = this.unsolicitedRuns.get(key)
+    if (!run) {
+      run = {
+        agentId,
+        sessionId,
+        userPrompted: false,
+        running: false,
+        subagents: false,
+        bubbles: []
+      }
+      this.unsolicitedRuns.set(key, run)
+    }
+    return run
+  }
+
+  private clearUnsolicitedRun(key: string): void {
+    const run = this.unsolicitedRuns.get(key)
+    if (!run) return
+    if (run.settleTimer) clearTimeout(run.settleTimer)
+    run.settleTimer = undefined
+    run.bubbles = []
+    this.unsolicitedRuns.delete(key)
+  }
+
+  private clearAllUnsolicitedRuns(): void {
+    for (const run of this.unsolicitedRuns.values()) {
+      if (run.settleTimer) clearTimeout(run.settleTimer)
+      run.settleTimer = undefined
+      run.bubbles = []
+    }
+    this.unsolicitedRuns.clear()
+  }
+
+  noteUserPromptSent(agentId: string, sessionId: string): void {
+    if (this.stopped || !agentId) return
+    const run = this.getOrCreateUnsolicitedRun(agentId, sessionId)
+    run.userPrompted = true
+    run.bubbles = []
+    if (run.settleTimer) {
+      clearTimeout(run.settleTimer)
+      run.settleTimer = undefined
+    }
+  }
+
+  private recordUnsolicitedBubble(
+    agentId: string,
+    sessionId: string,
+    parsed: ParsedGrokTranscriptEntry,
+    resolvedMedia: MuseMediaPartView[] | undefined,
+    toolsArr: MuseToolCallView[] | undefined
+  ): void {
+    const messageId = `grok_${parsed.entryId}`
+    if (this.emittedUnsolicitedIds.has(messageId)) return
+    const run = this.getOrCreateUnsolicitedRun(agentId, sessionId)
+    if (run.userPrompted) return
+    if (this.hasFrameSubscriberFor(agentId, sessionId)) return
+
+    const bubble: UnsolicitedBubble = {
+      messageId,
+      text: parsed.text,
+      ...(resolvedMedia?.length ? { media: resolvedMedia } : {}),
+      ...(parsed.widgets?.length ? { widgets: parsed.widgets } : {}),
+      ...(parsed.richWidgets?.length ? { richWidgets: parsed.richWidgets } : {}),
+      ...(toolsArr?.length ? { tools: toolsArr } : {})
+    }
+    const existingIdx = run.bubbles.findIndex((b) => b.messageId === messageId)
+    if (existingIdx >= 0) {
+      run.bubbles[existingIdx] = bubble
+    } else {
+      run.bubbles.push(bubble)
+    }
+
+    // If rows landed already settled (no active running/subagents signal), arm a short fallback settle timer.
+    if (!run.running && !run.subagents) {
+      if (run.settleTimer) clearTimeout(run.settleTimer)
+      run.settleTimer = setTimeout(() => {
+        run.settleTimer = undefined
+        this.flushUnsolicitedRun(run)
+      }, UNSOLICITED_SETTLE_FALLBACK_MS)
+      run.settleTimer.unref?.()
+    }
+  }
+
+  private flushUnsolicitedRun(run: UnsolicitedRunState): void {
+    if (run.settleTimer) {
+      clearTimeout(run.settleTimer)
+      run.settleTimer = undefined
+    }
+    if (
+      this.stopped ||
+      run.userPrompted ||
+      run.bubbles.length === 0 ||
+      this.hasFrameSubscriberFor(run.agentId, run.sessionId)
+    ) {
+      run.bubbles = []
+      return
+    }
+    const fresh = run.bubbles.filter((b) => !this.emittedUnsolicitedIds.has(b.messageId))
+    run.bubbles = []
+    if (fresh.length === 0) return
+
+    for (const b of fresh) {
+      this.emittedUnsolicitedIds.add(b.messageId)
+      if (this.emittedUnsolicitedIds.size > MAX_EMITTED_UNSOLICITED_IDS) {
+        const oldest = this.emittedUnsolicitedIds.values().next().value
+        if (oldest !== undefined) this.emittedUnsolicitedIds.delete(oldest)
+      }
+    }
+
+    const last = fresh[fresh.length - 1]!
+    const text = fresh
+      .map((b) => b.text.trim())
+      .filter(Boolean)
+      .join('\n\n')
+    const media = fresh.flatMap((b) => b.media ?? [])
+    const widgets = fresh.flatMap((b) => b.widgets ?? [])
+    const richWidgets = fresh.flatMap((b) => b.richWidgets ?? [])
+    const tools = [
+      ...new Map(fresh.flatMap((b) => b.tools ?? []).map((t) => [t.id, t])).values()
+    ]
+    if (!text && !media.length && !widgets.length && !richWidgets.length) return
+
+    const update: GrokUnsolicitedUpdate = {
+      accountId: this.accountId,
+      agentId: run.agentId,
+      ...(run.sessionId ? { sessionId: run.sessionId } : {}),
+      messageId: last.messageId,
+      text,
+      ...(media.length ? { media } : {}),
+      ...(widgets.length ? { widgets } : {}),
+      ...(richWidgets.length ? { richWidgets } : {}),
+      ...(tools.length ? { tools } : {})
+    }
+    for (const listener of unsolicitedListeners) {
+      try {
+        listener(update)
+      } catch (err) {
+        console.error('[grok-watch] unsolicited update listener error', err)
+      }
+    }
+  }
+
+  private handleUnsolicitedAgentState(
+    agentId: string,
+    sessionId: string | undefined,
+    state: {
+      running: boolean
+      subagents: boolean
+      settlementOutcome?: string
+    }
+  ): void {
+    const runs: UnsolicitedRunState[] = []
+    if (sessionId !== undefined) {
+      runs.push(this.getOrCreateUnsolicitedRun(agentId, sessionId))
+    } else {
+      let matched = false
+      for (const run of this.unsolicitedRuns.values()) {
+        if (run.agentId === agentId) {
+          runs.push(run)
+          matched = true
+        }
+      }
+      if (!matched) {
+        runs.push(this.getOrCreateUnsolicitedRun(agentId, ''))
+      }
+    }
+
+    for (const run of runs) {
+      if (this.hasFrameSubscriberFor(run.agentId, run.sessionId)) {
+        if (run.settleTimer) {
+          clearTimeout(run.settleTimer)
+          run.settleTimer = undefined
+        }
+        run.bubbles = []
+        run.running = state.running
+        run.subagents = state.subagents
+        if (!state.running && !state.subagents) {
+          run.userPrompted = false
+        }
+        continue
+      }
+
+      if (state.running || state.subagents) {
+        run.running = state.running
+        run.subagents = state.subagents
+        if (run.settleTimer) {
+          clearTimeout(run.settleTimer)
+          run.settleTimer = undefined
+        }
+        continue
+      }
+
+      run.running = false
+      run.subagents = false
+      if (run.settleTimer) {
+        clearTimeout(run.settleTimer)
+        run.settleTimer = undefined
+      }
+      const failedOutcome =
+        state.settlementOutcome !== undefined &&
+        state.settlementOutcome !== '' &&
+        state.settlementOutcome !== 'success'
+      if (!run.userPrompted && !failedOutcome && run.bubbles.length > 0) {
+        this.flushUnsolicitedRun(run)
+      } else {
+        run.bubbles = []
+      }
+      run.userPrompted = false
+    }
   }
 
   getWatermark(agentId: string, sessionId: string): string | undefined {
@@ -381,6 +663,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
       this.cursors.delete(key)
       this.recentTools.delete(key)
       this.busyScopes.delete(key)
+      this.clearUnsolicitedRun(key)
     }
     if (conversationMap || targets.some((target) => target.conversationId)) {
       this.conversationsByScope.clear()
@@ -583,6 +866,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
   stop(): void {
     this.stopped = true
     this.busyScopes.clear()
+    this.clearAllUnsolicitedRuns()
     if (this.streaming) this.notifyStreamState(false)
     this.frameSubscribers.clear()
     if (this.currentAbort) {
@@ -747,6 +1031,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
     cursor.revisions = new GrokEntryRevisions()
     this.recentTools.delete(grokSessionKey(cursor.agentId, cursor.sessionId))
     this.busyScopes.delete(grokSessionKey(cursor.agentId, cursor.sessionId))
+    this.clearUnsolicitedRun(grokSessionKey(cursor.agentId, cursor.sessionId))
     for (const [id, approval] of this.approvals) {
       if (approval.agentId === cursor.agentId && (approval.sessionId ?? '') === cursor.sessionId) this.approvals.delete(id)
     }
@@ -754,7 +1039,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
 
   private async applyEntry(
     client: GrokConnectClient, cursor: AgentCursorState, raw: ParsedGrokTranscriptEntry,
-    signal: AbortSignal, publish: boolean
+    signal: AbortSignal, publish: boolean, allowUnsolicited = false
   ): Promise<void> {
     const { agentId, sessionId } = cursor
     const parsed = await hydrateGrokEntry(client, agentId, sessionId, raw, signal)
@@ -775,8 +1060,12 @@ class AccountWatchController implements GrokAccountWatchHandle {
     }
     if (!publish) return
     const key = grokSessionKey(agentId, sessionId)
+    const canTrackUnsolicited = allowUnsolicited && cursor.seeded && cursor.backfillMinSeq === undefined
     if (parsed.role === 'user') {
       this.recentTools.delete(key)
+      if (canTrackUnsolicited) {
+        this.noteUserPromptSent(agentId, sessionId)
+      }
       return
     }
     let tools = this.recentTools.get(key)
@@ -786,8 +1075,12 @@ class AccountWatchController implements GrokAccountWatchHandle {
       if (tools.size > 12) tools.delete(tools.keys().next().value!)
     }
     if (parsed.role !== 'assistant') return
+    const toolsArr = tools?.size ? [...tools.values()] : undefined
     if (parsed.text || parsed.widgets?.length || parsed.richWidgets?.length || resolvedMedia?.length) {
-      this.emitAssistantEntry(agentId, sessionId, parsed, resolvedMedia, tools?.size ? [...tools.values()] : undefined)
+      this.emitAssistantEntry(agentId, sessionId, parsed, resolvedMedia, toolsArr)
+      if (canTrackUnsolicited && !parsed.isStreaming) {
+        this.recordUnsolicitedBubble(agentId, sessionId, parsed, resolvedMedia, toolsArr)
+      }
     }
     if (!parsed.isStreaming) this.recentTools.delete(key)
   }
@@ -804,10 +1097,12 @@ class AccountWatchController implements GrokAccountWatchHandle {
         if (generation < cursor.generation) return
         if (generation > cursor.generation) this.resetCursor(cursor, generation)
       }
+      const wasSeeded = cursor.seeded && cursor.backfillMinSeq === undefined
+      const isReplay = Boolean(rows['isReplay'] ?? rows['is_replay'])
       cursor.seeded = true
       const entries = transcriptEntries(rows, agentId, sessionId)
       for (const entry of entries.sort(compareGrokEntries)) {
-        await this.applyEntry(client, cursor, entry, signal, true)
+        await this.applyEntry(client, cursor, entry, signal, true, wasSeeded && !isReplay)
       }
       const deletes = Array.isArray(rows['deletes']) ? rows['deletes'] : []
       const deletedMessageIds: string[] = []
@@ -832,6 +1127,11 @@ class AccountWatchController implements GrokAccountWatchHandle {
     if (liveStates.length) {
       for (const live of liveStates) {
         this.setScopeBusy(live.agentId, live.sessionId ?? '', live.running || live.composing)
+        this.handleUnsolicitedAgentState(live.agentId, live.sessionId, {
+          running: live.running || live.composing,
+          subagents: live.subagents,
+          settlementOutcome: live.settlement?.outcome
+        })
         if (live.sessionId !== undefined && !this.isRouted(live.agentId, live.sessionId)) continue
         const code = live.running ? '11' : '0'
         const mapped = ACTIVITY_LABELS[code]
@@ -859,11 +1159,15 @@ class AccountWatchController implements GrokAccountWatchHandle {
       const isComposing = Boolean(
         agentState['isComposingMessage'] ?? agentState['is_composing_message']
       )
-      this.setScopeBusy(agentId, sessionId ?? '', isRunning || isComposing)
-      if (sessionId !== undefined && !this.isRouted(agentId, sessionId)) return
       const hasSubagents = Boolean(
         agentState['hasRunningSubagents'] ?? agentState['has_running_subagents']
       )
+      this.setScopeBusy(agentId, sessionId ?? '', isRunning || isComposing)
+      this.handleUnsolicitedAgentState(agentId, sessionId, {
+        running: isRunning || isComposing,
+        subagents: hasSubagents
+      })
+      if (sessionId !== undefined && !this.isRouted(agentId, sessionId)) return
       const actObj = asObj(agentState['activity'])
       const code = str(actObj?.['code'] ?? (isRunning ? '11' : '0'))
       const mapped = ACTIVITY_LABELS[code]
@@ -889,6 +1193,11 @@ class AccountWatchController implements GrokAccountWatchHandle {
       if (!agentId) return
       const sessionId = str(turnFailed['sessionId'] ?? turnFailed['session_id']) || undefined
       this.setScopeBusy(agentId, sessionId ?? '', false)
+      this.handleUnsolicitedAgentState(agentId, sessionId, {
+        running: false,
+        subagents: false,
+        settlementOutcome: 'failed'
+      })
       if (!this.isRouted(agentId, sessionId ?? '')) return
       const turnId = str(turnFailed['turnId'] ?? turnFailed['turn_id']) || undefined
       const code = str(turnFailed['code'] ?? 'FAILED')
@@ -919,6 +1228,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
             this.cursors.delete(key)
             this.recentTools.delete(key)
             this.busyScopes.delete(key)
+            this.clearUnsolicitedRun(key)
             targetsChanged = true
           }
           for (const [id, approval] of this.approvals) {
@@ -1016,6 +1326,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
           this.cursors.delete(key)
           this.recentTools.delete(key)
           this.busyScopes.delete(key)
+          this.clearUnsolicitedRun(key)
           removed = true
         }
         if (removed && !this.stopped) this.triggerReconnect()

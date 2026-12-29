@@ -610,6 +610,46 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
       }
     }
 
+    case 'PeerAsyncUpdate': {
+      if (
+        event.epoch !== state.epoch ||
+        state.frozen ||
+        state.phase === 'done' ||
+        state.phase === 'idle'
+      ) {
+        return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
+      }
+      if (state.messages.some((m) => m.id === event.messageId)) {
+        return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }
+      }
+      const asyncMessage: TeamRoomMessage = {
+        id: event.messageId,
+        author: event.botName,
+        authorBotId: event.botId,
+        text: event.text,
+        createdAt: event.at,
+        epoch: event.epoch,
+        lifecycle: 'completed',
+        ...(event.media?.length ? { media: event.media } : {}),
+        ...(event.widgets?.length ? { widgets: event.widgets } : {}),
+        ...(event.richWidgets?.length ? { richWidgets: event.richWidgets } : {}),
+        ...(event.tools?.length ? { tools: event.tools } : {})
+      }
+      const members = event.sessionId
+        ? state.members.map((m) =>
+            m.botId === event.botId ? { ...m, sessionId: event.sessionId } : m
+          )
+        : state.members
+      return {
+        ...state,
+        seq: baseSeq,
+        updatedAt: baseUpdatedAt,
+        members,
+        messages: [...state.messages, asyncMessage],
+        progressVersion: state.progressVersion + 1
+      }
+    }
+
     case 'PeerFailed': {
       if (event.epoch !== state.epoch) {
         return { ...state, seq: baseSeq, updatedAt: baseUpdatedAt }

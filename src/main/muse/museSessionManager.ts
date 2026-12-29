@@ -3,7 +3,15 @@ import { BrowserWindow, dialog, session as electronSession, shell, type WebConte
 import { randomUUID } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { MuseMainEvent, MuseSessionStatus, WebViewBounds } from '@shared/ipc'
+import type {
+  MuseMainEvent,
+  MuseMediaPartView,
+  MuseOptionWidgetView,
+  MuseRichWidgetView,
+  MuseSessionStatus,
+  MuseToolCallView,
+  WebViewBounds
+} from '@shared/ipc'
 import {
   MuseApprovalSnapshots, extractRawApprovalItems, mapMuseApproval,
   type MuseApprovalStreamMetadata
@@ -249,6 +257,18 @@ interface InspectorWatch {
   disposed?: boolean
 }
 
+export interface MuseUnsolicitedUpdate {
+  accountId: string
+  sessionId: string
+  messageId: string
+  text: string
+  unsolicited: boolean
+  media?: MuseMediaPartView[]
+  widgets?: MuseOptionWidgetView[]
+  richWidgets?: MuseRichWidgetView[]
+  tools?: MuseToolCallView[]
+}
+
 type MuseClientEvent = MuseMainEvent & MuseApprovalStreamMetadata & { sendId?: string; sessionId?: string }
 type InspectorSubscription = 'tasks.subscribe' | 'fs.subscribe' | 'artifacts.subscribe'
 
@@ -276,6 +296,8 @@ interface AccountSession {
   hookInstall?: Promise<void>
   chatWatch?: { client: MuseNativeClient; dispose: () => void }
   watchTexts: Map<string, string>
+  unsolicitedWatchTexts: Map<string, string>
+  emittedUnsolicitedIds: Set<string>
   /** Last native-web-UI user prompt per session_id, used to keep 1-on-1 replies out of spontaneous forwarding. */
   externalUserTurnAt: Map<string, number>
   /** Currently selected/active chat session_id for spontaneous watch filtering. */
@@ -303,6 +325,7 @@ export class MuseSessionManager {
   private disposed = false
   private nextApprovalVersion = 0
   private readonly listeners = new Set<(event: MuseClientEvent) => void>()
+  private readonly unsolicitedListeners = new Set<(update: MuseUnsolicitedUpdate) => void>()
   /** Running batch auto-logins keyed by accountId. */
   private readonly autoLogins = new Map<string, AbortController>()
   /** Interactive login windows keyed by accountId (same persist partition). */
@@ -325,6 +348,11 @@ export class MuseSessionManager {
   onEvent(listener: (event: MuseClientEvent) => void): () => void {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
+  }
+
+  onUnsolicitedUpdate(listener: (update: MuseUnsolicitedUpdate) => void): () => void {
+    this.unsolicitedListeners.add(listener)
+    return () => this.unsolicitedListeners.delete(listener)
   }
 
   isAccountBusy(accountId: string, sessionId?: string): boolean {
@@ -450,6 +478,8 @@ export class MuseSessionManager {
           roomSessions: new Set(),
           busySessions: new Set(),
           watchTexts: new Map(),
+          unsolicitedWatchTexts: new Map(),
+          emittedUnsolicitedIds: new Set(),
           externalUserTurnAt: new Map()
         }
         this.sessions.set(accountId, next)
@@ -1009,13 +1039,9 @@ export class MuseSessionManager {
       return
     }
     // Spontaneous assistant / presentation (e.g. onboarding) when not driven by streamChat UI:
-    // only emit when we have a botId conversation and the event carries a message id.
     if (this.activeStreams.has(accountId)) return
-    const conversationId = session.botId
-    if (!conversationId || conversationId === 'muse' || (conversationId.startsWith('room-turn-') || conversationId.startsWith('team-turn-'))) return
     const eventSessionId = museEventSessionId(p)
-    if (!session.activeSessionId || eventSessionId !== session.activeSessionId || session.roomSessions.has(eventSessionId)) return
-    if (e.name === 'message.user') {
+    if (eventSessionId && e.name === 'message.user') {
       session.externalUserTurnAt.set(eventSessionId, Date.now())
       if (session.externalUserTurnAt.size > 64) {
         session.externalUserTurnAt.delete(session.externalUserTurnAt.keys().next().value!)
@@ -1035,12 +1061,69 @@ export class MuseSessionManager {
       e.name === 'delta.tool_done' ||
       e.name === 'tool_call.completed'
     if (!watched) return
-    const lastExternalUserAt = session.externalUserTurnAt.get(eventSessionId) ?? 0
+
+    const lastExternalUserAt = eventSessionId ? (session.externalUserTurnAt.get(eventSessionId) ?? 0) : 0
     const spontaneous = !chatParentMessageId(p) && Date.now() - lastExternalUserAt > 10 * 60_000
     const widgets = parseOptionWidgets(p)
     const richWidgets = parseRichWidgets(p)
     const media = parseMediaParts(p)
     const display = assistantTextFromPayload(p)
+
+    // Observe settled non-presentation unsolicited assistant messages across all sessions
+    // (including team roomSessions) for main-process TeamEngine async routing.
+    if (eventSessionId && this.unsolicitedListeners.size > 0) {
+      const uKey = `${eventSessionId}:${id}`
+      if (e.name === 'delta.message_start' || e.name === 'delta.placeholder') {
+        const placeholder = e.name === 'delta.placeholder' ? String(p['text'] ?? p['placeholder'] ?? '') : ''
+        session.unsolicitedWatchTexts.set(uKey, placeholder)
+        if (session.unsolicitedWatchTexts.size > 128) {
+          session.unsolicitedWatchTexts.delete(session.unsolicitedWatchTexts.keys().next().value!)
+        }
+      } else if (e.name === 'delta.text_append' || e.name === 'delta.text_replace') {
+        const chunk = typeof p['text'] === 'string' ? (p['text'] as string) : ''
+        if (chunk || e.name === 'delta.text_replace') {
+          const prev = session.unsolicitedWatchTexts.get(uKey) ?? ''
+          const next = e.name === 'delta.text_replace' ? applyMuseTextReplace(prev, p) : prev + chunk
+          if (next || prev) session.unsolicitedWatchTexts.set(uKey, next)
+        }
+      } else if (e.name === 'message.assistant' || e.name === 'delta.message_done') {
+        const body = mergeMonotonic(session.unsolicitedWatchTexts.get(uKey) ?? '', display)
+        session.unsolicitedWatchTexts.delete(uKey)
+        const messageId = `muse_native_${id}`
+        if (
+          !session.emittedUnsolicitedIds.has(messageId) &&
+          (body.trim() || widgets.length || richWidgets.length || media.length)
+        ) {
+          session.emittedUnsolicitedIds.add(messageId)
+          if (session.emittedUnsolicitedIds.size > 256) {
+            const oldest = session.emittedUnsolicitedIds.values().next().value
+            if (oldest !== undefined) session.emittedUnsolicitedIds.delete(oldest)
+          }
+          const update: MuseUnsolicitedUpdate = {
+            accountId,
+            sessionId: eventSessionId,
+            messageId,
+            text: body,
+            unsolicited: spontaneous,
+            ...(media.length ? { media } : {}),
+            ...(widgets.length ? { widgets } : {}),
+            ...(richWidgets.length ? { richWidgets } : {})
+          }
+          for (const listener of this.unsolicitedListeners) {
+            try {
+              listener(update)
+            } catch (err) {
+              console.error('[muse] unsolicited update listener error', err)
+            }
+          }
+        }
+      }
+    }
+
+    // Renderer 1:1 spontaneous forwarding stays strictly scoped to active direct session.
+    const conversationId = session.botId
+    if (!conversationId || conversationId === 'muse' || (conversationId.startsWith('room-turn-') || conversationId.startsWith('team-turn-'))) return
+    if (!session.activeSessionId || eventSessionId !== session.activeSessionId || session.roomSessions.has(eventSessionId)) return
     if (e.name === 'delta.tool_done' || e.name === 'tool_call.completed') {
       if (!media.length && !widgets.length && !richWidgets.length) return
       const body = session.watchTexts.get(id) || ''
@@ -1763,6 +1846,7 @@ export class MuseSessionManager {
     session.chatWatch?.dispose()
     session.chatWatch = undefined
     session.watchTexts.clear()
+    session.unsolicitedWatchTexts.clear()
     session.busySessions.clear()
     for (const subscription of session.subscriptions.values()) {
       subscription.disposed = true

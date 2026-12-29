@@ -1004,10 +1004,12 @@ async function runGrokRpcOnce(
         return { ok: true, data }
       }
       case 'sendUserMessage': {
+        const sendSessionId = request.sessionId ?? defaultSession
+        getGrokAccountWatch(request.accountId)?.noteUserPromptSent?.(request.agentId, sendSessionId)
         const activeTurn: ActiveGrokTurn = {
           accountId: request.accountId,
           agentId: request.agentId,
-          sessionId: request.sessionId ?? defaultSession
+          sessionId: sendSessionId
         }
         activeGrokTurns.add(activeTurn)
         try {

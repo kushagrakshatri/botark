@@ -19,6 +19,10 @@ import { MainGrokTeamExecutor } from '../a2a/executors/grokExecutor'
 import { realGrokTurnDriver } from '../a2a/executors/grokDriver'
 import { MainMuseTeamExecutor } from '../a2a/executors/museExecutor'
 import { createRealMuseTurnDriver } from '../a2a/executors/museDriver'
+import { isDotAccountBusy } from '../dot/dotClient'
+import { onDotTurnEventInMain } from '../dot/dotIpc'
+import { onGrokUnsolicitedUpdateInMain } from '../grok/grokWatchManager'
+import { onMuseUnsolicitedUpdateInMain } from '../muse/museIpc'
 import {
   createConductorProvider,
   loadConductorSettings,
@@ -56,6 +60,7 @@ const pendingExecuteTurnAcks = new Map<
   }
 >()
 let stateThrottler: KeyedThrottler<TeamRoomState> | null = null
+const asyncPeerUnsubscribers: Array<() => void> = []
 
 function sendToMainWindow(channel: string, payload: unknown): boolean {
   const win = windowProvider?.()
@@ -336,6 +341,83 @@ export function ensureTeamEngine(): TeamEngine {
         console.error('[team-ipc] mobile deleted observer error', err)
       }
     })
+
+    const currentEngine = engine
+    const isBusyInExecutor = (
+      exec: ConditionalMainExecutor | null,
+      accountId: string
+    ): boolean => Boolean(exec?.isBusy({ accountId } as TeamMemberInfo))
+
+    if (typeof onGrokUnsolicitedUpdateInMain === 'function') {
+      asyncPeerUnsubscribers.push(
+        onGrokUnsolicitedUpdateInMain((update) => {
+          if (isBusyInExecutor(grokExecutor, update.accountId)) return
+          void currentEngine
+            .handleAsyncPeerMessage({
+              platform: 'grok',
+              accountId: update.accountId,
+              agentId: update.agentId,
+              ...(update.sessionId ? { sessionId: update.sessionId } : {}),
+              messageId: update.messageId,
+              text: update.text,
+              unsolicited: true,
+              ...(update.media?.length ? { media: update.media } : {}),
+              ...(update.widgets?.length ? { widgets: update.widgets } : {}),
+              ...(update.richWidgets?.length ? { richWidgets: update.richWidgets } : {}),
+              ...(update.tools?.length ? { tools: update.tools } : {})
+            })
+            .catch((err) => console.error('[team-ipc] grok async update error', err))
+        })
+      )
+    }
+
+    if (typeof onDotTurnEventInMain === 'function') {
+      asyncPeerUnsubscribers.push(
+        onDotTurnEventInMain((ev) => {
+          if (ev.type !== 'stream' || ev.turnId || !ev.done || ev.stillBusy) return
+          const sessionId = ev.roomId?.trim()
+          if (!sessionId) return
+          if (isBusyInExecutor(dotExecutor, ev.accountId)) return
+          if (typeof isDotAccountBusy === 'function' && isDotAccountBusy(ev.accountId)) return
+          void currentEngine
+            .handleAsyncPeerMessage({
+              platform: 'dot',
+              accountId: ev.accountId,
+              sessionId,
+              messageId: ev.messageId,
+              text: ev.text,
+              unsolicited: true,
+              ...(ev.media?.length ? { media: ev.media } : {}),
+              ...(ev.tools?.length ? { tools: ev.tools } : {})
+            })
+            .catch((err) => console.error('[team-ipc] dot async update error', err))
+        })
+      )
+    }
+
+    if (typeof onMuseUnsolicitedUpdateInMain === 'function') {
+      asyncPeerUnsubscribers.push(
+        onMuseUnsolicitedUpdateInMain((update) => {
+          const sessionId = update.sessionId?.trim()
+          if (!sessionId) return
+          if (isBusyInExecutor(museExecutor, update.accountId)) return
+          void currentEngine
+            .handleAsyncPeerMessage({
+              platform: 'meta-muse',
+              accountId: update.accountId,
+              sessionId,
+              messageId: update.messageId,
+              text: update.text,
+              unsolicited: update.unsolicited,
+              ...(update.media?.length ? { media: update.media } : {}),
+              ...(update.widgets?.length ? { widgets: update.widgets } : {}),
+              ...(update.richWidgets?.length ? { richWidgets: update.richWidgets } : {}),
+              ...(update.tools?.length ? { tools: update.tools } : {})
+            })
+            .catch((err) => console.error('[team-ipc] muse async update error', err))
+        })
+      )
+    }
   }
   return engine
 }
@@ -495,6 +577,14 @@ export function notifyTeamRendererUnavailable(): void {
 
 export function disposeTeamEngine(): void {
   setDesktopRendererBridgeMounted(false)
+  while (asyncPeerUnsubscribers.length > 0) {
+    const unsub = asyncPeerUnsubscribers.pop()
+    try {
+      unsub?.()
+    } catch {
+      /* ignore */
+    }
+  }
   harkExecutor?.cancelAll()
   dotExecutor?.cancelAll()
   grokExecutor?.cancelAll()
