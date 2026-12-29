@@ -132,6 +132,8 @@ export class MainDotTeamExecutor {
     const base = { roomId: cmd.roomId, taskId: cmd.taskId, epoch: cmd.epoch, attemptId: cmd.attemptId, botId: cmd.member.botId }
     const bubbles = new Map<string, Bubble>()
     const order: string[] = []
+    /** Text each bubble was last posted to the room with as its own interim. */
+    const posted = new Map<string, string>()
     let sessionId = cmd.member.sessionId
 
     const heartbeat = (activityLabel?: string): void => {
@@ -165,7 +167,8 @@ export class MainDotTeamExecutor {
       }
       if (!hasContent(b)) return
       upsert(id, b)
-      if (keepBusy && b.text) {
+      if (keepBusy && b.text && posted.get(id) !== b.text) {
+        posted.set(id, b.text)
         this.sink.adapterEvent({
           type: 'interim',
           ...base,
@@ -226,10 +229,22 @@ export class MainDotTeamExecutor {
         heartbeat(runningToolActivityLabel(tools))
         return
       }
-      const text = all.map(([, b]) => b.text).filter(Boolean).join('\n\n')
+      const lastId = all.at(-1)?.[0]
+      // The completion takes over the last bubble's id. Bubbles already posted as their own
+      // interim stay in the room, so the completion carries only what the room has not shown
+      // (live 16:05 att_my7y2lb9pt8pq0s showed bubble 1 twice). A posted bubble whose final
+      // text changed is upgraded in place by its own id first.
+      for (const [id, b] of all) {
+        if (id === lastId || !posted.has(id) || !b.text || posted.get(id) === b.text) continue
+        posted.set(id, b.text)
+        this.sink.adapterEvent({
+          type: 'interim', ...base, botName: cmd.member.name, messageId: id, text: b.text, lifecycle: 'interim',
+          ...(sessionId ? { sessionId } : {})
+        })
+      }
+      const text = all.filter(([id]) => id === lastId || !posted.has(id)).map(([, b]) => b.text).filter(Boolean).join('\n\n')
       const media = all.flatMap(([, b]) => b.media ?? [])
       const richWidgets = all.flatMap(([, b]) => b.richWidgets ?? [])
-      const lastId = all.at(-1)?.[0]
       this.sink.adapterEvent({
         type: 'completed',
         ...base,

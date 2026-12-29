@@ -85,6 +85,48 @@ describe('MainDotTeamExecutor', () => {
     ])
   })
 
+  it('completion carries only bubbles not already posted as their own interim (Dec 28 16:05 att_my7y2lb9pt8pq0s)', async () => {
+    // Live in a real room: PeerInterim seq 8 (bubble 1), PeerInterim seq 10 (bubble 2), then
+    // PeerCompleted seq 11 with bubble 2's id but text = bubble 1 + bubble 2 joined, so the room
+    // showed bubble 1 twice (its interim, then again inside the completion).
+    const S = '9c3727d72fd88193870a053099437db5'
+    const b1 = `${S}~${S}~CalpicoMessage~Sentinel_399b351e5c148191b96a3a0026c3e6fd`
+    const b2 = `${S}~${S}~CalpicoMessage~Sentinel_af41476b6d9081918d7121a6283c2c67`
+    const t1 = 'I have the earlier payoff and unlock details. I will check the hold first.'
+    const t2 = 'The 48 hours have passed. Wait for the actual unlock approval before porting.'
+    const d = manualDriver()
+    const events: TeamAdapterCallbackEvent[] = []
+    const exec = new MainDotTeamExecutor(d.driver, { adapterEvent: (e) => events.push(e) })
+    exec.dispatch(cmd())
+    await until(() => d.sends.length === 1)
+    d.emit({ type: 'stream', accountId: 'acc_dot', messageId: b1, text: t1, done: true, stillBusy: true } as DotTurnEvent)
+    d.emit({ type: 'stream', accountId: 'acc_dot', messageId: b2, text: t2, done: true, stillBusy: true } as DotTurnEvent)
+    d.resolve(ok({ mode: 'dot', roomId: S, replies: [{ id: b1, text: t1 }, { id: b2, text: t2 }] }))
+    await until(() => events.some((e) => e.type === 'completed'))
+    expect(events.filter((e) => e.type === 'interim').map((e) => (e as { messageId: string }).messageId)).toEqual([`dot_${b1}`, `dot_${b2}`])
+    expect(events.filter((e) => e.type === 'completed')).toEqual([
+      expect.objectContaining({ messageId: `dot_${b2}`, text: t2, lifecycle: 'completed' })
+    ])
+  })
+
+  it('a posted bubble whose final text changed is upgraded by its own id, not folded into the completion', async () => {
+    const d = manualDriver()
+    const events: TeamAdapterCallbackEvent[] = []
+    const exec = new MainDotTeamExecutor(d.driver, { adapterEvent: (e) => events.push(e) })
+    exec.dispatch(cmd())
+    await until(() => d.sends.length === 1)
+    d.emit({ type: 'stream', accountId: 'acc_dot', messageId: 'm1', text: 'Checking', done: true, stillBusy: true } as DotTurnEvent)
+    d.resolve(ok({ roomId: 'room_dot_1', replies: [{ id: 'm1', text: 'Checking now.' }, { id: 'm2', text: 'done: 42' }, { id: 'm3', text: 'bye' }] }))
+    await until(() => events.some((e) => e.type === 'completed'))
+    expect(events.filter((e) => e.type === 'interim')).toEqual([
+      expect.objectContaining({ messageId: 'dot_m1', text: 'Checking' }),
+      expect.objectContaining({ messageId: 'dot_m1', text: 'Checking now.' })
+    ])
+    expect(events.filter((e) => e.type === 'completed')).toEqual([
+      expect.objectContaining({ messageId: 'dot_m3', text: 'done: 42\n\nbye' })
+    ])
+  })
+
   it('a failed RPC fails the turn; 401 marks the member unavailable', async () => {
     const d = manualDriver()
     const events: TeamAdapterCallbackEvent[] = []
