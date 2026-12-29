@@ -28,6 +28,11 @@ export interface ValidatedDecision {
   overriddenAction?: ConductorAction
   validationNotes: string[]
   skippedTargets: TeamSkippedTarget[]
+  /**
+   * Targets skipped only because their adapter is busy outside this room. The engine queues
+   * them and dispatches when the member's busy signal clears (busy means wait, not ask_user).
+   */
+  queuedTargets?: Array<{ botId: string; ask?: string; claim?: string }>
 }
 
 /**
@@ -353,6 +358,7 @@ export function validateConductorDecision(
   const allowedAsks: Record<string, string> = {}
   const allowedClaims: Record<string, string> = {}
   const claimsInThisDispatch = new Map<string, { botId: string; name: string; label: string }>()
+  const queuedTargets: NonNullable<ValidatedDecision['queuedTargets']> = []
 
   const inFlightLeaseLike: TeamLease[] = inFlight
     .filter((i) => Boolean(i.claimKey))
@@ -393,6 +399,9 @@ export function validateConductorDecision(
       const reason = 'adapter reports busy'
       validationNotes.push(`Blocked double-dispatch to ${member.name}: ${reason}`)
       skippedTargets.push({ botId, name: member.name, reason, code: 'adapter_busy' })
+      const queuedAsk = rawDecision.asks[botId]
+      const queuedClaim = mergedClaims[botId]?.trim()
+      queuedTargets.push({ botId, ...(queuedAsk ? { ask: queuedAsk } : {}), ...(queuedClaim ? { claim: queuedClaim } : {}) })
       continue
     }
 
@@ -445,7 +454,8 @@ export function validateConductorDecision(
   }
 
   if (allowedTargets.length === 0) {
-    const nextAction: ConductorAction = inFlight.length > 0 ? 'wait' : 'ask_user'
+    // A bot busy elsewhere is a wait: the engine dispatches the queued turn once it is free.
+    const nextAction: ConductorAction = inFlight.length > 0 || queuedTargets.length > 0 ? 'wait' : 'ask_user'
     const note =
       validationNotes.length > 0
         ? validationNotes.join('; ')
@@ -455,7 +465,8 @@ export function validateConductorDecision(
       rawDecision: clonedRaw,
       overriddenAction: nextAction,
       validationNotes: validationNotes.length > 0 ? validationNotes : [note],
-      skippedTargets
+      skippedTargets,
+      ...(queuedTargets.length ? { queuedTargets } : {})
     }
   }
 
@@ -505,6 +516,7 @@ export function validateConductorDecision(
     },
     rawDecision: clonedRaw,
     validationNotes,
-    skippedTargets
+    skippedTargets,
+    ...(queuedTargets.length ? { queuedTargets } : {})
   }
 }

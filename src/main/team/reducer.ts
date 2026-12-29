@@ -743,8 +743,10 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
       }
       const effectiveAction = event.overriddenAction ?? event.decision.action
       const waitingUser = effectiveAction === 'ask_user'
+      // A wait on a bot busy elsewhere (queued dispatch) keeps the room executing, not idle.
       const waitingInFlight =
-        effectiveAction === 'wait' && !state.frozen && getInFlightItems(state).length > 0
+        effectiveAction === 'wait' && !state.frozen &&
+        (getInFlightItems(state).length > 0 || Boolean(event.skippedTargets?.some((t) => t.code === 'adapter_busy')))
       const messages = event.fallbackUsed
         ? [
             ...state.messages,

@@ -473,6 +473,10 @@ export function registerTeamEngineIpc(getWindow: () => BrowserWindow | null): vo
         traceHark({ ev: 'team_availability', keys: [...unavailableMemberKeys].map((k) => k.slice(-10)), diag })
       }
     }
+    // Availability moved: a dispatch queued on a busy member may go now (engine re-checks busy).
+    void engine?.handleAvailabilityChanged().catch((err) => {
+      console.error('[team-ipc] handleAvailabilityChanged failed', err)
+    })
   })
 }
 
