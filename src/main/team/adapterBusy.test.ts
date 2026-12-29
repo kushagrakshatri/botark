@@ -302,11 +302,14 @@ describe('production isMemberBusy wiring', () => {
     })
 
     expect(sentCmds).toHaveLength(0)
-    expect(state.phase).toBe('waiting_user')
-    expect(state.lastDecision?.overriddenAction).toBe('ask_user')
+    // Busy elsewhere is a wait with the dispatch queued, not ask_user (live 16:05 seq 12).
+    expect(state.phase).toBe('executing')
+    expect(state.lastDecision?.overriddenAction).toBe('wait')
     expect(state.lastDecision?.skippedTargets).toEqual([
       expect.objectContaining({ botId: 'grok', code: 'adapter_busy' })
     ])
+    await engine.handleAvailabilityChanged()
+    expect(sentCmds).toHaveLength(0)
 
     // turn_failed clears busy state immediately
     stream.push({
@@ -317,6 +320,10 @@ describe('production isMemberBusy wiring', () => {
       }
     })
     await waitUntil(() => !isProductionMemberBusy(GROK_MEMBER))
+    // The structured busy signal cleared: the queued dispatch goes out once.
+    await engine.handleAvailabilityChanged()
+    await waitUntil(() => sentCmds.length === 1)
+    expect(sentCmds[0]).toMatchObject({ ask: 'Do something else' })
 
     stream.close()
     engine.dispose()

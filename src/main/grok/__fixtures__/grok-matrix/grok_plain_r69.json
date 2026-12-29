@@ -1,0 +1,69 @@
+{
+ "case": "grok_plain_r69",
+ "watches": [
+  {
+   "attemptId": "att_my7wgk9i176opnv9",
+   "anchorReq": "0b38a741",
+   "events": [
+    {
+     "at": 0,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 1,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 1038,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 3206,
+     "row": {
+      "id": "662s2853",
+      "req": "0b38a741",
+      "role": "assistant",
+      "seq": "2853",
+      "streaming": false,
+      "textLen": 5,
+      "media": 0
+     }
+    },
+    {
+     "at": 3312,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 3845,
+     "live": {
+      "turnId": "0b38a741",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 4042,
+     "live": {
+      "turnId": "0b38a741",
+      "outcome": "success"
+     }
+    }
+   ],
+   "expect": {
+    "terminalIdle": true,
+    "messageIds": [
+     "662s2853"
+    ]
+   }
+  }
+ ]
+}

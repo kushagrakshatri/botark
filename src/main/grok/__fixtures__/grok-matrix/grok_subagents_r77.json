@@ -1,0 +1,326 @@
+{
+ "case": "grok_subagents_r77",
+ "watches": [
+  {
+   "attemptId": "att_my7y04s4791tld8",
+   "anchorReq": "e6869bec",
+   "events": [
+    {
+     "at": 1,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 9,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 1224,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 1822,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 4433,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 4965,
+     "row": {
+      "id": "678s2888",
+      "req": "e6869bec",
+      "role": "assistant",
+      "seq": "2888",
+      "streaming": false,
+      "textLen": 36,
+      "media": 0
+     }
+    },
+    {
+     "at": 5173,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 5930,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 6687,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 10316,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 10943,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 14878,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 15595,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 15596,
+     "live": {
+      "subagents": true,
+      "activity": "tool",
+      "turnId": "e6869bec",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 15706,
+     "live": {
+      "subagents": true,
+      "activity": "tool",
+      "turnId": "e6869bec",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 17236,
+     "live": {
+      "subagents": true,
+      "activity": "tool",
+      "turnId": "e6869bec",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 18770,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 19381,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 23430,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 24095,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 24811,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 27166,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 30618,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 31175,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 34138,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 34735,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 38226,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 41253,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 41776,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 45444,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 49515,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 49523,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 49978,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 52618,
+     "row": {
+      "id": "678s2889",
+      "req": "47062542",
+      "role": "assistant",
+      "seq": "2889",
+      "streaming": false,
+      "textLen": 23,
+      "media": 0
+     }
+    },
+    {
+     "at": 52827,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 53444,
+     "live": {
+      "subagents": true,
+      "turnId": "47062542",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 54881,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 55634,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 58194,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 61751,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 62006,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 62222,
+     "live": {
+      "turnId": "7915ca13",
+      "outcome": "success"
+     }
+    }
+   ],
+   "expect": {
+    "terminalIdle": true,
+    "messageIds": [
+     "678s2888",
+     "678s2889"
+    ],
+    "note": "live r77 on b434c8d hung (row-less third run settlement not taken) -> 135s cap failed; corrected expectation"
+   }
+  }
+ ]
+}

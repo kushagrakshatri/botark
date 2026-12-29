@@ -1,0 +1,104 @@
+{
+ "case": "grok_image_r70",
+ "watches": [
+  {
+   "attemptId": "att_my7wi6uh1mn4n23w",
+   "anchorReq": "bfd70bf8",
+   "events": [
+    {
+     "at": 0,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 1,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 1188,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 1879,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 4488,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 9428,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 18474,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 19013,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 19108,
+     "row": {
+      "id": "663s2855",
+      "req": "bfd70bf8",
+      "role": "assistant",
+      "seq": "2855",
+      "streaming": false,
+      "textLen": 0,
+      "media": 1
+     }
+    },
+    {
+     "at": 19388,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 19389,
+     "live": {
+      "turnId": "bfd70bf8",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 19509,
+     "live": {
+      "turnId": "bfd70bf8",
+      "outcome": "success"
+     }
+    }
+   ],
+   "expect": {
+    "terminalIdle": true,
+    "messageIds": [
+     "663s2855"
+    ]
+   }
+  }
+ ]
+}

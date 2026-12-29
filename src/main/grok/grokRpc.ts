@@ -97,6 +97,11 @@ function fail(error: unknown): GrokRpcResponse {
 }
 
 const GROK_REPLY_SETTLE_MS = 12_000
+/**
+ * A team turn whose subagents ran may be resumed by Grok with a new run (new request id,
+ * no user prompt) once they finish. Wait this long for that run before settling.
+ */
+const GROK_SUBAGENT_CONTINUATION_GRACE_MS = 12_000
 const GROK_ROOM_PROGRESS_GRACE_MS = 600_000
 const GROK_REPLY_HISTORY_INTERVAL_MS = 4_000
 const GROK_REPLY_HISTORY_TIMEOUT_MS = 6_000
@@ -215,6 +220,16 @@ export async function watchUntilReply(
   /** Grok's structured live settlement named this request's turn (lastTurnSettlement.turnId). */
   let settledAnchor = false
   let hasRunningSubagents = false
+  // Team turns: Grok settles the prompt's run while subagents are still running and, once they
+  // finish, starts a new run (its own request id, no user prompt) that writes the answer
+  // (live round 76). That run belongs to this turn; its settlement is the one that ends it.
+  /** Subagents ran since this turn's last settlement, so a continuation run may follow. */
+  let subagentsSinceSettle = false
+  let continuationOpen = false
+  const continuationRequestIds = new Set<string>()
+  let lastSettlement: { turnId: string; outcome: string } | undefined
+  /** Every settlement turn id seen so far; a continuation's is one never seen before it opened. */
+  const seenSettlements = new Set<string>()
   let settleTimer: ReturnType<typeof setTimeout> | undefined
   let roomProgressUntil: number | undefined
 
@@ -231,6 +246,7 @@ export async function watchUntilReply(
     clearTimeout(settleTimer)
     settleTimer = undefined
     if (hasRunningTools() || hasRunningSubagents) return
+    if (isTeamTurn && subagentsSinceSettle) ms = Math.max(ms, GROK_SUBAGENT_CONTINUATION_GRACE_MS)
     if (isTeamTurn && (!teamIdle || isAgentRunning || [...bubbles.values()].some(({ entry }) => entry.isStreaming))) {
       gtrace('grok_settle_blocked', { teamIdle, isAgentRunning, streaming: [...bubbles.values()].some(({ entry }) => entry.isStreaming) })
       return
@@ -353,9 +369,18 @@ export async function watchUntilReply(
         tool: entry.toolCall ? { id: entry.toolCall.id.slice(-8), status: entry.toolCall.status } : null,
         textLen: entry.text?.length ?? 0, widgets: entry.widgets?.length ?? 0, rich: entry.richWidgets?.length ?? 0, media: entry.media?.length ?? 0
       })
-      if (anchor?.requestId && entry.requestId && anchor.requestId !== entry.requestId) continue
       if (anchor && !followsGrokEntry(entry, anchor, order, anchorOrder)) continue
-      const matchesRequest = Boolean(anchor?.requestId && entry.requestId === anchor.requestId)
+      if (anchor?.requestId && entry.requestId && anchor.requestId !== entry.requestId && !continuationRequestIds.has(entry.requestId)) {
+        // Another request's output, unless it is the subagent continuation of this turn.
+        if (!isTeamTurn || nextPrompt || !((continuationOpen && !settledAnchor) || (settledAnchor && subagentsSinceSettle))) continue
+        openContinuation()
+        continuationRequestIds.add(entry.requestId)
+        gtrace('grok_continuation', { req: entry.requestId.slice(-8) })
+        // Its settlement frame can arrive before its first row.
+        if (lastSettlement?.turnId === entry.requestId && lastSettlement.outcome === 'success' && !isAgentRunning) settledAnchor = true
+      }
+      const matchesRequest = Boolean(anchor?.requestId && entry.requestId &&
+        (entry.requestId === anchor.requestId || continuationRequestIds.has(entry.requestId)))
       if (nextPrompt && !matchesRequest && !followsGrokEntry(nextPrompt.entry, entry, nextPrompt.order, order)) continue
       if (entry.role === 'tool' && entry.toolCall) {
         collectedTools.set(entry.toolCall.id, entry.toolCall)
@@ -462,7 +487,17 @@ export async function watchUntilReply(
   let gapFloor: bigint | undefined
   let reconnectDirect = false
   const isMyTurn = (turnId: string): boolean => Boolean(turnId) &&
-    [sentId, echoEntryId, anchor?.entryId, anchor?.requestId].includes(turnId)
+    ([sentId, echoEntryId, anchor?.entryId, anchor?.requestId].includes(turnId) || continuationRequestIds.has(turnId))
+  /** The run that resumes this turn after its subagents; only its own settlement ends the turn. */
+  function openContinuation(): void {
+    if (continuationOpen && !settledAnchor) return
+    continuationOpen = true
+    settledAnchor = false
+    subagentsSinceSettle = false
+    teamIdle = false
+    clearTimeout(settleTimer)
+    settleTimer = undefined
+  }
   const processFrame = async (frame: Record<string, unknown>, tapped: boolean): Promise<boolean> => {
     assertCurrent()
     const tf = asObj(frame['turn_failed'] ?? frame['turnFailed'])
@@ -489,7 +524,21 @@ export async function watchUntilReply(
       })
       isAgentRunning = live.running || live.composing
       hasRunningSubagents = live.subagents
-      if (live.settlement && isMyTurn(live.settlement.turnId)) {
+      if (isTeamTurn && anchor && live.subagents) subagentsSinceSettle = true
+      if (live.settlement) lastSettlement = live.settlement
+      // A continuation run can write no row of its own (live round 77: a second subagent
+      // finished after the answer run settled; the run it triggered only thought and settled).
+      // Its settlement is the first new one after it opened, before any user prompt.
+      if (isTeamTurn && live.settlement && continuationOpen && !settledAnchor && !nextPrompt && !isAgentRunning &&
+          !isMyTurn(live.settlement.turnId) && !seenSettlements.has(live.settlement.turnId)) {
+        continuationRequestIds.add(live.settlement.turnId)
+        gtrace('grok_continuation', { req: live.settlement.turnId.slice(-8), bySettlement: true })
+      }
+      if (live.settlement) seenSettlements.add(live.settlement.turnId)
+      // Once a continuation is open, the prompt run's settlement no longer ends the turn.
+      const ownSettlement = live.settlement && isMyTurn(live.settlement.turnId) &&
+        (!continuationOpen || continuationRequestIds.has(live.settlement.turnId))
+      if (live.settlement && ownSettlement) {
         if (live.settlement.outcome !== 'success') {
           turnFailed = {
             code: `GROK_TURN_${(live.settlement.outcome || 'unknown').toUpperCase()}`,
@@ -499,6 +548,11 @@ export async function watchUntilReply(
           return true
         }
         settledAnchor = true
+      }
+      // A new run after this turn settled with subagents, before any user prompt, resumes it.
+      if (isTeamTurn && isAgentRunning && settledAnchor && subagentsSinceSettle && !nextPrompt) {
+        openContinuation()
+        gtrace('grok_continuation', { req: '' })
       }
       const hasCompletedBubble = [...bubbles.values()].some(({ entry }) => !entry.isStreaming)
       if (isTeamTurn) {

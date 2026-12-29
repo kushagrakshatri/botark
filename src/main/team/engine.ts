@@ -32,7 +32,8 @@ import {
   DEFAULT_HARD_RULE_CONFIG,
   hasUsablePeerOutput,
   validateConductorDecision,
-  type HardRuleConfig
+  type HardRuleConfig,
+  type ValidatedDecision
 } from './validator'
 
 export interface TeamAdapterTransport {
@@ -111,6 +112,12 @@ export class TeamEngine {
   /** Serializes conductor + state transitions per room to prevent race conditions. */
   private readonly roomQueues = new Map<string, Promise<unknown>>()
   private reapTimer?: ReturnType<typeof setInterval>
+  /**
+   * Per room: a dispatch the validator held back because the member was busy elsewhere
+   * (live 16:05: Grok busy in another room). Sent when the member's busy signal clears;
+   * dropped by a newer non-wait decision, a new epoch, freeze or delete. In memory only.
+   */
+  private readonly busyQueue = new Map<string, { epoch: number; flag?: string; targets: NonNullable<ValidatedDecision['queuedTargets']> }>()
 
   constructor(deps: {
     eventLog: TeamEventLog
@@ -353,6 +360,8 @@ export class TeamEngine {
    * with active room transitions or blocks Freeze.
    */
   reapAllRooms(): void {
+    // Periodic fallback for a busy member that frees without any signal reaching the engine.
+    void this.handleAvailabilityChanged()
     for (const roomId of [...this.states.keys()]) {
       void this.enqueueRoom(roomId, async () => {
         if (!this.states.has(roomId)) return
@@ -929,6 +938,15 @@ export class TeamEngine {
   }
 
   async handleAdapterEvent(cb: TeamAdapterCallbackEvent): Promise<TeamRoomState> {
+    const result = this.handleAdapterEventInRoom(cb)
+    // A turn ended, so its member may be free: a dispatch queued on it (any room) may go now.
+    if (cb.type === 'completed' || cb.type === 'failed') {
+      void result.then(() => this.handleAvailabilityChanged(), () => undefined)
+    }
+    return result
+  }
+
+  private handleAdapterEventInRoom(cb: TeamAdapterCallbackEvent): Promise<TeamRoomState> {
     return this.enqueueRoom(cb.roomId, async () => {
       if (this.deletedRoomIds.has(cb.roomId)) {
         return createInitialTeamRoomState(cb.roomId)
@@ -1188,6 +1206,52 @@ export class TeamEngine {
     )
   }
 
+  /**
+   * A member's structured busy/availability state may have changed (renderer availability push,
+   * an attempt ending, the reaper tick). Sends each room's queued dispatch whose member is free.
+   */
+  async handleAvailabilityChanged(): Promise<void> {
+    await Promise.all([...this.busyQueue.keys()].map((roomId) => this.enqueueRoom(roomId, () => this.flushBusyQueue(roomId))))
+  }
+
+  private async flushBusyQueue(roomId: string): Promise<void> {
+    const queued = this.busyQueue.get(roomId)
+    if (!queued) return
+    const state = this.ensureState(roomId)
+    if (this.deletedRoomIds.has(roomId) || this.preemptedRooms.has(roomId) || state.frozen || state.epoch !== queued.epoch) {
+      this.busyQueue.delete(roomId)
+      return
+    }
+    const members = new Map(state.members.map((m) => [m.botId, m]))
+    const anyFree = queued.targets.some((t) => {
+      const member = members.get(t.botId)
+      // Free means main's busy check is clear AND the renderer's live availability no longer lists
+      // the member (main can free a moment before the renderer; flushing in that gap made the
+      // validator call the member unavailable and ask the user). The renderer's next push re-flushes.
+      return Boolean(
+        member &&
+          !this.transport.isMemberBusy?.(member) &&
+          (this.transport.isMemberAvailable?.(member) ?? true)
+      )
+    })
+    if (!anyFree) return
+    this.busyQueue.delete(roomId)
+    // Through the validator again: a target still busy is re-queued, the double-dispatch guard holds.
+    const asks: Record<string, string> = {}
+    const claims: Record<string, string> = {}
+    for (const t of queued.targets) {
+      if (t.ask) asks[t.botId] = t.ask
+      if (t.claim) claims[t.botId] = t.claim
+    }
+    await this.executeValidatedDecision(roomId, {
+      action: 'dispatch',
+      to: queued.targets.map((t) => t.botId),
+      asks,
+      ...(Object.keys(claims).length ? { claims } : {}),
+      flag: queued.flag || 'Queued dispatch: member is free'
+    }, 'busy-queue', false)
+  }
+
   private async runConductorCycle(roomId: string, triggerEvent: TeamEvent): Promise<void> {
     const state = this.ensureState(roomId)
     if (state.frozen || this.preemptedRooms.has(roomId)) return
@@ -1316,6 +1380,11 @@ export class TeamEngine {
 
     current = this.ensureState(roomId)
     const effectiveAction: ConductorAction = validated.decision.action
+    if (validated.queuedTargets?.length) {
+      this.busyQueue.set(roomId, { epoch: current.epoch, ...(rawDecision.flag ? { flag: rawDecision.flag } : {}), targets: validated.queuedTargets })
+    } else if (rawDecision.action !== 'wait') {
+      this.busyQueue.delete(roomId)
+    }
 
     if (effectiveAction === 'wait' || effectiveAction === 'ignore' || effectiveAction === 'ask_user') {
       return
