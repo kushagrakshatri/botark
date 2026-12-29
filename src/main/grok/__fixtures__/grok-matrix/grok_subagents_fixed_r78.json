@@ -1,0 +1,277 @@
+{
+ "case": "grok_subagents_fixed_r78",
+ "watches": [
+  {
+   "attemptId": "att_my7yazw17qtrn9w",
+   "anchorReq": "87378491",
+   "events": [
+    {
+     "at": 4,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 80,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 1296,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 2348,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 4757,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 5222,
+     "row": {
+      "id": "679s2891",
+      "req": "87378491",
+      "role": "assistant",
+      "seq": "2891",
+      "streaming": false,
+      "textLen": 36,
+      "media": 0
+     }
+    },
+    {
+     "at": 5490,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 6190,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 6750,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 14306,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 14928,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 15452,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 19682,
+     "live": {
+      "subagents": true,
+      "activity": "tool",
+      "turnId": "87378491",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 19807,
+     "live": {
+      "subagents": true,
+      "activity": "tool",
+      "turnId": "87378491",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 19858,
+     "live": {
+      "subagents": true,
+      "activity": "tool",
+      "turnId": "87378491",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 21312,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 22058,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 25320,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 26235,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 26463,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 26775,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 27568,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 30266,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 30521,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 36784,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 36970,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 40706,
+     "row": {
+      "id": "679s2892",
+      "req": "b073cffb",
+      "role": "assistant",
+      "seq": "2892",
+      "streaming": false,
+      "textLen": 23,
+      "media": 0
+     }
+    },
+    {
+     "at": 40924,
+     "live": {
+      "running": true,
+      "activity": "tool"
+     }
+    },
+    {
+     "at": 41493,
+     "live": {
+      "subagents": true,
+      "turnId": "b073cffb",
+      "outcome": "success"
+     }
+    },
+    {
+     "at": 42910,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 43789,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 47279,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 50646,
+     "live": {
+      "running": true,
+      "activity": "thinking"
+     }
+    },
+    {
+     "at": 50900,
+     "live": {
+      "running": true
+     }
+    },
+    {
+     "at": 51007,
+     "live": {
+      "turnId": "48cd2b51",
+      "outcome": "success"
+     }
+    }
+   ],
+   "expect": {
+    "terminalIdle": true,
+    "messageIds": [
+     "679s2891",
+     "679s2892"
+    ],
+    "note": "live r78 on 7e37e23 PASS (3-run subagent shape)"
+   }
+  }
+ ]
+}
