@@ -77,6 +77,8 @@ export interface ConductorOutput {
   asks: Record<string, string>
   /** Optional structural resource claims keyed by botId (e.g. { grok: "att.com:device-unlock" }). */
   claims?: Record<string, string>
+  /** Optional short tappable quick-reply labels when action is `ask_user`. */
+  options?: string[]
   flag: string
 }
 

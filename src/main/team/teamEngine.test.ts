@@ -1186,4 +1186,79 @@ describe('Prevent silent executing deadlock on wait/ignore with nothing in fligh
       expect(res.decision.action).toBe('ignore')
     }
   })
+
+  it('preserves ask_user quick-reply options through validator and reducer into state.waitingUserOptions', async () => {
+    const dispatched: TeamExecuteTurnCommand[] = []
+    const conductor = new MockConductor([
+      { action: 'dispatch', to: ['grok'], asks: { grok: 'Check PRs' }, flag: 'Start' },
+      {
+        action: 'ask_user',
+        to: [],
+        asks: {},
+        options: ['Merge both', 'Keep open'],
+        flag: 'PR #8 and PR #9 are green. Ready to merge them or keep them open?'
+      }
+    ])
+    const engine = new TeamEngine({
+      eventLog: new MemoryEventLog(),
+      conductor,
+      transport: {
+        async dispatchTurn(cmd) {
+          dispatched.push(cmd)
+        }
+      },
+      config: { reapIntervalMs: 0 }
+    })
+    await engine.syncRoster('room_opts', ROSTER)
+    await engine.handleIntent({ type: 'user_message', roomId: 'room_opts', text: 'Check PR #8 and #9' })
+    const cmd = dispatched[0]!
+
+    const after = await engine.handleAdapterEvent({
+      type: 'completed',
+      roomId: 'room_opts',
+      taskId: cmd.taskId,
+      epoch: cmd.epoch,
+      attemptId: cmd.attemptId,
+      botId: 'grok',
+      botName: 'Grok',
+      messageId: 'm_pr_green',
+      text: 'PR #8 and PR #9 are green.',
+      lifecycle: 'completed'
+    })
+
+    expect(after.phase).toBe('waiting_user')
+    expect(after.waitingUserReason).toBe(
+      'PR #8 and PR #9 are green. Ready to merge them or keep them open?'
+    )
+    expect(after.waitingUserOptions).toEqual(['Merge both', 'Keep open'])
+
+    // Validator drops options on non-ask_user actions and leaves options undefined on wait/ignore -> ask_user overrides
+    const nonAskState = createInitialTeamRoomState('room_opts_val')
+    nonAskState.members = ROSTER
+    nonAskState.phase = 'idle'
+    const ignoreWithStrayOpts = validateConductorDecision(nonAskState, {
+      action: 'ignore',
+      to: [],
+      asks: {},
+      options: ['Should be dropped'],
+      flag: 'Idle noise'
+    })
+    expect(ignoreWithStrayOpts.decision.action).toBe('ignore')
+    expect(ignoreWithStrayOpts.decision.options).toBeUndefined()
+
+    const execEmptyState = createInitialTeamRoomState('room_opts_override')
+    execEmptyState.members = ROSTER
+    execEmptyState.phase = 'executing'
+    const waitOverridden = validateConductorDecision(execEmptyState, {
+      action: 'wait',
+      to: [],
+      asks: {},
+      options: ['Stray'],
+      flag: 'Waiting on external job'
+    })
+    expect(waitOverridden.decision.action).toBe('ask_user')
+    expect(waitOverridden.decision.options).toBeUndefined()
+
+    engine.dispose()
+  })
 })

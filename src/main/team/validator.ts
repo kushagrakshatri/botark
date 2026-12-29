@@ -220,11 +220,18 @@ export function validateConductorDecision(
     ...(options.claimKeysByBot ?? {})
   }
 
+  const clonedOptions = Array.isArray(rawDecision.options)
+    ? rawDecision.options
+        .filter((o): o is string => typeof o === 'string' && Boolean(o.trim()))
+        .map((o) => o.trim())
+    : []
+
   const clonedRaw: ConductorOutput = {
     action: rawDecision.action,
     to: [...rawDecision.to],
     asks: { ...rawDecision.asks },
     ...(Object.keys(mergedClaims).length > 0 ? { claims: { ...mergedClaims } } : {}),
+    ...(clonedOptions.length > 0 ? { options: [...clonedOptions] } : {}),
     flag: rawDecision.flag
   }
 
@@ -353,8 +360,18 @@ export function validateConductorDecision(
     rawDecision.action === 'dispatch' || rawDecision.action === 'continue_task'
 
   if (!isDispatchAction) {
+    const decision: ConductorOutput =
+      clonedRaw.action === 'ask_user'
+        ? clonedRaw
+        : {
+            action: clonedRaw.action,
+            to: [...clonedRaw.to],
+            asks: { ...clonedRaw.asks },
+            ...(clonedRaw.claims ? { claims: { ...clonedRaw.claims } } : {}),
+            flag: clonedRaw.flag
+          }
     return {
-      decision: clonedRaw,
+      decision,
       rawDecision: clonedRaw,
       validationNotes,
       skippedTargets

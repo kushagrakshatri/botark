@@ -452,4 +452,56 @@ describe('Gemini Conductor structured assignments schema & parsing (Dec 28 bot_a
       flag: 'Legacy format'
     })
   })
+
+  it('includes options in buildConductorResponseSchema and parses/dedupes/clamps options in parseConductorOutput', () => {
+    const schema = buildConductorResponseSchema(MIXED_ROSTER) as {
+      properties: {
+        options: { type: string; items: { type: string } }
+      }
+    }
+    expect(schema.properties.options).toEqual({
+      type: 'ARRAY',
+      items: { type: 'STRING' }
+    })
+
+    const longOption = 'A'.repeat(60)
+    const parsed = parseConductorOutput(
+      {
+        action: 'ask_user',
+        to: [],
+        assignments: [],
+        options: [
+          '  Merge both  ',
+          '',
+          '   ',
+          'merge both',
+          'Keep open',
+          longOption,
+          'Ask Dot',
+          'Fifth option dropped'
+        ],
+        flag: 'PR #8 and PR #9 are green. Ready to merge them or keep them open?'
+      },
+      MIXED_ROSTER
+    )
+    expect(parsed).toEqual({
+      action: 'ask_user',
+      to: [],
+      asks: {},
+      options: ['Merge both', 'Keep open', 'A'.repeat(48), 'Ask Dot'],
+      flag: 'PR #8 and PR #9 are green. Ready to merge them or keep them open?'
+    })
+
+    const emptyOpts = parseConductorOutput(
+      {
+        action: 'ask_user',
+        to: [],
+        assignments: [],
+        options: ['', '   '],
+        flag: 'Open question'
+      },
+      MIXED_ROSTER
+    )
+    expect(emptyOpts?.options).toBeUndefined()
+  })
 })

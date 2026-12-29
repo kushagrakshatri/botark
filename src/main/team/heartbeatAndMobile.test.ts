@@ -479,4 +479,120 @@ describe('Team v3 mobile projection parity & rich message preservation', () => {
     const idleBoard = projectTeamStateToMobileBoard(makeBaseTeamState({ phase: 'idle' }))!
     expect(idleBoard.phase).toBe('idle')
   })
+
+  it('projects conductor ask_user options into MobileSyncedRoomBoard.waitingUserOptions end-to-end', async () => {
+    const dispatched: TeamExecuteTurnCommand[] = []
+    const conductor = new MockConductor([
+      { action: 'dispatch', to: ['grok'], asks: { grok: 'Check PRs' }, flag: 'Start' },
+      {
+        action: 'ask_user',
+        to: [],
+        asks: {},
+        options: ['Merge both', 'Keep open'],
+        flag: 'PR #8 and PR #9 are green. Ready to merge them or keep them open?'
+      }
+    ])
+    const engine = new TeamEngine({
+      eventLog: new MemoryEventLog(),
+      conductor,
+      transport: {
+        async dispatchTurn(cmd) {
+          dispatched.push(cmd)
+        }
+      },
+      config: { reapIntervalMs: 0 }
+    })
+    await engine.syncRoster('room_proj', ROSTER)
+    await engine.handleIntent({ type: 'user_message', roomId: 'room_proj', text: 'Check PRs' })
+    const cmd = dispatched[0]!
+    const state = await engine.handleAdapterEvent({
+      type: 'completed',
+      roomId: 'room_proj',
+      taskId: cmd.taskId,
+      epoch: cmd.epoch,
+      attemptId: cmd.attemptId,
+      botId: 'grok',
+      botName: 'Grok',
+      messageId: 'm_done',
+      text: 'Both PRs green',
+      lifecycle: 'completed'
+    })
+
+    const projected = overlayTeamStateOnMobileRoom(makeBaseMobileRoom('room_proj'), state)
+    expect(projected.board?.phase).toBe('waiting_user')
+    expect(projected.board?.waitingUserOptions).toEqual(['Merge both', 'Keep open'])
+    expect(projected.running).toBe(false)
+    engine.dispose()
+  })
+
+  it('computes authoritative taskCounts from engineState.items and overwrites stale renderer counts', () => {
+    const makeItem = (idx: number, status: TeamRoomState['items'][number]['status']) => ({
+      id: `item_${idx}`,
+      taskId: 'task_1',
+      epoch: 1,
+      wave: 11,
+      attemptId: `att_${idx}`,
+      ownerBotId: idx % 2 === 0 ? 'grok' : 'hark',
+      ownerName: idx % 2 === 0 ? 'Grok' : 'Hark',
+      summary: `Step ${idx}`,
+      status,
+      lifecycle: 'completed' as const,
+      artifactUrls: [],
+      startedAt: 1_000,
+      lastHeartbeatAt: 1_100,
+      expiresAt: 1_500,
+      updatedAt: 1_600
+    })
+
+    const waitingItems = [
+      ...Array.from({ length: 18 }, (_, i) => makeItem(i, 'done')),
+      makeItem(18, 'stuck'),
+      makeItem(19, 'stuck'),
+      makeItem(20, 'failed')
+    ]
+    const staleRoom: MobileSyncedRoom = {
+      ...makeBaseMobileRoom('room_counts'),
+      taskCounts: { open: 3, working: 3, done: 18, failed: 0, total: 21 }
+    }
+    const waitingState = makeBaseTeamState({
+      roomId: 'room_counts',
+      phase: 'waiting_user',
+      wave: 11,
+      waitingUserReason: 'Ready to merge?',
+      items: waitingItems
+    })
+
+    const projected = overlayTeamStateOnMobileRoom(staleRoom, waitingState)
+    expect(projected.running).toBe(false)
+    expect(projected.taskCounts).toEqual({
+      open: 0,
+      working: 0,
+      done: 18,
+      failed: 3,
+      total: 21
+    })
+
+    // In-flight mix: running + background + pending count as open; running + background count as working; skipped/no_output/failed/stuck never count as open
+    const mixedState = makeBaseTeamState({
+      roomId: 'room_counts',
+      phase: 'executing',
+      items: [
+        makeItem(1, 'running'),
+        makeItem(2, 'background'),
+        makeItem(3, 'pending'),
+        makeItem(4, 'done'),
+        makeItem(5, 'done'),
+        makeItem(6, 'skipped'),
+        makeItem(7, 'no_output')
+      ]
+    })
+    const projectedMixed = overlayTeamStateOnMobileRoom(staleRoom, mixedState)
+    expect(projectedMixed.taskCounts).toEqual({
+      open: 3,
+      working: 2,
+      done: 2,
+      failed: 1,
+      total: 7
+    })
+  })
 })

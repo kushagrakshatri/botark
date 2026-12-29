@@ -483,6 +483,15 @@ object UiText {
         "重试成员失败" to "メンバーの再試行に失敗",
         "跳过成员失败" to "メンバーのスキップに失敗",
         "提交审批失败" to "承認の処理に失敗",
+        // Task 5: Team Room UX polish (waiting banner collapse/resume & compact routing pill)
+        "恢复" to "再開",
+        "待你处理 · 点击查看" to "対応が必要 · タップして表示",
+        "路由" to "ルート",
+        "由调度器自动决定路由" to "コンダクターが自動で振り分けます",
+        "在当前任务中继续推进" to "現在のタスクをそのまま進めます",
+        "向所有空闲成员提问" to "空いている全メンバーに送信します",
+        "在此协作群开启全新目标" to "このグループで新しい目標を始めます",
+        "重置为自动" to "自動にリセット",
     )
 
     internal val rules: List<Pair<Regex, String>> = listOf(
@@ -1040,6 +1049,15 @@ object UiText {
         "重试成员失败" to "멤버 재시도에 실패했어요",
         "跳过成员失败" to "멤버 건너뛰기에 실패했어요",
         "提交审批失败" to "승인 처리에 실패했어요",
+        // Task 5: Team Room UX polish (waiting banner collapse/resume & compact routing pill)
+        "恢复" to "재개",
+        "待你处理 · 点击查看" to "확인 필요 · 탭하여 보기",
+        "路由" to "라우팅",
+        "由调度器自动决定路由" to "컨덕터가 자동으로 라우팅해요",
+        "在当前任务中继续推进" to "진행 중인 작업을 이어서 처리해요",
+        "向所有空闲成员提问" to "가능한 모든 팀원에게 질문해요",
+        "在此协作群开启全新目标" to "이 대화방에서 새 목표를 시작해요",
+        "重置为自动" to "자동으로 재설정",
     )
 
     internal val koreanRules: List<Pair<Regex, String>> = listOf(
@@ -1594,6 +1612,15 @@ object UiText {
         "重试成员失败" to "Couldn't retry member",
         "跳过成员失败" to "Couldn't skip member",
         "提交审批失败" to "Couldn't resolve approval",
+        // Task 5: Team Room UX polish (waiting banner collapse/resume & compact routing pill)
+        "恢复" to "Resume",
+        "待你处理 · 点击查看" to "Needs you · Tap to view",
+        "路由" to "Route",
+        "由调度器自动决定路由" to "Let the conductor route automatically",
+        "在当前任务中继续推进" to "Follow up on the active task",
+        "向所有空闲成员提问" to "Send to all available teammates",
+        "在此协作群开启全新目标" to "Start a fresh goal in this room",
+        "重置为自动" to "Reset to Auto",
     )
 
     internal val englishRules: List<Pair<Regex, String>> = listOf(

@@ -51,6 +51,10 @@ export function buildConductorResponseSchema(members: readonly TeamMemberInfo[])
           required: ['botId', 'ask']
         }
       },
+      options: {
+        type: 'ARRAY',
+        items: { type: 'STRING' }
+      },
       flag: {
         type: 'STRING'
       }

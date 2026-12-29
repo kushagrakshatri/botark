@@ -178,6 +178,15 @@ object RoomMentionAutocomplete {
     }
 }
 
+internal fun shouldShowTeamFreezeButton(
+    roomRunning: Boolean,
+    board: SyncedRoomBoard?
+): Boolean = board != null && !board.frozen && (roomRunning || board.phase == "executing")
+
+internal fun shouldShowGenericContinueInWaitingBanner(
+    options: List<String>
+): Boolean = options.none { it.isNotBlank() }
+
 private const val RECENT_THREADS_COLLAPSED_LIMIT = 5
 
 @Composable
@@ -1048,6 +1057,7 @@ fun RoomChatScreen(
     }
     var draft by remember(roomId) { mutableStateOf(TextFieldValue("")) }
     var selectedRoutingMode by remember(roomId) { mutableStateOf("auto") }
+    var showRoutingMenu by remember(roomId) { mutableStateOf(false) }
     var showInspector by remember(roomId) { mutableStateOf(false) }
     var showTasks by remember(roomId) { mutableStateOf(false) }
     var showTeamBoard by remember(roomId) { mutableStateOf(false) }
@@ -1177,11 +1187,8 @@ fun RoomChatScreen(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            val isActiveTeamRoom = room.isTeamMode &&
-                room.board != null &&
-                !room.board.frozen &&
-                room.board.phase != "done"
-            if (isActiveTeamRoom) {
+            val showTeamFreeze = room.isTeamMode && shouldShowTeamFreezeButton(room.running, room.board)
+            if (showTeamFreeze) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1403,7 +1410,7 @@ fun RoomChatScreen(
             }
         }
 
-        if (room.goal.isNotEmpty() || room.taskCounts.total > 0) {
+        if (room.board == null && (room.goal.isNotEmpty() || room.taskCounts.total > 0)) {
             Column(
                 verticalArrangement = Arrangement.spacedBy(7.dp),
                 modifier = Modifier
@@ -1744,44 +1751,6 @@ fun RoomChatScreen(
             )
         }
 
-        if (room.isTeamMode) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 14.dp)
-                    .padding(top = 4.dp)
-            ) {
-                listOf(
-                    "auto" to tr("自动"),
-                    "continue" to tr("继续"),
-                    "team" to tr("问团队"),
-                    "new_goal" to tr("新目标")
-                ).forEach { (modeKey, label) ->
-                    val selected = selectedRoutingMode == modeKey
-                    Text(
-                        text = label,
-                        fontSize = 11.sp,
-                        fontFamily = ArkSansFamily,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (selected) palette.onInk else palette.textSecondary,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(if (selected) palette.ink else palette.surface)
-                            .border(
-                                0.8.dp,
-                                if (selected) palette.ink else palette.hairline,
-                                CircleShape
-                            )
-                            .clickable(enabled = canSend) { selectedRoutingMode = modeKey }
-                            .padding(horizontal = 10.dp, vertical = 4.5.dp)
-                    )
-                }
-            }
-        }
-
         Row(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1812,6 +1781,115 @@ fun RoomChatScreen(
                     tint = if (canSend) palette.textPrimary else palette.textTertiary,
                     modifier = Modifier.size(16.dp)
                 )
+            }
+            if (room.isTeamMode) {
+                val isNonDefaultRoute = selectedRoutingMode != "auto"
+                val routingLabel = when (selectedRoutingMode) {
+                    "continue" -> tr("继续")
+                    "team" -> tr("问团队")
+                    "new_goal" -> tr("新目标")
+                    else -> tr("自动")
+                }
+                Box {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier
+                            .height(32.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isNonDefaultRoute) palette.accent.copy(alpha = 0.14f) else palette.subtleFill
+                            )
+                            .border(
+                                0.8.dp,
+                                if (isNonDefaultRoute) palette.accent.copy(alpha = 0.45f) else palette.hairline,
+                                CircleShape
+                            )
+                            .clickable(enabled = canSend) { showRoutingMenu = true }
+                            .padding(start = 8.dp, end = if (isNonDefaultRoute) 5.dp else 6.dp)
+                    ) {
+                        Text(
+                            text = routingLabel,
+                            fontSize = 11.sp,
+                            fontFamily = ArkSansFamily,
+                            fontWeight = if (isNonDefaultRoute) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isNonDefaultRoute) palette.accent else palette.textSecondary,
+                            maxLines = 1
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = tr("路由"),
+                            tint = if (isNonDefaultRoute) palette.accent else palette.textTertiary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        if (isNonDefaultRoute) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .clickable(enabled = canSend) { selectedRoutingMode = "auto" }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = tr("重置为自动"),
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                            }
+                        }
+                    }
+                    DropdownMenu(
+                        expanded = showRoutingMenu,
+                        onDismissRequest = { showRoutingMenu = false }
+                    ) {
+                        listOf(
+                            Triple("auto", tr("自动"), tr("由调度器自动决定路由")),
+                            Triple("continue", tr("继续"), tr("在当前任务中继续推进")),
+                            Triple("team", tr("问团队"), tr("向所有空闲成员提问")),
+                            Triple("new_goal", tr("新目标"), tr("在此协作群开启全新目标"))
+                        ).forEach { (modeKey, label, desc) ->
+                            val selected = selectedRoutingMode == modeKey
+                            DropdownMenuItem(
+                                text = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                        Text(
+                                            text = label,
+                                            fontSize = 13.sp,
+                                            fontFamily = ArkSansFamily,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (selected) palette.accent else palette.textPrimary
+                                        )
+                                        Text(
+                                            text = desc,
+                                            fontSize = 11.sp,
+                                            fontFamily = ArkSansFamily,
+                                            color = palette.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                },
+                                trailingIcon = if (selected) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            tint = palette.accent,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                onClick = {
+                                    selectedRoutingMode = modeKey
+                                    showRoutingMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
             }
             BasicTextField(
                 value = draft,
@@ -2173,13 +2251,15 @@ private fun RoomTeamBoardCard(
         board.pendingApproval == null &&
         (isFrozen || needsUser || checkpoint != null || (!running && board.phase != "done"))
 
+    val doneItemCount = board.items.count { it.status == "done" }
+
     Column(
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
             .padding(horizontal = 14.dp)
-            .padding(bottom = 6.dp)
+            .padding(bottom = 4.dp)
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(13.dp))
             .background(palette.surface)
             .border(
                 0.8.dp,
@@ -2188,10 +2268,10 @@ private fun RoomTeamBoardCard(
                     needsUser || checkpoint != null -> palette.amber.copy(alpha = 0.50f)
                     else -> palette.hairline
                 },
-                RoundedCornerShape(14.dp)
+                RoundedCornerShape(13.dp)
             )
             .clickable { onToggle() }
-            .padding(11.dp)
+            .padding(horizontal = 10.dp, vertical = 7.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -2206,11 +2286,11 @@ private fun RoomTeamBoardCard(
                     needsUser || checkpoint != null -> palette.amber
                     else -> palette.accent
                 },
-                modifier = Modifier.size(14.dp)
+                modifier = Modifier.size(13.5.dp)
             )
             Text(
                 text = tr("团队看板"),
-                fontSize = 12.sp,
+                fontSize = 11.5.sp,
                 fontFamily = ArkSansFamily,
                 fontWeight = FontWeight.SemiBold,
                 color = palette.textPrimary
@@ -2227,7 +2307,7 @@ private fun RoomTeamBoardCard(
                     modifier = Modifier
                         .clip(CircleShape)
                         .background(palette.accent.copy(alpha = 0.10f))
-                        .padding(horizontal = 6.5.dp, vertical = 2.dp)
+                        .padding(horizontal = 6.dp, vertical = 1.5.dp)
                 )
             }
             Box(
@@ -2251,7 +2331,15 @@ private fun RoomTeamBoardCard(
                                 palette.subtleFill
                             }
                         )
-                        .padding(horizontal = 6.5.dp, vertical = 2.dp)
+                        .padding(horizontal = 6.dp, vertical = 1.5.dp)
+                )
+            }
+            if (board.items.isNotEmpty()) {
+                Text(
+                    text = "$doneItemCount/${board.items.size}",
+                    fontSize = 10.sp,
+                    fontFamily = ArkMonoFamily,
+                    color = palette.textSecondary
                 )
             }
             if (isUnverified) {
@@ -2265,14 +2353,14 @@ private fun RoomTeamBoardCard(
                     modifier = Modifier
                         .clip(CircleShape)
                         .background(palette.amber.copy(alpha = 0.14f))
-                        .padding(horizontal = 6.5.dp, vertical = 2.dp)
+                        .padding(horizontal = 6.dp, vertical = 1.5.dp)
                 )
             }
             Icon(
                 imageVector = if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
                 contentDescription = null,
                 tint = palette.textTertiary,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(15.dp)
             )
         }
 
@@ -2310,6 +2398,7 @@ private fun RoomTeamBoardCard(
 
         if (board.pendingApproval == null && waitingReason != null) {
             TeamWaitingUserBanner(
+                taskId = board.taskId,
                 reason = waitingReason,
                 options = board.waitingUserOptions,
                 enabled = canSend,
@@ -2562,6 +2651,7 @@ private fun TeamScopedApprovalCard(
 
 @Composable
 private fun TeamWaitingUserBanner(
+    taskId: String,
     reason: String,
     options: List<String>,
     enabled: Boolean,
@@ -2570,119 +2660,244 @@ private fun TeamWaitingUserBanner(
     onMarkGoalDone: () -> Unit
 ) {
     val palette = ArkColors.current
+    var collapsed by remember(taskId, reason) { mutableStateOf(false) }
+    var reasonExpanded by remember(taskId, reason) { mutableStateOf(false) }
+    var reasonHasOverflow by remember(taskId, reason) { mutableStateOf(false) }
+    val cleanOptions = remember(options) { options.map { it.trim() }.filter { it.isNotEmpty() } }
+    val showGenericContinue = remember(options) { shouldShowGenericContinueInWaitingBanner(options) }
+
+    if (collapsed) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(palette.amber.copy(alpha = 0.08f))
+                .border(0.8.dp, palette.amber.copy(alpha = 0.36f), RoundedCornerShape(10.dp))
+                .clickable { collapsed = false }
+                .padding(horizontal = 9.dp, vertical = 6.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = palette.amber,
+                modifier = Modifier.size(13.dp)
+            )
+            Text(
+                text = tr("待你处理 · 点击查看"),
+                fontSize = 11.sp,
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.amber,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = tr("展开更多"),
+                tint = palette.amber,
+                modifier = Modifier.size(15.dp)
+            )
+        }
+        return
+    }
+
     Column(
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(11.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(palette.amber.copy(alpha = 0.08f))
-            .border(0.8.dp, palette.amber.copy(alpha = 0.38f), RoundedCornerShape(11.dp))
-            .padding(10.dp)
+            .border(0.8.dp, palette.amber.copy(alpha = 0.38f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 9.dp, vertical = 7.dp)
     ) {
         Row(
-            verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             Icon(
                 imageVector = Icons.Rounded.WarningAmber,
                 contentDescription = null,
                 tint = palette.amber,
-                modifier = Modifier.size(14.dp).padding(top = 1.dp)
+                modifier = Modifier.size(13.dp)
             )
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = tr("等待你确认"),
+                fontSize = 10.5.sp,
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.amber,
+                modifier = Modifier.weight(1f)
+            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .clickable { collapsed = true }
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowUp,
+                    contentDescription = tr("收起"),
+                    tint = palette.amber,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+        }
+        Column(
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (reasonHasOverflow || reasonExpanded) {
+                        Modifier.clickable { reasonExpanded = !reasonExpanded }
+                    } else {
+                        Modifier
+                    }
+                )
+        ) {
+            Text(
+                text = reason,
+                fontSize = 11.5.sp,
+                lineHeight = 15.5.sp,
+                fontFamily = ArkSansFamily,
+                color = palette.textPrimary,
+                maxLines = if (reasonExpanded) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { layout ->
+                    if (!reasonExpanded && layout.hasVisualOverflow) {
+                        reasonHasOverflow = true
+                    }
+                }
+            )
+            if (reasonHasOverflow || reasonExpanded) {
                 Text(
-                    text = tr("等待你确认"),
-                    fontSize = 11.sp,
+                    text = if (reasonExpanded) tr("收起") else tr("展开更多"),
+                    fontSize = 10.sp,
                     fontFamily = ArkSansFamily,
                     fontWeight = FontWeight.SemiBold,
                     color = palette.amber
                 )
-                Text(
-                    text = reason,
-                    fontSize = 12.sp,
-                    lineHeight = 16.5.sp,
-                    fontFamily = ArkSansFamily,
-                    color = palette.textPrimary
-                )
             }
         }
-        val cleanOptions = options.map { it.trim() }.filter { it.isNotEmpty() }
-        if (cleanOptions.isNotEmpty()) {
+        if (!showGenericContinue) {
             Row(
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
+                modifier = Modifier.fillMaxWidth()
             ) {
-                cleanOptions.forEach { opt ->
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState())
+                ) {
+                    cleanOptions.forEach { opt ->
+                        Text(
+                            text = opt,
+                            fontSize = 11.sp,
+                            fontFamily = ArkSansFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (enabled) palette.accent else palette.textTertiary,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(
+                                    if (enabled) palette.accent.copy(alpha = 0.13f) else palette.subtleFill
+                                )
+                                .border(
+                                    0.8.dp,
+                                    if (enabled) palette.accent.copy(alpha = 0.42f) else palette.hairline,
+                                    CircleShape
+                                )
+                                .clickable(enabled = enabled) { onPickOption(opt) }
+                                .padding(horizontal = 10.dp, vertical = 4.5.dp)
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(palette.emerald.copy(alpha = 0.10f))
+                        .border(0.7.dp, palette.emerald.copy(alpha = 0.30f), CircleShape)
+                        .clickable(enabled = enabled) { onMarkGoalDone() }
+                        .padding(horizontal = 9.dp, vertical = 4.5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = null,
+                        tint = palette.emerald,
+                        modifier = Modifier.size(12.dp)
+                    )
                     Text(
-                        text = opt,
-                        fontSize = 11.sp,
+                        text = tr("标记完成"),
+                        fontSize = 10.5.sp,
                         fontFamily = ArkSansFamily,
                         fontWeight = FontWeight.Medium,
-                        color = palette.textPrimary,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(palette.surface)
-                            .border(0.8.dp, palette.hairline, CircleShape)
-                            .clickable(enabled = enabled) { onPickOption(opt) }
-                            .padding(horizontal = 10.dp, vertical = 4.5.dp)
+                        color = palette.emerald,
+                        maxLines = 1
                     )
                 }
             }
-        }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        } else {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(if (enabled) palette.ink else palette.subtleFill)
-                    .clickable(enabled = enabled) { onContinueGoal() }
-                    .padding(horizontal = 11.dp, vertical = 5.5.dp)
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.PlayArrow,
-                    contentDescription = null,
-                    tint = if (enabled) palette.onInk else palette.textTertiary,
-                    modifier = Modifier.size(13.dp)
-                )
-                Text(
-                    text = tr("继续"),
-                    fontSize = 11.sp,
-                    fontFamily = ArkSansFamily,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (enabled) palette.onInk else palette.textTertiary
-                )
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(palette.emerald.copy(alpha = 0.12f))
-                    .border(0.7.dp, palette.emerald.copy(alpha = 0.35f), CircleShape)
-                    .clickable(enabled = enabled) { onMarkGoalDone() }
-                    .padding(horizontal = 11.dp, vertical = 5.5.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Check,
-                    contentDescription = null,
-                    tint = palette.emerald,
-                    modifier = Modifier.size(13.dp)
-                )
-                Text(
-                    text = tr("标记完成"),
-                    fontSize = 11.sp,
-                    fontFamily = ArkSansFamily,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.emerald
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (enabled) palette.surface else palette.subtleFill)
+                        .border(0.7.dp, palette.hairline, CircleShape)
+                        .clickable(enabled = enabled) { onContinueGoal() }
+                        .padding(horizontal = 10.dp, vertical = 4.5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        tint = if (enabled) palette.textPrimary else palette.textTertiary,
+                        modifier = Modifier.size(12.5.dp)
+                    )
+                    Text(
+                        text = tr("恢复"),
+                        fontSize = 11.sp,
+                        fontFamily = ArkSansFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (enabled) palette.textPrimary else palette.textTertiary
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.5.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(palette.emerald.copy(alpha = 0.10f))
+                        .border(0.7.dp, palette.emerald.copy(alpha = 0.32f), CircleShape)
+                        .clickable(enabled = enabled) { onMarkGoalDone() }
+                        .padding(horizontal = 10.dp, vertical = 4.5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = null,
+                        tint = palette.emerald,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = tr("标记完成"),
+                        fontSize = 11.sp,
+                        fontFamily = ArkSansFamily,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.emerald
+                    )
+                }
             }
         }
     }

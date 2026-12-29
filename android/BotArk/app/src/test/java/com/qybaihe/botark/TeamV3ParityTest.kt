@@ -7,6 +7,8 @@ import com.qybaihe.botark.model.SyncedRoomMessage
 import com.qybaihe.botark.model.parseSyncedRichWidgets
 import com.qybaihe.botark.service.DesktopBridgeClient
 import com.qybaihe.botark.service.DesktopBridgeException
+import com.qybaihe.botark.ui.screens.shouldShowGenericContinueInWaitingBanner
+import com.qybaihe.botark.ui.screens.shouldShowTeamFreezeButton
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -220,7 +222,15 @@ class TeamV3ParityTest {
             "新目标",
             "重试成员失败",
             "跳过成员失败",
-            "提交审批失败"
+            "提交审批失败",
+            "恢复",
+            "待你处理 · 点击查看",
+            "路由",
+            "由调度器自动决定路由",
+            "在当前任务中继续推进",
+            "向所有空闲成员提问",
+            "在此协作群开启全新目标",
+            "重置为自动"
         )
         for (zh in newKeys) {
             val en = UiText.tr(zh, AppLanguage.EN)
@@ -239,6 +249,10 @@ class TeamV3ParityTest {
         assertEquals("Auto", UiText.tr("自动", AppLanguage.EN))
         assertEquals("Ask Team", UiText.tr("问团队", AppLanguage.EN))
         assertEquals("New Goal", UiText.tr("新目标", AppLanguage.EN))
+        assertEquals("Resume", UiText.tr("恢复", AppLanguage.EN))
+        assertEquals("Needs you · Tap to view", UiText.tr("待你处理 · 点击查看", AppLanguage.EN))
+        assertEquals("Route", UiText.tr("路由", AppLanguage.EN))
+        assertEquals("Reset to Auto", UiText.tr("重置为自动", AppLanguage.EN))
         assertEquals("Couldn't retry member (HTTP 502)", UiText.tr("重试成员失败（HTTP 502）", AppLanguage.EN))
         assertEquals("Couldn't skip member (HTTP 500)", UiText.tr("跳过成员失败（HTTP 500）", AppLanguage.EN))
         assertEquals("Couldn't resolve approval (HTTP 400)", UiText.tr("提交审批失败（HTTP 400）", AppLanguage.EN))
@@ -315,5 +329,46 @@ class TeamV3ParityTest {
         assertEquals(JsonPrimitive(true), approvalBody["approved"])
         assertEquals(JsonPrimitive("Canary"), approvalBody["option"])
         assertEquals(JsonPrimitive("Ship it"), approvalBody["note"])
+    }
+
+    @Test
+    fun teamFreezeButtonPolicyOnlyShowsWhenActiveAndNotFrozen() {
+        fun board(phase: String, frozen: Boolean = false) = SyncedRoomBoard(
+            taskId = "task_1",
+            brief = "Ship",
+            phase = phase,
+            wave = 11,
+            frozen = frozen,
+            updatedAt = 1735400000000.0
+        )
+
+        // Null board -> never show Team Freeze button
+        assertFalse(shouldShowTeamFreezeButton(roomRunning = false, board = null))
+        assertFalse(shouldShowTeamFreezeButton(roomRunning = true, board = null))
+
+        // Executing phase -> show whether running is true or false
+        assertTrue(shouldShowTeamFreezeButton(roomRunning = true, board = board("executing")))
+        assertTrue(shouldShowTeamFreezeButton(roomRunning = false, board = board("executing")))
+
+        // Waiting / done / idle -> hidden when not running, shown if roomRunning is true
+        assertFalse(shouldShowTeamFreezeButton(roomRunning = false, board = board("waiting_user")))
+        assertTrue(shouldShowTeamFreezeButton(roomRunning = true, board = board("waiting_user")))
+        assertFalse(shouldShowTeamFreezeButton(roomRunning = false, board = board("done")))
+        assertTrue(shouldShowTeamFreezeButton(roomRunning = true, board = board("done")))
+        assertFalse(shouldShowTeamFreezeButton(roomRunning = false, board = board("idle")))
+        assertTrue(shouldShowTeamFreezeButton(roomRunning = true, board = board("idle")))
+
+        // Frozen board -> always hidden
+        assertFalse(shouldShowTeamFreezeButton(roomRunning = false, board = board("frozen", frozen = true)))
+        assertFalse(shouldShowTeamFreezeButton(roomRunning = true, board = board("frozen", frozen = true)))
+        assertFalse(shouldShowTeamFreezeButton(roomRunning = true, board = board("executing", frozen = true)))
+    }
+
+    @Test
+    fun waitingBannerGenericContinueHiddenWhenConcreteOptionsExist() {
+        assertTrue(shouldShowGenericContinueInWaitingBanner(emptyList()))
+        assertTrue(shouldShowGenericContinueInWaitingBanner(listOf("", "   ")))
+        assertFalse(shouldShowGenericContinueInWaitingBanner(listOf("Merge both", "Keep open")))
+        assertFalse(shouldShowGenericContinueInWaitingBanner(listOf("  ", "Merge both")))
     }
 }

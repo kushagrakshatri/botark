@@ -809,7 +809,10 @@ export function reduceTeamEvent(state: TeamRoomState, event: TeamEvent): TeamRoo
         phase: waitingUser ? 'waiting_user' : waitingInFlight ? 'executing' : state.phase,
         ...(waitingUser
           ? {
-              waitingUserReason: event.decision.flag || 'Needs your input to continue'
+              waitingUserReason: event.decision.flag || 'Needs your input to continue',
+              waitingUserOptions: event.decision.options?.length
+                ? [...event.decision.options]
+                : undefined
             }
           : waitingInFlight
             ? {

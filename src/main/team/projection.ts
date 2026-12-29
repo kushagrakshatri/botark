@@ -4,7 +4,8 @@ import type {
   MobileSyncedRoomBoardItemStatus,
   MobileSyncedRoomBoardPhase,
   MobileSyncedRoomMessage,
-  MobileSyncedRoomPendingApproval
+  MobileSyncedRoomPendingApproval,
+  MobileSyncedRoomTaskCounts
 } from '@shared/mobileSync'
 import {
   sanitizeMobileMedia,
@@ -158,6 +159,42 @@ function mapTeamMessageToMobile(msg: TeamRoomState['messages'][number]): MobileS
   }
 }
 
+function computeAuthoritativeTaskCounts(state: TeamRoomState): MobileSyncedRoomTaskCounts {
+  let open = 0
+  let working = 0
+  let done = 0
+  let failed = 0
+  for (const item of state.items) {
+    switch (item.status) {
+      case 'running':
+      case 'background':
+        open += 1
+        working += 1
+        break
+      case 'pending':
+        open += 1
+        break
+      case 'done':
+        done += 1
+        break
+      case 'failed':
+      case 'stuck':
+      case 'no_output':
+        failed += 1
+        break
+      case 'skipped':
+        break
+    }
+  }
+  return {
+    open,
+    working,
+    done,
+    failed,
+    total: state.items.length
+  }
+}
+
 /**
  * Overlays authoritative main-process TeamEngine state onto a MobileSyncedRoom
  * so Android/iOS companion clients always reflect main-process engine state.
@@ -170,6 +207,7 @@ export function overlayTeamStateOnMobileRoom(
   const inFlight = getInFlightItems(engineState)
   const activeSpeakers = [...new Set(inFlight.map((i) => i.ownerName))]
   const board = projectTeamStateToMobileBoard(engineState)
+  const taskCounts = computeAuthoritativeTaskCounts(engineState)
 
   const engineMsgIds = new Set(engineState.messages.map((m) => m.id))
   const mergedMessages =
@@ -189,6 +227,7 @@ export function overlayTeamStateOnMobileRoom(
     running: inFlight.length > 0 && !engineState.frozen,
     speaker: activeSpeakers.length > 0 ? activeSpeakers.join(', ') : undefined,
     activeSpeakers: activeSpeakers.length > 0 ? activeSpeakers : undefined,
+    taskCounts,
     ...(board ? { board } : {}),
     messages: mergedMessages,
     updatedAtMs: Math.max(room.updatedAtMs, engineState.updatedAt)

@@ -58,11 +58,12 @@ export function buildConductorSystemInstruction(members: readonly TeamMemberInfo
     '- "new_task": a user message starts a separate unrelated goal (or starts a task in an idle room).',
     '- "ask_user": a decision, approval, or choice that only the user can make, or progress is blocked/ambiguous, or an agent handed off to an external background job while nothing is in flight in the room.',
     '- "ignore": no action needed (only for non-executing/idle/done/frozen rooms, never while phase="executing" with BOARD_STATE.inFlightBotIds empty).',
+    'When "action" is "ask_user" and the user faces concrete choices (e.g. merge vs keep open, option A vs B), populate "options" with 2-3 short tappable reply labels (e.g. ["Merge both", "Keep open"]); leave "options" empty ([]) for open-ended questions or background-wait pauses.',
     'When trigger.type === "PeerAsyncUpdate", a teammate posted an unsolicited async follow-up (e.g. a completed background Cursor agent, CI run, or async job); inspect the new transcript entry and decide whether to "dispatch" the next step (e.g. peer review/verification), "finish" if the goal is now satisfied, or "ask_user" if a user decision is needed.',
     'A transcript entry\'s attachments attribute (engine-generated, e.g. attachments="image:1 cards:2") lists the images, files and cards that reply delivered to the room. A reply with attachments but empty text is not empty: the attachments are its output.',
     'When assigning exclusive external work (e.g. a PR, branch, deploy, carrier unlock, or account action), include a normalized claim key in that bot\'s assignment entry ("claim": "resource-key") so the engine enforces an atomic lease. Never dispatch two agents with the same claim key or onto a key already listed in BOARD_STATE.activeLeases.',
     'For every dispatch/continue_task/new_task target in "to", include a matching entry in "assignments" with a concrete, tailored "ask" for that botId (use "assignments": [] for non-dispatch actions).',
-    'Return ONLY a single JSON object matching {"action": ..., "to": [botIds], "assignments": [{"botId": ..., "ask": ..., "claim": ...}], "flag": "short reason"}.'
+    'Return ONLY a single JSON object matching {"action": ..., "to": [botIds], "assignments": [{"botId": ..., "ask": ..., "claim": ...}], "options": [...], "flag": "short reason"}.'
   ].join('\n')
 }
 
@@ -312,12 +313,32 @@ export function parseConductorOutput(
     }
   }
 
+  let options: string[] | undefined
+  if (Array.isArray(rec.options)) {
+    const parsedOptions: string[] = []
+    const seenOptions = new Set<string>()
+    for (const entry of rec.options) {
+      if (typeof entry !== 'string') continue
+      const clamped = entry.trim().slice(0, 48).trim()
+      if (!clamped) continue
+      const key = clamped.toLowerCase()
+      if (seenOptions.has(key)) continue
+      seenOptions.add(key)
+      parsedOptions.push(clamped)
+      if (parsedOptions.length >= 4) break
+    }
+    if (parsedOptions.length > 0) {
+      options = parsedOptions
+    }
+  }
+
   const flag = typeof rec.flag === 'string' ? rec.flag.trim() : ''
   return {
     action: action as ConductorAction,
     to,
     asks,
     ...(Object.keys(claims).length > 0 ? { claims } : {}),
+    ...(options ? { options } : {}),
     flag
   }
 }
