@@ -8,10 +8,13 @@ import type { TeamMemberInfo } from '@shared/teamEngine'
 import { AgyCliConductor, DEFAULT_AGY_BINARY_PATH, extractAgyCliPayload } from './agyCliConductor'
 import {
   buildConductorSystemInstruction,
+  buildConductorUserPrompt,
   DEFAULT_PLATFORM_CAPABILITIES,
   MockConductor,
   parseConductorOutput
 } from './conductor'
+import { CALIBRATION_EVAL_CASES } from '../../../tests/conductor-eval/calibrationCases'
+import { scoreConductorOutput } from '../../../tests/conductor-eval/run'
 import {
   createConductorProvider,
   loadConductorSettings,
@@ -570,15 +573,135 @@ describe('buildConductorSystemInstruction capabilities & parallelism guidance', 
     expect(sys).toContain('- bot_custom (Mystery, platform=unknown-platform)\n')
   })
 
-  it('includes parallel multi-peer split guidance and single-bot atomic-action rule', () => {
+  it('includes SOTA 3-Mode Task-Shape Routing rules and Ambiguous Write Gate', () => {
     const sys = buildConductorSystemInstruction(FULL_ROSTER)
 
-    expect(sys).toContain('Collaboration & Parallelism:')
-    expect(sys).toContain('Parallelize by default')
-    expect(sys).toContain('2-4 available peers in parallel')
-    expect(sys).toContain('Never give two bots identical overlapping tasks')
-    expect(sys).toContain('Give each peer ownership')
-    expect(sys).toContain('Use a single bot ONLY for narrow, atomic, single-owner actions')
-    expect(sys).toContain('Cross-check across waves')
+    expect(sys).toContain('Task-Shape Routing (3 Modes):')
+    expect(sys).toContain('Mode 1 — Single-Owner Execution (1 bot):')
+    expect(sys).toContain('Use exactly 1 bot')
+    expect(sys).toContain('Writes stay single-threaded')
+    expect(sys).toContain('Mode 2 — Builder → Clean-Context Verifier (1 → 1 handoff):')
+    expect(sys).toContain('dispatch 1 complementary peer')
+    expect(sys).toContain('Mode 3 — Orthogonal Read-Only Fan-Out (2–4 bots in parallel):')
+    expect(sys).toContain('Fan out in parallel ONLY when the goal genuinely spans independent, non-overlapping domains')
+    expect(sys).toContain('omit any peer whose domain is not genuinely needed')
+    expect(sys).toContain('Ambiguous Write / Choice Gate:')
+    expect(sys).toContain('NEVER dispatch or fan out — return "ask_user" with 2–3 concrete "options"')
+    expect(sys).not.toContain('Parallelize by default')
+  })
+})
+
+describe('Conductor eval scorer bounds & 12-case calibration suite', () => {
+  it('enforces min_to, max_to, and min_options in scoreConductorOutput', () => {
+    const mode1Case = {
+      accept: ['dispatch' as const],
+      to_inc: ['grok'],
+      min_to: 1,
+      max_to: 1
+    }
+    expect(
+      scoreConductorOutput(mode1Case, {
+        action: 'dispatch',
+        to: ['grok'],
+        asks: { grok: 'Merge PR #8' },
+        flag: 'ok'
+      })
+    ).toEqual({ pass: true, why: 'ok' })
+
+    const overFanned = scoreConductorOutput(mode1Case, {
+      action: 'dispatch',
+      to: ['grok', 'dot'],
+      asks: { grok: 'Merge PR #8', dot: 'Watch' },
+      flag: 'over-fanned'
+    })
+    expect(overFanned.pass).toBe(false)
+    expect(overFanned.why).toContain('max_to=1')
+
+    const mode3Case = {
+      accept: ['new_task' as const, 'dispatch' as const],
+      min_to: 3
+    }
+    const underFanned = scoreConductorOutput(mode3Case, {
+      action: 'new_task',
+      to: ['grok', 'hark'],
+      asks: { grok: 'Repo', hark: 'Personal' },
+      flag: 'too few'
+    })
+    expect(underFanned.pass).toBe(false)
+    expect(underFanned.why).toContain('min_to=3')
+
+    expect(
+      scoreConductorOutput(mode3Case, {
+        action: 'new_task',
+        to: ['grok', 'dot', 'muse'],
+        asks: { grok: 'Repo', dot: 'Critique', muse: 'Web' },
+        flag: 'good'
+      })
+    ).toEqual({ pass: true, why: 'ok' })
+
+    const gateCase = {
+      accept: ['ask_user' as const],
+      to_exact: [],
+      min_options: 2
+    }
+    const missingOpts = scoreConductorOutput(gateCase, {
+      action: 'ask_user',
+      to: [],
+      asks: {},
+      options: ['Merge now'],
+      flag: 'only one option'
+    })
+    expect(missingOpts.pass).toBe(false)
+    expect(missingOpts.why).toContain('min_options=2')
+
+    const noOpts = scoreConductorOutput(gateCase, {
+      action: 'ask_user',
+      to: [],
+      asks: {},
+      flag: 'no options'
+    })
+    expect(noOpts.pass).toBe(false)
+    expect(noOpts.why).toContain('min_options=2')
+
+    expect(
+      scoreConductorOutput(gateCase, {
+        action: 'ask_user',
+        to: [],
+        asks: {},
+        options: ['Merge PR #8 now', 'Split PR #8 first', 'Hold until tomorrow'],
+        flag: 'Pick an option'
+      })
+    ).toEqual({ pass: true, why: 'ok' })
+  })
+
+  it('builds valid states, triggers, and conductor prompts for all 12 CALIBRATION_EVAL_CASES with default capabilities', () => {
+    expect(CALIBRATION_EVAL_CASES).toHaveLength(12)
+
+    const ids = new Set(CALIBRATION_EVAL_CASES.map((c) => c.id))
+    expect(ids.size).toBe(12)
+
+    const now = 1_735_500_000_000
+    for (const c of CALIBRATION_EVAL_CASES) {
+      const { state, triggerEvent } = c.build(now)
+      expect(state.roomId).toBeTruthy()
+      expect(state.members).toHaveLength(4)
+      for (const member of state.members) {
+        expect(member.capabilities).toBeUndefined()
+      }
+      expect(triggerEvent.roomId).toBe(state.roomId)
+
+      const sys = buildConductorSystemInstruction(state.members)
+      expect(sys).toContain(DEFAULT_PLATFORM_CAPABILITIES.grok)
+      expect(sys).toContain(DEFAULT_PLATFORM_CAPABILITIES.dot)
+      expect(sys).toContain(DEFAULT_PLATFORM_CAPABILITIES['meta-muse'])
+      expect(sys).toContain(DEFAULT_PLATFORM_CAPABILITIES.hark)
+
+      const userPrompt = buildConductorUserPrompt({ state, triggerEvent, now })
+      expect(userPrompt).toContain('BOARD_STATE')
+      expect(userPrompt).toContain(triggerEvent.type)
+    }
+
+    const asyncCase = CALIBRATION_EVAL_CASES.find((c) => c.id === 'cal_m2_async_review')
+    expect(asyncCase?.build(now).triggerEvent.type).toBe('PeerAsyncUpdate')
   })
 })
