@@ -47,6 +47,8 @@ export const realHarkTurnDriver: HarkTurnDriver = {
     const watched = await watchHarkConversationSync(accountId, conversationId, {
       ...(opts.responseMessageId ? { responseMessageId: opts.responseMessageId } : {}),
       ...(opts.triggeredByMessageId ? { triggeredByMessageId: opts.triggeredByMessageId } : {}),
+      ...(opts.resumed ? { resumed: true } : {}),
+      ...(opts.turnStartMessageId ? { turnStartMessageId: opts.turnStartMessageId } : {}),
       timeoutMs: opts.timeoutMs,
       signal: opts.signal,
       onUpdate: (msg, syncState, done) => {
@@ -65,6 +67,7 @@ export const realHarkTurnDriver: HarkTurnDriver = {
     return {
       outcome: watched.outcome,
       ...(watched.error ? { error: watched.error } : {}),
+      ...(watched.target ? { followedMessageId: watched.target } : {}),
       ...(watched.reply && watched.outcome === 'completed' ? { final: toUpdate(watched.reply, true) } : {})
     }
   }

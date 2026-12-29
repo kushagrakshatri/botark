@@ -21,6 +21,11 @@ export interface HarkWatchResult {
   outcome: 'completed' | 'cancelled' | 'failed' | 'timed-out'
   error?: string
   final?: HarkTurnUpdate
+  /**
+   * Raw Hark id of the message the watch was following when it ended. Hark answers with a bubble and
+   * then a continuation job, and the watch moves its target along that chain; a re-watch resumes here.
+   */
+  followedMessageId?: string
 }
 
 /** Main-process Hark primitives (real one in harkDriver.ts; fakes in tests). */
@@ -39,6 +44,10 @@ export interface HarkTurnDriver {
       responseMessageId?: string
       /** Set when Hark redirected the send into a running job: follow replies triggered by this user message. */
       triggeredByMessageId?: string
+      /** Re-watch after an earlier watch ended without the turn closing; responseMessageId is where that watch left off. */
+      resumed?: boolean
+      /** The send's own response id, so a resumed watch never takes a reply from an older turn. */
+      turnStartMessageId?: string
       timeoutMs: number
       signal: AbortSignal
       onUpdate: (u: HarkTurnUpdate) => void
@@ -302,14 +311,21 @@ export class MainHarkTeamExecutor {
         // messages triggered by our user message; our responseMessageId never appears (live r65).
         const trigger = sent.redirected && sent.userMessageId ? sent.userMessageId : undefined
         traceHark({ ev: 'attempt_sent', attemptId: cmd.attemptId, sessionId, responseMessageId: sent.responseMessageId ?? null, redirected: Boolean(sent.redirected), trigger: trigger ?? null })
+        // Where the last watch left off. Hark answers with a send_bubble and then a continuation job;
+        // the watch follows that chain, so a re-watch after a timeout must resume on it, not on the
+        // (long settled) original response id (Dec 28: re-watches saw nothing, turn failed "No reply").
+        let followed: string | undefined
         while (!coord.isClosed && !signal.aborted) {
+          const watchTarget = followed ?? sent.responseMessageId
           const res = await this.driver.watch(cmd.member.accountId, sessionId, {
-            ...(trigger ? { triggeredByMessageId: trigger } : sent.responseMessageId ? { responseMessageId: sent.responseMessageId } : {}),
+            ...(trigger ? { triggeredByMessageId: trigger } : watchTarget ? { responseMessageId: watchTarget } : {}),
+            ...(!trigger && followed ? { resumed: true, ...(sent.responseMessageId ? { turnStartMessageId: sent.responseMessageId } : {}) } : {}),
             timeoutMs: this.opts.watchTimeoutMs ?? 90_000,
             signal,
             onUpdate: applyUpdate
           })
-          traceHark({ ev: 'attempt_watch_result', attemptId: cmd.attemptId, outcome: res.outcome, final: res.final?.messageId ?? null, closed: coord.isClosed })
+          if (!trigger) followed = res.followedMessageId ?? followed ?? sent.responseMessageId
+          traceHark({ ev: 'attempt_watch_result', attemptId: cmd.attemptId, outcome: res.outcome, final: res.final?.messageId ?? null, followed: res.followedMessageId ?? null, closed: coord.isClosed })
           if (coord.isClosed || signal.aborted) break
           if (res.outcome === 'failed' || res.outcome === 'cancelled') {
             coord.observe({ kind: 'platform_error', code: `hark_${res.outcome}`, message: res.error ?? res.outcome, retryable: true })

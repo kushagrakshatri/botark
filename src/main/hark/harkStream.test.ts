@@ -123,7 +123,7 @@ it('returns timeout without taking another send’s completed reply', async () =
   const onUpdate = vi.fn()
   await expect(watchHarkConversationSync('account', 'project', {
     responseMessageId: 'missing', timeoutMs: 30, onUpdate
-  })).resolves.toEqual({ reply: null, outcome: 'timed-out' })
+  })).resolves.toEqual({ reply: null, outcome: 'timed-out', target: 'missing' })
   expect(onUpdate).not.toHaveBeenCalled()
   expect(sessionFetch).toHaveBeenCalledOnce()
 })
@@ -360,7 +360,7 @@ it('does not promote an older reply or a running turn progress line when respons
     afterMessageIds: new Set(['old']),
     timeoutMs: 30,
     onUpdate
-  })).resolves.toEqual({ reply: null, outcome: 'timed-out' })
+  })).resolves.toEqual({ reply: null, outcome: 'timed-out', target: 'target' })
   expect(onUpdate.mock.calls.filter((call) => call[2])).toHaveLength(0)
 })
 

@@ -2031,6 +2031,15 @@ export async function watchHarkConversationSync(
      * response id (a send Hark redirected into an already running job answers with send bubbles).
      */
     triggeredByMessageId?: string
+    /**
+     * Re-watch of a turn after an earlier watch timed out: `responseMessageId` is the message that
+     * watch was following (the continuation chain), not necessarily the send's response. A fresh
+     * snapshot drops jobStatus from settled messages, so this target reading empty and not running
+     * means it settled with nothing of its own.
+     */
+    resumed?: boolean
+    /** The send's own response message: replies are never taken from messages before it. */
+    turnStartMessageId?: string
     afterMessageIds?: Set<string>
     timeoutMs?: number
     idleTimeoutMs?: number
@@ -2042,7 +2051,7 @@ export async function watchHarkConversationSync(
     signal?: AbortSignal
     onUpdate?: (msg: HarkChatMessage, state: HarkConversationSyncState, done: boolean) => void
   } = {}
-): Promise<{ outcome: HarkReplyOutcome; reply: HarkChatMessage | null; error?: string }> {
+): Promise<{ outcome: HarkReplyOutcome; reply: HarkChatMessage | null; error?: string; target?: string }> {
   const managerId = randomUUID()
   const timeout = new AbortController()
   const timer = setTimeout(() => timeout.abort(), opts.timeoutMs ?? 90_000)
@@ -2081,6 +2090,13 @@ export async function watchHarkConversationSync(
   }
   const ASSISTANT_ROLES = new Set(['assistant', 'bot', 'hark'])
   const isAssistantRole = (m: HarkChatMessage): boolean => ASSISTANT_ROLES.has(String(m.role).toLowerCase())
+  /** False for messages before the send's own response (older turns), when that response is known. */
+  const inTurn = (id: string): boolean => {
+    if (!opts.turnStartMessageId) return true
+    const floorIdx = syncState.order.indexOf(opts.turnStartMessageId)
+    return floorIdx < 0 || syncState.order.indexOf(id) >= floorIdx
+  }
+  const resumeTargetId = opts.resumed ? opts.responseMessageId : undefined
   const currentTurnMessages = (): HarkChatMessage[] => {
     const claimed = activeHarkWatches.claimedByOthers(accountId, watchToken)
     let startIdx = syncState.order.length
@@ -2297,8 +2313,12 @@ export async function watchHarkConversationSync(
       return undefined
     }
     for (let guard = 0; guard < 8; guard++) {
-      if (!candidate || !hasPayloadOrActivity(candidate) || !/^(assistant|bot|hark)$/i.test(candidate.role)) break
-      let outcome = harkReplyOutcome(candidate)
+      if (!candidate || !/^(assistant|bot|hark)$/i.test(candidate.role)) break
+      // Resumed watch: the followed target reads empty and not running in a fresh snapshot (settled
+      // jobs lose jobStatus there), so it is a settled placeholder; move on to the turn's reply.
+      const resumedSettledBlank = candidate.id === resumeTargetId && !hasPayloadOrActivity(candidate) && !isHarkMessageRunning(candidate)
+      if (!resumedSettledBlank && !hasPayloadOrActivity(candidate)) break
+      let outcome = resumedSettledBlank ? 'completed' as const : harkReplyOutcome(candidate)
       // A tool-only message with no jobStatus and nothing running is a tool turn that may be
       // over; route it through the tool-turn completion gate instead of stalling on it.
       if (!outcome && candidate.toolCalls?.length && !candidate.error && !isHarkMessageRunning(candidate)) {
@@ -2315,7 +2335,7 @@ export async function watchHarkConversationSync(
         const claimed = activeHarkWatches.claimedByOthers(accountId, watchToken)
         const nextId = syncState.order.findLast((id) => {
           const message = syncState.messages.get(id)
-          return !afterIds.has(id) && !claimed.has(id) && hasPayloadOrActivity(message) &&
+          return !afterIds.has(id) && !claimed.has(id) && inTurn(id) && hasPayloadOrActivity(message) &&
             /^(assistant|bot|hark)$/i.test(message.role)
         })
         if (nextId) {
@@ -2515,7 +2535,7 @@ export async function watchHarkConversationSync(
     activeHarkWatches.remove(accountId, watchToken)
   }
 
-  return { ...result, outcome: result.outcome ?? (timeout.signal.aborted ? 'timed-out' : 'cancelled') }
+  return { ...result, outcome: result.outcome ?? (timeout.signal.aborted ? 'timed-out' : 'cancelled'), ...(targetId !== undefined ? { target: targetId } : {}) }
 }
 
 export function conversationIdFromPayload(payload: unknown, allowMain = true): string | undefined {
