@@ -86,7 +86,7 @@ import { RoomAvatarCluster } from './RoomAvatarCluster'
 import { BranchSourceBadge, RoomBranchBanner, SendConclusionDialog } from './RoomBranchControls'
 import { canBranchRoom } from './roomBranch'
 import { RoomGoalStrip } from './RoomGoalStrip'
-import { formatCollabRoomWorkingActivity } from './teamEngineView'
+import { effectiveRoomActiveSpeakers, formatCollabRoomWorkingActivity } from './teamEngineView'
 import { exportRoomMarkdownFile, NEW_ROOM_ID } from './roomExport'
 import {
   addRoom,
@@ -870,8 +870,11 @@ export function RoomView({ id }: { id: string }) {
   const t = useT()
   const locale = useLocale()
   const room = useRooms((s) => s.rooms.find((r) => r.id === id))
-  const speaker = useRooms((s) => s.speakers[id])
-  const activeSpeakers = useRooms((s) => s.activeSpeakers[id])
+  const rawSpeaker = useRooms((s) => s.speakers[id])
+  const rawActiveSpeakers = useRooms((s) => s.activeSpeakers[id])
+  const { speaker, activeSpeakers } = room
+    ? effectiveRoomActiveSpeakers(room, rawSpeaker, rawActiveSpeakers)
+    : { speaker: rawSpeaker, activeSpeakers: rawActiveSpeakers }
   const liveReply = useRooms((s) => s.liveReplies[id])
   const progress = useRooms((s) => s.turnProgress[id])
   const error = useRooms((s) => s.errors[id])

@@ -327,7 +327,10 @@ export async function createStdioMcpFixtures(dir: string): Promise<StdioMcpFixtu
 
   await writeFile(
     hangScript,
-    `setInterval(() => {}, 1000);\n`,
+    [
+      `setInterval(() => {}, 1000);`,
+      `setTimeout(() => process.exit(0), 120_000);`
+    ].join('\n') + '\n',
     'utf8'
   )
 

@@ -109,6 +109,53 @@ function getIsDarkSnapshot(): boolean {
   return typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark'
 }
 
+const visibilityListeners = new Set<() => void>()
+let visibilityBound = false
+
+function handleDocumentVisibilityChange(): void {
+  for (const listener of visibilityListeners) listener()
+}
+
+function subscribeDocumentVisibility(onStoreChange: () => void): () => void {
+  if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+    return () => undefined
+  }
+  visibilityListeners.add(onStoreChange)
+  if (!visibilityBound) {
+    visibilityBound = true
+    document.addEventListener('visibilitychange', handleDocumentVisibilityChange)
+  }
+  return () => {
+    visibilityListeners.delete(onStoreChange)
+    if (visibilityListeners.size === 0 && visibilityBound) {
+      visibilityBound = false
+      document.removeEventListener('visibilitychange', handleDocumentVisibilityChange)
+    }
+  }
+}
+
+function getIsDocumentHiddenSnapshot(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden'
+}
+
+/**
+ * Only run continuous 3D motion loops when the window is visible and the avatar
+ * represents an actively working/explicitly animated state. Resting idle avatars
+ * settle once and stop scheduling rAF (still waking on demand for hover gaze/poke).
+ */
+export function shouldPlayGrokMotion(opts: {
+  status?: ConnectionStatus
+  isWorking?: boolean
+  grokState?: string
+  isPaused?: boolean
+  isDocumentHidden?: boolean
+}): boolean {
+  if (opts.isPaused || opts.isDocumentHidden || opts.status === 'offline') return false
+  if (opts.isWorking || opts.status === 'busy') return true
+  if (opts.grokState && opts.grokState !== 'idle' && opts.grokState !== 'sleeping') return true
+  return false
+}
+
 export interface GrokBotMarkProps {
   seed: string
   shape?: string | null
@@ -169,7 +216,19 @@ export const GrokBotMark = memo(function GrokBotMark({
     return 'idle'
   }, [grokState, isWorking, status])
 
-  const playing = !isPaused && status !== 'offline'
+  const isDocumentHidden = useSyncExternalStore(
+    subscribeDocumentVisibility,
+    getIsDocumentHiddenSnapshot,
+    () => false
+  )
+
+  const playing = shouldPlayGrokMotion({
+    status,
+    isWorking,
+    grokState,
+    isPaused,
+    isDocumentHidden
+  })
 
   // Instantiate the official Grok Bot Motion Engine once per component instance
   if (!engineRef.current) {
@@ -181,7 +240,7 @@ export const GrokBotMark = memo(function GrokBotMark({
       state,
       size: sizePx,
       fill: DEFAULT_FILL,
-      maxFrameRate: 60,
+      maxFrameRate: 30,
       isPlaying: playing,
       isEmphasized,
       isFollowingPointer: followPointer,
@@ -207,7 +266,7 @@ export const GrokBotMark = memo(function GrokBotMark({
       state,
       size: sizePx,
       fill: DEFAULT_FILL,
-      maxFrameRate: 60,
+      maxFrameRate: 30,
       isPlaying: playing,
       isEmphasized,
       isFollowingPointer: followPointer

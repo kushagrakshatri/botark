@@ -57,7 +57,7 @@ import {
   toTeamMemberInfo
 } from './teamEngineView'
 import { activeRoomAccounts as activeAccounts, roomTurnLockKey as turnLockKey } from './roomLocks'
-import type { TeamRoomState } from '@shared/teamEngine'
+import type { TeamEngineBridge, TeamRoomState } from '@shared/teamEngine'
 import {
   buildBranchConclusionMessage,
   canBranchRoom,
@@ -242,13 +242,41 @@ registerLocalRoomsProvider(() => useRooms.getState().rooms)
 const isConnectedStatus = (status?: ConnectionStatus) =>
   status === 'online' || status === 'attention' || status === 'busy'
 
+const syncedRosterByBridge = new WeakMap<TeamEngineBridge, Map<string, string>>()
+
+function rosterSigMapForBridge(bridge: TeamEngineBridge): Map<string, string> {
+  let map = syncedRosterByBridge.get(bridge)
+  if (!map) {
+    map = new Map()
+    syncedRosterByBridge.set(bridge, map)
+  }
+  return map
+}
+
+function clearSyncedTeamRosterForRoom(roomId: string): void {
+  const bridge = getTeamBridge()
+  if (bridge) syncedRosterByBridge.get(bridge)?.delete(roomId)
+}
+
+function teamRosterSignature(members: ReturnType<typeof toTeamMemberInfo>, brief: string | undefined): string {
+  return JSON.stringify([members, brief ?? ''])
+}
+
 function syncTeamRoomRosterIfNeeded(room: CollabRoom | undefined): void {
   if (!room || room.mode !== 'team' || room.coordinatorId) return
   const bridge = getTeamBridge()
   if (!bridge) return
+  const members = toTeamMemberInfo(room.members)
+  const brief = room.brief || undefined
+  const sig = teamRosterSignature(members, brief)
+  const map = rosterSigMapForBridge(bridge)
+  if (map.get(room.id) === sig) return
+  map.set(room.id, sig)
   void bridge
-    .syncRoster(room.id, toTeamMemberInfo(room.members), room.brief || undefined)
-    .catch(() => undefined)
+    .syncRoster(room.id, members, brief)
+    .catch(() => {
+      if (map.get(room.id) === sig) map.delete(room.id)
+    })
 }
 
 function findBotForMember(member: RoomMember, bots: Bot[], occupiedIds: ReadonlySet<string>): Bot | undefined {
@@ -858,10 +886,30 @@ function removeRoomActiveSpeakerPatch(
 
 const lastAppliedTeamSeq = new Map<string, number>()
 
+function sameStringList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+function canonicalAvailabilitySignature(
+  keys: readonly string[],
+  diag: Readonly<Record<string, readonly string[]>>
+): string {
+  const sortedKeys = [...keys].sort()
+  const sortedDiag = Object.keys(diag)
+    .sort()
+    .map((k) => [k, [...(diag[k] ?? [])].sort()])
+  return JSON.stringify([sortedKeys, sortedDiag])
+}
+
 export function applyTeamEngineState(engineState: TeamRoomState): void {
   const prevSeq = lastAppliedTeamSeq.get(engineState.roomId) ?? -1
-  if (engineState.seq > 0 && engineState.seq < prevSeq) {
-    // Never overwrite a newer pushed engine state with an older IPC response
+  if (engineState.seq > 0 && engineState.seq <= prevSeq) {
+    // Never overwrite a newer pushed engine state with an older/duplicate IPC response
     return
   }
   if (engineState.seq > 0) {
@@ -872,20 +920,34 @@ export function applyTeamEngineState(engineState: TeamRoomState): void {
   }
   registerKnownTeamSessions(engineState)
   const speakers = activeSpeakersFromTeamState(engineState)
-  useRooms.setState((s) => ({
-    rooms: s.rooms.map((r) =>
-      r.id === engineState.roomId
-        ? withRoomUnread(r, advanceRoomMemory(applyTeamEngineStateToCollabRoom(r, engineState)))
-        : r
-    ),
-    activeSpeakers: { ...s.activeSpeakers, [engineState.roomId]: speakers.length ? speakers : undefined },
-    speakers: { ...s.speakers, [engineState.roomId]: speakers.length ? speakers.join(', ') : undefined },
-    ...(engineState.frozen ? { liveReplies: { ...s.liveReplies, [engineState.roomId]: undefined } } : {})
-  }))
+  const nextActiveSpeakers = speakers.length ? speakers : undefined
+  const nextSpeaker = speakers.length ? speakers.join(', ') : undefined
+  useRooms.setState((s) => {
+    let roomChanged = false
+    const nextRooms = s.rooms.map((r) => {
+      if (r.id !== engineState.roomId) return r
+      roomChanged = true
+      return withRoomUnread(r, advanceRoomMemory(applyTeamEngineStateToCollabRoom(r, engineState)))
+    })
+    const activeChanged = !sameStringList(s.activeSpeakers[engineState.roomId], nextActiveSpeakers)
+    const speakerChanged = s.speakers[engineState.roomId] !== nextSpeaker
+    const liveReplyChanged = Boolean(engineState.frozen && s.liveReplies[engineState.roomId] !== undefined)
+    if (!roomChanged && !activeChanged && !speakerChanged && !liveReplyChanged) {
+      return s
+    }
+    return {
+      ...(roomChanged ? { rooms: nextRooms } : {}),
+      ...(activeChanged ? { activeSpeakers: { ...s.activeSpeakers, [engineState.roomId]: nextActiveSpeakers } } : {}),
+      ...(speakerChanged ? { speakers: { ...s.speakers, [engineState.roomId]: nextSpeaker } } : {}),
+      ...(liveReplyChanged ? { liveReplies: { ...s.liveReplies, [engineState.roomId]: undefined } } : {})
+    }
+  })
 }
 
 export function resetTeamEngineViewSeqForTests(): void {
   lastAppliedTeamSeq.clear()
+  const bridge = getTeamBridge()
+  if (bridge) syncedRosterByBridge.delete(bridge)
 }
 
 /**
@@ -897,9 +959,16 @@ export function resetTeamEngineViewSeqForTests(): void {
 export function startTeamEngineBridge(): () => void {
   const bridge = getTeamBridge()
   if (!bridge) return () => undefined
+  syncedRosterByBridge.delete(bridge)
 
+  let lastAvailabilitySig: string | undefined
   const pushAvailability = () => {
-    bridge.updateAvailability?.(collectUnavailableMemberKeys(), collectUnavailableMemberDiag())
+    const keys = collectUnavailableMemberKeys()
+    const diag = collectUnavailableMemberDiag()
+    const sig = canonicalAvailabilitySignature(keys, diag)
+    if (sig === lastAvailabilitySig) return
+    lastAvailabilitySig = sig
+    bridge.updateAvailability?.(keys, diag)
   }
 
   const unsubs: Array<() => void> = []
@@ -969,7 +1038,18 @@ export function startTeamEngineBridge(): () => void {
 async function ensureTeamRosterSynced(room: CollabRoom): Promise<boolean> {
   const bridge = getTeamBridge()
   if (!bridge) return false
-  await bridge.syncRoster(room.id, toTeamMemberInfo(room.members), room.brief || undefined)
+  const members = toTeamMemberInfo(room.members)
+  const brief = room.brief || undefined
+  const sig = teamRosterSignature(members, brief)
+  const map = rosterSigMapForBridge(bridge)
+  if (map.get(room.id) === sig) return true
+  map.set(room.id, sig)
+  try {
+    await bridge.syncRoster(room.id, members, brief)
+  } catch (err) {
+    if (map.get(room.id) === sig) map.delete(room.id)
+    throw err
+  }
   return true
 }
 
@@ -1197,6 +1277,7 @@ export function clearRoomTranscript(id: string) {
   }
   setError(id, undefined)
   lastAppliedTeamSeq.delete(id)
+  clearSyncedTeamRosterForRoom(id)
   clearKnownTeamSessionsForRoom(id)
   update(id, (r) => ({
     ...r,
@@ -1245,6 +1326,7 @@ export function deleteRoom(id: string) {
   for (const room of matchingRooms) {
     if (room.mode === 'team' && !room.coordinatorId) {
       lastAppliedTeamSeq.delete(room.id)
+      clearSyncedTeamRosterForRoom(room.id)
       clearKnownTeamSessionsForRoom(room.id)
       if (bridge) {
         void bridge.sendIntent({ type: 'delete_room', roomId: room.id }).catch(() => undefined)

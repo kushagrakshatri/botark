@@ -68,8 +68,82 @@ const LIST_TOOLS_TIMEOUT_MS = process.env['VITEST'] ? 4_000 : 15_000
 const STDERR_RING_LIMIT = 4096
 const GLOBAL_LAUNCH_DIRECTORY = homedir()
 const HTTP_SESSION_CLOSE_TIMEOUT_MS = 1_500
+const STDIO_CLOSE_GRACE_MS = 200
+const STDIO_SIGTERM_GRACE_MS = 200
+const STDIO_SIGKILL_WAIT_MS = 150
+const STDIO_POLL_INTERVAL_MS = 25
 
 type ClientTransport = StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport
+
+const trackedStdioPids = new WeakMap<StdioClientTransport, number>()
+
+function createTrackedStdioTransport(
+  params: ConstructorParameters<typeof StdioClientTransport>[0]
+): StdioClientTransport {
+  const transport = new StdioClientTransport(params)
+  const originalStart = transport.start.bind(transport)
+  transport.start = async () => {
+    const startPromise = originalStart()
+    if (typeof transport.pid === 'number' && transport.pid > 0) {
+      trackedStdioPids.set(transport, transport.pid)
+    }
+    try {
+      await startPromise
+    } finally {
+      if (typeof transport.pid === 'number' && transport.pid > 0) {
+        trackedStdioPids.set(transport, transport.pid)
+      }
+    }
+  }
+  return transport
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    // EPERM means the process still exists; ESRCH means it has exited.
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
+function sendSignalSafe(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(pid, signal)
+  } catch {
+    // Ignore ESRCH (already exited) and EPERM.
+  }
+}
+
+async function waitUntilProcessExits(pid: number, maxWaitMs: number): Promise<boolean> {
+  if (!isProcessAlive(pid)) return true
+  const deadline = Date.now() + maxWaitMs
+  while (Date.now() < deadline) {
+    const remaining = Math.min(STDIO_POLL_INTERVAL_MS, Math.max(1, deadline - Date.now()))
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, remaining)
+      timer.unref?.()
+    })
+    if (!isProcessAlive(pid)) return true
+  }
+  return !isProcessAlive(pid)
+}
+
+async function raceWithUnrefTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs)
+        timer.unref?.()
+      })
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
 
 interface WorkspaceEndpoint {
   server: HttpServer
@@ -92,6 +166,7 @@ interface External {
   lastError?: string
   generation: number
   closing?: Promise<void>
+  inFlightCleanup?: Promise<void>
 }
 
 interface Binding {
@@ -815,24 +890,48 @@ function formatMcpError(err: unknown, stderrText?: string): string {
 }
 
 async function safeCloseClient(client: Client | undefined, transport?: ClientTransport): Promise<void> {
-  if (!client) return
+  const stdioPid =
+    transport instanceof StdioClientTransport
+      ? (transport.pid ?? trackedStdioPids.get(transport) ?? null)
+      : null
+
+  if (!client && !transport) return
   if (transport instanceof StreamableHTTPClientTransport && transport.sessionId) {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      await Promise.race([
-        transport.terminateSession(),
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, HTTP_SESSION_CLOSE_TIMEOUT_MS) })
-      ])
-    } catch {
-      // Closing the transport below also aborts a stalled DELETE.
-    } finally {
-      clearTimeout(timer)
+    await raceWithUnrefTimeout(transport.terminateSession(), HTTP_SESSION_CLOSE_TIMEOUT_MS)
+  }
+
+  const closeStartedAt = Date.now()
+  const closePromises: Promise<unknown>[] = []
+  if (client) {
+    closePromises.push(client.close().catch(() => undefined))
+  }
+  if (transport instanceof StdioClientTransport && transport.pid !== null) {
+    closePromises.push(transport.close().catch(() => undefined))
+  } else if (!client && transport) {
+    closePromises.push(transport.close().catch(() => undefined))
+  }
+
+  if (closePromises.length > 0) {
+    if (transport instanceof StdioClientTransport) {
+      // Bound graceful stdin-EOF close because the SDK waits 2s + 2s on hanging children.
+      await raceWithUnrefTimeout(Promise.all(closePromises), STDIO_CLOSE_GRACE_MS)
+    } else {
+      await Promise.all(closePromises)
     }
   }
-  try {
-    await client.close()
-  } catch {
-    /* preserve primary error */
+
+  if (stdioPid !== null && isProcessAlive(stdioPid)) {
+    const remainingEofGrace = Math.max(0, STDIO_CLOSE_GRACE_MS - (Date.now() - closeStartedAt))
+    const exitedAfterEof =
+      remainingEofGrace > 0 ? await waitUntilProcessExits(stdioPid, remainingEofGrace) : false
+    if (!exitedAfterEof && isProcessAlive(stdioPid)) {
+      sendSignalSafe(stdioPid, 'SIGTERM')
+      const exitedAfterTerm = await waitUntilProcessExits(stdioPid, STDIO_SIGTERM_GRACE_MS)
+      if (!exitedAfterTerm && isProcessAlive(stdioPid)) {
+        sendSignalSafe(stdioPid, 'SIGKILL')
+        await waitUntilProcessExits(stdioPid, STDIO_SIGKILL_WAIT_MS)
+      }
+    }
   }
 }
 
@@ -932,9 +1031,16 @@ async function startExternal(
     assertStarting()
     if (decision === 'always') rememberToolApprovals([startKey])
 
+    let resolveInFlightCleanup!: () => void
+    const inFlightCleanup = new Promise<void>((resolve) => {
+      resolveInFlightCleanup = resolve
+    })
+    ext.inFlightCleanup = inFlightCleanup
+
     const timeoutTimer = setTimeout(() => {
       ac.abort(new Error(`MCP 连接超时（${CONNECT_TIMEOUT_MS / 1000}s）`))
     }, CONNECT_TIMEOUT_MS)
+    timeoutTimer.unref?.()
 
     const stderrRing = new StderrRingBuffer()
     let client = new Client({ name: 'BotArk', version: '1' })
@@ -959,7 +1065,7 @@ async function startExternal(
     try {
       if (ext.config.command) {
         usedTransport = 'stdio'
-        transport = new StdioClientTransport({
+        transport = createTrackedStdioTransport({
           command: ext.config.command,
           args: ext.config.args,
           cwd,
@@ -1061,6 +1167,10 @@ async function startExternal(
       throw new Error(formatted)
     } finally {
       clearTimeout(timeoutTimer)
+      if (ext.inFlightCleanup === inFlightCleanup) {
+        ext.inFlightCleanup = undefined
+      }
+      resolveInFlightCleanup()
     }
   } finally {
     if (inFlightConnects.get(ext) === ac) {
@@ -1079,7 +1189,7 @@ async function stopExternal(ext: External): Promise<void> {
   ext.transport = undefined
   ext.tools = []
   ext.resolvedTransport = undefined
-  if (!client) return ext.closing ?? ext.replacement
+  if (!client) return ext.closing ?? ext.inFlightCleanup ?? ext.replacement
   const closing = safeCloseClient(client, transport)
   ext.closing = closing
   try {

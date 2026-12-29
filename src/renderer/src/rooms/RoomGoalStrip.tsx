@@ -15,6 +15,7 @@ import {
 } from '@/workspace/roomTasks'
 import type { CollabRoom, RoomBoardItem, RoomBoardPhase, RoomMember } from './model'
 import { focusRoomMessage } from './roomFocus'
+import { effectiveRoomActiveSpeakers } from './teamEngineView'
 import {
   continueRoomGoal,
   freezeRoom,
@@ -324,7 +325,8 @@ function teamStatusChip(item: RoomBoardItem): { label: string; className: string
 
 function TeamBoardStrip({ room }: { room: CollabRoom }) {
   useDesktopLocale()
-  const activeSpeakers = useRooms((s) => s.activeSpeakers[room.id])
+  const rawActiveSpeakers = useRooms((s) => s.activeSpeakers[room.id])
+  const { activeSpeakers } = effectiveRoomActiveSpeakers(room, undefined, rawActiveSpeakers)
   const board = room.board
   const [toggle, setToggle] = useState<{ roomId: string; collapsed: boolean } | null>(null)
   const collapsed =

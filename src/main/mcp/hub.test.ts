@@ -947,4 +947,122 @@ describe('workspace MCP hub', () => {
     await request('cache-room', { op: 'start', server: 'cached' })
     expect(mocks.confirm).toHaveBeenCalledTimes(2)
   })
+
+  it('terminates a hanging stdio child process on connect timeout (ignoring stdin EOF and SIGTERM)', async () => {
+    const pidFile = join(tempBase, 'hang-stdio.pid')
+    const hangScriptPath = join(tempBase, 'hang-stdio.cjs')
+    // Ignore stdin EOF AND trap SIGTERM so SIGKILL escalation is exercised too.
+    await writeFile(
+      hangScriptPath,
+      [
+        `const fs = require('node:fs');`,
+        `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8');`,
+        `process.stdin.resume();`,
+        `process.on('SIGTERM', () => {});`,
+        `setInterval(() => {}, 1000);`,
+        `setTimeout(() => process.exit(0), 30_000);`
+      ].join('\n'),
+      'utf8'
+    )
+
+    await expect(
+      request('room', {
+        op: 'upsert',
+        autoStart: true,
+        server: {
+          name: 'hanging-stdio',
+          transport: 'stdio',
+          command: process.execPath,
+          args: [hangScriptPath]
+        }
+      })
+    ).rejects.toThrow(/超时|timeout/i)
+
+    const pid = Number((await readFile(pidFile, 'utf8')).trim())
+    expect(Number.isInteger(pid) && pid > 0).toBe(true)
+
+    // Assert the child PID is dead (ESRCH) within 1 second after connect timeout rejects.
+    const deadline = Date.now() + 1_000
+    let exitedErr: NodeJS.ErrnoException | null = null
+    while (Date.now() < deadline) {
+      try {
+        process.kill(pid, 0)
+      } catch (err) {
+        exitedErr = err as NodeJS.ErrnoException
+        break
+      }
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    // Safety cleanup if the assertion is about to fail so the test never leaks its own PID.
+    if (!exitedErr) {
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch {
+        /* ignore */
+      }
+    }
+    expect(exitedErr?.code).toBe('ESRCH')
+  }, 15_000)
+
+  it('terminates a hanging stdio child process when stopped mid-connect', async () => {
+    const pidFile = join(tempBase, 'hang-stop.pid')
+    const hangScriptPath = join(tempBase, 'hang-stop.cjs')
+    await writeFile(
+      hangScriptPath,
+      [
+        `const fs = require('node:fs');`,
+        `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8');`,
+        `process.stdin.resume();`,
+        `setInterval(() => {}, 1000);`,
+        `setTimeout(() => process.exit(0), 30_000);`
+      ].join('\n'),
+      'utf8'
+    )
+
+    const startPromise = request('room', {
+      op: 'upsert',
+      autoStart: true,
+      server: {
+        name: 'hanging-mid-stop',
+        transport: 'stdio',
+        command: process.execPath,
+        args: [hangScriptPath]
+      }
+    }).catch(() => undefined)
+
+    // Wait until the child has started and written its PID file.
+    let pid = 0
+    const spawnDeadline = Date.now() + 3_000
+    while (Date.now() < spawnDeadline) {
+      try {
+        const parsed = Number((await readFile(pidFile, 'utf8')).trim())
+        if (Number.isInteger(parsed) && parsed > 0) {
+          pid = parsed
+          break
+        }
+      } catch {
+        /* not written yet */
+      }
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    expect(pid).toBeGreaterThan(0)
+
+    await stopWorkspaces()
+    await startPromise
+
+    let exitedErr: NodeJS.ErrnoException | null = null
+    try {
+      process.kill(pid, 0)
+    } catch (err) {
+      exitedErr = err as NodeJS.ErrnoException
+    }
+    if (!exitedErr) {
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch {
+        /* ignore */
+      }
+    }
+    expect(exitedErr?.code).toBe('ESRCH')
+  }, 15_000)
 })

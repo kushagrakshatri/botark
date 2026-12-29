@@ -29,6 +29,7 @@ import { collectOnlineBotIds, memberLiveStatusText } from './RoomGoalStrip'
 import { RoomAvatarEditorDialog } from './RoomAvatarEditorDialog'
 import { RoomMemorySection } from './RoomMemorySection'
 import { exportRoomMarkdownFile } from './roomExport'
+import { effectiveRoomActiveSpeakers } from './teamEngineView'
 export { exportRoomMarkdownFile }
 import {
   clearRoomTranscript,
@@ -55,8 +56,9 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
   const bots = useBotStore((s) => s.bots)
   const accounts = useBotStore((s) => s.accounts)
   const selectBot = useBotStore((s) => s.selectBot)
-  const speaker = useRooms((s) => s.speakers[room.id])
-  const activeSpeakers = useRooms((s) => s.activeSpeakers[room.id])
+  const rawSpeaker = useRooms((s) => s.speakers[room.id])
+  const rawActiveSpeakers = useRooms((s) => s.activeSpeakers[room.id])
+  const { speaker, activeSpeakers } = effectiveRoomActiveSpeakers(room, rawSpeaker, rawActiveSpeakers)
   const audience = useRooms((s) => s.externalAudiences[room.id])
   const slackDestination = roomSlackDestination(room)
   const allRooms = useRooms((s) => s.rooms)

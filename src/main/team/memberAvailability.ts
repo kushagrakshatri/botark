@@ -15,12 +15,19 @@ export class LiveMemberAvailability {
   private readonly keys = new Set<string>()
   private live = false
 
-  update(rawKeys: readonly unknown[]): void {
-    this.keys.clear()
+  update(rawKeys: readonly unknown[]): boolean {
+    const next = new Set<string>()
     for (const key of rawKeys.slice(0, 256)) {
-      if (typeof key === 'string' && key.trim()) this.keys.add(key.trim())
+      if (typeof key === 'string' && key.trim()) next.add(key.trim())
     }
+    const changed =
+      !this.live ||
+      next.size !== this.keys.size ||
+      [...next].some((key) => !this.keys.has(key))
+    this.keys.clear()
+    for (const key of next) this.keys.add(key)
     this.live = true
+    return changed
   }
 
   /** The renderer is gone (reload/crash/dispose): no live view until it pushes again. */

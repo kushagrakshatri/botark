@@ -350,6 +350,12 @@
   }
 }
 
+:root[data-window-hidden='true'] *,
+:root[data-window-hidden='true'] *::before,
+:root[data-window-hidden='true'] *::after {
+  animation-play-state: paused !important;
+}
+
 /* Dark theme: same token names, re-pointed. `dark:` variant follows data-theme. */
 @custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
 

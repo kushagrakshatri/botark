@@ -324,8 +324,24 @@ export function applyTeamEngineStateToCollabRoom(
   }
 }
 
+export function hasInFlightTeamBoardItems(board: RoomBoard | undefined): boolean {
+  if (!board || board.frozen || board.phase === 'done') return false
+  return board.items.some((item) => item.status === 'running' || item.status === 'background')
+}
+
+export function effectiveRoomActiveSpeakers(
+  room: Pick<CollabRoom, 'mode' | 'coordinatorId' | 'board'>,
+  speaker: string | undefined,
+  activeSpeakers: readonly string[] | undefined
+): { speaker: string | undefined; activeSpeakers: readonly string[] | undefined } {
+  if (room.mode === 'team' && !room.coordinatorId && room.board && !hasInFlightTeamBoardItems(room.board)) {
+    return { speaker: undefined, activeSpeakers: undefined }
+  }
+  return { speaker, activeSpeakers }
+}
+
 export function activeSpeakersFromTeamState(state: TeamRoomState): string[] {
-  if (state.frozen) return []
+  if (state.frozen || state.phase === 'done') return []
   const names = state.items
     .filter(
       (item) =>

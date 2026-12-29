@@ -602,6 +602,10 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     }, delay)
   }
 
+  const lastPushedStatus = new Map<string, string>()
+  const lastPushedTyping = new Map<string, boolean>()
+  const pushedApprovalAccounts = new Set<string>()
+
   const publishApprovals = (accountId: string, pending: readonly MobileSyncedApproval[]) => {
     const now = Date.now()
     const store = useBotStore.getState()
@@ -609,9 +613,16 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     const enriched = pending.map((approval) =>
       toMobileSyncedApproval(approval, approvalTimestamps.resolve(`${platformId}:${accountId}:${approval.id}`, approval, now))
     )
+    const prevList = latestApprovals[accountId]
+    const approvalsUnchanged =
+      prevList !== undefined &&
+      prevList.length === enriched.length &&
+      JSON.stringify(prevList) === JSON.stringify(enriched)
+    if (approvalsUnchanged && (!hasClients() || pushedApprovalAccounts.has(accountId))) return
     latestApprovals = { ...latestApprovals, [accountId]: enriched }
     const syncedDecisions = recomputeDecisions()
     if (!hasClients()) return
+    pushedApprovalAccounts.add(accountId)
     mobileSync.pushEvent({ type: 'approvals', accountId, pending: enriched })
     mobileSync.pushEvent({ type: 'decisions', decisions: syncedDecisions })
     scheduleSnapshotPush()
@@ -800,14 +811,21 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
         })
         break
       }
-      case 'typing':
+      case 'typing': {
+        const botId = botIdForEvent(event.conversationId)
+        if (lastPushedTyping.get(botId) === event.isTyping) break
+        lastPushedTyping.set(botId, event.isTyping)
         mobileSync.pushEvent({
           type: 'typing',
-          botId: botIdForEvent(event.conversationId),
+          botId,
           isTyping: event.isTyping
         })
         break
-      case 'status':
+      }
+      case 'status': {
+        const sig = JSON.stringify([event.status, event.detail ?? ''])
+        if (lastPushedStatus.get(event.accountId) === sig) break
+        lastPushedStatus.set(event.accountId, sig)
         mobileSync.pushEvent({
           type: 'status',
           accountId: event.accountId,
@@ -815,6 +833,7 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
           detail: event.detail
         })
         break
+      }
       case 'approvals':
         publishApprovals(event.accountId, event.pending)
         break
@@ -926,8 +945,12 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     const hadClients = hasClients()
     status = st
     if (wasRunning === false && st.running) lastSyncedSnapshot = undefined
-    if (!hasClients()) cancelSnapshotPush()
-    else if (!hadClients) {
+    if (!hasClients()) {
+      cancelSnapshotPush()
+      lastPushedStatus.clear()
+      lastPushedTyping.clear()
+      pushedApprovalAccounts.clear()
+    } else if (!hadClients) {
       refreshApprovalTargets()
       void refreshExternalDecisions()
       void refreshDesktopLiveRuns()

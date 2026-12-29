@@ -15,6 +15,7 @@ import { RoomAvatarCluster } from './RoomAvatarCluster'
 import { RoomAvatarEditorDialog } from './RoomAvatarEditorDialog'
 import { exportRoomMarkdownFile, NEW_ROOM_ID } from './roomExport'
 import { applyDropOnRoom, isRoomDropDrag, showRoomDndNotice, useRoomDndNotice } from './roomDnd'
+import { effectiveRoomActiveSpeakers } from './teamEngineView'
 import {
   deleteRoom,
   markRoomRead,
@@ -89,7 +90,8 @@ export const RoomSidebarItem = memo(function RoomSidebarItem({
   useDesktopLocale()
   const t = useT()
   const selected = useBotStore((s) => s.selectedBotId === room.id && !s.settingsOpen && !s.canvasOpen && !s.liveRunsOpen)
-  const speaker = useRooms((s) => s.speakers[room.id])
+  const rawSpeaker = useRooms((s) => s.speakers[room.id])
+  const { speaker } = effectiveRoomActiveSpeakers(room, rawSpeaker, undefined)
   const [renaming, setRenaming] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)

@@ -14,6 +14,17 @@ for (const type of ['dragover', 'drop'] as const) {
   window.addEventListener(type, (event) => event.preventDefault())
 }
 
+// Pause CSS animations while the desktop window is hidden/occluded to prevent idle GPU burn.
+const syncWindowHiddenAttr = () => {
+  if (document.visibilityState === 'hidden') {
+    document.documentElement.dataset.windowHidden = 'true'
+  } else {
+    delete document.documentElement.dataset.windowHidden
+  }
+}
+syncWindowHiddenAttr()
+document.addEventListener('visibilitychange', syncWindowHiddenAttr)
+
 const container = document.getElementById('root')
 if (!container) throw new Error('Root element #root not found')
 

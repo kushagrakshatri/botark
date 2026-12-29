@@ -134,6 +134,7 @@ export class MuseAdapter implements PlatformAdapter {
 
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
+  private readonly statusDetails = new Map<string, string | undefined>()
   private readonly listeners = new Set<AdapterListener>()
   private readonly turnStates = new AdapterTurnStateTracker((event) => this.emit(event))
   private readonly pendingApprovals = new Map<string, MuseApproval[]>()
@@ -794,8 +795,9 @@ export class MuseAdapter implements PlatformAdapter {
   }
 
   private setStatus(accountId: string, status: ConnectionStatus, detail?: string): void {
-    if (this.statuses.get(accountId) === status && detail === undefined) return
+    if (this.statuses.get(accountId) === status && this.statusDetails.get(accountId) === detail) return
     this.statuses.set(accountId, status)
+    this.statusDetails.set(accountId, detail)
     this.emit({ type: 'status', accountId, status, detail })
   }
 
